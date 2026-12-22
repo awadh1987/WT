@@ -1,0 +1,6 @@
+{
+  "name": "Water Trucking Multi-Tenant SaaS ERP",
+  "description": "White-labeled multi-tenant Water Trucking SaaS ERP with database-per-tenant PostgreSQL isolation, UNICEF/WHO Yemen LRPS-9176019 LTA rate card, and dual invoicing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

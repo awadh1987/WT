@@ -1,0 +1,40 @@
+version: "3.9"
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: wac_platform_master
+      POSTGRES_USER: wac_admin
+      POSTGRES_PASSWORD: change_me_in_prod
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/master_schema.sql:/docker-entrypoint-initdb.d/01_master_schema.sql
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  backend:
+    image: python:3.11-slim
+    working_dir: /app
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: wac_admin
+      POSTGRES_PASSWORD: change_me_in_prod
+      MASTER_DB: wac_platform_master
+      ROOT_DOMAIN: water-erp.online
+    volumes:
+      - ./backend:/app
+    command: sh -c "pip install fastapi uvicorn pydantic sqlalchemy psycopg2-binary redis && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+
+volumes:
+  pgdata:
