@@ -123,9 +123,11 @@ export function LandingPage({
         <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-8 h-8 rounded-md bg-[#1B54B2] flex items-center justify-center text-white text-xs font-bold shrink-0">
-                {t('brand.short')}
-              </div>
+              <img
+                src="/assets/wts_logo.svg"
+                alt={t('brand.name')}
+                className="w-9 h-9 rounded-md object-contain shrink-0"
+              />
               <div className="min-w-0 text-start">
                 <div className="text-sm font-semibold tracking-tight text-slate-50 truncate">
                   {t('brand.name')}

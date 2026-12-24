@@ -6,10 +6,10 @@ import {
   Lock,
   LogOut,
   RefreshCw,
-  Shield,
   XCircle,
 } from 'lucide-react';
 import { CONTROL_PLANE_TABLES, DATA_PLANE_TABLES } from '../data/phase1Schema';
+import { applyWhiteLabelTheme } from '../services/tenantTheme';
 import { SchemaExplorer } from './SchemaExplorer';
 
 interface SuperAdminUser {
@@ -93,6 +93,18 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
       setLoadingData(false);
     }
   }
+
+  useEffect(() => {
+    applyWhiteLabelTheme({
+      orgName: 'WTS ERP',
+      primaryColor: '#1B54B2',
+      secondaryColor: '#1E8FBC',
+      accentColor: '#14B8A6',
+      faviconUrl: '/assets/wts_favicon.png',
+      isPlatformRoot: true,
+      customTitle: 'WTS ERP — Platform Super Admin',
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -240,9 +252,11 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
       <div className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-6">
         <div className="w-full max-w-md rounded-xl border border-slate-800 bg-[#0F172A] p-6 sm:p-7 space-y-5">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-md bg-sky-700 flex items-center justify-center text-white shrink-0">
-              <Shield className="w-5 h-5" aria-hidden="true" />
-            </div>
+            <img
+              src="/assets/wts_logo.svg"
+              alt="WTS ERP"
+              className="w-10 h-10 rounded-md object-contain shrink-0"
+            />
             <div>
               <h1 className="text-lg font-semibold text-slate-50">Super Admin Sign In</h1>
               <p className="text-xs font-mono text-slate-400">{rootDomain} · Control Plane</p>
@@ -307,7 +321,11 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     <div className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
       <header className="border-b border-slate-800 bg-[#0F172A] px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <Shield className="w-5 h-5 text-sky-400" aria-hidden="true" />
+          <img
+            src="/assets/wts_logo.svg"
+            alt="WTS ERP"
+            className="w-9 h-9 rounded-md object-contain shrink-0"
+          />
           <div>
             <h1 className="text-base font-semibold text-slate-50">WTS Control Plane (Super Admin)</h1>
             <p className="text-xs font-mono text-slate-400">

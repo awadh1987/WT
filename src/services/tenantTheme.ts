@@ -11,6 +11,7 @@ export function applyWhiteLabelTheme(params: {
   accentColor: string;
   faviconUrl: string;
   isPlatformRoot?: boolean;
+  customTitle?: string;
 }): void {
   if (typeof document === 'undefined') return;
 
@@ -19,9 +20,20 @@ export function applyWhiteLabelTheme(params: {
   root.style.setProperty('--brand-secondary', params.secondaryColor);
   root.style.setProperty('--brand-accent', params.accentColor);
 
-  document.title = params.isPlatformRoot
-    ? `${params.orgName} — Multi-Tenant Water Trucking SaaS`
-    : `${params.orgName} — Water Trucking ERP`;
+  document.title =
+    params.customTitle ||
+    (params.isPlatformRoot
+      ? 'WTS ERP — Water Trucking Multi-Tenant SaaS'
+      : `${params.orgName} — Water Trucking ERP`);
+
+  const wtsSvgIcon = '/assets/wts_logo.svg';
+  const wtsPngIcon = '/assets/wts_favicon.png';
+  const resolvedIcon = params.isPlatformRoot
+    ? wtsSvgIcon
+    : params.faviconUrl || wtsPngIcon;
+  const resolvedTouchIcon = params.isPlatformRoot
+    ? wtsPngIcon
+    : params.faviconUrl || wtsPngIcon;
 
   let link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
   if (!link) {
@@ -29,9 +41,25 @@ export function applyWhiteLabelTheme(params: {
     link.rel = 'icon';
     document.head.appendChild(link);
   }
-  const neutralFavicon =
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230F766E'/%3E%3Cpath d='M16 6c-4 6-7 9.6-7 13a7 7 0 0 0 14 0c0-3.4-3-7-7-13z' fill='%23FFFFFF'/%3E%3C/svg%3E";
-  link.href = params.isPlatformRoot ? neutralFavicon : params.faviconUrl || neutralFavicon;
+  link.type = resolvedIcon.endsWith('.svg') ? 'image/svg+xml' : 'image/png';
+  link.href = resolvedIcon;
+
+  let altLink = document.querySelector<HTMLLinkElement>("link[rel='alternate icon']");
+  if (!altLink) {
+    altLink = document.createElement('link');
+    altLink.rel = 'alternate icon';
+    document.head.appendChild(altLink);
+  }
+  altLink.type = 'image/png';
+  altLink.href = resolvedTouchIcon;
+
+  let appleLink = document.querySelector<HTMLLinkElement>("link[rel='apple-touch-icon']");
+  if (!appleLink) {
+    appleLink = document.createElement('link');
+    appleLink.rel = 'apple-touch-icon';
+    document.head.appendChild(appleLink);
+  }
+  appleLink.href = resolvedTouchIcon;
 }
 
 export interface ApiTenantInfoResponse {

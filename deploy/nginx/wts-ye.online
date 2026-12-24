@@ -71,7 +71,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
         sub_filter_once on;
-        sub_filter '<meta property="og:title" content="Water Trucking Multi-Tenant SaaS ERP" />' '';
+        sub_filter '<meta property="og:title" content="WTS ERP — Water Trucking Multi-Tenant SaaS" />' '';
         sub_filter '<meta property="og:description" content="Isolated multi-tenant Water Trucking SaaS ERP with database-per-tenant PostgreSQL isolation, zero-knowledge role firewalls, digital compliance forms, and bilingual EN/AR support." />' '';
         sub_filter '<meta property="og:type" content="website" />' '';
         sub_filter '<meta name="twitter:card" content="summary_large_image" />' '';
