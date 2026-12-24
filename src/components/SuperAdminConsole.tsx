@@ -195,7 +195,7 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
       }),
     });
     setSubmitting(false);
-    if (!res.ok || !res.data.user) {
+    if (!res.ok || !res.data?.user) {
       setAuthError(res.ok ? 'Invalid super_admin credentials.' : res.error);
       return;
     }

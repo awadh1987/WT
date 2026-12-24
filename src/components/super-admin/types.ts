@@ -287,10 +287,14 @@ export function getPlatformApiBase(): string {
   return raw ? raw.replace(/\/$/, '') : '';
 }
 
+export type SaFetchResult<T> =
+  | { ok: true; data: T; error?: never; status?: number }
+  | { ok: false; data?: never; error: string; status: number };
+
 export async function saFetch<T>(
   path: string,
   options: RequestInit = {},
-): Promise<{ ok: true; data: T } | { ok: false; error: string; status: number }> {
+): Promise<SaFetchResult<T>> {
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
