@@ -186,6 +186,96 @@ class TestSecurityAuthEnforcement(unittest.TestCase):
             else:
                 os.environ["JWT_SECRET_KEY"] = prev_secret
 
+    def test_super_admin_auth_and_vendor_admin_403_on_platform_routes(self):
+        import tenant_provisioner as tp
+
+        sa_hash = tp.hash_password_scrypt("SuperAdmin!2026#Key")
+        self.env.master_db.execute(
+            """
+            INSERT INTO super_admins (id, email, password_hash, full_name, is_active)
+            VALUES ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'superadmin@wts-ye.online', :pw, 'WTS Super Admin', 1)
+            """,
+            {"pw": sa_hash},
+        )
+        self.env.master_db.commit()
+
+        root_headers = {"Host": "wts-ye.online"}
+        wac_headers = {"X-Forwarded-Host": "wac.wts-ye.online"}
+
+        # 1. Platform login rejected on tenant subdomain -> 403
+        r_wrong_host = self.client.post(
+            "/api/platform/auth/login",
+            headers=wac_headers,
+            json={"email": "superadmin@wts-ye.online", "password": "SuperAdmin!2026#Key"},
+        )
+        self.assertEqual(r_wrong_host.status_code, 403)
+
+        # 2. Platform login rejects wrong/empty credentials -> 401
+        r_bad = self.client.post(
+            "/api/platform/auth/login",
+            headers=root_headers,
+            json={"email": "superadmin@wts-ye.online", "password": "wrong"},
+        )
+        self.assertEqual(r_bad.status_code, 401)
+
+        # 3. Valid super_admin login on apex succeeds
+        r_sa_login = self.client.post(
+            "/api/platform/auth/login",
+            headers=root_headers,
+            json={"email": "superadmin@wts-ye.online", "password": "SuperAdmin!2026#Key"},
+        )
+        self.assertEqual(r_sa_login.status_code, 200)
+        sa_token = r_sa_login.json()["access_token"]
+
+        # 4. Super admin can list tenants and update tenant billing gate status
+        r_tenants = self.client.get(
+            "/api/platform/tenants",
+            headers={**root_headers, "Authorization": f"Bearer {sa_token}"},
+        )
+        self.assertEqual(r_tenants.status_code, 200)
+        self.assertGreaterEqual(len(r_tenants.json()["tenants"]), 1)
+
+        r_status = self.client.patch(
+            "/api/platform/tenants/wac/subscription-status",
+            headers={**root_headers, "Authorization": f"Bearer {sa_token}"},
+            json={"subscription_status": "past_due", "reason": "Audit test"},
+        )
+        self.assertEqual(r_status.status_code, 200)
+        self.assertEqual(r_status.json()["tenant"]["subscription_status"], "past_due")
+
+        # 5. Tenant vendor_admin receives 403 Forbidden on ALL platform control-plane routes
+        r_va_login = self.client.post(
+            "/api/auth/login",
+            headers=wac_headers,
+            json={"email": "admin@wac.wts-ye.online", "password": "StrongPass#2026"},
+        )
+        self.assertEqual(r_va_login.status_code, 200)
+        va_token = r_va_login.json()["access_token"]
+
+        for method, path, body in (
+            ("GET", "/api/platform/auth/me", None),
+            ("GET", "/api/platform/tenants", None),
+            ("PATCH", "/api/platform/tenants/wac/subscription-status", {"subscription_status": "active"}),
+            ("GET", "/api/platform/onboarding/requests", None),
+            ("POST", "/api/platform/onboarding/requests/req-1/review", {"decision": "approve"}),
+        ):
+            res = self.client.request(
+                method,
+                path,
+                headers={**root_headers, "Authorization": f"Bearer {va_token}"},
+                json=body,
+            )
+            self.assertEqual(res.status_code, 403, f"vendor_admin must get 403 on {method} {path}, got {res.status_code}")
+
+        # 6. Deactivating super_admin immediately invalidates token -> 401
+        self.env.master_db.execute("UPDATE super_admins SET is_active = 0 WHERE email = 'superadmin@wts-ye.online'")
+        self.env.master_db.commit()
+        r_revoked = self.client.get(
+            "/api/platform/auth/me",
+            headers={**root_headers, "Authorization": f"Bearer {sa_token}"},
+        )
+        self.assertEqual(r_revoked.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

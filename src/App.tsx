@@ -48,6 +48,7 @@ import { PeriodicReports } from './components/PeriodicReports';
 import { ProvisionerConsole } from './components/ProvisionerConsole';
 import { SchemaExplorer } from './components/SchemaExplorer';
 import { SubcontractorPortal } from './components/SubcontractorPortal';
+import { SuperAdminConsole } from './components/SuperAdminConsole';
 import { VendorControlPlane } from './components/VendorControlPlane';
 import { VendorRegistrationModal } from './components/VendorRegistrationModal';
 import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
@@ -193,6 +194,7 @@ interface NavItem {
   group: 'portal' | 'tools' | 'governance';
   icon: typeof LayoutDashboard;
   roles: WtsPortalRole[];
+  platformOnly?: boolean;
 }
 
 const PORTAL_NAV_ITEMS: NavItem[] = [
@@ -337,6 +339,7 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     group: 'governance',
     icon: Terminal,
     roles: ['vendor_admin'],
+    platformOnly: true,
   },
   {
     id: 'schema',
@@ -344,6 +347,7 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     group: 'governance',
     icon: Database,
     roles: ['vendor_admin'],
+    platformOnly: true,
   },
 ];
 
@@ -393,6 +397,10 @@ const INITIAL_STRICT_AUTH = isStrictAuthRequired({
   VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
   hostname: typeof window === 'undefined' ? '' : window.location.hostname,
 });
+
+// Platform-only dev simulation tools (Tenant Provisioner, Schema Explorer, HTTP 402 status toggles)
+// are strictly hidden from tenant vendor_admin sessions in production builds.
+const ALLOW_TENANT_PLATFORM_DEV_TOOLS = !INITIAL_STRICT_AUTH && SHOW_WALKTHROUGH;
 
 function detectInitialHostKey(): HostPreviewKey {
   if (typeof window === 'undefined') return 'root';
@@ -709,14 +717,21 @@ export default function App() {
 
   const visibleNavItems = useMemo(() => {
     if (!activeRole) return [];
-    return PORTAL_NAV_ITEMS.filter((item) => item.roles.includes(activeRole));
+    return PORTAL_NAV_ITEMS.filter(
+      (item) =>
+        item.roles.includes(activeRole) &&
+        (!item.platformOnly || ALLOW_TENANT_PLATFORM_DEV_TOOLS),
+    );
   }, [activeRole]);
 
   // Enforce RBAC tab bounds if user switches role
   useEffect(() => {
     if (!activeRole) return;
     const allowed = PORTAL_NAV_ITEMS.some(
-      (item) => item.id === activeTab && item.roles.includes(activeRole),
+      (item) =>
+        item.id === activeTab &&
+        item.roles.includes(activeRole) &&
+        (!item.platformOnly || ALLOW_TENANT_PLATFORM_DEV_TOOLS),
     );
     if (!allowed) {
       setActiveTab(defaultTabForRole(activeRole));
@@ -1306,6 +1321,18 @@ export default function App() {
     </div>
   ) : null;
 
+  // Dedicated hidden Super Admin Control Plane route (strictly on apex host /super-admin)
+  const isSuperAdminRoute =
+    typeof window !== 'undefined' &&
+    hostKey === 'root' &&
+    (parsedCurrentHost.isRoot || parsedCurrentHost.isLoopback) &&
+    (window.location.pathname === '/super-admin' ||
+      window.location.pathname.startsWith('/super-admin/'));
+
+  if (isSuperAdminRoute) {
+    return <SuperAdminConsole rootDomain={CONFIGURED_ROOT_DOMAIN} />;
+  }
+
   // ---------------------------------------------------------------------------
   // Strict Session Verification Gate (prevents any unauthenticated data flash)
   // ---------------------------------------------------------------------------
@@ -1781,8 +1808,11 @@ export default function App() {
     }));
   }
 
-  // Exempt from HTTP 402 Billing Gate so suspended tenants can always settle & reactivate
+  // Subscription status mutation is platform super_admin-only in production
   function handleChangeSubscriptionStatus(status: SubscriptionStatus) {
+    if (!ALLOW_TENANT_PLATFORM_DEV_TOOLS) {
+      return;
+    }
     setGateAlert(null);
     updateActiveTenant((cur) => ({
       ...cur,
@@ -3169,22 +3199,29 @@ export default function App() {
             <AdminBillingPage
               key={`bill-${activeTenant.info.slug}`}
               workspace={activeTenant}
-              onChangeSubscriptionStatus={handleChangeSubscriptionStatus}
+              allowBillingGateSimulation={ALLOW_TENANT_PLATFORM_DEV_TOOLS}
+              onChangeSubscriptionStatus={
+                ALLOW_TENANT_PLATFORM_DEV_TOOLS ? handleChangeSubscriptionStatus : undefined
+              }
               onSubmitPlatformPayment={handleSubmitPlatformPayment}
             />
           )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'provisioner' && (
-            <ProvisionerConsole
-              tenants={provisionedTenants}
-              onProvisionTenant={handleProvisionTenant}
-              onboardingRequests={onboardingRequests}
-              onReviewOnboardingRequest={handleReviewOnboardingRequest}
-              onOpenProvisionedTenant={handleOpenProvisionedTenant}
-            />
-          )}
+          {ALLOW_TENANT_PLATFORM_DEV_TOOLS &&
+            activeRole === 'vendor_admin' &&
+            activeTab === 'provisioner' && (
+              <ProvisionerConsole
+                tenants={provisionedTenants}
+                onProvisionTenant={handleProvisionTenant}
+                onboardingRequests={onboardingRequests}
+                onReviewOnboardingRequest={handleReviewOnboardingRequest}
+                onOpenProvisionedTenant={handleOpenProvisionedTenant}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'schema' && (
+          {ALLOW_TENANT_PLATFORM_DEV_TOOLS &&
+            activeRole === 'vendor_admin' &&
+            activeTab === 'schema' && (
             <div className="space-y-6">
               <div
                 role="tablist"

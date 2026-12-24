@@ -37,4 +37,18 @@ describe('Strict Frontend Authentication Gate', () => {
     assert.match(landingSrc, /onVendorLogin/);
     assert.match(landingSrc, /allowDemoBypass && !strictAuth/);
   });
+
+  it('hides Billing Gate toggles, Tenant Provisioner, and Schema Explorer from tenant vendor_admin in production', () => {
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const billingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AdminBrandingAndBilling.tsx'),
+      'utf8',
+    );
+    assert.match(appSrc, /ALLOW_TENANT_PLATFORM_DEV_TOOLS = !INITIAL_STRICT_AUTH && SHOW_WALKTHROUGH/);
+    assert.match(appSrc, /id: 'provisioner'[\s\S]*?platformOnly: true/);
+    assert.match(appSrc, /id: 'schema'[\s\S]*?platformOnly: true/);
+    assert.match(appSrc, /allowBillingGateSimulation=\{ALLOW_TENANT_PLATFORM_DEV_TOOLS\}/);
+    assert.match(billingSrc, /allowBillingGateSimulation = false/);
+    assert.match(billingSrc, /Platform-Managed Status/);
+  });
 });

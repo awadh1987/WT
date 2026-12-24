@@ -28,6 +28,7 @@ import wts_five_portal_service as wts
 from auth import (
     COOKIE_NAME,
     authenticate_request_context,
+    create_host_bound_token,
     decode_host_bound_token,
     extract_token_from_headers_and_cookies,
     normalize_host,
@@ -37,6 +38,7 @@ from auth import (
 from billing_gate import evaluate_billing_gate
 from db_adapter import DBAdapter, ServiceError
 from tenant_manager import ROOT_DOMAIN, tenant_manager
+from tenant_provisioner import verify_password_scrypt
 
 # ---------------------------------------------------------------------------
 # FastAPI App & Safe Subdomain CORS (never wildcard * with credentials)
@@ -2055,7 +2057,18 @@ class VendorOnboardingReviewPayload(BaseModel):
     dry_run: bool = True
 
 
-def require_platform_operator(request: Request) -> dict[str, Any]:
+class TenantSubscriptionStatusPayload(BaseModel):
+    subscription_status: str  # trial | active | past_due | suspended
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+VALID_SUBSCRIPTION_STATUSES = {"trial", "active", "past_due", "suspended"}
+
+
+def require_platform_operator(
+    request: Request,
+    master_db: DBAdapter = Depends(get_master_db),
+) -> dict[str, Any]:
     token, source = extract_token_from_headers_and_cookies(request.headers, request.cookies)
     if source == "cookie":
         verify_cookie_csrf(request.method, request.headers, request.state.host)
@@ -2064,9 +2077,179 @@ def require_platform_operator(request: Request) -> dict[str, Any]:
     if role != "super_admin":
         raise HTTPException(
             status_code=403,
-            detail="Only platform operators (super_admin) may access vendor onboarding management.",
+            detail="Access denied: super_admin role is required for platform control-plane endpoints.",
         )
-    return claims
+    if not request.state.is_platform_root:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform control-plane endpoints must be accessed from the platform root host.",
+        )
+    token_host = normalize_host(str(claims.get("host") or ""))
+    request_host = normalize_host(request.state.host)
+    if not token_host or token_host != request_host:
+        raise HTTPException(
+            status_code=403,
+            detail="Session host mismatch for platform super_admin token.",
+        )
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        raise HTTPException(status_code=401, detail="Invalid super_admin session subject.")
+    admin_row = master_db.fetch_one(
+        "SELECT id, email, full_name, is_active FROM super_admins WHERE id = :uid",
+        {"uid": sub},
+    )
+    if not admin_row or not bool(admin_row.get("is_active")):
+        raise HTTPException(status_code=401, detail="Super admin account is missing or inactive.")
+    enriched = dict(claims)
+    enriched["email"] = str(admin_row["email"])
+    enriched["full_name"] = str(admin_row["full_name"])
+    enriched["role"] = "super_admin"
+    enriched["canonical_role"] = "super_admin"
+    return enriched
+
+
+@app.post("/api/platform/auth/login")
+def platform_super_admin_login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    if not request.state.is_platform_root:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform super_admin login is only permitted on the platform root host.",
+        )
+    clean_email = (payload.email or "").strip().lower()
+    if not clean_email or not payload.password or not str(payload.password).strip():
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    admin_row = master_db.fetch_one(
+        "SELECT id, email, password_hash, full_name, is_active FROM super_admins WHERE lower(email) = :email",
+        {"email": clean_email},
+    )
+    if not admin_row or not bool(admin_row.get("is_active")):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    stored_hash = str(admin_row.get("password_hash") or "")
+    if not stored_hash.startswith("scrypt$") or not verify_password_scrypt(payload.password, stored_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = create_host_bound_token(
+        user_id=str(admin_row["id"]),
+        email=str(admin_row["email"]),
+        full_name=str(admin_row["full_name"]),
+        role="super_admin",
+        tenant_id="platform",
+        tenant_slug="platform",
+        host=request.state.host,
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": str(admin_row["id"]),
+            "email": str(admin_row["email"]),
+            "full_name": str(admin_row["full_name"]),
+            "role": "super_admin",
+            "canonical_role": "super_admin",
+            "host": request.state.host,
+        },
+    }
+
+
+@app.get("/api/platform/auth/me")
+def platform_super_admin_me(
+    actor: dict[str, Any] = Depends(require_platform_operator),
+):
+    return {"user": actor}
+
+
+@app.post("/api/platform/auth/logout")
+def platform_super_admin_logout(response: Response):
+    response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=True, httponly=True)
+    return {"logged_out": True}
+
+
+@app.get("/api/platform/tenants")
+def platform_list_tenants(
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    rows = master_db.fetch_all(
+        """
+        SELECT id, slug, subdomain, db_name, org_name, plan_tier, subscription_status, is_active, created_at, updated_at
+        FROM tenants
+        ORDER BY created_at DESC
+        """
+    )
+    return {"tenants": rows}
+
+
+@app.patch("/api/platform/tenants/{slug}/subscription-status")
+def platform_update_tenant_subscription_status(
+    slug: str,
+    payload: TenantSubscriptionStatusPayload,
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    clean_slug = slug.strip().lower()
+    next_status = (payload.subscription_status or "").strip().lower()
+    if next_status not in VALID_SUBSCRIPTION_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"subscription_status must be one of {sorted(VALID_SUBSCRIPTION_STATUSES)}.",
+        )
+    tenant = master_db.fetch_one(
+        "SELECT id, slug, subdomain, custom_domain, subscription_status FROM tenants WHERE lower(slug) = :slug",
+        {"slug": clean_slug},
+    )
+    if not tenant:
+        raise HTTPException(status_code=404, detail=f"Tenant '{clean_slug}' not found.")
+
+    from datetime import datetime, timezone
+    import uuid as _uuid
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    master_db.execute(
+        "UPDATE tenants SET subscription_status = :st, updated_at = :now WHERE id = :tid",
+        {"st": next_status, "now": now_iso, "tid": str(tenant["id"])},
+    )
+    master_db.execute(
+        "UPDATE platform_subscriptions SET status = :st, updated_at = :now WHERE tenant_id = :tid",
+        {"st": next_status, "now": now_iso, "tid": str(tenant["id"])},
+    )
+    master_db.execute(
+        """
+        INSERT INTO onboarding_audit_logs (
+            id, tenant_slug, actor_user_id, actor_role, action, outcome, reason, created_at
+        )
+        VALUES (:id, :slug, :uid, 'super_admin', 'billing_gate.status_changed', 'allowed', :reason, :now)
+        """,
+        {
+            "id": str(_uuid.uuid4()),
+            "slug": clean_slug,
+            "uid": str(actor["sub"]),
+            "reason": (payload.reason or f"Changed subscription_status from {tenant['subscription_status']} to {next_status}").strip(),
+            "now": now_iso,
+        },
+    )
+    master_db.commit()
+    tenant_manager.invalidate_tenant(dict(tenant))
+    updated = master_db.fetch_one(
+        "SELECT id, slug, subdomain, db_name, org_name, plan_tier, subscription_status, is_active, updated_at FROM tenants WHERE id = :tid",
+        {"tid": str(tenant["id"])},
+    )
+    return {"tenant": updated}
 
 
 @app.post("/api/onboarding/requests", status_code=201)

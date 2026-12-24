@@ -58,8 +58,8 @@ export function AdminBrandingSettings({
       onSaveBranding({
         ...branding,
         displayName: displayName.trim(),
-        logoUrl: logoUrl.trim() || '/assets/wac_logo.png',
-        faviconUrl: faviconUrl.trim() || logoUrl.trim() || '/assets/wac_logo.png',
+        logoUrl: logoUrl.trim(),
+        faviconUrl: faviconUrl.trim() || logoUrl.trim(),
         primaryColor,
         secondaryColor,
         accentColor,
@@ -338,7 +338,8 @@ export function AdminBrandingSettings({
 
 interface AdminBillingPageProps {
   workspace: TenantWorkspaceData;
-  onChangeSubscriptionStatus: (status: SubscriptionStatus) => void;
+  allowBillingGateSimulation?: boolean;
+  onChangeSubscriptionStatus?: (status: SubscriptionStatus) => void;
   onSubmitPlatformPayment: (data: {
     amountUsd: number;
     paymentMethod: PaymentMethodCode;
@@ -350,6 +351,7 @@ interface AdminBillingPageProps {
 
 export function AdminBillingPage({
   workspace,
+  allowBillingGateSimulation = false,
   onChangeSubscriptionStatus,
   onSubmitPlatformPayment,
 }: AdminBillingPageProps) {
@@ -415,30 +417,43 @@ export function AdminBillingPage({
           <div className="text-xs text-slate-400">Isolated inside tenant_{workspace.info.slug?.replace('-', '_')}</div>
         </div>
 
-        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-3">
-          <div className="text-xs text-slate-400">Test HTTP 402 Billing Gate State</div>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Simulate subscription billing status">
-            {(['active', 'past_due', 'suspended'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                aria-pressed={workspace.info.subscriptionStatus === st}
-                onClick={() => onChangeSubscriptionStatus(st)}
-                className={`px-2.5 py-1 text-xs font-mono rounded ${
-                  workspace.info.subscriptionStatus === st
-                    ? st === 'suspended'
-                      ? 'bg-red-600 text-white'
-                      : st === 'past_due'
-                      ? 'bg-amber-600 text-slate-950 font-semibold'
-                      : 'bg-emerald-600 text-white'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                {st}
-              </button>
-            ))}
+        {allowBillingGateSimulation && onChangeSubscriptionStatus ? (
+          <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-3">
+            <div className="text-xs text-slate-400">Test HTTP 402 Billing Gate State (Dev Only)</div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Simulate subscription billing status">
+              {(['active', 'past_due', 'suspended'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  aria-pressed={workspace.info.subscriptionStatus === st}
+                  onClick={() => onChangeSubscriptionStatus(st)}
+                  className={`px-2.5 py-1 text-xs font-mono rounded ${
+                    workspace.info.subscriptionStatus === st
+                      ? st === 'suspended'
+                        ? 'bg-red-600 text-white'
+                        : st === 'past_due'
+                        ? 'bg-amber-600 text-slate-950 font-semibold'
+                        : 'bg-emerald-600 text-white'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2">
+            <div className="text-xs text-slate-400">Billing Gate Governance</div>
+            <div className="text-sm font-semibold text-slate-100">
+              Platform-Managed Status
+            </div>
+            <div className="text-xs text-slate-400 leading-relaxed">
+              Subscription status and HTTP 402 locks are managed strictly by platform super_admin.
+              Submit a payment receipt to request verification or reactivation.
+            </div>
+          </div>
+        )}
       </div>
 
       {notice && (
@@ -485,7 +500,7 @@ export function AdminBillingPage({
       <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-100">Platform Subscription Payments</h3>
-          <span className="text-xs font-mono text-slate-400">table: wac_platform_master.platform_payments</span>
+          <span className="text-xs font-mono text-slate-400">Read-only settlement ledger</span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
