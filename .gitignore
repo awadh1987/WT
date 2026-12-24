@@ -4,5 +4,11 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+*.bak
+.env
+.env.*
 !.env.example
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

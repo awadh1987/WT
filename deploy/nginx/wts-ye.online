@@ -1,0 +1,99 @@
+server_tokens off;
+
+upstream wts_erp_backend {
+    server 127.0.0.1:8020;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name wts-ye.online www.wts-ye.online *.wts-ye.online;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name wts-ye.online www.wts-ye.online *.wts-ye.online;
+
+    ssl_certificate /etc/letsencrypt/live/wts-ye.online/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/wts-ye.online/privkey.pem;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:WTS_SSL:10m;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 12m;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(self), microphone=(), geolocation=()" always;
+
+    location /api/ {
+        proxy_pass http://wts_erp_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+
+    location = /health {
+        proxy_pass http://wts_erp_backend/health;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+    }
+
+    location /assets/ {
+        root /var/www/wts/dist;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        try_files $uri =404;
+    }
+
+    location = /__og_index.html {
+        internal;
+        alias /var/www/wts/dist/index.html;
+        default_type text/html;
+        gzip off;
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        sub_filter_once on;
+        sub_filter '<meta property="og:title" content="Water Trucking Multi-Tenant SaaS ERP" />' '';
+        sub_filter '<meta property="og:description" content="Isolated multi-tenant Water Trucking SaaS ERP with database-per-tenant PostgreSQL isolation, zero-knowledge role firewalls, digital compliance forms, and bilingual EN/AR support." />' '';
+        sub_filter '<meta property="og:type" content="website" />' '';
+        sub_filter '<meta name="twitter:card" content="summary_large_image" />' '';
+        sub_filter '</head>' '    <meta property="og:type" content="website" />
+    <meta property="og:title" content="$og_title" />
+    <meta property="og:description" content="Isolated multi-tenant Water Trucking SaaS ERP workspace." />
+    <meta property="og:url" content="https://$host$request_uri" />
+    <meta property="og:image" content="$og_image" />
+    <meta property="og:image:type" content="image/png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="$og_image" />
+  </head>';
+    }
+
+    location / {
+        if ($is_link_crawler = 1) {
+            rewrite ^ /__og_index.html last;
+        }
+        root /var/www/wts/dist;
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        try_files $uri $uri/ /index.html;
+    }
+}
