@@ -360,8 +360,15 @@ def normalize_role(role: Optional[str]) -> str:
 
 def _get_jwt_secret() -> bytes:
     configured = os.getenv("JWT_SECRET_KEY", "").strip()
-    secret = configured if configured else _RUNTIME_FALLBACK_SECRET
-    return secret.encode("utf-8")
+    if configured:
+        return configured.encode("utf-8")
+    current_env = os.getenv("APP_ENV", os.getenv("NODE_ENV", "development")).strip().lower()
+    if current_env == "production":
+        raise ServiceError(
+            500,
+            "JWT_SECRET_KEY must be configured in production for consistent multi-worker session verification.",
+        )
+    return _RUNTIME_FALLBACK_SECRET.encode("utf-8")
 
 
 def normalize_host(raw_host: Optional[str]) -> str:
@@ -397,6 +404,7 @@ def create_host_bound_token(
     subcontractor_id: Optional[str] = None,
     source_id: Optional[str] = None,
     beneficiary_id: Optional[str | int] = None,
+    session_version: Optional[int] = None,
 ) -> str:
     if role not in VALID_ROLES:
         raise ServiceError(400, f"Unsupported role: {role}")
@@ -418,6 +426,8 @@ def create_host_bound_token(
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
+    if session_version is not None:
+        payload["sv"] = int(session_version)
 
     optional_scopes = {
         "vendor_id": vendor_id,
@@ -548,6 +558,95 @@ def verify_host_and_tenant_binding(
         )
 
 
+def verify_session_against_user_store(
+    claims: Mapping[str, Any],
+    *,
+    tenant_db: Any,
+    tenant_id: str,
+) -> dict[str, Any]:
+    """
+    Verifies decoded token claims against the live tenant user store (`users` table)
+    or `portal_invite_links` (for invite-issued sessions).
+    Returns HTTP 401 when the backing user/invite is missing, inactive, revoked, or expired,
+    and HTTP 403 when the user's current role no longer matches the token role.
+    """
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        raise ServiceError(401, "Invalid authentication session subject.")
+
+    token_canonical = normalize_role(str(claims.get("canonical_role") or claims.get("role") or ""))
+
+    if sub.startswith("invite:"):
+        invite_id = sub[len("invite:") :].strip()
+        if not invite_id:
+            raise ServiceError(401, "Invalid portal invite session subject.")
+        row = tenant_db.fetch_one(
+            "SELECT id, portal_role, status, expires_at FROM portal_invite_links WHERE id = :id AND tenant_id = :tid",
+            {"id": invite_id, "tid": str(tenant_id)},
+        )
+        if not row:
+            raise ServiceError(401, "Portal invite session not found in tenant store.")
+        status = str(row.get("status") or "").strip().lower()
+        if status in ("revoked", "expired"):
+            raise ServiceError(401, f"Portal invite session is {status}.")
+        exp_str = str(row.get("expires_at") or "").strip()
+        if exp_str:
+            from datetime import datetime, timezone
+
+            try:
+                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if exp_dt < datetime.now(timezone.utc):
+                    raise ServiceError(401, "Portal invite session has expired.")
+            except ValueError:
+                pass
+        if normalize_role(str(row.get("portal_role") or "")) != token_canonical:
+            raise ServiceError(403, "Portal invite role mismatch.")
+        return dict(claims)
+
+    user = tenant_db.fetch_one(
+        """
+        SELECT id, email, full_name, role, is_active,
+               vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
+        FROM users
+        WHERE id = :uid
+        """,
+        {"uid": sub},
+    )
+    if not user or not bool(user.get("is_active")):
+        raise ServiceError(401, "Invalid or inactive user session.")
+
+    token_email = str(claims.get("email") or "").strip().lower()
+    db_email = str(user.get("email") or "").strip().lower()
+    if token_email and db_email and token_email != db_email:
+        raise ServiceError(401, "Session identity mismatch.")
+
+    db_canonical = normalize_role(str(user.get("role") or ""))
+    if db_canonical != token_canonical:
+        raise ServiceError(403, "User role has changed; please sign in again.")
+
+    if claims.get("sv") is not None:
+        try:
+            prof = tenant_db.fetch_one(
+                "SELECT session_version FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
+                {"uid": sub, "tid": str(tenant_id)},
+            )
+            if prof and int(prof.get("session_version") or 1) > int(claims["sv"]):
+                raise ServiceError(401, "Session has been revoked; please sign in again.")
+        except ServiceError:
+            raise
+        except Exception:
+            # user_profiles table may not exist in minimal tenant schemas
+            pass
+
+    enriched = dict(claims)
+    enriched["email"] = db_email or token_email
+    enriched["full_name"] = str(user.get("full_name") or claims.get("full_name") or "")
+    enriched["canonical_role"] = db_canonical
+    return enriched
+
+
 def authenticate_request_context(
     *,
     method: str,
@@ -556,6 +655,7 @@ def authenticate_request_context(
     incoming_host: str,
     tenant: Mapping[str, Any],
     allowed_roles: Optional[set[str]] = None,
+    tenant_db: Optional[Any] = None,
 ) -> dict[str, Any]:
     token, source = extract_token_from_headers_and_cookies(headers, cookies)
     if source == "cookie":
@@ -567,6 +667,13 @@ def authenticate_request_context(
         incoming_host=incoming_host,
         tenant_id=str(tenant["id"]),
     )
+
+    if tenant_db is not None:
+        claims = verify_session_against_user_store(
+            claims,
+            tenant_db=tenant_db,
+            tenant_id=str(tenant["id"]),
+        )
 
     role = str(claims.get("role", ""))
     canonical_role = normalize_role(str(claims.get("canonical_role") or role))

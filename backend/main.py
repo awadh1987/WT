@@ -42,10 +42,15 @@ from tenant_manager import ROOT_DOMAIN, tenant_manager
 # FastAPI App & Safe Subdomain CORS (never wildcard * with credentials)
 # ---------------------------------------------------------------------------
 
+_IS_PRODUCTION = os.getenv("APP_ENV", os.getenv("NODE_ENV", "development")).strip().lower() == "production"
+
 app = FastAPI(
     title="Multi-Tenant Water Trucking ERP API",
     version="3.1.0",
     description="Database-per-tenant PostgreSQL isolation, client/vendor-agnostic budgeting & invoicing, HTTP 402 billing gates, white-label branding, and strict portal RBAC.",
+    docs_url=None if _IS_PRODUCTION else "/docs",
+    redoc_url=None if _IS_PRODUCTION else "/redoc",
+    openapi_url=None if _IS_PRODUCTION else "/openapi.json",
 )
 
 _escaped_root = re.escape(ROOT_DOMAIN)
@@ -90,12 +95,6 @@ class TenantAndBillingMiddleware(BaseHTTPMiddleware):
         request.state.tenant = tenant
 
         if tenant is not None:
-            try:
-                gate = evaluate_billing_gate(tenant, method=request.method, path=path)
-                request.state.billing_warning = gate.get("warning")
-            except ServiceError as exc:
-                return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-
             tenant_db = tenant_manager.get_tenant_db(tenant["db_name"])
             request.state.tenant_db = tenant_db
             try:
@@ -155,16 +154,20 @@ def require_roles(*allowed_roles: str):
     role_set = set(allowed_roles)
 
     def _dependency(request: Request) -> dict[str, Any]:
-        tenant, _ = require_tenant_context(request)
+        tenant, tenant_db = require_tenant_context(request)
         try:
-            return authenticate_request_context(
+            actor = authenticate_request_context(
                 method=request.method,
                 headers=request.headers,
                 cookies=request.cookies,
                 incoming_host=request.state.host,
                 tenant=tenant,
                 allowed_roles=role_set,
+                tenant_db=tenant_db,
             )
+            gate = evaluate_billing_gate(tenant, method=request.method, path=request.url.path)
+            request.state.billing_warning = gate.get("warning")
+            return actor
         except ServiceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
@@ -433,7 +436,8 @@ def login(
         value=result["access_token"],
         httponly=True,
         secure=True,
-        samesite="none",
+        samesite="lax",
+        path="/",
         max_age=28800,
     )
     return result
@@ -441,7 +445,7 @@ def login(
 
 @app.post("/api/auth/logout")
 def logout(response: Response):
-    response.delete_cookie(COOKIE_NAME, samesite="none", secure=True)
+    response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=True, httponly=True)
     return {"logged_out": True}
 
 
@@ -455,7 +459,9 @@ def me(actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES))):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/billing/payment-methods")
-def billing_payment_methods():
+def billing_payment_methods(
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
     return svc.PAYMENT_METHODS
 
 
@@ -2009,9 +2015,14 @@ def portal_redeem_invite(
         portal_role=payload.portal_role,
         raw_token=payload.token,
     )
-    response.headers.append(
-        "Set-Cookie",
-        f"{COOKIE_NAME}={result['access_token']}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=28800",
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=result["access_token"],
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
     )
     return result
 

@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Mapping, Optional
 
-from auth import create_host_bound_token, normalize_role
+from auth import create_host_bound_token, infer_portal_role_from_host, normalize_role
 from db_adapter import DBAdapter, ServiceError, validate_safe_url
 from tenant_provisioner import validate_hex_color, verify_password_scrypt
 
@@ -466,7 +466,10 @@ def authenticate_tenant_user(
     email: str,
     password: str,
 ) -> dict[str, Any]:
-    clean_email = email.strip().lower()
+    clean_email = (email or "").strip().lower()
+    if not clean_email or not password or not str(password).strip():
+        raise ServiceError(401, "Invalid email or password.")
+
     user = tenant_db.fetch_one(
         """
         SELECT id, email, password_hash, full_name, role, org_name, is_active,
@@ -478,8 +481,29 @@ def authenticate_tenant_user(
     )
     if not user or not user.get("is_active"):
         raise ServiceError(401, "Invalid email or password.")
-    if not verify_password_scrypt(password, str(user["password_hash"])):
+
+    stored_hash = str(user.get("password_hash") or "")
+    if not stored_hash.startswith("scrypt$") or not verify_password_scrypt(password, stored_hash):
         raise ServiceError(401, "Invalid email or password.")
+
+    canonical_role = normalize_role(str(user["role"]))
+    expected_host_role = infer_portal_role_from_host(incoming_host)
+    if expected_host_role is not None and canonical_role != expected_host_role:
+        raise ServiceError(
+            403,
+            f"Portal subdomain mismatch: host '{incoming_host}' permits only '{expected_host_role}'.",
+        )
+
+    session_version: Optional[int] = None
+    try:
+        prof = tenant_db.fetch_one(
+            "SELECT session_version FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
+            {"uid": str(user["id"]), "tid": str(tenant["id"])},
+        )
+        if prof and prof.get("session_version") is not None:
+            session_version = int(prof["session_version"])
+    except Exception:
+        session_version = None
 
     token = create_host_bound_token(
         user_id=str(user["id"]),
@@ -494,6 +518,7 @@ def authenticate_tenant_user(
         subcontractor_id=user.get("subcontractor_id"),
         source_id=user.get("source_id"),
         beneficiary_id=user.get("beneficiary_id"),
+        session_version=session_version,
     )
     return {
         "access_token": token,
@@ -503,7 +528,7 @@ def authenticate_tenant_user(
             "email": user["email"],
             "full_name": user["full_name"],
             "role": user["role"],
-            "canonical_role": normalize_role(str(user["role"])),
+            "canonical_role": canonical_role,
             "org_name": user["org_name"],
             "tenant_slug": tenant["slug"],
             "vendor_id": user.get("vendor_id"),

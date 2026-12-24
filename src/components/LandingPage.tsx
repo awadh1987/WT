@@ -15,6 +15,12 @@ interface LandingPageProps {
   onChangeHostKey: (key: HostPreviewKey) => void;
   activeTenant: TenantWorkspaceData | null;
   onEnterPortal: (role: WtsPortalRole) => void;
+  onVendorLogin?: (
+    email: string,
+    password: string,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  allowDemoBypass?: boolean;
+  strictAuth?: boolean;
   onOpenVendorRegistration?: (initialTab?: 'login' | 'register') => void;
   onLookupVendorWorkspace?: (rawSlugOrHost: string) => { ok: boolean; error?: string };
   showHostSwitcher?: boolean;
@@ -28,6 +34,9 @@ export function LandingPage({
   onChangeHostKey,
   activeTenant,
   onEnterPortal,
+  onVendorLogin,
+  allowDemoBypass = false,
+  strictAuth = true,
   onOpenVendorRegistration,
   onLookupVendorWorkspace,
   showHostSwitcher = false,
@@ -38,6 +47,43 @@ export function LandingPage({
   const [logoError, setLogoError] = useState(false);
   const [lookupInput, setLookupInput] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  function focusVendorLoginForm() {
+    const el = document.getElementById('vendor-login-email') as HTMLInputElement | null;
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus();
+    }
+  }
+
+  async function handleVendorSignInSubmit(e: FormEvent) {
+    e.preventDefault();
+    setLoginError(null);
+    const trimmedEmail = loginEmail.trim();
+    if (!trimmedEmail || !loginPassword) {
+      setLoginError(t('vendorLogin.errorRequired'));
+      return;
+    }
+    if (!onVendorLogin) {
+      setLoginError('Authentication service is unavailable.');
+      return;
+    }
+    setLoginSubmitting(true);
+    try {
+      const res = await onVendorLogin(trimmedEmail, loginPassword);
+      if (!res.ok) {
+        setLoginError(res.error);
+      } else {
+        setLoginPassword('');
+      }
+    } finally {
+      setLoginSubmitting(false);
+    }
+  }
 
   function handleWorkspaceLookup(e: FormEvent) {
     e.preventDefault();
@@ -317,7 +363,7 @@ export function LandingPage({
             <LanguageSwitcher compact />
             <button
               type="button"
-              onClick={() => onEnterPortal('vendor_admin')}
+              onClick={focusVendorLoginForm}
               className="px-4 py-2 text-xs font-medium text-white rounded-md transition-colors whitespace-nowrap"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
@@ -338,7 +384,7 @@ export function LandingPage({
           compact
           onCtaClick={(url) => {
             if (url === '#vendor-signin') {
-              onEnterPortal('vendor_admin');
+              focusVendorLoginForm();
             }
           }}
         />
@@ -348,8 +394,12 @@ export function LandingPage({
             <span className="dir-ltr">{tenantSubdomain}</span>
             <span aria-hidden="true">·</span>
             <span className="font-sans">{t('vendorHome.dedicatedWorkspace')}</span>
-            <span aria-hidden="true">·</span>
-            <span className="tabular-nums">{t('vendorHome.taxId', { taxId: branding.taxId })}</span>
+            {!strictAuth && branding.taxId && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{t('vendorHome.taxId', { taxId: branding.taxId })}</span>
+              </>
+            )}
           </div>
           <h1 className="text-2xl sm:text-3xl lg:text-4xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
             {t('vendorHome.title', { name: branding.displayName })}
@@ -359,39 +409,115 @@ export function LandingPage({
           </p>
         </div>
 
-        {/* Locked Home Entry: Prime Vendor Control Plane Only */}
+        {/* Locked Home Entry: Authenticated Prime Vendor Sign-In Form */}
         <section
           aria-label={t('vendorHome.signInBtn')}
           className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch"
         >
-          <button
-            type="button"
-            onClick={() => onEnterPortal('vendor_admin')}
-            className="lg:col-span-7 text-start border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0F172A] p-6 sm:p-7 flex flex-col justify-between gap-6 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E8FBC]"
-          >
+          <div className="lg:col-span-7 text-start border border-slate-700 rounded-lg bg-[#0F172A] p-6 sm:p-7 flex flex-col justify-between gap-6">
             <div className="space-y-4">
-              <div
-                className="w-11 h-11 rounded-md flex items-center justify-center text-white"
-                style={{ backgroundColor: 'var(--brand-primary)' }}
-              >
-                <Shield className="w-5 h-5" aria-hidden="true" />
+              <div className="flex items-center gap-3">
+                <div
+                  className="w-11 h-11 rounded-md flex items-center justify-center text-white shrink-0"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Shield className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-xl font-semibold text-slate-50">
+                    {t('vendorHome.cardTitle')}
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    {t('vendorLogin.securityNotice', { host: tenantSubdomain })}
+                  </p>
+                </div>
               </div>
-              <div className="space-y-2">
-                <h2 className="text-xl font-semibold text-slate-50">
-                  {t('vendorHome.cardTitle')}
-                </h2>
-                <p className="text-sm text-slate-400 leading-relaxed">
-                  {t('vendorHome.cardBody', { name: branding.displayName })}
-                </p>
-              </div>
+
+              <form onSubmit={handleVendorSignInSubmit} noValidate className="space-y-4 pt-1">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vendor-login-email"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    {t('vendorLogin.emailLabel')}
+                  </label>
+                  <input
+                    id="vendor-login-email"
+                    name="email"
+                    type="email"
+                    dir="ltr"
+                    required
+                    autoComplete="username"
+                    value={loginEmail}
+                    onChange={(e) => {
+                      setLoginEmail(e.target.value);
+                      if (loginError) setLoginError(null);
+                    }}
+                    placeholder={t('vendorLogin.emailPlaceholder', { host: tenantSubdomain })}
+                    className="w-full px-3 py-2.5 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vendor-login-password"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    {t('vendorLogin.passwordLabel')}
+                  </label>
+                  <input
+                    id="vendor-login-password"
+                    name="password"
+                    type="password"
+                    dir="ltr"
+                    required
+                    autoComplete="current-password"
+                    value={loginPassword}
+                    onChange={(e) => {
+                      setLoginPassword(e.target.value);
+                      if (loginError) setLoginError(null);
+                    }}
+                    placeholder={t('vendorLogin.passwordPlaceholder')}
+                    className="w-full px-3 py-2.5 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                  />
+                </div>
+
+                {loginError && (
+                  <p
+                    role="alert"
+                    className="text-xs text-red-300 bg-red-950/50 border border-red-900/70 rounded-md px-3 py-2 text-start"
+                  >
+                    {loginError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <button
+                    type="submit"
+                    disabled={loginSubmitting}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-md transition-opacity disabled:opacity-60"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    <Lock className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      {loginSubmitting ? t('vendorLogin.signingIn') : t('vendorLogin.submitBtn')}
+                    </span>
+                    <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+                  </button>
+
+                  {allowDemoBypass && !strictAuth && (
+                    <button
+                      type="button"
+                      onClick={() => onEnterPortal('vendor_admin')}
+                      className="text-xs text-slate-400 hover:text-slate-200 underline underline-offset-4"
+                    >
+                      {t('vendorLogin.devPreviewBypass')}
+                    </button>
+                  )}
+                </div>
+              </form>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <span className="inline-flex items-center gap-2 text-sm font-medium text-slate-50">
-                {t('vendorHome.enterCta')}
-                <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
-              </span>
-            </div>
-          </button>
+          </div>
 
           <div className="lg:col-span-5 rounded-lg border border-slate-800 bg-[#0F172A]/70 p-6 flex flex-col justify-between gap-5">
             <div className="space-y-3">

@@ -297,6 +297,19 @@ const EN = {
   // Schema Tabs
   'schema.tabData': 'Tenant Data Plane (tenant_<slug>)',
   'schema.tabControl': 'Platform Control Plane (Master DB)',
+
+  // Tenant Authentication Gate
+  'vendorLogin.emailLabel': 'Work Email',
+  'vendorLogin.emailPlaceholder': 'admin@{host}',
+  'vendorLogin.passwordLabel': 'Password',
+  'vendorLogin.passwordPlaceholder': 'Enter your password',
+  'vendorLogin.submitBtn': 'Sign In',
+  'vendorLogin.signingIn': 'Signing in...',
+  'vendorLogin.verifyingSession': 'Verifying authenticated session...',
+  'vendorLogin.errorRequired': 'Please enter both your email address and password.',
+  'vendorLogin.securityNotice': 'Session is secured with an HttpOnly cookie bound strictly to {host}.',
+  'vendorLogin.signOut': 'Sign Out',
+  'vendorLogin.devPreviewBypass': 'Enter Preview Mode (Dev Only)',
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -563,6 +576,19 @@ const AR: Record<TranslationKey, string> = {
   // Schema Tabs
   'schema.tabData': 'مخطط بيانات المستأجر (tenant_<slug>)',
   'schema.tabControl': 'مخطط التحكم المركزي (Master DB)',
+
+  // Tenant Authentication Gate
+  'vendorLogin.emailLabel': 'البريد الإلكتروني للعمل',
+  'vendorLogin.emailPlaceholder': 'admin@{host}',
+  'vendorLogin.passwordLabel': 'كلمة المرور',
+  'vendorLogin.passwordPlaceholder': 'أدخل كلمة المرور',
+  'vendorLogin.submitBtn': 'تسجيل الدخول',
+  'vendorLogin.signingIn': 'جارٍ التحقق من الدخول...',
+  'vendorLogin.verifyingSession': 'جارٍ التحقق من الجلسة المصادق عليها...',
+  'vendorLogin.errorRequired': 'يرجى إدخال البريد الإلكتروني وكلمة المرور.',
+  'vendorLogin.securityNotice': 'الجلسة محمية بملف تعريف ارتباط HttpOnly مرتبط حصراً بالنطاق {host}.',
+  'vendorLogin.signOut': 'تسجيل الخروج',
+  'vendorLogin.devPreviewBypass': 'الدخول بوضع المعاينة (للتطوير فقط)',
 };
 
 export const TRANSLATIONS: Record<AppLocale, Record<TranslationKey, string>> = {

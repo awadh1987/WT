@@ -89,6 +89,14 @@ import {
 } from './data/phase1Schema';
 import { createInitialTenantDatasets } from './data/seedTenants';
 import { applyBrandingObject, applyWhiteLabelTheme, fetchPublicTenantInfo } from './services/tenantTheme';
+import {
+  AuthenticatedSession,
+  fetchCurrentSession,
+  isStrictAuthRequired,
+  loginWithCredentials,
+  logoutSession,
+  redeemInviteOnBackend,
+} from './services/authService';
 import { useI18n } from './i18n/I18nContext';
 import {
   DailyDelivery,
@@ -378,12 +386,29 @@ const SHOW_WALKTHROUGH = isWalkthroughEnabled({
   VITE_ENABLE_PORTAL_WALKTHROUGH: import.meta.env.VITE_ENABLE_PORTAL_WALKTHROUGH,
 });
 
+const INITIAL_STRICT_AUTH = isStrictAuthRequired({
+  DEV: import.meta.env.DEV,
+  VITE_APP_ENV: import.meta.env.VITE_APP_ENV,
+  VITE_ALLOW_PREVIEW_HOSTS: import.meta.env.VITE_ALLOW_PREVIEW_HOSTS,
+  VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
+  hostname: typeof window === 'undefined' ? '' : window.location.hostname,
+});
+
 function detectInitialHostKey(): HostPreviewKey {
   if (typeof window === 'undefined') return 'root';
-  const params = new URLSearchParams(window.location.search);
-  const queryHost = params.get('host');
-  if (queryHost) {
-    return queryHost.trim().toLowerCase();
+  const allowPreview = isPreviewModeAllowed({
+    DEV: import.meta.env.DEV,
+    VITE_APP_ENV: import.meta.env.VITE_APP_ENV,
+    VITE_ALLOW_PREVIEW_HOSTS: import.meta.env.VITE_ALLOW_PREVIEW_HOSTS,
+    VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
+    hostname: window.location.hostname,
+  });
+  if (allowPreview) {
+    const params = new URLSearchParams(window.location.search);
+    const queryHost = params.get('host');
+    if (queryHost) {
+      return queryHost.trim().toLowerCase();
+    }
   }
   const parsed = parseWtsHost(
     window.location.hostname,
@@ -397,10 +422,14 @@ function detectInitialHostKey(): HostPreviewKey {
 
 function detectInitialRole(): WtsPortalRole | null {
   if (typeof window === 'undefined') return null;
+  // Never allow query-string auto-login in production or when strict auth is enabled
+  if (INITIAL_STRICT_AUTH || !SHOW_WALKTHROUGH) {
+    return null;
+  }
   const params = new URLSearchParams(window.location.search);
   if (params.get('autostart') === '1') {
     const requested = normalizeWtsRole(params.get('role'));
-    if (requested && (requested === 'vendor_admin' || SHOW_WALKTHROUGH)) {
+    if (requested) {
       return requested;
     }
     return 'vendor_admin';
@@ -425,6 +454,10 @@ export default function App() {
     createInitialTenantDatasets(),
   );
   const [hostKey, setHostKey] = useState<HostPreviewKey>(() => detectInitialHostKey());
+  const [authSession, setAuthSession] = useState<AuthenticatedSession | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(
+    () => INITIAL_STRICT_AUTH && detectInitialHostKey() !== 'root',
+  );
   const [activeRole, setActiveRole] = useState<WtsPortalRole | null>(() => detectInitialRole());
   const [activeTab, setActiveTab] = useState<PortalTab>(() => {
     const initial = detectInitialRole();
@@ -446,7 +479,7 @@ export default function App() {
   const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<number>(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [excelModalOpen, setExcelModalOpen] = useState(() => {
-    if (typeof window === 'undefined') return false;
+    if (typeof window === 'undefined' || INITIAL_STRICT_AUTH) return false;
     const p = new URLSearchParams(window.location.search);
     return p.get('excel') === '1' || Boolean(p.get('adapter'));
   });
@@ -741,23 +774,86 @@ export default function App() {
 
   const activeUserProfile = useMemo<UserProfileRecord>(() => {
     void profileVersion;
-    const role: WtsPortalRole = activeRole ?? 'vendor_admin';
+    const role: WtsPortalRole = authSession?.role ?? activeRole ?? 'vendor_admin';
     const tenantName = hostKey === 'root' ? 'WTS Platform' : (datasets[hostKey]?.branding.displayName ?? activeScopeSlug);
+    const displayName =
+      authSession?.fullName ||
+      (INITIAL_STRICT_AUTH
+        ? ''
+        : role === 'vendor_admin'
+          ? `${tenantName} Admin`
+          : role.replace(/_/g, ' '));
+    const email =
+      authSession?.email ||
+      (INITIAL_STRICT_AUTH ? '' : `user@${activeScopeSlug}.${CONFIGURED_ROOT_DOMAIN}`);
+    const initials = (displayName || role)
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() || '')
+      .join('');
     const fallback: UserProfileRecord = {
-      userId: activeUserScopeId,
-      tenantSlug: activeScopeSlug,
+      userId: authSession?.userId ?? activeUserScopeId,
+      tenantSlug: authSession?.tenantSlug ?? activeScopeSlug,
       role,
-      displayName: role === 'vendor_admin' ? `${tenantName} Admin` : role.replace(/_/g, ' '),
-      email: `user@${activeScopeSlug}.${CONFIGURED_ROOT_DOMAIN}`,
+      displayName,
+      email,
       locale,
       timezone: 'Asia/Aden',
-      avatarInitials: role === 'vendor_admin' ? 'VA' : role.slice(0, 2).toUpperCase(),
+      avatarInitials: initials || 'U',
       notifications: { email: true, capa: true, delivery: true, quietHoursEnabled: false },
       sessionVersion: 1,
       updatedAt: new Date().toISOString(),
     };
     return loadLocalUserProfile(fallback);
-  }, [activeRole, hostKey, datasets, activeScopeSlug, activeUserScopeId, locale, profileVersion]);
+  }, [authSession, activeRole, hostKey, datasets, activeScopeSlug, activeUserScopeId, locale, profileVersion]);
+
+  function applyAuthenticatedSession(session: AuthenticatedSession) {
+    setAuthSession(session);
+    setActiveRole(session.role);
+    setActiveTab(defaultTabForRole(session.role));
+    setSelectedClientId(session.clientId ?? 'all');
+    setSelectedSubcontractorId(session.subcontractorId ?? 'all');
+    setSelectedSourceId(session.sourceId ?? '');
+    setSelectedBeneficiaryId(session.beneficiaryId ?? 0);
+    setGateAlert(null);
+    setInviteError(null);
+    setMobileMenuOpen(false);
+    setExcelModalOpen(false);
+    setExcelInitialProfile('generic_wts');
+  }
+
+  // Strict session verification on boot / host switch: verify HttpOnly session via GET /api/auth/me.
+  useEffect(() => {
+    if (!INITIAL_STRICT_AUTH || hostKey === 'root') {
+      setAuthChecking(false);
+      return;
+    }
+
+    let cancelled = false;
+    setAuthChecking(true);
+
+    fetchCurrentSession(hostKey).then((res) => {
+      if (cancelled) return;
+      if (res.authenticated && res.session) {
+        if (parsedCurrentHost.requiredRole && parsedCurrentHost.requiredRole !== res.session.role) {
+          setAuthSession(null);
+          setActiveRole(null);
+        } else {
+          applyAuthenticatedSession(res.session);
+        }
+      } else {
+        setAuthSession(null);
+        setActiveRole(null);
+      }
+      setAuthChecking(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostKey]);
 
   function updateActiveTenant(updater: (current: TenantWorkspaceData) => TenantWorkspaceData) {
     if (hostKey === 'root') return;
@@ -840,6 +936,37 @@ export default function App() {
       return;
     }
 
+    // Scrub invite token from the browser URL bar before/after redemption
+    try {
+      window.history.replaceState({}, document.title, '/');
+    } catch {
+      // ignore restricted history API errors
+    }
+
+    if (INITIAL_STRICT_AUTH) {
+      let cancelled = false;
+      setAuthChecking(true);
+      redeemInviteOnBackend({
+        portalRole: route.portalRole,
+        token: route.token,
+        expectedSlug: activeSlug,
+      }).then((res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          applyAuthenticatedSession(res.session);
+        } else {
+          setAuthSession(null);
+          setActiveRole(null);
+          setActiveInviteLabel(null);
+          setInviteError(res.error);
+        }
+        setAuthChecking(false);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const result = redeemPortalInvite({
       invites: activeTenant.portalInvites ?? [],
       tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
@@ -855,13 +982,6 @@ export default function App() {
       portalInvites: result.invites,
       accessAuditLogs: [result.audit, ...(cur.accessAuditLogs ?? [])],
     }));
-
-    // Scrub invite token from the browser URL bar after redemption attempt
-    try {
-      window.history.replaceState({}, document.title, '/');
-    } catch {
-      // ignore restricted history API errors
-    }
 
     if (result.ok) {
       applyRedeemedInviteInMemory(result.matched);
@@ -971,6 +1091,12 @@ export default function App() {
       setGateAlert(`Workspace '${slug}' has not been provisioned yet.`);
       return;
     }
+    if (INITIAL_STRICT_AUTH) {
+      if (typeof window !== 'undefined') {
+        window.location.assign(`https://${slug}.${CONFIGURED_ROOT_DOMAIN}`);
+      }
+      return;
+    }
     setHostKey(slug);
     resetPortalState('vendor_admin');
   }
@@ -1014,7 +1140,66 @@ export default function App() {
     return { ok: true };
   }
 
+  async function handleVendorLogin(
+    email: string,
+    password: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (hostKey === 'root') {
+      return { ok: false, error: 'Please sign in from your assigned vendor subdomain.' };
+    }
+    if (
+      parsedCurrentHost.tenantSlug &&
+      parsedCurrentHost.tenantSlug.toLowerCase() !== hostKey.toLowerCase()
+    ) {
+      return {
+        ok: false,
+        error: `HTTP 403 · Host '${parsedCurrentHost.canonicalHost}' cannot sign into '${hostKey}'.`,
+      };
+    }
+
+    const res = await loginWithCredentials({
+      email,
+      password,
+      expectedSlug: hostKey,
+    });
+    if (!res.ok) {
+      setAuthSession(null);
+      setActiveRole(null);
+      return { ok: false, error: res.error };
+    }
+
+    if (parsedCurrentHost.requiredRole && parsedCurrentHost.requiredRole !== res.session.role) {
+      await logoutSession();
+      setAuthSession(null);
+      setActiveRole(null);
+      return {
+        ok: false,
+        error: `Host '${parsedCurrentHost.canonicalHost}' is locked to '${parsedCurrentHost.requiredRole}'.`,
+      };
+    }
+
+    applyAuthenticatedSession(res.session);
+    return { ok: true };
+  }
+
+  async function handleLogout() {
+    if (INITIAL_STRICT_AUTH) {
+      await logoutSession();
+    }
+    setAuthSession(null);
+    resetPortalState(null);
+  }
+
   function handleEnterPortal(role: WtsPortalRole) {
+    // Hard block unauthenticated portal entry in production / strict-auth mode
+    if (INITIAL_STRICT_AUTH) {
+      const emailInput =
+        typeof document !== 'undefined'
+          ? (document.getElementById('vendor-login-email') as HTMLInputElement | null)
+          : null;
+      emailInput?.focus();
+      return;
+    }
     const signInCheck = canVendorSignIn(hostKey, onboardingRequests, provisionedTenants);
     if (hostKey !== 'root' && !signInCheck.allowed) {
       setInviteError(signInCheck.reason ?? 'This vendor workspace cannot sign in yet.');
@@ -1122,9 +1307,30 @@ export default function App() {
   ) : null;
 
   // ---------------------------------------------------------------------------
+  // Strict Session Verification Gate (prevents any unauthenticated data flash)
+  // ---------------------------------------------------------------------------
+  if (INITIAL_STRICT_AUTH && hostKey !== 'root' && authChecking) {
+    return (
+      <div
+        dir={dir}
+        className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-6"
+      >
+        <div className="max-w-sm w-full rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-center space-y-3">
+          <div className="w-9 h-9 mx-auto rounded-md bg-slate-800 flex items-center justify-center text-sky-400">
+            <Shield className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <p className="text-sm font-medium text-slate-200">
+            {t('vendorLogin.verifyingSession')}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Subdomain-Isolated Landing Page (Neutral Apex OR Standalone Vendor Host)
   // ---------------------------------------------------------------------------
-  if (hostKey === 'root' || !activeTenant || !activeRole) {
+  if (hostKey === 'root' || !activeTenant || !activeRole || (INITIAL_STRICT_AUTH && !authSession)) {
     return (
       <div dir={dir} className="min-h-screen bg-[#0B1120] flex flex-col">
         {previewHostBar}
@@ -1167,6 +1373,9 @@ export default function App() {
           onChangeHostKey={handleChangeHostKey}
           activeTenant={activeTenant}
           onEnterPortal={handleEnterPortal}
+          onVendorLogin={handleVendorLogin}
+          strictAuth={INITIAL_STRICT_AUTH}
+          allowDemoBypass={!INITIAL_STRICT_AUTH && isPreviewHostMode}
           onOpenVendorRegistration={
             hostKey === 'root'
               ? (tab = 'login') => {
@@ -2365,11 +2574,13 @@ export default function App() {
           </span>
           <button
             type="button"
-            onClick={() => resetPortalState(null)}
+            onClick={() => {
+              void handleLogout();
+            }}
             className="inline-flex items-center gap-1 text-slate-400 hover:text-white whitespace-nowrap shrink-0"
           >
             <LogOut className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />
-            {t('common.backHome')}
+            {INITIAL_STRICT_AUTH ? t('vendorLogin.signOut') : t('common.backHome')}
           </button>
         </div>
       </div>
@@ -2518,10 +2729,12 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => resetPortalState(null)}
+              onClick={() => {
+                void handleLogout();
+              }}
               className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
             >
-              {t('common.backHome')}
+              {INITIAL_STRICT_AUTH ? t('vendorLogin.signOut') : t('common.backHome')}
             </button>
           </div>
         </header>
