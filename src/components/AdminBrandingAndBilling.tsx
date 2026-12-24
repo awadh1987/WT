@@ -3,7 +3,6 @@ import { Check, CreditCard } from 'lucide-react';
 import { BILLING_PLANS } from '../data/phase1Schema';
 import {
   PaymentMethodCode,
-  SubscriptionStatus,
   TenantBranding,
   TenantWorkspaceData,
 } from '../types/erp';
@@ -338,39 +337,42 @@ export function AdminBrandingSettings({
 
 interface AdminBillingPageProps {
   workspace: TenantWorkspaceData;
-  allowBillingGateSimulation?: boolean;
-  onChangeSubscriptionStatus?: (status: SubscriptionStatus) => void;
   onSubmitPlatformPayment: (data: {
     amountUsd: number;
     paymentMethod: PaymentMethodCode;
     paymentMethodOther?: string;
     referenceNo: string;
     receiptName?: string;
-  }) => void;
+  }) => void | Promise<void>;
 }
 
 export function AdminBillingPage({
   workspace,
-  allowBillingGateSimulation = false,
-  onChangeSubscriptionStatus,
   onSubmitPlatformPayment,
 }: AdminBillingPageProps) {
   const [showPayModal, setShowPayModal] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const activePlan =
     BILLING_PLANS.find((p) => p.code === workspace.info.planCode) ?? BILLING_PLANS[2];
+  const usedFacilities = workspace.facilities.length;
+  const maxFacilities = Math.max(1, activePlan.maxFacilities);
+  const facilityPct = Math.min(100, Math.round((usedFacilities / maxFacilities) * 100));
+  const renewalDate = workspace.info.gracePeriodEndsAt
+    ? workspace.info.gracePeriodEndsAt.slice(0, 10)
+    : null;
 
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-slate-800 pb-5">
         <div>
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-            Billing Gate &amp; Platform Subscription
+            Subscription &amp; Billing
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Exempt from HTTP 402 locks so suspended tenants can always inspect limits and settle
-            invoices via Al-Kuraimi, Wire, Bank Transfer, or Other.
+            Inspect your active subscription plan, facility quota, renewal window, and submit
+            subscription payments via Al-Kuraimi, Wire, Bank Transfer, or Other.
           </p>
         </div>
 
@@ -387,75 +389,89 @@ export function AdminBillingPage({
 
       {/* Current Subscription & Usage Limits */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2">
-          <div className="text-xs text-slate-400">Active Plan Tier</div>
-          <div className="text-xl font-semibold text-slate-50">
-            {activePlan.name} ·{' '}
-            <span className="font-mono tabular-nums">${activePlan.monthlyPriceUsd}/mo</span>
-          </div>
-          <div className="text-xs text-slate-400">
-            Status:{' '}
-            <strong
-              className={
+        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400">Active Plan Tier</span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide ${
                 workspace.info.subscriptionStatus === 'suspended'
-                  ? 'text-red-400 uppercase'
+                  ? 'bg-red-950/70 text-red-300 border border-red-800/70'
                   : workspace.info.subscriptionStatus === 'past_due'
-                  ? 'text-amber-400 uppercase'
-                  : 'text-emerald-400 uppercase'
-              }
+                    ? 'bg-amber-950/70 text-amber-300 border border-amber-800/70'
+                    : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70'
+              }`}
             >
               {workspace.info.subscriptionStatus.replace('_', ' ')}
-            </strong>
+            </span>
+          </div>
+          <div className="text-xl font-semibold text-slate-50">
+            {activePlan.name} ·{' '}
+            <span dir="ltr" className="inline-block font-mono tabular-nums">
+              ${activePlan.monthlyPriceUsd}/mo
+            </span>
+          </div>
+          <div className="text-xs text-slate-400">
+            Workspace:{' '}
+            <span dir="ltr" className="inline-block font-mono text-slate-300">
+              {workspace.info.subdomain}
+            </span>
           </div>
         </div>
 
-        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2">
-          <div className="text-xs text-slate-400">Health Facility Quota</div>
-          <div className="text-xl font-semibold font-mono text-slate-50 tabular-nums">
-            {workspace.facilities.length} / {activePlan.maxFacilities}
+        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2.5">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Health Facility Quota</span>
+            <span dir="ltr" className="font-mono text-slate-300 tabular-nums">
+              {facilityPct}%
+            </span>
           </div>
-          <div className="text-xs text-slate-400">Isolated inside tenant_{workspace.info.slug?.replace('-', '_')}</div>
+          <div
+            dir="ltr"
+            className="text-xl font-semibold font-mono text-slate-50 tabular-nums text-start"
+          >
+            {usedFacilities} / {activePlan.maxFacilities}
+          </div>
+          <div
+            className="w-full h-2 rounded-full bg-slate-800 overflow-hidden"
+            role="progressbar"
+            aria-valuenow={usedFacilities}
+            aria-valuemin={0}
+            aria-valuemax={activePlan.maxFacilities}
+            aria-label="Health facility quota usage"
+          >
+            <div
+              className={`h-full rounded-full transition-all ${
+                facilityPct >= 90
+                  ? 'bg-red-500'
+                  : facilityPct >= 75
+                    ? 'bg-amber-500'
+                    : 'bg-sky-500'
+              }`}
+              style={{ width: `${Math.max(2, facilityPct)}%` }}
+            />
+          </div>
+          <div className="text-xs text-slate-400">
+            Active facilities allocated to this workspace
+          </div>
         </div>
 
-        {allowBillingGateSimulation && onChangeSubscriptionStatus ? (
-          <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-3">
-            <div className="text-xs text-slate-400">Test HTTP 402 Billing Gate State (Dev Only)</div>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Simulate subscription billing status">
-              {(['active', 'past_due', 'suspended'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  aria-pressed={workspace.info.subscriptionStatus === st}
-                  onClick={() => onChangeSubscriptionStatus(st)}
-                  className={`px-2.5 py-1 text-xs font-mono rounded ${
-                    workspace.info.subscriptionStatus === st
-                      ? st === 'suspended'
-                        ? 'bg-red-600 text-white'
-                        : st === 'past_due'
-                        ? 'bg-amber-600 text-slate-950 font-semibold'
-                        : 'bg-emerald-600 text-white'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
-            </div>
+        <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2.5">
+          <div className="text-xs text-slate-400">Renewal &amp; Billing Window</div>
+          <div dir="ltr" className="text-lg font-semibold font-mono text-slate-100 text-start">
+            {renewalDate ?? 'Active Subscription'}
           </div>
-        ) : (
-          <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-2">
-            <div className="text-xs text-slate-400">Billing Gate Governance</div>
-            <div className="text-sm font-semibold text-slate-100">
-              Platform-Managed Status
-            </div>
-            <div className="text-xs text-slate-400 leading-relaxed">
-              Subscription status and HTTP 402 locks are managed strictly by platform super_admin.
-              Submit a payment receipt to request verification or reactivation.
-            </div>
+          <div className="text-xs text-slate-400 leading-relaxed">
+            Subscription billing status is managed by the platform billing team. Submit a payment
+            receipt above to extend or reactivate your workspace.
           </div>
-        )}
+        </div>
       </div>
 
+      {submitError && (
+        <p role="alert" className="text-xs text-red-300 bg-red-950/40 border border-red-900/60 rounded-md px-4 py-3">
+          {submitError}
+        </p>
+      )}
       {notice && (
         <p role="status" className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-4 py-3">
           {notice}
@@ -543,15 +559,20 @@ export function AdminBillingPage({
       {showPayModal && (
         <PaymentModal
           title="Submit Platform Subscription Payment"
-          subtitle={`${activePlan.name} Plan (${formatUsd(activePlan.monthlyPriceUsd)}/mo) · Exempt from HTTP 402`}
+          subtitle={`${activePlan.name} Plan (${formatUsd(activePlan.monthlyPriceUsd)}/mo)`}
           defaultAmountUsd={activePlan.monthlyPriceUsd}
           onClose={() => setShowPayModal(false)}
-          onSubmit={(data) => {
-            onSubmitPlatformPayment(data);
-            setShowPayModal(false);
-            setNotice(
-              `Submitted ${formatUsd(data.amountUsd)} subscription settlement (${data.referenceNo}). Control Plane verification pending.`,
-            );
+          onSubmit={async (data) => {
+            setSubmitError(null);
+            try {
+              await onSubmitPlatformPayment(data);
+              setShowPayModal(false);
+              setNotice(
+                `Submitted ${formatUsd(data.amountUsd)} subscription settlement (${data.referenceNo}). Verification pending.`,
+              );
+            } catch (err) {
+              setSubmitError(err instanceof Error ? err.message : 'Unable to submit payment.');
+            }
           }}
         />
       )}

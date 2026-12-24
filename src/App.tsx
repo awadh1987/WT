@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Building2,
@@ -11,7 +11,6 @@ import {
   CalendarRange,
   ClipboardList,
   CreditCard,
-  Database,
   Droplets,
   FileSpreadsheet,
   FileText,
@@ -19,6 +18,7 @@ import {
   LayoutDashboard,
   LogOut,
   Mail,
+  Megaphone,
   Menu,
   MessageSquare,
   Palette,
@@ -27,7 +27,6 @@ import {
   Shield,
   ShieldCheck,
   Table2,
-  Terminal,
   Truck,
   UserCircle2,
   X,
@@ -45,11 +44,14 @@ import { HostPreviewKey, LandingPage } from './components/LandingPage';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { OperationalFormsHub } from './components/OperationalFormsHub';
 import { PeriodicReports } from './components/PeriodicReports';
-import { ProvisionerConsole } from './components/ProvisionerConsole';
-import { SchemaExplorer } from './components/SchemaExplorer';
 import { SubcontractorPortal } from './components/SubcontractorPortal';
-import { SuperAdminConsole } from './components/SuperAdminConsole';
 import { VendorControlPlane } from './components/VendorControlPlane';
+
+// Code-split platform Super Admin Control Plane so tenant hosts never download
+// or bundle operator, provisioner, or schema explorer code.
+const SuperAdminConsole = lazy(() =>
+  import('./components/SuperAdminConsole').then((m) => ({ default: m.SuperAdminConsole })),
+);
 import { VendorRegistrationModal } from './components/VendorRegistrationModal';
 import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
 import { OfflineQueueBanner } from './components/OfflineQueueBanner';
@@ -83,8 +85,6 @@ import {
   saveLocalUserProfile,
 } from './utils/userProfileAndAuth';
 import {
-  CONTROL_PLANE_TABLES,
-  DATA_PLANE_TABLES,
   INITIAL_TENANTS,
   ProvisionedTenant,
 } from './data/phase1Schema';
@@ -108,7 +108,6 @@ import {
   MonthlyPlan,
   PaymentMethodCode,
   PortalRole,
-  SubscriptionStatus,
   TankerF01Status,
   TenantBranding,
   TenantWorkspaceData,
@@ -162,7 +161,6 @@ import {
   VendorOnboardingRequest,
   canVendorSignIn,
   createVendorOnboardingRequest,
-  reviewVendorOnboardingRequest,
 } from './utils/vendorOnboarding';
 
 type PortalTab =
@@ -182,8 +180,6 @@ type PortalTab =
   | 'sub-invoices'
   | 'branding'
   | 'billing'
-  | 'provisioner'
-  | 'schema'
   | 'forms'
   | 'chat'
   | 'comms';
@@ -194,7 +190,6 @@ interface NavItem {
   group: 'portal' | 'tools' | 'governance';
   icon: typeof LayoutDashboard;
   roles: WtsPortalRole[];
-  platformOnly?: boolean;
 }
 
 const PORTAL_NAV_ITEMS: NavItem[] = [
@@ -333,22 +328,6 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     icon: CreditCard,
     roles: ['vendor_admin'],
   },
-  {
-    id: 'provisioner',
-    label: 'Tenant Provisioner',
-    group: 'governance',
-    icon: Terminal,
-    roles: ['vendor_admin'],
-    platformOnly: true,
-  },
-  {
-    id: 'schema',
-    label: 'Schema Explorer',
-    group: 'governance',
-    icon: Database,
-    roles: ['vendor_admin'],
-    platformOnly: true,
-  },
 ];
 
 function defaultTabForRole(role: WtsPortalRole): PortalTab {
@@ -397,10 +376,6 @@ const INITIAL_STRICT_AUTH = isStrictAuthRequired({
   VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
   hostname: typeof window === 'undefined' ? '' : window.location.hostname,
 });
-
-// Platform-only dev simulation tools (Tenant Provisioner, Schema Explorer, HTTP 402 status toggles)
-// are strictly hidden from tenant vendor_admin sessions in production builds.
-const ALLOW_TENANT_PLATFORM_DEV_TOOLS = !INITIAL_STRICT_AUTH && SHOW_WALKTHROUGH;
 
 function detectInitialHostKey(): HostPreviewKey {
   if (typeof window === 'undefined') return 'root';
@@ -507,13 +482,29 @@ export default function App() {
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [activeInviteLabel, setActiveInviteLabel] = useState<string | null>(null);
   const [logoError, setLogoError] = useState(false);
-  const [provisionedTenants, setProvisionedTenants] = useState<ProvisionedTenant[]>(
+  const [provisionedTenants] = useState<ProvisionedTenant[]>(
     () => INITIAL_TENANTS,
   );
   const [onboardingRequests, setOnboardingRequests] = useState<VendorOnboardingRequest[]>([]);
   const [registrationModalOpen, setRegistrationModalOpen] = useState(false);
   const [registrationModalTab, setRegistrationModalTab] = useState<'login' | 'register'>('login');
-  const [schemaPlane, setSchemaPlane] = useState<'data' | 'control'>('data');
+  const [tenantAnnouncements, setTenantAnnouncements] = useState<
+    Array<{
+      id: string;
+      title: string;
+      message: string;
+      severity: 'info' | 'warning' | 'maintenance';
+      dismissible: boolean;
+    }>
+  >([]);
+  const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('wts_dismissed_notices') : null;
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
   const [profileDrawerTab, setProfileDrawerTab] = useState<'profile' | 'security' | 'theme'>('profile');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -717,26 +708,51 @@ export default function App() {
 
   const visibleNavItems = useMemo(() => {
     if (!activeRole) return [];
-    return PORTAL_NAV_ITEMS.filter(
-      (item) =>
-        item.roles.includes(activeRole) &&
-        (!item.platformOnly || ALLOW_TENANT_PLATFORM_DEV_TOOLS),
-    );
+    return PORTAL_NAV_ITEMS.filter((item) => item.roles.includes(activeRole));
   }, [activeRole]);
 
   // Enforce RBAC tab bounds if user switches role
   useEffect(() => {
     if (!activeRole) return;
     const allowed = PORTAL_NAV_ITEMS.some(
-      (item) =>
-        item.id === activeTab &&
-        item.roles.includes(activeRole) &&
-        (!item.platformOnly || ALLOW_TENANT_PLATFORM_DEV_TOOLS),
+      (item) => item.id === activeTab && item.roles.includes(activeRole),
     );
     if (!allowed) {
       setActiveTab(defaultTabForRole(activeRole));
     }
   }, [activeRole, activeTab]);
+
+  // Load active platform announcements targeted to this tenant once authenticated
+  useEffect(() => {
+    if (!authSession || hostKey === 'root') {
+      setTenantAnnouncements([]);
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/tenant/announcements', {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    })
+      .then(async (res) => {
+        if (cancelled || !res.ok) return;
+        const data = (await res.json()) as {
+          announcements?: Array<{
+            id: string;
+            title: string;
+            message: string;
+            severity: 'info' | 'warning' | 'maintenance';
+            dismissible: boolean;
+          }>;
+        };
+        if (!cancelled) {
+          setTenantAnnouncements(data.announcements ?? []);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authSession, hostKey]);
 
   // Global Ctrl/Cmd+K Command Palette shortcut (active sessions only)
   useEffect(() => {
@@ -1039,83 +1055,6 @@ export default function App() {
     return { ok: true, request: res.request };
   }
 
-  function handleReviewOnboardingRequest(
-    requestId: string,
-    decision: 'approve' | 'reject' | 'suspend',
-    reason?: string,
-  ) {
-    const target = onboardingRequests.find((r) => r.id === requestId);
-    if (!target) return;
-
-    const result = reviewVendorOnboardingRequest({
-      request: target,
-      decision,
-      reviewer: activeTenant?.users?.[0]?.email ?? `operator@${CONFIGURED_ROOT_DOMAIN}`,
-      reason,
-      rootDomain: CONFIGURED_ROOT_DOMAIN,
-    });
-
-    setOnboardingRequests((prev) =>
-      prev.map((r) => (r.id === requestId ? result.updated : r)),
-    );
-
-    if (result.provisioned) {
-      const { workspace, tenantRecord } = result.provisioned;
-      setDatasets((prev) => ({
-        ...prev,
-        [tenantRecord.slug]: workspace,
-      }));
-      setProvisionedTenants((prev) => [
-        tenantRecord,
-        ...prev.filter((t) => t.slug !== tenantRecord.slug),
-      ]);
-    } else if (decision === 'suspend') {
-      setProvisionedTenants((prev) =>
-        prev.map((t) =>
-          t.slug === target.slug ? { ...t, subscriptionStatus: 'suspended' } : t,
-        ),
-      );
-      setDatasets((prev) => {
-        const cur = prev[target.slug];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [target.slug]: {
-            ...cur,
-            info: { ...cur.info, subscriptionStatus: 'suspended' },
-          },
-        };
-      });
-    }
-
-    if (activeTenant) {
-      updateActiveTenant((cur) => ({
-        ...cur,
-        accessAuditLogs: [...result.audits, ...(cur.accessAuditLogs ?? [])],
-      }));
-    }
-  }
-
-  function handleOpenProvisionedTenant(slug: string) {
-    const signInCheck = canVendorSignIn(slug, onboardingRequests, provisionedTenants);
-    if (!signInCheck.allowed) {
-      setGateAlert(signInCheck.reason ?? 'Workspace is not approved for sign-in.');
-      return;
-    }
-    if (!datasets[slug]) {
-      setGateAlert(`Workspace '${slug}' has not been provisioned yet.`);
-      return;
-    }
-    if (INITIAL_STRICT_AUTH) {
-      if (typeof window !== 'undefined') {
-        window.location.assign(`https://${slug}.${CONFIGURED_ROOT_DOMAIN}`);
-      }
-      return;
-    }
-    setHostKey(slug);
-    resetPortalState('vendor_admin');
-  }
-
   function handleLookupVendorWorkspace(rawSlugOrHost: string): { ok: boolean; error?: string } {
     const cleaned = rawSlugOrHost.trim().toLowerCase();
     const rootSuffix = `.${CONFIGURED_ROOT_DOMAIN.toLowerCase()}`;
@@ -1330,7 +1269,20 @@ export default function App() {
       window.location.pathname.startsWith('/super-admin/'));
 
   if (isSuperAdminRoute) {
-    return <SuperAdminConsole rootDomain={CONFIGURED_ROOT_DOMAIN} />;
+    return (
+      <Suspense
+        fallback={
+          <div
+            dir="ltr"
+            className="min-h-screen bg-[#0B1120] text-slate-200 flex items-center justify-center p-6 text-sm"
+          >
+            Loading WTS Platform Control Plane...
+          </div>
+        }
+      >
+        <SuperAdminConsole rootDomain={CONFIGURED_ROOT_DOMAIN} />
+      </Suspense>
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1808,22 +1760,7 @@ export default function App() {
     }));
   }
 
-  // Subscription status mutation is platform super_admin-only in production
-  function handleChangeSubscriptionStatus(status: SubscriptionStatus) {
-    if (!ALLOW_TENANT_PLATFORM_DEV_TOOLS) {
-      return;
-    }
-    setGateAlert(null);
-    updateActiveTenant((cur) => ({
-      ...cur,
-      info: {
-        ...cur.info,
-        subscriptionStatus: status,
-      },
-    }));
-  }
-
-  function handleSubmitPlatformPayment(data: {
+  async function handleSubmitPlatformPayment(data: {
     amountUsd: number;
     paymentMethod: PaymentMethodCode;
     paymentMethodOther?: string;
@@ -1835,6 +1772,28 @@ export default function App() {
       paymentMethod: data.paymentMethod,
       paymentMethodOther: data.paymentMethodOther,
     });
+    if (INITIAL_STRICT_AUTH && authSession) {
+      const res = await fetch('/api/billing/payments', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          amount_usd: data.amountUsd,
+          payment_method: data.paymentMethod,
+          payment_method_other: data.paymentMethodOther,
+          payment_ref: data.referenceNo,
+          notes: data.receiptName ? `Receipt: ${data.receiptName}` : undefined,
+        }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(errBody.detail || 'Unable to submit subscription payment.');
+      }
+    }
     updateActiveTenant((cur) => ({
       ...cur,
       platformPayments: [
@@ -2456,17 +2415,6 @@ export default function App() {
     }));
   }
 
-  function handleProvisionTenant(tenant: ProvisionedTenant) {
-    setProvisionedTenants((prev) => [tenant, ...prev]);
-    handlePortalAuditEvent({
-      action: 'tenant.provision_dry_run',
-      resourceType: 'platform_tenant',
-      resourceId: tenant.slug,
-      outcome: 'allowed',
-      reason: `Registered ${tenant.subdomain} (${tenant.dbName}).`,
-    });
-  }
-
   const activeNavMeta = visibleNavItems.find((n) => n.id === activeTab) ?? visibleNavItems[0];
   const activeClientObj = activeTenant.clients.find((c) => c.clientId === boundClientId);
   const activeSubObj = activeTenant.subcontractors.find(
@@ -2599,8 +2547,8 @@ export default function App() {
         )}
 
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs">
-          <span className="font-mono text-[11px] text-slate-500 truncate dir-ltr">
-            {t('common.dbPrefix')}: tenant_{activeTenant.info.slug?.replace('-', '_')}
+          <span dir="ltr" className="font-mono text-[11px] text-slate-400 truncate">
+            {activeTenant.info.subdomain ?? `${activeTenant.info.slug}.${CONFIGURED_ROOT_DOMAIN}`}
           </span>
           <button
             type="button"
@@ -2816,6 +2764,49 @@ export default function App() {
             tenantSlug={activeTenant.info.slug ?? activeScopeSlug}
             role={activeRole}
           />
+
+          {/* Platform Announcements Targeted to This Tenant */}
+          {tenantAnnouncements
+            .filter((ann) => !dismissedAnnouncementIds.includes(ann.id))
+            .map((ann) => (
+              <div
+                key={ann.id}
+                role="status"
+                className={`print:hidden rounded-lg border px-4 py-3 flex items-start justify-between gap-3 text-xs ${
+                  ann.severity === 'maintenance'
+                    ? 'border-red-800/80 bg-red-950/40 text-red-100'
+                    : ann.severity === 'warning'
+                      ? 'border-amber-700/80 bg-amber-950/40 text-amber-100'
+                      : 'border-sky-800/80 bg-sky-950/40 text-sky-100'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Megaphone className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold">{ann.title}</div>
+                    <div className="opacity-90 leading-relaxed">{ann.message}</div>
+                  </div>
+                </div>
+                {ann.dismissible && (
+                  <button
+                    type="button"
+                    aria-label="Dismiss announcement"
+                    onClick={() => {
+                      const next = [...dismissedAnnouncementIds, ann.id];
+                      setDismissedAnnouncementIds(next);
+                      try {
+                        window.localStorage.setItem('wts_dismissed_notices', JSON.stringify(next));
+                      } catch {
+                        // ignore storage errors
+                      }
+                    }}
+                    className="opacity-75 hover:opacity-100 p-1 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            ))}
 
           {/* Subscription Billing Gate Banner (past_due or suspended) */}
           <BillingGateBanner
@@ -3199,83 +3190,8 @@ export default function App() {
             <AdminBillingPage
               key={`bill-${activeTenant.info.slug}`}
               workspace={activeTenant}
-              allowBillingGateSimulation={ALLOW_TENANT_PLATFORM_DEV_TOOLS}
-              onChangeSubscriptionStatus={
-                ALLOW_TENANT_PLATFORM_DEV_TOOLS ? handleChangeSubscriptionStatus : undefined
-              }
               onSubmitPlatformPayment={handleSubmitPlatformPayment}
             />
-          )}
-
-          {ALLOW_TENANT_PLATFORM_DEV_TOOLS &&
-            activeRole === 'vendor_admin' &&
-            activeTab === 'provisioner' && (
-              <ProvisionerConsole
-                tenants={provisionedTenants}
-                onProvisionTenant={handleProvisionTenant}
-                onboardingRequests={onboardingRequests}
-                onReviewOnboardingRequest={handleReviewOnboardingRequest}
-                onOpenProvisionedTenant={handleOpenProvisionedTenant}
-              />
-            )}
-
-          {ALLOW_TENANT_PLATFORM_DEV_TOOLS &&
-            activeRole === 'vendor_admin' &&
-            activeTab === 'schema' && (
-            <div className="space-y-6">
-              <div
-                role="tablist"
-                aria-label="Database schema plane"
-                className="flex flex-wrap gap-2"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={schemaPlane === 'data'}
-                  onClick={() => setSchemaPlane('data')}
-                  className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors ${
-                    schemaPlane === 'data'
-                      ? 'text-white'
-                      : 'bg-[#0F172A] border border-slate-800 text-slate-300 hover:text-white'
-                  }`}
-                  style={schemaPlane === 'data' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
-                >
-                  {t('schema.tabData')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={schemaPlane === 'control'}
-                  onClick={() => setSchemaPlane('control')}
-                  className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors ${
-                    schemaPlane === 'control'
-                      ? 'text-white'
-                      : 'bg-[#0F172A] border border-slate-800 text-slate-300 hover:text-white'
-                  }`}
-                  style={schemaPlane === 'control' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
-                >
-                  {t('schema.tabControl')}
-                </button>
-              </div>
-              {schemaPlane === 'data' ? (
-                <SchemaExplorer
-                  title="Tenant Data Plane Schema"
-                  databaseName={`tenant_${(activeTenant.info.slug ?? 'default').replace(/-/g, '_')}`}
-                  schemaFile="backend/tenant_schema.sql"
-                  description="Per-tenant isolated PostgreSQL schema storing facilities, contracts, deliveries, water sources, tankers, trips, CAPAs, invoices, and access audit logs."
-                  tables={DATA_PLANE_TABLES}
-                />
-              ) : (
-                <SchemaExplorer
-                  title="Platform Control Plane Schema"
-                  databaseName="platform_master"
-                  schemaFile="backend/master_schema.sql"
-                  description="Root SaaS registry managing tenant subdomains, subscription statuses, HTTP 402 billing gates, and billing plans."
-                  tables={CONTROL_PLANE_TABLES}
-                  showBillingPlans
-                />
-              )}
-            </div>
           )}
           {activeTab === 'chat' && (
             <ScopedChatHub

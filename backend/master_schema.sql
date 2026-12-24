@@ -12,11 +12,15 @@ CREATE TABLE IF NOT EXISTS billing_plans (
     code VARCHAR(32) UNIQUE NOT NULL,
     name VARCHAR(100) NOT NULL,
     monthly_price_usd NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (monthly_price_usd >= 0),
+    annual_price_usd NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (annual_price_usd >= 0),
     max_facilities INT NOT NULL DEFAULT 10 CHECK (max_facilities > 0),
     max_subcontractors INT NOT NULL DEFAULT 5 CHECK (max_subcontractors > 0),
+    max_users INT NOT NULL DEFAULT 25 CHECK (max_users > 0),
+    max_storage_mb INT NOT NULL DEFAULT 2048 CHECK (max_storage_mb > 0),
     features_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS super_admins (
@@ -24,8 +28,15 @@ CREATE TABLE IF NOT EXISTS super_admins (
     email VARCHAR(255) UNIQUE NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
     full_name VARCHAR(150) NOT NULL,
+    platform_role VARCHAR(32) NOT NULL DEFAULT 'owner'
+        CHECK (platform_role IN ('owner', 'billing_ops', 'support_readonly')),
+    session_version INT NOT NULL DEFAULT 1,
+    totp_secret VARCHAR(128),
+    totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    last_login_at TIMESTAMPTZ,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS tenants (
@@ -46,7 +57,14 @@ CREATE TABLE IF NOT EXISTS tenants (
     plan_id INT REFERENCES billing_plans(id),
     plan_tier VARCHAR(32) NOT NULL DEFAULT 'enterprise',
     subscription_status VARCHAR(24) NOT NULL DEFAULT 'active'
-        CHECK (subscription_status IN ('trial', 'active', 'past_due', 'suspended')),
+        CHECK (subscription_status IN ('trial', 'active', 'past_due', 'suspended', 'archived')),
+    max_facilities_override INT,
+    max_subcontractors_override INT,
+    max_users_override INT,
+    max_storage_mb_override INT,
+    feature_flags JSONB NOT NULL DEFAULT '{"excel_sync":true,"whatsapp_notifications":true,"partner_invites":true,"standard_forms":true,"capa_alerts":true,"custom_branding":true}'::jsonb,
+    archived_at TIMESTAMPTZ,
+    archive_reason TEXT,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -57,7 +75,7 @@ CREATE TABLE IF NOT EXISTS platform_subscriptions (
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     plan_id INT NOT NULL REFERENCES billing_plans(id),
     status VARCHAR(24) NOT NULL DEFAULT 'active'
-        CHECK (status IN ('trial', 'active', 'past_due', 'suspended')),
+        CHECK (status IN ('trial', 'active', 'past_due', 'suspended', 'archived')),
     billing_cycle VARCHAR(24) NOT NULL DEFAULT 'monthly'
         CHECK (billing_cycle IN ('monthly', 'quarterly', 'annual', 'other')),
     billing_cycle_other VARCHAR(100),
@@ -78,6 +96,9 @@ CREATE TABLE IF NOT EXISTS platform_payments (
     payment_method_other VARCHAR(120),
     payment_ref VARCHAR(150),
     receipt_url VARCHAR(500),
+    receipt_ref VARCHAR(120),
+    billing_cycle VARCHAR(24),
+    rejection_reason TEXT,
     status VARCHAR(24) NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'verified', 'rejected')),
     verified_by UUID REFERENCES super_admins(id),
@@ -132,6 +153,52 @@ CREATE TABLE IF NOT EXISTS onboarding_audit_logs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS platform_audit_logs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    actor_id UUID,
+    actor_email VARCHAR(255) NOT NULL,
+    actor_role VARCHAR(48) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    target_tenant VARCHAR(64),
+    before_state JSONB,
+    after_state JSONB,
+    reason TEXT,
+    ip_address VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS platform_backups (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_slug VARCHAR(64) NOT NULL,
+    db_name VARCHAR(128) NOT NULL,
+    file_path VARCHAR(500) NOT NULL,
+    file_size_bytes BIGINT NOT NULL DEFAULT 0,
+    sha256 VARCHAR(64),
+    status VARCHAR(24) NOT NULL DEFAULT 'completed'
+        CHECK (status IN ('completed', 'failed')),
+    created_by VARCHAR(255) NOT NULL,
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS platform_announcements (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    title VARCHAR(200) NOT NULL,
+    message TEXT NOT NULL,
+    severity VARCHAR(24) NOT NULL DEFAULT 'info'
+        CHECK (severity IN ('info', 'warning', 'maintenance')),
+    target_scope VARCHAR(24) NOT NULL DEFAULT 'global'
+        CHECK (target_scope IN ('global', 'plan', 'tenant')),
+    target_value VARCHAR(64),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    dismissible BOOLEAN NOT NULL DEFAULT TRUE,
+    starts_at TIMESTAMPTZ,
+    ends_at TIMESTAMPTZ,
+    created_by VARCHAR(255) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_tenants_subdomain ON tenants(subdomain);
 CREATE INDEX IF NOT EXISTS idx_tenants_custom_domain ON tenants(custom_domain);
 CREATE INDEX IF NOT EXISTS idx_tenants_status ON tenants(subscription_status);
@@ -139,31 +206,44 @@ CREATE INDEX IF NOT EXISTS idx_platform_subscriptions_tenant ON platform_subscri
 CREATE INDEX IF NOT EXISTS idx_platform_payments_tenant ON platform_payments(tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_onboarding_requests_status ON vendor_onboarding_requests(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_onboarding_audit_slug ON onboarding_audit_logs(tenant_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_audit_logs_created ON platform_audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_audit_logs_tenant ON platform_audit_logs(target_tenant, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_backups_tenant ON platform_backups(tenant_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_announcements_active ON platform_announcements(is_active, target_scope);
 
 -- Seed platform billing tiers
-INSERT INTO billing_plans (code, name, monthly_price_usd, max_facilities, max_subcontractors, features_json) VALUES
+INSERT INTO billing_plans (code, name, monthly_price_usd, annual_price_usd, max_facilities, max_subcontractors, max_users, max_storage_mb, features_json) VALUES
 (
     'starter',
     'Starter',
     49.00,
+    490.00,
     10,
     5,
+    15,
+    1024,
     '{"white_label": true, "excel_roundtrip": true, "custom_domain": false, "api_access": false}'::jsonb
 ),
 (
     'pro',
     'Professional',
     129.00,
+    1290.00,
     50,
     25,
+    75,
+    5120,
     '{"white_label": true, "excel_roundtrip": true, "custom_domain": true, "api_access": true}'::jsonb
 ),
 (
     'enterprise',
     'Enterprise',
     299.00,
+    2990.00,
     500,
     200,
+    500,
+    25600,
     '{"white_label": true, "excel_roundtrip": true, "custom_domain": true, "api_access": true, "dedicated_sla": true}'::jsonb
 )
 ON CONFLICT (code) DO NOTHING;

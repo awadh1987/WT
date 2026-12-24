@@ -38,17 +38,26 @@ describe('Strict Frontend Authentication Gate', () => {
     assert.match(landingSrc, /allowDemoBypass && !strictAuth/);
   });
 
-  it('hides Billing Gate toggles, Tenant Provisioner, and Schema Explorer from tenant vendor_admin in production', () => {
+  it('hard-removes Billing Gate toggles, Tenant Provisioner, Schema Explorer, and raw DB names from Tenant Admin', () => {
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     const billingSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/AdminBrandingAndBilling.tsx'),
       'utf8',
     );
-    assert.match(appSrc, /ALLOW_TENANT_PLATFORM_DEV_TOOLS = !INITIAL_STRICT_AUTH && SHOW_WALKTHROUGH/);
-    assert.match(appSrc, /id: 'provisioner'[\s\S]*?platformOnly: true/);
-    assert.match(appSrc, /id: 'schema'[\s\S]*?platformOnly: true/);
-    assert.match(appSrc, /allowBillingGateSimulation=\{ALLOW_TENANT_PLATFORM_DEV_TOOLS\}/);
-    assert.match(billingSrc, /allowBillingGateSimulation = false/);
-    assert.match(billingSrc, /Platform-Managed Status/);
+    // SuperAdminConsole is code-split via React.lazy under the apex-only /super-admin route
+    assert.match(appSrc, /const SuperAdminConsole = lazy\(/);
+    // ProvisionerConsole and SchemaExplorer are completely absent from App.tsx
+    assert.equal(appSrc.includes('ProvisionerConsole'), false);
+    assert.equal(appSrc.includes('SchemaExplorer'), false);
+    assert.equal(appSrc.includes("id: 'provisioner'"), false);
+    assert.equal(appSrc.includes("id: 'schema'"), false);
+    assert.equal(appSrc.includes('tenant_{activeTenant.info.slug'), false);
+    // Billing page has no HTTP 402 simulation toggles and no raw DB/table identifiers
+    assert.equal(billingSrc.includes('allowBillingGateSimulation'), false);
+    assert.equal(billingSrc.includes('Test HTTP 402'), false);
+    assert.equal(billingSrc.includes('wac_platform_master'), false);
+    assert.equal(billingSrc.includes('Isolated inside tenant_'), false);
+    assert.match(billingSrc, /dir="ltr"/);
+    assert.match(billingSrc, /role="progressbar"/);
   });
 });

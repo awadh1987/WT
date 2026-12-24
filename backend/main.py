@@ -16,7 +16,7 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import comms_chat_webhooks_service as comms_svc
@@ -24,6 +24,7 @@ import erp_service as svc
 import excel_service as excel_svc
 import media_and_profile_service as media_svc
 import onboarding_service as onboarding_svc
+import platform_control_service as platform_svc
 import wts_five_portal_service as wts
 from auth import (
     COOKIE_NAME,
@@ -395,9 +396,23 @@ class PlatformPaymentCreateRequest(BaseModel):
 # Public, Health & Platform Root Endpoints
 # ---------------------------------------------------------------------------
 
+@app.on_event("startup")
+def _run_master_migrations_on_startup():
+    if os.getenv("POSTGRES_PASSWORD"):
+        try:
+            db = tenant_manager.get_master_db()
+            try:
+                platform_svc.ensure_master_schema_upgrades(db)
+            finally:
+                if tenant_manager._custom_master_factory is None:
+                    db.close()
+        except Exception:
+            pass
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "3.0.0", "mode": "multi-tenant-isolated-db"}
+    return {"status": "ok", "version": "3.2.0", "mode": "multi-tenant-isolated-db"}
 
 
 @app.get("/api/public/tenant-info")
@@ -406,16 +421,24 @@ def public_tenant_info(request: Request):
     return svc.get_public_tenant_info(request.state.tenant, request.state.tenant_db)
 
 
-@app.get("/api/platform/plans")
-def platform_plans(master_db: DBAdapter = Depends(get_master_db)):
-    return master_db.fetch_all(
-        "SELECT id, code, name, monthly_price_usd, max_facilities, max_subcontractors, features_json FROM billing_plans WHERE is_active = TRUE ORDER BY id ASC"
-    )
+@app.get("/api/public/plans")
+def public_plans(master_db: DBAdapter = Depends(get_master_db)):
+    return [p for p in platform_svc.list_billing_plans(master_db) if p["is_active"]]
 
 
 # ---------------------------------------------------------------------------
 # Host-Bound Auth Endpoints (/api/auth/* — Exempt from HTTP 402 Gate)
 # ---------------------------------------------------------------------------
+
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri
+    return request.client.host if request.client else "unknown"
+
 
 @app.post("/api/auth/login")
 def login(
@@ -425,14 +448,24 @@ def login(
     master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
+    client_ip = _extract_client_ip(request)
+    clean_email = (payload.email or "").strip().lower()
+    platform_svc.check_login_rate_limit("tenant", client_ip, clean_email)
     onboarding_svc.assert_vendor_can_signin(master_db, str(tenant.get("slug") or ""))
-    result = svc.authenticate_tenant_user(
-        tenant_db=tenant_db,
-        tenant=tenant,
-        incoming_host=request.state.host,
-        email=payload.email,
-        password=payload.password,
-    )
+    try:
+        result = svc.authenticate_tenant_user(
+            tenant_db=tenant_db,
+            tenant=tenant,
+            incoming_host=request.state.host,
+            email=payload.email,
+            password=payload.password,
+        )
+    except ServiceError as exc:
+        if exc.status_code == 401:
+            platform_svc.record_login_failure("tenant", client_ip, clean_email)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        raise
+    platform_svc.clear_login_failures("tenant", client_ip, clean_email)
     response.set_cookie(
         key=COOKIE_NAME,
         value=result["access_token"],
@@ -454,6 +487,16 @@ def logout(response: Response):
 @app.get("/api/auth/me")
 def me(actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES))):
     return {"user": actor}
+
+
+@app.get("/api/tenant/announcements")
+def tenant_announcements(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, _ = require_tenant_context(request)
+    return {"announcements": platform_svc.list_tenant_active_announcements(master_db, tenant)}
 
 
 # ---------------------------------------------------------------------------
@@ -2057,12 +2100,564 @@ class VendorOnboardingReviewPayload(BaseModel):
     dry_run: bool = True
 
 
+class PlatformLoginRequest(BaseModel):
+    email: str
+    password: str
+    totp_code: Optional[str] = Field(default=None, max_length=16)
+
+
+class PlatformChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+    new_password: str = Field(..., min_length=12, max_length=200)
+
+
+class PlatformTotpVerifyRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=16)
+
+
+class PlatformTotpDisableRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+
+
+class PlatformOperatorCreateRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+    full_name: str = Field(..., min_length=2, max_length=150)
+    platform_role: str = Field(default="support_readonly")
+
+
+class PlatformOperatorUpdateRequest(BaseModel):
+    platform_role: Optional[str] = None
+    is_active: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
 class TenantSubscriptionStatusPayload(BaseModel):
-    subscription_status: str  # trial | active | past_due | suspended
+    status: Optional[str] = None
+    subscription_status: Optional[str] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
+    grace_until: Optional[str] = Field(default=None, max_length=64)
+
+
+class TenantProvisionPayload(BaseModel):
+    slug: str = Field(..., min_length=3, max_length=50)
+    org_name: str = Field(..., min_length=2, max_length=200)
+    subdomain: Optional[str] = Field(default=None, max_length=128)
+    plan_code: str = Field(default="pro")
+    billing_cycle: str = Field(default="monthly")
+    billing_cycle_other: Optional[str] = Field(default=None, max_length=120)
+    trial_days: int = Field(default=0, ge=0, le=365)
+    logo_url: Optional[str] = Field(default="", max_length=500)
+    favicon_url: Optional[str] = Field(default="", max_length=500)
+    brand_primary: str = Field(default="#0F766E")
+    brand_secondary: str = Field(default="#0284C7")
+    brand_accent: str = Field(default="#D97706")
+    admin_email: Optional[str] = Field(default=None, max_length=255)
+    admin_full_name: str = Field(default="Tenant Administrator", max_length=150)
+    dry_run: bool = False
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
-VALID_SUBSCRIPTION_STATUSES = {"trial", "active", "past_due", "suspended"}
+class TenantUpdatePayload(BaseModel):
+    org_name: Optional[str] = Field(default=None, max_length=200)
+    logo_url: Optional[str] = Field(default=None, max_length=500)
+    favicon_url: Optional[str] = Field(default=None, max_length=500)
+    brand_primary: Optional[str] = None
+    brand_secondary: Optional[str] = None
+    brand_accent: Optional[str] = None
+    plan_tier: Optional[str] = None
+    billing_cycle: Optional[str] = None
+    max_facilities_override: Optional[int] = None
+    max_subcontractors_override: Optional[int] = None
+    max_users_override: Optional[int] = None
+    max_storage_mb_override: Optional[int] = None
+    current_period_end: Optional[str] = None
+    grace_period_ends_at: Optional[str] = None
+    feature_flags: Optional[dict[str, bool]] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class TenantArchivePayload(BaseModel):
+    confirm_slug: str = Field(..., min_length=2, max_length=64)
+    reason: str = Field(..., min_length=4, max_length=500)
+
+
+class TenantUserReasonPayload(BaseModel):
+    reason: str = Field(..., min_length=2, max_length=500)
+
+
+class TenantUserStatusPayload(BaseModel):
+    is_active: bool
+    reason: str = Field(..., min_length=2, max_length=500)
+
+
+class PlatformPaymentReviewPayload(BaseModel):
+    decision: str  # approve | reject
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class BillingPlanUpdatePayload(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=100)
+    monthly_price_usd: Optional[float] = Field(default=None, ge=0)
+    annual_price_usd: Optional[float] = Field(default=None, ge=0)
+    max_facilities: Optional[int] = Field(default=None, gt=0)
+    max_subcontractors: Optional[int] = Field(default=None, gt=0)
+    max_users: Optional[int] = Field(default=None, gt=0)
+    max_storage_mb: Optional[int] = Field(default=None, gt=0)
+    features_json: Optional[dict[str, Any]] = None
+    is_active: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class TenantBackupCreatePayload(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=400)
+
+
+class PlatformAnnouncementCreatePayload(BaseModel):
+    title: str = Field(..., min_length=2, max_length=200)
+    message: str = Field(..., min_length=2, max_length=2000)
+    severity: str = Field(default="info")
+    target_scope: str = Field(default="global")
+    target_value: Optional[str] = Field(default=None, max_length=64)
+    is_active: bool = True
+    dismissible: bool = True
+    starts_at: Optional[str] = None
+    ends_at: Optional[str] = None
+
+
+class PlatformAnnouncementUpdatePayload(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    message: Optional[str] = Field(default=None, max_length=2000)
+    severity: Optional[str] = None
+    target_scope: Optional[str] = None
+    target_value: Optional[str] = Field(default=None, max_length=64)
+    is_active: Optional[bool] = None
+    dismissible: Optional[bool] = None
+
+
+# ---------------------------------------------------------------------------
+# Strict Pydantic Response Allowlists (extra="forbid") for /api/platform/*
+# ---------------------------------------------------------------------------
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PlatformUserOut(StrictModel):
+    id: str
+    email: str
+    full_name: str
+    role: str
+    canonical_role: str
+    platform_role: str
+    totp_enabled: bool
+    session_version: int
+    host: str
+
+
+class PlatformLoginOut(StrictModel):
+    access_token: str
+    token_type: str
+    user: PlatformUserOut
+
+
+class PlatformMeOut(StrictModel):
+    user: PlatformUserOut
+
+
+class PlatformLogoutOut(StrictModel):
+    logged_out: bool
+
+
+class PlatformChangePasswordOut(StrictModel):
+    changed: bool
+    session_version: int
+    user: PlatformUserOut
+
+
+class PlatformLogoutAllOut(StrictModel):
+    revoked: bool
+    session_version: int
+
+
+class PlatformTotpSetupOut(StrictModel):
+    secret: str
+    otpauth_uri: str
+    totp_enabled: bool
+
+
+class PlatformTotpStatusOut(StrictModel):
+    totp_enabled: bool
+
+
+class PlatformOperatorOut(StrictModel):
+    id: str
+    email: str
+    full_name: str
+    platform_role: str
+    totp_enabled: bool
+    is_active: bool
+    last_login_at: Optional[str] = None
+    created_at: str
+
+
+class PlatformOperatorsListOut(StrictModel):
+    operators: list[PlatformOperatorOut]
+
+
+class PlatformOperatorCreateOut(StrictModel):
+    operator: PlatformOperatorOut
+    temporary_password: str
+
+
+class PlatformOverviewCountsOut(StrictModel):
+    total: int
+    active: int
+    trial: int
+    past_due: int
+    suspended: int
+    archived: int
+
+
+class PlatformExpiringSubOut(StrictModel):
+    slug: str
+    org_name: str
+    plan_tier: str
+    subscription_status: str
+    current_period_end: str
+    days_remaining: int
+
+
+class PlatformHealthOut(StrictModel):
+    api_status: str
+    db_latency_ms: float
+    disk_total_gb: float
+    disk_used_gb: float
+    disk_free_gb: float
+    disk_used_pct: float
+    latest_backup_at: Optional[str] = None
+    ssl_cert_expires_at: Optional[str] = None
+    ssl_days_remaining: Optional[int] = None
+    ssl_subject: Optional[str] = None
+
+
+class PlatformOverviewOut(StrictModel):
+    tenant_counts: PlatformOverviewCountsOut
+    mrr_usd: float
+    arr_usd: float
+    pending_onboarding_count: int
+    pending_payments_count: int
+    expiring_subscriptions: list[PlatformExpiringSubOut]
+    aggregate_facilities: int
+    aggregate_subcontractors: int
+    health: PlatformHealthOut
+
+
+class PlatformTenantSummaryOut(StrictModel):
+    id: str
+    slug: str
+    subdomain: str
+    db_name: str
+    org_name: str
+    logo_url: str
+    favicon_url: str
+    brand_primary: str
+    brand_secondary: str
+    brand_accent: str
+    plan_tier: str
+    billing_cycle: str
+    subscription_status: str
+    is_active: bool
+    db_size_bytes: int
+    facility_count: int
+    subcontractor_count: int
+    user_count: int
+    max_facilities: int
+    max_subcontractors: int
+    max_users: int
+    max_storage_mb: int
+    max_facilities_override: Optional[int] = None
+    max_subcontractors_override: Optional[int] = None
+    max_users_override: Optional[int] = None
+    max_storage_mb_override: Optional[int] = None
+    current_period_end: Optional[str] = None
+    grace_period_ends_at: Optional[str] = None
+    last_activity_at: Optional[str] = None
+    feature_flags: dict[str, bool]
+    archived_at: Optional[str] = None
+    archive_reason: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class PlatformTenantsListOut(StrictModel):
+    tenants: list[PlatformTenantSummaryOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class PlatformTenantStatusBriefOut(StrictModel):
+    id: str
+    slug: str
+    subdomain: str
+    db_name: str
+    org_name: str
+    plan_tier: str
+    subscription_status: str
+    is_active: bool
+    updated_at: str
+
+
+class PlatformTenantStatusChangeOut(StrictModel):
+    tenant: PlatformTenantStatusBriefOut
+
+
+class PlatformTenantArchiveOut(StrictModel):
+    slug: str
+    subscription_status: str
+    is_active: bool
+    archived_at: str
+
+
+class PlatformTenantProvisionOut(StrictModel):
+    slug: str
+    subdomain: str
+    db_name: str
+    org_name: str
+    plan_code: str
+    billing_cycle: str
+    admin_email: str
+    dry_run: bool
+    db_created: bool
+    lta_rates_seeded: int
+    initial_admin_password: Optional[str] = None
+
+
+class PlatformTenantUserOut(StrictModel):
+    id: str
+    email: str
+    full_name: str
+    role: str
+    org_name: str
+    is_active: bool
+    created_at: str
+
+
+class PlatformTenantUsersListOut(StrictModel):
+    users: list[PlatformTenantUserOut]
+
+
+class PlatformTenantUserResetOut(StrictModel):
+    user_id: str
+    email: str
+    temporary_password: str
+    session_version: int
+
+
+class PlatformTenantUserRevokeOut(StrictModel):
+    user_id: str
+    revoked: bool
+    session_version: int
+
+
+class PlatformUsageMetricsOut(StrictModel):
+    facilities: int
+    subcontractors: int
+    clients: int
+    deliveries: int
+    dispatch_trips: int
+    users: int
+    db_size_bytes: int
+    reachable: bool
+
+
+class PlatformSubscriptionDetailOut(StrictModel):
+    id: Optional[str] = None
+    plan_tier: str
+    plan_name: str
+    monthly_price_usd: float
+    billing_cycle: str
+    status: str
+    current_period_start: Optional[str] = None
+    current_period_end: Optional[str] = None
+    grace_period_ends_at: Optional[str] = None
+
+
+class PlatformTenantPaymentBriefOut(StrictModel):
+    id: str
+    amount_usd: float
+    payment_method: str
+    payment_method_other: Optional[str] = None
+    payment_ref: Optional[str] = None
+    receipt_ref: Optional[str] = None
+    status: str
+    notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    verified_at: Optional[str] = None
+    created_at: str
+
+
+class PlatformAuditLogOut(StrictModel):
+    id: str
+    actor_email: str
+    actor_role: str
+    action: str
+    target_tenant: Optional[str] = None
+    before_state: Optional[dict[str, Any]] = None
+    after_state: Optional[dict[str, Any]] = None
+    reason: Optional[str] = None
+    ip_address: Optional[str] = None
+    created_at: str
+
+
+class PlatformAuditLogsListOut(StrictModel):
+    logs: list[PlatformAuditLogOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class PlatformTenantDetailOut(StrictModel):
+    tenant: PlatformTenantSummaryOut
+    usage_metrics: PlatformUsageMetricsOut
+    subscription: PlatformSubscriptionDetailOut
+    users: list[PlatformTenantUserOut]
+    payments: list[PlatformTenantPaymentBriefOut]
+    recent_audit_logs: list[PlatformAuditLogOut]
+
+
+class PlatformDomainVerifyOut(StrictModel):
+    slug: str
+    subdomain: str
+    dns_resolved: bool
+    resolved_ips: list[str]
+    https_reachable: bool
+    https_status: Optional[int] = None
+    tenant_info_ok: bool
+    tenant_info_org: Optional[str] = None
+    og_title: Optional[str] = None
+    og_image: Optional[str] = None
+    checked_at: str
+
+
+class PlatformPaymentOut(StrictModel):
+    id: str
+    tenant_id: str
+    tenant_slug: str
+    tenant_org_name: str
+    plan_tier: str
+    amount_usd: float
+    payment_method: str
+    payment_method_other: Optional[str] = None
+    payment_ref: Optional[str] = None
+    receipt_url: Optional[str] = None
+    receipt_ref: Optional[str] = None
+    billing_cycle: Optional[str] = None
+    status: str
+    notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    verified_by_email: Optional[str] = None
+    verified_at: Optional[str] = None
+    created_at: str
+
+
+class PlatformPaymentsListOut(StrictModel):
+    payments: list[PlatformPaymentOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class PlatformPaymentReviewOut(StrictModel):
+    payment_id: str
+    status: str
+    receipt_ref: Optional[str] = None
+    tenant_slug: str
+    tenant_status: str
+    current_period_end: Optional[str] = None
+
+
+class PlatformBillingPlanOut(StrictModel):
+    id: int
+    code: str
+    name: str
+    monthly_price_usd: float
+    annual_price_usd: float
+    max_facilities: int
+    max_subcontractors: int
+    max_users: int
+    max_storage_mb: int
+    features_json: dict[str, Any]
+    is_active: bool
+
+
+class PlatformPlansListOut(StrictModel):
+    plans: list[PlatformBillingPlanOut]
+
+
+class PlatformDbMasterOut(StrictModel):
+    db_name: str
+    table_count: int
+    size_bytes: int
+    migration_version: str
+
+
+class PlatformTenantDbStatusOut(StrictModel):
+    slug: str
+    db_name: str
+    subscription_status: str
+    table_count: int
+    size_bytes: int
+    migration_version: str
+    migration_status: str
+
+
+class PlatformDbStatusOut(StrictModel):
+    master_db: PlatformDbMasterOut
+    active_connections: int
+    tenant_databases: list[PlatformTenantDbStatusOut]
+
+
+class PlatformBackupOut(StrictModel):
+    id: str
+    tenant_slug: str
+    db_name: str
+    file_path: str
+    file_size_bytes: int
+    sha256: Optional[str] = None
+    status: str
+    created_by: str
+    notes: Optional[str] = None
+    created_at: str
+
+
+class PlatformBackupsListOut(StrictModel):
+    backups: list[PlatformBackupOut]
+
+
+class PlatformAnnouncementOut(StrictModel):
+    id: str
+    title: str
+    message: str
+    severity: str
+    target_scope: str
+    target_value: Optional[str] = None
+    is_active: bool
+    dismissible: bool
+    starts_at: Optional[str] = None
+    ends_at: Optional[str] = None
+    created_by: str
+    created_at: str
+    updated_at: str
+
+
+class PlatformAnnouncementsListOut(StrictModel):
+    announcements: list[PlatformAnnouncementOut]
+
+
+class PlatformAnnouncementDeleteOut(StrictModel):
+    deleted: bool
+    id: str
 
 
 def require_platform_operator(
@@ -2095,22 +2690,69 @@ def require_platform_operator(
     if not sub:
         raise HTTPException(status_code=401, detail="Invalid super_admin session subject.")
     admin_row = master_db.fetch_one(
-        "SELECT id, email, full_name, is_active FROM super_admins WHERE id = :uid",
+        """
+        SELECT id, email, full_name, platform_role, session_version, totp_enabled, is_active
+        FROM super_admins
+        WHERE id = :uid
+        """,
         {"uid": sub},
     )
     if not admin_row or not bool(admin_row.get("is_active")):
         raise HTTPException(status_code=401, detail="Super admin account is missing or inactive.")
-    enriched = dict(claims)
-    enriched["email"] = str(admin_row["email"])
-    enriched["full_name"] = str(admin_row["full_name"])
-    enriched["role"] = "super_admin"
-    enriched["canonical_role"] = "super_admin"
-    return enriched
+
+    db_sv = int(admin_row.get("session_version") or 1)
+    token_sv = claims.get("sv")
+    if token_sv is not None and int(token_sv) != db_sv:
+        raise HTTPException(status_code=401, detail="Session has been revoked; please sign in again.")
+    if token_sv is None and db_sv > 1:
+        raise HTTPException(status_code=401, detail="Session has been revoked; please sign in again.")
+
+    return {
+        "sub": str(admin_row["id"]),
+        "id": str(admin_row["id"]),
+        "email": str(admin_row["email"]),
+        "full_name": str(admin_row["full_name"]),
+        "role": "super_admin",
+        "canonical_role": "super_admin",
+        "platform_role": str(admin_row.get("platform_role") or "owner"),
+        "totp_enabled": bool(admin_row.get("totp_enabled")),
+        "session_version": db_sv,
+        "host": request.state.host,
+    }
 
 
-@app.post("/api/platform/auth/login")
+def require_platform_roles(*allowed_platform_roles: str):
+    allowed = set(allowed_platform_roles)
+
+    def _guard(actor: dict[str, Any] = Depends(require_platform_operator)) -> dict[str, Any]:
+        p_role = str(actor.get("platform_role") or "owner")
+        if p_role not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Insufficient platform role '{p_role}'. Required: {sorted(allowed)}.",
+            )
+        return actor
+
+    return _guard
+
+
+def _format_platform_user(actor: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(actor["id"]),
+        "email": str(actor["email"]),
+        "full_name": str(actor["full_name"]),
+        "role": "super_admin",
+        "canonical_role": "super_admin",
+        "platform_role": str(actor.get("platform_role") or "owner"),
+        "totp_enabled": bool(actor.get("totp_enabled")),
+        "session_version": int(actor.get("session_version") or 1),
+        "host": str(actor.get("host") or ""),
+    }
+
+
+@app.post("/api/platform/auth/login", response_model=PlatformLoginOut)
 def platform_super_admin_login(
-    payload: LoginRequest,
+    payload: PlatformLoginRequest,
     request: Request,
     response: Response,
     master_db: DBAdapter = Depends(get_master_db),
@@ -2120,20 +2762,45 @@ def platform_super_admin_login(
             status_code=403,
             detail="Platform super_admin login is only permitted on the platform root host.",
         )
+    client_ip = _extract_client_ip(request)
     clean_email = (payload.email or "").strip().lower()
+    platform_svc.check_login_rate_limit("platform", client_ip, clean_email)
+
     if not clean_email or not payload.password or not str(payload.password).strip():
+        platform_svc.record_login_failure("platform", client_ip, clean_email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     admin_row = master_db.fetch_one(
-        "SELECT id, email, password_hash, full_name, is_active FROM super_admins WHERE lower(email) = :email",
+        """
+        SELECT id, email, password_hash, full_name, platform_role, session_version,
+               totp_secret, totp_enabled, is_active
+        FROM super_admins
+        WHERE lower(email) = :email
+        """,
         {"email": clean_email},
     )
     if not admin_row or not bool(admin_row.get("is_active")):
+        platform_svc.record_login_failure("platform", client_ip, clean_email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     stored_hash = str(admin_row.get("password_hash") or "")
     if not stored_hash.startswith("scrypt$") or not verify_password_scrypt(payload.password, stored_hash):
+        platform_svc.record_login_failure("platform", client_ip, clean_email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    if bool(admin_row.get("totp_enabled")):
+        totp_secret = str(admin_row.get("totp_secret") or "")
+        if not payload.totp_code or not platform_svc.verify_totp_code(totp_secret, payload.totp_code):
+            platform_svc.record_login_failure("platform", client_ip, clean_email)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    platform_svc.clear_login_failures("platform", client_ip, clean_email)
+    sv = int(admin_row.get("session_version") or 1)
+    master_db.execute(
+        "UPDATE super_admins SET last_login_at = :now WHERE id = :uid",
+        {"now": platform_svc._now_iso(), "uid": str(admin_row["id"])},
+    )
+    master_db.commit()
 
     token = create_host_bound_token(
         user_id=str(admin_row["id"]),
@@ -2143,6 +2810,7 @@ def platform_super_admin_login(
         tenant_id="platform",
         tenant_slug="platform",
         host=request.state.host,
+        session_version=sv,
     )
     response.set_cookie(
         key=COOKIE_NAME,
@@ -2162,94 +2830,598 @@ def platform_super_admin_login(
             "full_name": str(admin_row["full_name"]),
             "role": "super_admin",
             "canonical_role": "super_admin",
+            "platform_role": str(admin_row.get("platform_role") or "owner"),
+            "totp_enabled": bool(admin_row.get("totp_enabled")),
+            "session_version": sv,
             "host": request.state.host,
         },
     }
 
 
-@app.get("/api/platform/auth/me")
+@app.get("/api/platform/auth/me", response_model=PlatformMeOut)
 def platform_super_admin_me(
     actor: dict[str, Any] = Depends(require_platform_operator),
 ):
-    return {"user": actor}
+    return {"user": _format_platform_user(actor)}
 
 
-@app.post("/api/platform/auth/logout")
+@app.post("/api/platform/auth/logout", response_model=PlatformLogoutOut)
 def platform_super_admin_logout(response: Response):
     response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=True, httponly=True)
     return {"logged_out": True}
 
 
-@app.get("/api/platform/tenants")
-def platform_list_tenants(
-    _actor: dict[str, Any] = Depends(require_platform_operator),
-    master_db: DBAdapter = Depends(get_master_db),
-):
-    rows = master_db.fetch_all(
-        """
-        SELECT id, slug, subdomain, db_name, org_name, plan_tier, subscription_status, is_active, created_at, updated_at
-        FROM tenants
-        ORDER BY created_at DESC
-        """
-    )
-    return {"tenants": rows}
-
-
-@app.patch("/api/platform/tenants/{slug}/subscription-status")
-def platform_update_tenant_subscription_status(
-    slug: str,
-    payload: TenantSubscriptionStatusPayload,
+@app.post("/api/platform/auth/change-password", response_model=PlatformChangePasswordOut)
+def platform_super_admin_change_password(
+    payload: PlatformChangePasswordRequest,
+    request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_platform_operator),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    clean_slug = slug.strip().lower()
-    next_status = (payload.subscription_status or "").strip().lower()
-    if next_status not in VALID_SUBSCRIPTION_STATUSES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"subscription_status must be one of {sorted(VALID_SUBSCRIPTION_STATUSES)}.",
-        )
-    tenant = master_db.fetch_one(
-        "SELECT id, slug, subdomain, custom_domain, subscription_status FROM tenants WHERE lower(slug) = :slug",
-        {"slug": clean_slug},
+    updated = platform_svc.change_super_admin_password(
+        master_db,
+        actor=actor,
+        current_password=payload.current_password,
+        new_password=payload.new_password,
+        ip_address=_extract_client_ip(request),
     )
-    if not tenant:
-        raise HTTPException(status_code=404, detail=f"Tenant '{clean_slug}' not found.")
-
-    from datetime import datetime, timezone
-    import uuid as _uuid
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    master_db.execute(
-        "UPDATE tenants SET subscription_status = :st, updated_at = :now WHERE id = :tid",
-        {"st": next_status, "now": now_iso, "tid": str(tenant["id"])},
+    new_token = create_host_bound_token(
+        user_id=updated["id"],
+        email=updated["email"],
+        full_name=updated["full_name"],
+        role="super_admin",
+        tenant_id="platform",
+        tenant_slug="platform",
+        host=request.state.host,
+        session_version=updated["session_version"],
     )
-    master_db.execute(
-        "UPDATE platform_subscriptions SET status = :st, updated_at = :now WHERE tenant_id = :tid",
-        {"st": next_status, "now": now_iso, "tid": str(tenant["id"])},
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=new_token,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
     )
-    master_db.execute(
-        """
-        INSERT INTO onboarding_audit_logs (
-            id, tenant_slug, actor_user_id, actor_role, action, outcome, reason, created_at
-        )
-        VALUES (:id, :slug, :uid, 'super_admin', 'billing_gate.status_changed', 'allowed', :reason, :now)
-        """,
-        {
-            "id": str(_uuid.uuid4()),
-            "slug": clean_slug,
-            "uid": str(actor["sub"]),
-            "reason": (payload.reason or f"Changed subscription_status from {tenant['subscription_status']} to {next_status}").strip(),
-            "now": now_iso,
+    return {
+        "changed": True,
+        "session_version": updated["session_version"],
+        "user": {
+            "id": updated["id"],
+            "email": updated["email"],
+            "full_name": updated["full_name"],
+            "role": "super_admin",
+            "canonical_role": "super_admin",
+            "platform_role": updated["platform_role"],
+            "totp_enabled": bool(actor.get("totp_enabled")),
+            "session_version": updated["session_version"],
+            "host": request.state.host,
         },
+    }
+
+
+@app.post("/api/platform/auth/logout-all", response_model=PlatformLogoutAllOut)
+def platform_super_admin_logout_all(
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    res = platform_svc.logout_all_super_admin_sessions(
+        master_db,
+        actor=actor,
+        ip_address=_extract_client_ip(request),
     )
-    master_db.commit()
-    tenant_manager.invalidate_tenant(dict(tenant))
-    updated = master_db.fetch_one(
-        "SELECT id, slug, subdomain, db_name, org_name, plan_tier, subscription_status, is_active, updated_at FROM tenants WHERE id = :tid",
-        {"tid": str(tenant["id"])},
+    response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=True, httponly=True)
+    return res
+
+
+@app.post("/api/platform/auth/totp/setup", response_model=PlatformTotpSetupOut)
+def platform_super_admin_totp_setup(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.setup_super_admin_totp(
+        master_db, actor=actor, ip_address=_extract_client_ip(request)
+    )
+
+
+@app.post("/api/platform/auth/totp/verify", response_model=PlatformTotpStatusOut)
+def platform_super_admin_totp_verify(
+    payload: PlatformTotpVerifyRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.verify_super_admin_totp(
+        master_db, actor=actor, code=payload.code, ip_address=_extract_client_ip(request)
+    )
+
+
+@app.post("/api/platform/auth/totp/disable", response_model=PlatformTotpStatusOut)
+def platform_super_admin_totp_disable(
+    payload: PlatformTotpDisableRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.disable_super_admin_totp(
+        master_db,
+        actor=actor,
+        current_password=payload.current_password,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/operators", response_model=PlatformOperatorsListOut)
+def platform_list_operators(
+    _actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return {"operators": platform_svc.list_platform_operators(master_db)}
+
+
+@app.post("/api/platform/operators", status_code=201, response_model=PlatformOperatorCreateOut)
+def platform_create_operator(
+    payload: PlatformOperatorCreateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.create_platform_operator(
+        master_db,
+        actor=actor,
+        email=payload.email,
+        full_name=payload.full_name,
+        platform_role=payload.platform_role,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.patch("/api/platform/operators/{operator_id}", response_model=PlatformOperatorOut)
+def platform_update_operator(
+    operator_id: str,
+    payload: PlatformOperatorUpdateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.update_platform_operator(
+        master_db,
+        actor=actor,
+        operator_id=operator_id,
+        platform_role=payload.platform_role,
+        is_active=payload.is_active,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/overview", response_model=PlatformOverviewOut)
+def platform_overview(
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.get_platform_overview(master_db, tenant_manager)
+
+
+@app.get("/api/platform/tenants", response_model=PlatformTenantsListOut)
+def platform_list_tenants(
+    q: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    plan: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.list_platform_tenants(
+        master_db,
+        tenant_manager,
+        q=q,
+        status=status,
+        plan=plan,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.post("/api/platform/tenants", status_code=201, response_model=PlatformTenantProvisionOut)
+def platform_provision_tenant(
+    payload: TenantProvisionPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.provision_platform_tenant(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        payload=payload.model_dump(),
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/tenants/{slug}", response_model=PlatformTenantDetailOut)
+def platform_get_tenant_detail(
+    slug: str,
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.get_platform_tenant_detail(master_db, tenant_manager, slug)
+
+
+@app.patch("/api/platform/tenants/{slug}", response_model=PlatformTenantDetailOut)
+def platform_update_tenant(
+    slug: str,
+    payload: TenantUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.update_platform_tenant(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        payload=payload.model_dump(exclude_unset=True),
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.patch("/api/platform/tenants/{slug}/subscription-status", response_model=PlatformTenantStatusChangeOut)
+def platform_update_tenant_subscription_status(
+    slug: str,
+    payload: TenantSubscriptionStatusPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    next_status = payload.status or payload.subscription_status or ""
+    updated = platform_svc.update_tenant_subscription_status(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        next_status=next_status,
+        reason=payload.reason or "",
+        grace_until=payload.grace_until,
+        ip_address=_extract_client_ip(request),
     )
     return {"tenant": updated}
+
+
+@app.post("/api/platform/tenants/{slug}/archive", response_model=PlatformTenantArchiveOut)
+def platform_archive_tenant(
+    slug: str,
+    payload: TenantArchivePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.archive_platform_tenant(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        confirm_slug=payload.confirm_slug,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/tenants/{slug}/users", response_model=PlatformTenantUsersListOut)
+def platform_list_tenant_users(
+    slug: str,
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return {"users": platform_svc.list_tenant_users(master_db, tenant_manager, slug)}
+
+
+@app.post(
+    "/api/platform/tenants/{slug}/users/{user_id}/reset-password",
+    response_model=PlatformTenantUserResetOut,
+)
+def platform_reset_tenant_user_password(
+    slug: str,
+    user_id: str,
+    payload: TenantUserReasonPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.reset_tenant_user_password(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        user_id=user_id,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.patch(
+    "/api/platform/tenants/{slug}/users/{user_id}/status",
+    response_model=PlatformTenantUserOut,
+)
+def platform_update_tenant_user_status(
+    slug: str,
+    user_id: str,
+    payload: TenantUserStatusPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.update_tenant_user_status(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        user_id=user_id,
+        is_active=payload.is_active,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.post(
+    "/api/platform/tenants/{slug}/users/{user_id}/revoke-sessions",
+    response_model=PlatformTenantUserRevokeOut,
+)
+def platform_revoke_tenant_user_sessions(
+    slug: str,
+    user_id: str,
+    payload: TenantUserReasonPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.revoke_tenant_user_sessions(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        user_id=user_id,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.post("/api/platform/tenants/{slug}/verify-domain", response_model=PlatformDomainVerifyOut)
+def platform_verify_tenant_domain(
+    slug: str,
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.verify_tenant_domain(master_db, slug)
+
+
+@app.get("/api/platform/payments", response_model=PlatformPaymentsListOut)
+def platform_list_payments(
+    status: Optional[str] = Query(default=None),
+    payment_method: Optional[str] = Query(default=None),
+    tenant_slug: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.list_platform_payments(
+        master_db,
+        status=status,
+        payment_method=payment_method,
+        tenant_slug=tenant_slug,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/platform/payments/export")
+def platform_export_payments_csv(
+    status: Optional[str] = Query(default=None),
+    payment_method: Optional[str] = Query(default=None),
+    tenant_slug: Optional[str] = Query(default=None),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    csv_body = platform_svc.export_platform_payments_csv(
+        master_db,
+        status=status,
+        payment_method=payment_method,
+        tenant_slug=tenant_slug,
+    )
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wts_platform_payments.csv"'},
+    )
+
+
+@app.post("/api/platform/payments/{payment_id}/review", response_model=PlatformPaymentReviewOut)
+def platform_review_payment(
+    payment_id: str,
+    payload: PlatformPaymentReviewPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.review_platform_payment(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        payment_id=payment_id,
+        decision=payload.decision,
+        note=payload.note,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/plans", response_model=PlatformPlansListOut)
+def platform_list_plans(
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return {"plans": platform_svc.list_billing_plans(master_db)}
+
+
+@app.patch("/api/platform/plans/{plan_code}", response_model=PlatformBillingPlanOut)
+def platform_update_plan(
+    plan_code: str,
+    payload: BillingPlanUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.update_billing_plan(
+        master_db,
+        actor=actor,
+        plan_code=plan_code,
+        payload=payload.model_dump(exclude_unset=True),
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/db/status", response_model=PlatformDbStatusOut)
+def platform_db_status(
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.get_platform_db_status(master_db, tenant_manager)
+
+
+@app.post("/api/platform/tenants/{slug}/backup", status_code=201, response_model=PlatformBackupOut)
+def platform_create_tenant_backup(
+    slug: str,
+    payload: TenantBackupCreatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.create_tenant_backup(
+        master_db,
+        actor=actor,
+        slug=slug,
+        notes=payload.notes,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/backups", response_model=PlatformBackupsListOut)
+def platform_list_backups(
+    tenant_slug: Optional[str] = Query(default=None),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return {"backups": platform_svc.list_platform_backups(master_db, tenant_slug=tenant_slug)}
+
+
+@app.get("/api/platform/announcements", response_model=PlatformAnnouncementsListOut)
+def platform_list_announcements(
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return {"announcements": platform_svc.list_platform_announcements(master_db)}
+
+
+@app.post("/api/platform/announcements", status_code=201, response_model=PlatformAnnouncementOut)
+def platform_create_announcement(
+    payload: PlatformAnnouncementCreatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.create_platform_announcement(
+        master_db,
+        actor=actor,
+        payload=payload.model_dump(),
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.patch("/api/platform/announcements/{announcement_id}", response_model=PlatformAnnouncementOut)
+def platform_update_announcement(
+    announcement_id: str,
+    payload: PlatformAnnouncementUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.update_platform_announcement(
+        master_db,
+        actor=actor,
+        announcement_id=announcement_id,
+        payload=payload.model_dump(exclude_unset=True),
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.delete("/api/platform/announcements/{announcement_id}", response_model=PlatformAnnouncementDeleteOut)
+def platform_delete_announcement(
+    announcement_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.delete_platform_announcement(
+        master_db,
+        actor=actor,
+        announcement_id=announcement_id,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+@app.get("/api/platform/audit-logs", response_model=PlatformAuditLogsListOut)
+def platform_list_audit_logs(
+    actor_email: Optional[str] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    target_tenant: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.list_platform_audit_logs(
+        master_db,
+        actor_email=actor_email,
+        action=action,
+        target_tenant=target_tenant,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/platform/audit-logs/export")
+def platform_export_audit_logs_csv(
+    actor_email: Optional[str] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    target_tenant: Optional[str] = Query(default=None),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    csv_body = platform_svc.export_platform_audit_logs_csv(
+        master_db,
+        actor_email=actor_email,
+        action=action,
+        target_tenant=target_tenant,
+    )
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wts_platform_audit_logs.csv"'},
+    )
 
 
 @app.post("/api/onboarding/requests", status_code=201)
@@ -2258,7 +3430,7 @@ def public_submit_vendor_onboarding(
     request: Request,
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    client_ip = (request.client.host if request.client else "unknown")
+    client_ip = _extract_client_ip(request)
     rate_key = f"{client_ip}:{payload.admin_email.strip().lower()}"
     return onboarding_svc.submit_vendor_onboarding_request(
         master_db,
@@ -2286,10 +3458,11 @@ def platform_list_vendor_onboarding(
 def platform_review_vendor_onboarding(
     request_id: str,
     payload: VendorOnboardingReviewPayload,
-    actor: dict[str, Any] = Depends(require_platform_operator),
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    return onboarding_svc.review_vendor_onboarding_request(
+    res = onboarding_svc.review_vendor_onboarding_request(
         master_db,
         request_id=request_id,
         actor=actor,
@@ -2297,6 +3470,17 @@ def platform_review_vendor_onboarding(
         reason=payload.reason,
         dry_run=payload.dry_run,
     )
+    platform_svc.write_platform_audit_log(
+        master_db,
+        actor=actor,
+        action=f"onboarding.{payload.decision.strip().lower()}",
+        target_tenant=str((res.get("request") or {}).get("slug") or "") or None,
+        after_state={"request_id": request_id, "decision": payload.decision, "dry_run": payload.dry_run},
+        reason=payload.reason or f"Reviewed onboarding request {request_id}",
+        ip_address=_extract_client_ip(request),
+    )
+    master_db.commit()
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -2373,7 +3557,7 @@ def platform_list_all_media(
 @app.post("/api/platform/media")
 def platform_upsert_media(
     payload: MediaAssetPayload,
-    actor: dict[str, Any] = Depends(require_platform_operator),
+    actor: dict[str, Any] = Depends(require_platform_roles("owner")),
     master_db: DBAdapter = Depends(get_master_db),
 ):
     return media_svc.upsert_platform_media(master_db, actor=actor, payload=payload.model_dump())
