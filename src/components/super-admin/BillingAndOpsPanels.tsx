@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { CONTROL_PLANE_TABLES, DATA_PLANE_TABLES } from '../../data/phase1Schema';
+import { useAsyncLock } from '../../hooks/useAsyncLock';
 import { SchemaExplorer } from '../SchemaExplorer';
 import {
   PlatformAnnouncementRow,
@@ -47,6 +48,7 @@ export function BillingAndPlansPanel({
   onReloadGlobal: () => void;
 }) {
   const canEdit = platformRole === 'owner' || platformRole === 'billing_ops';
+  const { runLocked } = useAsyncLock();
   const [subTab, setSubTab] = useState<'payments' | 'plans'>('payments');
   const [payments, setPayments] = useState<PlatformPaymentRow[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -81,61 +83,66 @@ export function BillingAndPlansPanel({
   }, [plans]);
 
   async function handleReview(paymentId: string, decision: 'approve' | 'reject') {
-    setNotice(null);
-    setError(null);
-    setBusyId(paymentId);
-    const res = await saFetch<{ receipt_ref: string | null; tenant_slug: string; tenant_status: string }>(
-      `/api/platform/payments/${encodeURIComponent(paymentId)}/review`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          decision,
-          note: reviewNote.trim() || (decision === 'approve' ? 'Verified settlement' : ''),
-        }),
-      },
-    );
-    setBusyId(null);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setReviewNote('');
-    setNotice(
-      decision === 'approve'
-        ? `Approved payment (${res.data.receipt_ref ?? 'verified'}); tenant ${res.data.tenant_slug} is now '${res.data.tenant_status}'.`
-        : `Payment ${paymentId} rejected.`,
-    );
-    await loadPayments();
-    onReloadGlobal();
+    await runLocked(`pay-review:${paymentId}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      setBusyId(paymentId);
+      const res = await saFetch<{ receipt_ref: string | null; tenant_slug: string; tenant_status: string }>(
+        `/api/platform/payments/${encodeURIComponent(paymentId)}/review`,
+        {
+          method: 'POST',
+          idempotencyKey,
+          body: JSON.stringify({
+            decision,
+            note: reviewNote.trim() || (decision === 'approve' ? 'Verified settlement' : ''),
+          }),
+        },
+      );
+      setBusyId(null);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setReviewNote('');
+      setNotice(
+        decision === 'approve'
+          ? `Approved payment (${res.data.receipt_ref ?? 'verified'}); tenant ${res.data.tenant_slug} is now '${res.data.tenant_status}'.`
+          : `Payment ${paymentId} rejected.`,
+      );
+      await loadPayments();
+      onReloadGlobal();
+    });
   }
 
   async function handleSavePlan(code: string) {
     const draft = planDrafts[code];
     if (!draft) return;
-    setNotice(null);
-    setError(null);
-    setBusyId(code);
-    const res = await saFetch<PlatformBillingPlan>(`/api/platform/plans/${encodeURIComponent(code)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        name: draft.name,
-        monthly_price_usd: Number(draft.monthly_price_usd),
-        annual_price_usd: Number(draft.annual_price_usd),
-        max_facilities: Number(draft.max_facilities),
-        max_subcontractors: Number(draft.max_subcontractors),
-        max_users: Number(draft.max_users),
-        max_storage_mb: Number(draft.max_storage_mb),
-        is_active: draft.is_active,
-        reason: `Updated plan ${code} pricing/quotas`,
-      }),
+    await runLocked(`save-plan:${code}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusyId(code);
+      const res = await saFetch<PlatformBillingPlan>(`/api/platform/plans/${encodeURIComponent(code)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: draft.name,
+          monthly_price_usd: Number(draft.monthly_price_usd),
+          annual_price_usd: Number(draft.annual_price_usd),
+          max_facilities: Number(draft.max_facilities),
+          max_subcontractors: Number(draft.max_subcontractors),
+          max_users: Number(draft.max_users),
+          max_storage_mb: Number(draft.max_storage_mb),
+          is_active: draft.is_active,
+          reason: `Updated plan ${code} pricing/quotas`,
+        }),
+      });
+      setBusyId(null);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice(`Saved billing plan '${code}' to PostgreSQL.`);
+      onReloadGlobal();
     });
-    setBusyId(null);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice(`Saved billing plan '${code}' to PostgreSQL.`);
-    onReloadGlobal();
   }
 
   const csvUrl = `${getPlatformApiBase()}/api/platform/payments/export?${new URLSearchParams({
@@ -968,7 +975,12 @@ export function AuditLogsPanel() {
                   <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-300 text-start">{log.target_tenant || '—'}</td>
                   <td className="py-2.5 px-4">
                     <div className="text-slate-200">{log.reason || '—'}</div>
-                    {log.ip_address && <div dir="ltr" className="font-mono text-[10px] text-slate-500 text-start">{log.ip_address}</div>}
+                    {(log.ip_address || log.request_id) && (
+                      <div dir="ltr" className="font-mono text-[10px] text-slate-500 text-start">
+                        {log.ip_address || '—'}
+                        {log.request_id ? ` · Ref: ${log.request_id}` : ''}
+                      </div>
+                    )}
                     {expandedId === log.id && (
                       <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-2">
                         <pre dir="ltr" className="p-2 rounded bg-[#0B1120] border border-slate-800 font-mono text-[11px] text-amber-200 overflow-x-auto text-start">

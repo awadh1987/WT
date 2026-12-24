@@ -1624,3 +1624,46 @@ export function createInitialTenantDatasets(): Record<string, TenantWorkspaceDat
     demo,
   };
 }
+
+/**
+ * Clean production workspace factory — zero synthetic `.example` portal users,
+ * zero dummy dispatches, zero fake CAPAs/settlements/payments. Retains tenant
+ * branding defaults until hydrated from the live PostgreSQL backend.
+ */
+export function createCleanProductionDatasets(
+  rootDomain = 'wts-ye.online',
+): Record<string, TenantWorkspaceData> {
+  const demoBase = createInitialTenantDatasets();
+  const wacSeed = demoBase.wac;
+
+  const cleanWac: TenantWorkspaceData = {
+    info: {
+      ...wacSeed.info,
+      subdomain: `wac.${rootDomain}`,
+    },
+    branding: { ...wacSeed.branding },
+    clients: [],
+    contracts: [],
+    subcontractors: [],
+    facilities: [],
+    subcontractorRates: [],
+    deliveries: [],
+    clientInvoices: [],
+    subcontractorInvoices: [],
+    payments: [],
+    platformPayments: [],
+    users: [],
+    waterSources: [],
+    waterQualityTests: [],
+    fleetTankers: [],
+    monthlyPlans: [],
+    dispatchTrips: [],
+    capaIncidents: [],
+    bankAccounts: [],
+    settlementLedger: [],
+    accessAuditLogs: [],
+    portalInvites: [],
+  };
+
+  return { wac: cleanWac };
+}

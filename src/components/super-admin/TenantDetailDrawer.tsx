@@ -14,6 +14,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useAsyncLock, useUnsavedChangesGuard } from '../../hooks/useAsyncLock';
 import {
   DomainVerifyResult,
   PlatformBackupRow,
@@ -47,6 +48,7 @@ export function ProvisionTenantModal({
   onClose: () => void;
   onProvisioned: () => void;
 }) {
+  const { runLocked } = useAsyncLock();
   const [slug, setSlug] = useState('');
   const [orgName, setOrgName] = useState('');
   const [planCode, setPlanCode] = useState('pro');
@@ -70,42 +72,47 @@ export function ProvisionTenantModal({
   } | null>(null);
   const [copied, setCopied] = useState(false);
 
+  useUnsavedChangesGuard(Boolean((slug || orgName) && !result));
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    const res = await saFetch<{
-      slug: string;
-      subdomain: string;
-      db_name: string;
-      admin_email: string;
-      dry_run: boolean;
-      initial_admin_password: string | null;
-    }>('/api/platform/tenants', {
-      method: 'POST',
-      body: JSON.stringify({
-        slug: slug.trim().toLowerCase(),
-        org_name: orgName.trim(),
-        plan_code: planCode,
-        billing_cycle: billingCycle,
-        trial_days: Number(trialDays) || 0,
-        admin_email: adminEmail.trim() || undefined,
-        admin_full_name: adminName.trim() || 'Tenant Administrator',
-        brand_primary: brandPrimary,
-        brand_secondary: brandSecondary,
-        brand_accent: brandAccent,
-        dry_run: dryRun,
-      }),
+    await runLocked('provision-tenant', async ({ idempotencyKey }) => {
+      setError(null);
+      setSubmitting(true);
+      const res = await saFetch<{
+        slug: string;
+        subdomain: string;
+        db_name: string;
+        admin_email: string;
+        dry_run: boolean;
+        initial_admin_password: string | null;
+      }>('/api/platform/tenants', {
+        method: 'POST',
+        idempotencyKey,
+        body: JSON.stringify({
+          slug: slug.trim().toLowerCase(),
+          org_name: orgName.trim(),
+          plan_code: planCode,
+          billing_cycle: billingCycle,
+          trial_days: Number(trialDays) || 0,
+          admin_email: adminEmail.trim() || undefined,
+          admin_full_name: adminName.trim() || 'Tenant Administrator',
+          brand_primary: brandPrimary,
+          brand_secondary: brandSecondary,
+          brand_accent: brandAccent,
+          dry_run: dryRun,
+        }),
+      });
+      setSubmitting(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setResult(res.data);
+      if (!res.data.dry_run) {
+        onProvisioned();
+      }
     });
-    setSubmitting(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setResult(res.data);
-    if (!res.data.dry_run) {
-      onProvisioned();
-    }
   }
 
   return (
@@ -374,6 +381,7 @@ export function TenantDetailDrawer({
 }) {
   const canEditBilling = platformRole === 'owner' || platformRole === 'billing_ops';
   const isOwner = platformRole === 'owner';
+  const { runLocked } = useAsyncLock();
 
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [detail, setDetail] = useState<PlatformTenantDetail | null>(null);
@@ -459,118 +467,128 @@ export function TenantDetailDrawer({
 
   async function handleStatusSubmit(e: FormEvent) {
     e.preventDefault();
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/subscription-status`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        status: nextStatus,
-        reason: statusReason.trim(),
-        grace_until: graceUntil ? `${graceUntil}T23:59:59Z` : undefined,
-      }),
+    await runLocked(`status:${slug}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/subscription-status`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: nextStatus,
+          reason: statusReason.trim(),
+          grace_until: graceUntil ? `${graceUntil}T23:59:59Z` : undefined,
+        }),
+      });
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setStatusReason('');
+      setNotice(`Subscription status updated to '${nextStatus}' and audit logged.`);
+      await loadDetail();
+      onChanged();
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setStatusReason('');
-    setNotice(`Subscription status updated to '${nextStatus}' and audit logged.`);
-    await loadDetail();
-    onChanged();
   }
 
   async function handleSaveQuotas(e: FormEvent) {
     e.preventDefault();
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        plan_tier: planTier,
-        billing_cycle: billingCycle,
-        current_period_end: periodEnd ? `${periodEnd}T23:59:59Z` : undefined,
-        max_facilities_override: maxFacOvr ? Number(maxFacOvr) : null,
-        max_subcontractors_override: maxSubOvr ? Number(maxSubOvr) : null,
-        max_users_override: maxUsrOvr ? Number(maxUsrOvr) : null,
-        max_storage_mb_override: maxStoOvr ? Number(maxStoOvr) : null,
-        reason: 'Updated plan & custom quotas via Super Admin',
-      }),
+    await runLocked(`quotas:${slug}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          plan_tier: planTier,
+          billing_cycle: billingCycle,
+          current_period_end: periodEnd ? `${periodEnd}T23:59:59Z` : undefined,
+          max_facilities_override: maxFacOvr ? Number(maxFacOvr) : null,
+          max_subcontractors_override: maxSubOvr ? Number(maxSubOvr) : null,
+          max_users_override: maxUsrOvr ? Number(maxUsrOvr) : null,
+          max_storage_mb_override: maxStoOvr ? Number(maxStoOvr) : null,
+          reason: 'Updated plan & custom quotas via Super Admin',
+        }),
+      });
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice('Saved plan tier and quota overrides.');
+      await loadDetail();
+      onChanged();
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice('Saved plan tier and quota overrides.');
-    await loadDetail();
-    onChanged();
   }
 
   async function handleSaveFlags() {
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        feature_flags: flags,
-        reason: 'Updated tenant feature flags',
-      }),
+    await runLocked(`flags:${slug}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          feature_flags: flags,
+          reason: 'Updated tenant feature flags',
+        }),
+      });
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice('Feature flags updated and cache invalidated.');
+      await loadDetail();
+      onChanged();
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice('Feature flags updated and cache invalidated.');
-    await loadDetail();
-    onChanged();
   }
 
   async function handleSaveBranding(e: FormEvent) {
     e.preventDefault();
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        org_name: orgName.trim(),
-        logo_url: logoUrl.trim(),
-        favicon_url: faviconUrl.trim(),
-        brand_primary: brandPrimary,
-        brand_secondary: brandSecondary,
-        brand_accent: brandAccent,
-        reason: 'Updated tenant branding via Super Admin',
-      }),
+    await runLocked(`branding:${slug}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          org_name: orgName.trim(),
+          logo_url: logoUrl.trim(),
+          favicon_url: faviconUrl.trim(),
+          brand_primary: brandPrimary,
+          brand_secondary: brandSecondary,
+          brand_accent: brandAccent,
+          reason: 'Updated tenant branding via Super Admin',
+        }),
+      });
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice('Tenant branding updated.');
+      await loadDetail();
+      onChanged();
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice('Tenant branding updated.');
-    await loadDetail();
-    onChanged();
   }
 
   async function handleVerifyDomain() {
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch<DomainVerifyResult>(
-      `/api/platform/tenants/${encodeURIComponent(slug)}/verify-domain`,
-      { method: 'POST' },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setDomainCheck(res.data);
+    await runLocked(`verify-domain:${slug}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch<DomainVerifyResult>(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/verify-domain`,
+        { method: 'POST' },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setDomainCheck(res.data);
+    });
   }
 
   async function handleResetUserPassword(userId: string) {
@@ -578,20 +596,22 @@ export function TenantDetailDrawer({
       setError('Enter a support ticket / reason before performing user support actions.');
       return;
     }
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch<{ email: string; temporary_password: string }>(
-      `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/reset-password`,
-      { method: 'POST', body: JSON.stringify({ reason: supportReason.trim() }) },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setResetResult({ email: res.data.email, tempPassword: res.data.temporary_password });
-    setNotice(`Generated one-time temporary password for ${res.data.email} and revoked existing sessions.`);
+    await runLocked(`reset-pw:${userId}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch<{ email: string; temporary_password: string }>(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/reset-password`,
+        { method: 'POST', idempotencyKey, body: JSON.stringify({ reason: supportReason.trim() }) },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setResetResult({ email: res.data.email, tempPassword: res.data.temporary_password });
+      setNotice(`Generated one-time temporary password for ${res.data.email} and revoked existing sessions.`);
+    });
   }
 
   async function handleToggleUserStatus(userId: string, nextActive: boolean) {
@@ -599,73 +619,82 @@ export function TenantDetailDrawer({
       setError('Enter a support ticket / reason before locking or unlocking a user.');
       return;
     }
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(
-      `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/status`,
-      { method: 'PATCH', body: JSON.stringify({ is_active: nextActive, reason: supportReason.trim() }) },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice(`User ${nextActive ? 'unlocked' : 'locked'} and logged.`);
-    await loadDetail();
+    await runLocked(`toggle-usr:${userId}`, async () => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/status`,
+        { method: 'PATCH', body: JSON.stringify({ is_active: nextActive, reason: supportReason.trim() }) },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice(`User ${nextActive ? 'unlocked' : 'locked'} and logged.`);
+      await loadDetail();
+    });
   }
 
   async function handleRevokeUserSessions(userId: string) {
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(
-      `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/revoke-sessions`,
-      { method: 'POST', body: JSON.stringify({ reason: supportReason.trim() || 'Admin session revocation' }) },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice('All active sessions for user revoked.');
+    await runLocked(`revoke-usr:${userId}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/users/${encodeURIComponent(userId)}/revoke-sessions`,
+        { method: 'POST', idempotencyKey, body: JSON.stringify({ reason: supportReason.trim() || 'Admin session revocation' }) },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice('All active sessions for user revoked.');
+    });
   }
 
   async function handleCreateBackup() {
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch<PlatformBackupRow>(
-      `/api/platform/tenants/${encodeURIComponent(slug)}/backup`,
-      { method: 'POST', body: JSON.stringify({ notes: 'Manual Super Admin backup' }) },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice(`Backup created (${formatBytes(res.data.file_size_bytes)}).`);
-    await loadDetail();
-    onChanged();
+    await runLocked(`backup:${slug}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch<PlatformBackupRow>(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/backup`,
+        { method: 'POST', idempotencyKey, body: JSON.stringify({ notes: 'Manual Super Admin backup' }) },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice(`Backup created (${formatBytes(res.data.file_size_bytes)}).`);
+      await loadDetail();
+      onChanged();
+    });
   }
 
   async function handleArchive(e: FormEvent) {
     e.preventDefault();
-    setNotice(null);
-    setError(null);
-    setBusy(true);
-    const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/archive`, {
-      method: 'POST',
-      body: JSON.stringify({ confirm_slug: confirmSlug.trim(), reason: archiveReason.trim() }),
+    await runLocked(`archive:${slug}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      setBusy(true);
+      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/archive`, {
+        method: 'POST',
+        idempotencyKey,
+        body: JSON.stringify({ confirm_slug: confirmSlug.trim(), reason: archiveReason.trim() }),
+      });
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice(`Tenant '${slug}' soft-archived (database preserved, logins blocked).`);
+      await loadDetail();
+      onChanged();
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice(`Tenant '${slug}' soft-archived (database preserved, logins blocked).`);
-    await loadDetail();
-    onChanged();
   }
 
   return (

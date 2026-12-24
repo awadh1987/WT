@@ -164,7 +164,19 @@ CREATE TABLE IF NOT EXISTS platform_audit_logs (
     after_state JSONB,
     reason TEXT,
     ip_address VARCHAR(64),
+    request_id VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS platform_idempotency_keys (
+    scope_key VARCHAR(255) PRIMARY KEY,
+    idempotency_key VARCHAR(128) NOT NULL,
+    endpoint VARCHAR(160) NOT NULL,
+    payload_hash VARCHAR(64) NOT NULL,
+    status_code INT NOT NULL,
+    response_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS platform_backups (

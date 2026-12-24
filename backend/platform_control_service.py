@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from db_adapter import DBAdapter, ServiceError, validate_db_name, validate_safe_url
+from idempotency import get_current_request_id
 from manage_super_admin import generate_strong_password, validate_strong_password
 from tenant_provisioner import (
     EMAIL_PATTERN,
@@ -350,6 +351,20 @@ def ensure_master_schema_upgrades(master_db: DBAdapter) -> None:
         "CREATE INDEX IF NOT EXISTS idx_platform_audit_logs_tenant ON platform_audit_logs(target_tenant, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_platform_backups_tenant ON platform_backups(tenant_slug, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_platform_announcements_active ON platform_announcements(is_active, target_scope)",
+        "ALTER TABLE platform_audit_logs ADD COLUMN IF NOT EXISTS request_id VARCHAR(64)",
+        """
+        CREATE TABLE IF NOT EXISTS platform_idempotency_keys (
+            scope_key VARCHAR(255) PRIMARY KEY,
+            idempotency_key VARCHAR(128) NOT NULL,
+            endpoint VARCHAR(160) NOT NULL,
+            payload_hash VARCHAR(64) NOT NULL,
+            status_code INT NOT NULL,
+            response_json JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_platform_idempotency_expires ON platform_idempotency_keys(expires_at)",
     ]
 
     for stmt in statements:
@@ -376,15 +391,16 @@ def write_platform_audit_log(
     log_id = str(uuid.uuid4())
     clean_before = _scrub_audit_dict(before_state)
     clean_after = _scrub_audit_dict(after_state)
+    req_id = get_current_request_id() or None
     master_db.execute(
         """
         INSERT INTO platform_audit_logs (
             id, actor_id, actor_email, actor_role, action, target_tenant,
-            before_state, after_state, reason, ip_address, created_at
+            before_state, after_state, reason, ip_address, request_id, created_at
         )
         VALUES (
             :id, :actor_id, :actor_email, :actor_role, :action, :target_tenant,
-            :before_state, :after_state, :reason, :ip_address, :now
+            :before_state, :after_state, :reason, :ip_address, :request_id, :now
         )
         """,
         {
@@ -398,6 +414,7 @@ def write_platform_audit_log(
             "after_state": json.dumps(clean_after, default=str) if clean_after is not None else None,
             "reason": (reason or "").strip() or None,
             "ip_address": (ip_address or "").strip()[:64] or None,
+            "request_id": req_id[:64] if req_id else None,
             "now": _now_iso(),
         },
     )
@@ -909,6 +926,17 @@ def get_platform_overview(master_db: DBAdapter, tenant_manager: Any) -> dict[str
     latest_bkp = master_db.fetch_one(
         "SELECT created_at FROM platform_backups WHERE status = 'completed' ORDER BY created_at DESC LIMIT 1"
     )
+    verified_bkp = master_db.fetch_one(
+        "SELECT COUNT(*) AS cnt FROM platform_backups WHERE status = 'completed' AND sha256 IS NOT NULL"
+    )
+    latest_bkp_iso = str(latest_bkp["created_at"]) if latest_bkp and latest_bkp.get("created_at") else None
+    latest_bkp_dt = _parse_iso_dt(latest_bkp_iso)
+    latest_bkp_age_hours = (
+        round((now - latest_bkp_dt).total_seconds() / 3600.0, 1)
+        if latest_bkp_dt
+        else None
+    )
+    backup_stale = latest_bkp_age_hours is None or latest_bkp_age_hours > 24.0
 
     disk = shutil.disk_usage("/")
     ssl_info = _read_ssl_cert_info()
@@ -929,10 +957,59 @@ def get_platform_overview(master_db: DBAdapter, tenant_manager: Any) -> dict[str
             "disk_used_gb": round(disk.used / (1024**3), 2),
             "disk_free_gb": round(disk.free / (1024**3), 2),
             "disk_used_pct": round((disk.used / disk.total) * 100.0, 1) if disk.total else 0.0,
-            "latest_backup_at": str(latest_bkp["created_at"]) if latest_bkp and latest_bkp.get("created_at") else None,
+            "latest_backup_at": latest_bkp_iso,
+            "latest_backup_age_hours": latest_bkp_age_hours,
+            "backup_stale": backup_stale,
+            "backup_verified_count": int((verified_bkp or {}).get("cnt") or 0),
             **ssl_info,
         },
     }
+
+
+def get_platform_readiness(master_db: DBAdapter) -> dict[str, Any]:
+    """Deep readiness probe checking master DB latency and required control-plane tables."""
+    t0 = time.perf_counter()
+    required_tables = (
+        "tenants",
+        "super_admins",
+        "billing_plans",
+        "platform_subscriptions",
+        "platform_payments",
+        "platform_audit_logs",
+        "platform_backups",
+        "platform_announcements",
+        "platform_idempotency_keys",
+    )
+    missing: list[str] = []
+    try:
+        master_db.fetch_one("SELECT 1 AS ok")
+        if master_db.is_sqlalchemy:
+            rows = master_db.fetch_all(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+            )
+            present = {str(r["tablename"]) for r in rows}
+        else:
+            rows = master_db.fetch_all(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+            present = {str(r["name"]) for r in rows}
+        missing = [t for t in required_tables if t not in present]
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        ready = len(missing) == 0
+        return {
+            "ready": ready,
+            "db_latency_ms": latency_ms,
+            "migration_version": SCHEMA_MIGRATION_VERSION,
+            "missing_tables": missing,
+        }
+    except Exception as exc:
+        return {
+            "ready": False,
+            "db_latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "migration_version": SCHEMA_MIGRATION_VERSION,
+            "missing_tables": list(required_tables),
+            "error": str(exc)[:200],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2015,12 +2092,13 @@ def review_platform_payment(
     if clean_dec not in ("approve", "reject"):
         raise ServiceError(400, "decision must be 'approve' or 'reject'.")
 
+    for_update = " FOR UPDATE OF p" if master_db.is_sqlalchemy else ""
     pay = master_db.fetch_one(
-        """
+        f"""
         SELECT p.*, t.slug AS tenant_slug, t.subdomain, t.custom_domain, t.subscription_status AS tenant_status, t.plan_id
         FROM platform_payments p
         JOIN tenants t ON t.id = p.tenant_id
-        WHERE p.id = :pid
+        WHERE p.id = :pid{for_update}
         """,
         {"pid": payment_id},
     )
@@ -2046,110 +2124,129 @@ def review_platform_payment(
         "current_period_end": str(sub["current_period_end"]) if sub and sub.get("current_period_end") else None,
     }
 
-    if clean_dec == "reject":
-        if not clean_note:
-            raise ServiceError(400, "A rejection note is required when rejecting a payment.")
-        master_db.execute(
+    try:
+        if clean_dec == "reject":
+            if not clean_note:
+                raise ServiceError(400, "A rejection note is required when rejecting a payment.")
+            res_upd = master_db.execute(
+                """
+                UPDATE platform_payments
+                SET status = 'rejected', rejection_reason = :note, notes = COALESCE(:note, notes),
+                    verified_by = :uid, verified_at = :now
+                WHERE id = :pid AND status = 'pending'
+                """,
+                {"note": clean_note, "uid": str(actor.get("sub")), "now": now_iso, "pid": payment_id},
+            )
+            if getattr(res_upd, "rowcount", 1) == 0:
+                master_db.rollback()
+                raise ServiceError(409, "Payment was already reviewed by another concurrent request.")
+            write_platform_audit_log(
+                master_db,
+                actor=actor,
+                action="payment.rejected",
+                target_tenant=tenant_slug,
+                before_state=before_state,
+                after_state={"payment_status": "rejected", "rejection_reason": clean_note},
+                reason=clean_note,
+                ip_address=ip_address,
+            )
+            master_db.commit()
+            return {
+                "payment_id": payment_id,
+                "status": "rejected",
+                "receipt_ref": None,
+                "tenant_slug": tenant_slug,
+                "tenant_status": str(pay["tenant_status"]),
+                "current_period_end": before_state["current_period_end"],
+            }
+
+        # Atomic approval: mark verified conditionally WHERE status = 'pending', generate receipt_ref, extend period, unlock
+        receipt_ref = f"RCP-{now_dt.strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        cycle = str(pay.get("billing_cycle") or (sub.get("billing_cycle") if sub else None) or "monthly").lower()
+        extend_days = 365 if cycle == "annual" else (90 if cycle == "quarterly" else 30)
+        existing_end = _parse_iso_dt(sub.get("current_period_end") if sub else None)
+        base_dt = existing_end if (existing_end and existing_end > now_dt) else now_dt
+        new_period_end = base_dt + timedelta(days=extend_days)
+        new_grace_end = new_period_end + timedelta(days=7)
+
+        old_tenant_status = str(pay["tenant_status"]).lower()
+        new_tenant_status = "active" if old_tenant_status in ("past_due", "suspended", "trial", "active") else old_tenant_status
+
+        res_upd = master_db.execute(
             """
             UPDATE platform_payments
-            SET status = 'rejected', rejection_reason = :note, notes = COALESCE(:note, notes),
+            SET status = 'verified', receipt_ref = :rcp, notes = COALESCE(:note, notes),
                 verified_by = :uid, verified_at = :now
-            WHERE id = :pid
+            WHERE id = :pid AND status = 'pending'
             """,
-            {"note": clean_note, "uid": str(actor.get("sub")), "now": now_iso, "pid": payment_id},
+            {"rcp": receipt_ref, "note": clean_note, "uid": str(actor.get("sub")), "now": now_iso, "pid": payment_id},
         )
+        if getattr(res_upd, "rowcount", 1) == 0:
+            master_db.rollback()
+            raise ServiceError(409, "Payment was already reviewed by another concurrent request.")
+
+        if sub:
+            master_db.execute(
+                """
+                UPDATE platform_subscriptions
+                SET status = :st, current_period_end = :pe, grace_period_ends_at = :ge, updated_at = :now
+                WHERE id = :sid
+                """,
+                {"st": new_tenant_status, "pe": new_period_end.isoformat(), "ge": new_grace_end.isoformat(), "now": now_iso, "sid": str(sub["id"])},
+            )
+        else:
+            plan_id = pay.get("plan_id") or 1
+            master_db.execute(
+                """
+                INSERT INTO platform_subscriptions (id, tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end, grace_period_ends_at, created_at, updated_at)
+                VALUES (:id, :tid, :pid, :st, :bc, :now, :pe, :ge, :now, :now)
+                """,
+                {
+                    "id": str(uuid.uuid4()),
+                    "tid": tenant_id,
+                    "pid": plan_id,
+                    "st": new_tenant_status,
+                    "bc": cycle,
+                    "now": now_iso,
+                    "pe": new_period_end.isoformat(),
+                    "ge": new_grace_end.isoformat(),
+                },
+            )
+
+        master_db.execute(
+            "UPDATE tenants SET subscription_status = :st, updated_at = :now WHERE id = :tid",
+            {"st": new_tenant_status, "now": now_iso, "tid": tenant_id},
+        )
+
         write_platform_audit_log(
             master_db,
             actor=actor,
-            action="payment.rejected",
+            action="payment.approved",
             target_tenant=tenant_slug,
             before_state=before_state,
-            after_state={"payment_status": "rejected", "rejection_reason": clean_note},
-            reason=clean_note,
+            after_state={
+                "payment_status": "verified",
+                "receipt_ref": receipt_ref,
+                "tenant_status": new_tenant_status,
+                "current_period_end": new_period_end.isoformat(),
+                "extended_days": extend_days,
+            },
+            reason=clean_note or f"Approved payment {payment_id} ({receipt_ref})",
             ip_address=ip_address,
         )
         master_db.commit()
-        return {
-            "payment_id": payment_id,
-            "status": "rejected",
-            "receipt_ref": None,
-            "tenant_slug": tenant_slug,
-            "tenant_status": str(pay["tenant_status"]),
-            "current_period_end": before_state["current_period_end"],
-        }
-
-    # Atomic approval: mark verified, generate receipt_ref, extend current_period_end, unlock past_due/suspended/trial -> active
-    receipt_ref = f"RCP-{now_dt.strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
-    cycle = str(pay.get("billing_cycle") or (sub.get("billing_cycle") if sub else None) or "monthly").lower()
-    extend_days = 365 if cycle == "annual" else (90 if cycle == "quarterly" else 30)
-    existing_end = _parse_iso_dt(sub.get("current_period_end") if sub else None)
-    base_dt = existing_end if (existing_end and existing_end > now_dt) else now_dt
-    new_period_end = base_dt + timedelta(days=extend_days)
-    new_grace_end = new_period_end + timedelta(days=7)
-
-    old_tenant_status = str(pay["tenant_status"]).lower()
-    new_tenant_status = "active" if old_tenant_status in ("past_due", "suspended", "trial", "active") else old_tenant_status
-
-    master_db.execute(
-        """
-        UPDATE platform_payments
-        SET status = 'verified', receipt_ref = :rcp, notes = COALESCE(:note, notes),
-            verified_by = :uid, verified_at = :now
-        WHERE id = :pid
-        """,
-        {"rcp": receipt_ref, "note": clean_note, "uid": str(actor.get("sub")), "now": now_iso, "pid": payment_id},
-    )
-
-    if sub:
-        master_db.execute(
-            """
-            UPDATE platform_subscriptions
-            SET status = :st, current_period_end = :pe, grace_period_ends_at = :ge, updated_at = :now
-            WHERE id = :sid
-            """,
-            {"st": new_tenant_status, "pe": new_period_end.isoformat(), "ge": new_grace_end.isoformat(), "now": now_iso, "sid": str(sub["id"])},
-        )
-    else:
-        plan_id = pay.get("plan_id") or 1
-        master_db.execute(
-            """
-            INSERT INTO platform_subscriptions (id, tenant_id, plan_id, status, billing_cycle, current_period_start, current_period_end, grace_period_ends_at, created_at, updated_at)
-            VALUES (:id, :tid, :pid, :st, :bc, :now, :pe, :ge, :now, :now)
-            """,
-            {
-                "id": str(uuid.uuid4()),
-                "tid": tenant_id,
-                "pid": plan_id,
-                "st": new_tenant_status,
-                "bc": cycle,
-                "now": now_iso,
-                "pe": new_period_end.isoformat(),
-                "ge": new_grace_end.isoformat(),
-            },
-        )
-
-    master_db.execute(
-        "UPDATE tenants SET subscription_status = :st, updated_at = :now WHERE id = :tid",
-        {"st": new_tenant_status, "now": now_iso, "tid": tenant_id},
-    )
-
-    write_platform_audit_log(
-        master_db,
-        actor=actor,
-        action="payment.approved",
-        target_tenant=tenant_slug,
-        before_state=before_state,
-        after_state={
-            "payment_status": "verified",
-            "receipt_ref": receipt_ref,
-            "tenant_status": new_tenant_status,
-            "current_period_end": new_period_end.isoformat(),
-            "extended_days": extend_days,
-        },
-        reason=clean_note or f"Approved payment {payment_id} ({receipt_ref})",
-        ip_address=ip_address,
-    )
-    master_db.commit()
+    except ServiceError:
+        try:
+            master_db.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception:
+        try:
+            master_db.rollback()
+        except Exception:
+            pass
+        raise
     tenant_manager.invalidate_tenant(
         {"slug": tenant_slug, "subdomain": pay.get("subdomain"), "custom_domain": pay.get("custom_domain")}
     )
@@ -2766,6 +2863,7 @@ def _serialize_audit_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "after_state": _parse_json_field(r.get("after_state"), None),
         "reason": r.get("reason"),
         "ip_address": r.get("ip_address"),
+        "request_id": r.get("request_id"),
         "created_at": str(r["created_at"]) if r.get("created_at") else "",
     }
 

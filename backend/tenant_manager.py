@@ -233,11 +233,15 @@ class TenantManager:
                 from sqlalchemy.orm import sessionmaker
 
                 master_db = os.getenv("MASTER_DB", "wac_platform_master")
+                stmt_timeout_ms = int(os.getenv("PG_STATEMENT_TIMEOUT_MS", "15000"))
                 engine = create_engine(
                     self._pg_url(master_db),
                     pool_pre_ping=True,
                     pool_size=5,
                     max_overflow=10,
+                    pool_timeout=15,
+                    pool_recycle=1800,
+                    connect_args={"options": f"-c statement_timeout={stmt_timeout_ms}"},
                 )
                 self._master_session_maker = sessionmaker(
                     bind=engine, autoflush=False, autocommit=False
@@ -253,11 +257,15 @@ class TenantManager:
                 from sqlalchemy import create_engine
                 from sqlalchemy.orm import sessionmaker
 
+                stmt_timeout_ms = int(os.getenv("PG_STATEMENT_TIMEOUT_MS", "15000"))
                 engine = create_engine(
                     self._pg_url(safe_db),
                     pool_pre_ping=True,
                     pool_size=5,
                     max_overflow=10,
+                    pool_timeout=15,
+                    pool_recycle=1800,
+                    connect_args={"options": f"-c statement_timeout={stmt_timeout_ms}"},
                 )
                 self._tenant_engines[safe_db] = engine
                 self._tenant_session_makers[safe_db] = sessionmaker(

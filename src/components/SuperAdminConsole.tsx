@@ -25,6 +25,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { applyWhiteLabelTheme } from '../services/tenantTheme';
+import { SESSION_EXPIRED_EVENT, useAsyncLock } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 import {
   AnnouncementsPanel,
   AuditLogsPanel,
@@ -65,6 +67,7 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
   const saDir: 'ltr' | 'rtl' = saLocale === 'ar' ? 'rtl' : 'ltr';
   const L = SA_LABELS[saLocale];
 
+  const { isLocked, runLocked } = useAsyncLock();
   const [checking, setChecking] = useState(true);
   const [user, setUser] = useState<SuperAdminUser | null>(null);
   const [email, setEmail] = useState('');
@@ -178,6 +181,19 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantStatusFilter, tenantPlanFilter]);
 
+  // Handle mid-session 401 cleanly without redirect loops
+  useEffect(() => {
+    const onExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scope?: string }>).detail;
+      if (detail?.scope === 'platform') {
+        setUser(null);
+        setAuthError('Your Super Admin session expired or was revoked. Please sign in again.');
+      }
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, []);
+
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
     setAuthError(null);
@@ -185,53 +201,61 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
       setAuthError('Email and password are required.');
       return;
     }
-    setSubmitting(true);
-    const res = await saFetch<{ user: SuperAdminUser }>('/api/platform/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: email.trim().toLowerCase(),
-        password,
-        totp_code: totpCode.trim() || undefined,
-      }),
+    await runLocked('sa-login', async ({ idempotencyKey }) => {
+      setSubmitting(true);
+      const res = await saFetch<{ user: SuperAdminUser }>('/api/platform/auth/login', {
+        method: 'POST',
+        idempotencyKey,
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          password,
+          totp_code: totpCode.trim() || undefined,
+        }),
+      });
+      setSubmitting(false);
+      if (!res.ok || !res.data?.user) {
+        setAuthError(res.ok ? 'Invalid super_admin credentials.' : res.error);
+        return;
+      }
+      setPassword('');
+      setTotpCode('');
+      setUser(res.data.user);
+      void loadControlPlaneData();
     });
-    setSubmitting(false);
-    if (!res.ok || !res.data?.user) {
-      setAuthError(res.ok ? 'Invalid super_admin credentials.' : res.error);
-      return;
-    }
-    setPassword('');
-    setTotpCode('');
-    setUser(res.data.user);
-    void loadControlPlaneData();
   }
 
   async function handleLogout() {
-    await saFetch('/api/platform/auth/logout', { method: 'POST' });
-    setUser(null);
-    setOverview(null);
-    setTenants([]);
-    setRequests([]);
-    setPlans([]);
+    await runLocked('sa-logout', async () => {
+      await saFetch('/api/platform/auth/logout', { method: 'POST' });
+      setUser(null);
+      setOverview(null);
+      setTenants([]);
+      setRequests([]);
+      setPlans([]);
+    });
   }
 
   async function handleReviewOnboarding(requestId: string, decision: 'approve' | 'reject') {
-    setActionNotice(null);
-    setActionError(null);
-    const res = await saFetch(`/api/platform/onboarding/requests/${encodeURIComponent(requestId)}/review`, {
-      method: 'POST',
-      body: JSON.stringify({
-        decision,
-        reason: onboardingNote.trim() || undefined,
-        dry_run: onboardingDryRun,
-      }),
+    await runLocked(`onboarding:${requestId}`, async ({ idempotencyKey }) => {
+      setActionNotice(null);
+      setActionError(null);
+      const res = await saFetch(`/api/platform/onboarding/requests/${encodeURIComponent(requestId)}/review`, {
+        method: 'POST',
+        idempotencyKey,
+        body: JSON.stringify({
+          decision,
+          reason: onboardingNote.trim() || undefined,
+          dry_run: onboardingDryRun,
+        }),
+      });
+      if (!res.ok) {
+        setActionError(res.error);
+        return;
+      }
+      setOnboardingNote('');
+      setActionNotice(`Onboarding request ${requestId} updated (${decision}).`);
+      await loadControlPlaneData();
     });
-    if (!res.ok) {
-      setActionError(res.error);
-      return;
-    }
-    setOnboardingNote('');
-    setActionNotice(`Onboarding request ${requestId} updated (${decision}).`);
-    await loadControlPlaneData();
   }
 
   const localeToggleBtn = (
@@ -615,8 +639,26 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
                         style={{ width: `${Math.min(100, overview.health.disk_used_pct)}%` }}
                       />
                     </div>
-                    <div className="text-[11px] text-slate-400">
-                      Latest Backup: <span dir="ltr" className="font-mono">{overview.health.latest_backup_at ? formatShortDate(overview.health.latest_backup_at) : 'None recorded yet'}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span>
+                        Latest Backup:{' '}
+                        <span dir="ltr" className="font-mono text-slate-200">
+                          {overview.health.latest_backup_at
+                            ? `${formatShortDate(overview.health.latest_backup_at)} (${overview.health.latest_backup_age_hours ?? 0}h ago)`
+                            : 'None recorded yet'}
+                        </span>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                          overview.health.backup_stale
+                            ? 'bg-amber-950/70 text-amber-300 border border-amber-800/70'
+                            : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70'
+                        }`}
+                      >
+                        {overview.health.backup_stale
+                          ? 'BACKUP STALE (>24h)'
+                          : `VERIFIED (${overview.health.backup_verified_count ?? 0})`}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -835,20 +877,22 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
                             <td className="py-3 px-4">
                               {r.status === 'pending_review' ? (
                                 <div className="flex gap-1.5">
-                                  <button
-                                    type="button"
+                                  <ActionButton
+                                    loading={isLocked(`onboarding:${r.id}`)}
+                                    loadingLabel="Saving..."
                                     onClick={() => void handleReviewOnboarding(r.id, 'approve')}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white"
+                                    className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white"
                                   >
                                     <CheckCircle2 className="w-3 h-3" /> Approve
-                                  </button>
-                                  <button
-                                    type="button"
+                                  </ActionButton>
+                                  <ActionButton
+                                    loading={isLocked(`onboarding:${r.id}`)}
+                                    loadingLabel="Saving..."
                                     onClick={() => void handleReviewOnboarding(r.id, 'reject')}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-800 hover:bg-red-700 text-white"
+                                    className="px-2.5 py-1 rounded bg-red-800 hover:bg-red-700 text-white"
                                   >
                                     <XCircle className="w-3 h-3" /> Reject
-                                  </button>
+                                  </ActionButton>
                                 </div>
                               ) : (
                                 <span className="text-slate-500">{r.rejection_reason || 'Reviewed'}</span>

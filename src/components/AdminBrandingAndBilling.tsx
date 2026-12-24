@@ -7,6 +7,8 @@ import {
   TenantWorkspaceData,
 } from '../types/erp';
 import { BANK_OPTIONS, formatPaymentMethodLabel, formatUsd } from '../utils/erpLogic';
+import { useAsyncLock, useUnsavedChangesGuard } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 import { PaymentModal } from './PaymentModal';
 
 interface AdminBrandingProps {
@@ -38,50 +40,65 @@ export function AdminBrandingSettings({
   const [footerText, setFooterText] = useState(branding.footerText);
   const [supportEmail, setSupportEmail] = useState(branding.supportEmail);
   const [supportPhone, setSupportPhone] = useState(branding.supportPhone);
+  const { isLocked, runLocked } = useAsyncLock();
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
-  function handleSubmit(e: FormEvent) {
+  const isBrandingDirty =
+    displayName !== branding.displayName ||
+    logoUrl !== branding.logoUrl ||
+    faviconUrl !== branding.faviconUrl ||
+    primaryColor !== branding.primaryColor ||
+    secondaryColor !== branding.secondaryColor ||
+    accentColor !== branding.accentColor ||
+    taxId !== branding.taxId;
+  useUnsavedChangesGuard(isBrandingDirty);
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    setError(null);
-    setSavedMsg(null);
-    if (!displayName.trim()) {
-      setError('Display name is required.');
-      return;
-    }
-    if (bankSelect === 'Other' && !bankOther.trim()) {
-      setError('Specify a custom bank name when "Other" is selected.');
-      return;
-    }
-    try {
-      onSaveBranding({
-        ...branding,
-        displayName: displayName.trim(),
-        logoUrl: logoUrl.trim(),
-        faviconUrl: faviconUrl.trim() || logoUrl.trim(),
-        primaryColor,
-        secondaryColor,
-        accentColor,
-        invoicePrefixClient: prefixClient.trim() || 'INV-CL-',
-        invoicePrefixSub: prefixSub.trim() || 'INV-SUB-',
-        taxId: taxId.trim(),
-        bankDetails: {
-          ...branding.bankDetails,
-          bankName: bankSelect === 'Other' ? bankOther.trim() : bankSelect,
-          accountName: displayName.trim(),
-          accountNumber: accountNumber.trim(),
-          ibanOrSwift: ibanOrSwift.trim(),
-        },
-        footerText: footerText.trim(),
-        supportEmail: supportEmail.trim(),
-        supportPhone: supportPhone.trim(),
-      });
-      setSavedMsg(
-        `Saved white-label branding for ${subdomain}, updated CSS theme tokens, document title, favicon, and synced Control Plane metadata.`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save branding.');
-    }
+    await runLocked('save-branding', async () => {
+      setError(null);
+      setSavedMsg(null);
+      if (!displayName.trim()) {
+        setError('Display name is required.');
+        return;
+      }
+      if (bankSelect === 'Other' && !bankOther.trim()) {
+        setError('Specify a custom bank name when "Other" is selected.');
+        return;
+      }
+      try {
+        await Promise.resolve(
+          onSaveBranding({
+            ...branding,
+            displayName: displayName.trim(),
+            logoUrl: logoUrl.trim(),
+            faviconUrl: faviconUrl.trim() || logoUrl.trim(),
+            primaryColor,
+            secondaryColor,
+            accentColor,
+            invoicePrefixClient: prefixClient.trim() || 'INV-CL-',
+            invoicePrefixSub: prefixSub.trim() || 'INV-SUB-',
+            taxId: taxId.trim(),
+            bankDetails: {
+              ...branding.bankDetails,
+              bankName: bankSelect === 'Other' ? bankOther.trim() : bankSelect,
+              accountName: displayName.trim(),
+              accountNumber: accountNumber.trim(),
+              ibanOrSwift: ibanOrSwift.trim(),
+            },
+            footerText: footerText.trim(),
+            supportEmail: supportEmail.trim(),
+            supportPhone: supportPhone.trim(),
+          }),
+        );
+        setSavedMsg(
+          `Saved white-label branding for ${subdomain}, updated CSS theme tokens, document title, favicon, and synced Control Plane metadata.`,
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save branding.');
+      }
+    });
   }
 
   return (
@@ -323,13 +340,15 @@ export function AdminBrandingSettings({
           </p>
         )}
 
-        <button
+        <ActionButton
           type="submit"
+          loading={isLocked('save-branding')}
+          loadingLabel="Saving..."
           className="px-5 py-2.5 text-xs font-medium text-white rounded-md"
           style={{ backgroundColor: 'var(--brand-primary)' }}
         >
           Save White-Label Branding
-        </button>
+        </ActionButton>
       </form>
     </div>
   );

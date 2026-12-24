@@ -40,6 +40,74 @@ BUDGET_WARNING_PCT = 85.0
 BUDGET_HARD_CAP_PCT = 100.0
 
 
+VALID_CURRENCIES = {"USD", "YER", "EUR", "SAR", "GBP", "AED"}
+
+
+def validate_currency_code(code: Optional[str]) -> str:
+    cleaned = str(code or "USD").strip().upper()
+    if cleaned not in VALID_CURRENCIES:
+        raise ServiceError(
+            400,
+            f"Unsupported currency code '{cleaned}'. Allowed: {sorted(VALID_CURRENCIES)}.",
+        )
+    return cleaned
+
+
+def enforce_tenant_quota(
+    master_db: Optional[DBAdapter],
+    tenant: Optional[Mapping[str, Any]],
+    tenant_db: DBAdapter,
+    resource: str,
+) -> None:
+    """
+    Enforces effective plan quotas (plan defaults + tenant overrides) transactionally
+    before creating a new facility, subcontractor, or portal user.
+    """
+    if master_db is None or tenant is None:
+        return
+    slug = str(tenant.get("slug") or "").strip().lower()
+    if not slug:
+        return
+    row = master_db.fetch_one(
+        """
+        SELECT t.max_facilities_override, t.max_subcontractors_override, t.max_users_override,
+               bp.max_facilities, bp.max_subcontractors, bp.max_users
+        FROM tenants t
+        LEFT JOIN billing_plans bp ON bp.id = t.plan_id OR bp.code = t.plan_tier
+        WHERE lower(t.slug) = :slug
+        LIMIT 1
+        """,
+        {"slug": slug},
+    )
+    if not row:
+        return
+
+    mapping = {
+        "facilities": (
+            "health_facilities",
+            int(row.get("max_facilities_override") or row.get("max_facilities") or 500),
+        ),
+        "subcontractors": (
+            "subcontractors",
+            int(row.get("max_subcontractors_override") or row.get("max_subcontractors") or 200),
+        ),
+        "users": (
+            "users",
+            int(row.get("max_users_override") or row.get("max_users") or 250),
+        ),
+    }
+    if resource not in mapping:
+        return
+    table, limit_val = mapping[resource]
+    cnt_row = tenant_db.fetch_one(f"SELECT COUNT(*) AS cnt FROM {table}")
+    current = int((cnt_row or {}).get("cnt") or 0)
+    if current >= limit_val:
+        raise ServiceError(
+            403,
+            f"Plan quota limit reached for {resource} ({current}/{limit_val}). Upgrade your plan or contact platform support.",
+        )
+
+
 def _round_money(value: Decimal | float) -> float:
     return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
@@ -1891,10 +1959,27 @@ def update_client_invoice_status(
     existing = tenant_db.fetch_one("SELECT * FROM client_invoices WHERE id = :id", {"id": invoice_id})
     if not existing:
         raise ServiceError(404, f"Client invoice {invoice_id} not found.")
-    tenant_db.execute(
-        "UPDATE client_invoices SET status = :status WHERE id = :id",
-        {"id": invoice_id, "status": new_status},
+    cur_status = str(existing.get("status") or "").lower()
+    allowed_transitions = {
+        "draft": {"issued", "void"},
+        "issued": {"overdue", "void"},
+        "partially_paid": {"overdue"},
+        "overdue": {"void"},
+        "paid": set(),
+        "void": set(),
+    }
+    if new_status not in allowed_transitions.get(cur_status, set()):
+        raise ServiceError(
+            409,
+            f"Illegal client invoice state transition: '{cur_status}' -> '{new_status}'.",
+        )
+    res_upd = tenant_db.execute(
+        "UPDATE client_invoices SET status = :status WHERE id = :id AND status = :cur",
+        {"id": invoice_id, "status": new_status, "cur": cur_status},
     )
+    if getattr(res_upd, "rowcount", 1) == 0:
+        tenant_db.rollback()
+        raise ServiceError(409, "Client invoice status was modified concurrently.")
     tenant_db.commit()
     return tenant_db.fetch_one("SELECT * FROM client_invoices WHERE id = :id", {"id": invoice_id}) or {}
 
@@ -2305,11 +2390,33 @@ def record_invoice_payment(
     receipt_url = validate_safe_url(payload.get("receipt_url"), "receipt_url")
 
     table = "client_invoices" if invoice_type == "client" else "subcontractor_invoices"
-    invoice = tenant_db.fetch_one(f"SELECT id, status FROM {table} WHERE id = :id", {"id": invoice_id})
+    invoice = tenant_db.fetch_one(
+        f"SELECT id, status, total_usd, paid_usd FROM {table} WHERE id = :id",
+        {"id": invoice_id},
+    )
     if not invoice:
         raise ServiceError(404, f"{invoice_type.title()} invoice {invoice_id} not found.")
     if invoice["status"] in ("void", "rejected"):
-        raise ServiceError(400, f"Cannot record payment on a {invoice['status']} invoice.")
+        raise ServiceError(409, f"Cannot record payment on a {invoice['status']} invoice.")
+
+    total_usd = _round_money(invoice.get("total_usd", 0))
+    paid_usd = _round_money(invoice.get("paid_usd", 0))
+    open_balance = _round_money(max(0.0, total_usd - paid_usd))
+    override_cap = bool(payload.get("override_balance_cap", False))
+    override_reason = str(payload.get("override_reason") or "").strip()
+
+    if total_usd > 0 and amount_usd > open_balance + 0.005:
+        if not (override_cap and override_reason and role in ADMIN_ROLES):
+            raise ServiceError(
+                409,
+                f"Payment amount (${amount_usd:.2f}) exceeds open invoice balance (${open_balance:.2f}). "
+                "Provide override_balance_cap=true with an explicit override_reason to authorize overpayment.",
+            )
+
+    notes_final = payload.get("notes")
+    if override_cap and override_reason:
+        prefix = f"[OVERPAYMENT_OVERRIDE: {override_reason}]"
+        notes_final = f"{prefix} {notes_final}".strip() if notes_final else prefix
 
     # Admin-recorded payments can be auto-confirmed when auto_confirm=True; client submissions start pending
     status = "confirmed" if (role in ADMIN_ROLES and bool(payload.get("auto_confirm", False))) else "pending"
@@ -2337,7 +2444,7 @@ def record_invoice_payment(
             "receipt_url": receipt_url,
             "recorded_by": str(actor["sub"]),
             "status": status,
-            "notes": payload.get("notes"),
+            "notes": notes_final,
         },
     )
     if status == "confirmed":
@@ -2354,10 +2461,18 @@ def confirm_invoice_payment(
     payment = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id})
     if not payment:
         raise ServiceError(404, f"Payment {payment_id} not found.")
-    tenant_db.execute(
-        "UPDATE invoice_payments SET status = :status WHERE id = :id",
+    if str(payment.get("status") or "").lower() != "pending":
+        raise ServiceError(
+            409,
+            f"Payment is already '{payment.get('status')}' and cannot be decided again.",
+        )
+    res_upd = tenant_db.execute(
+        "UPDATE invoice_payments SET status = :status WHERE id = :id AND status = 'pending'",
         {"id": payment_id, "status": decision},
     )
+    if getattr(res_upd, "rowcount", 1) == 0:
+        tenant_db.rollback()
+        raise ServiceError(409, "Payment was already decided concurrently.")
     _sync_invoice_paid_totals(tenant_db, payment["invoice_type"], str(payment["invoice_id"]))
     tenant_db.commit()
     return tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}

@@ -88,7 +88,13 @@ import {
   INITIAL_TENANTS,
   ProvisionedTenant,
 } from './data/phase1Schema';
-import { createInitialTenantDatasets } from './data/seedTenants';
+import { createCleanProductionDatasets, createInitialTenantDatasets } from './data/seedTenants';
+import {
+  SESSION_EXPIRED_EVENT,
+  createIdempotencyKey,
+  emitSessionExpired,
+  formatApiError,
+} from './hooks/useAsyncLock';
 import { applyBrandingObject, applyWhiteLabelTheme, fetchPublicTenantInfo } from './services/tenantTheme';
 import {
   AuthenticatedSession,
@@ -431,10 +437,20 @@ const ROLE_META: Record<
   beneficiary_portal: { label: 'Beneficiary Portal', shortLabel: 'Site', icon: ShieldCheck },
 };
 
+const SEED_DEMO_DATA_ENABLED =
+  String(
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_SEED_DEMO_DATA ?? '',
+  )
+    .trim()
+    .toLowerCase() === 'true';
+
 export default function App() {
   const { t, dir, locale, setLocale } = useI18n();
   const [datasets, setDatasets] = useState<Record<string, TenantWorkspaceData>>(() =>
-    createInitialTenantDatasets(),
+    INITIAL_STRICT_AUTH && !SEED_DEMO_DATA_ENABLED
+      ? createCleanProductionDatasets(CONFIGURED_ROOT_DOMAIN)
+      : createInitialTenantDatasets(),
   );
   const [hostKey, setHostKey] = useState<HostPreviewKey>(() => detectInitialHostKey());
   const [authSession, setAuthSession] = useState<AuthenticatedSession | null>(null);
@@ -721,6 +737,239 @@ export default function App() {
       setActiveTab(defaultTabForRole(activeRole));
     }
   }, [activeRole, activeTab]);
+
+  // Handle mid-session 401 cleanly without redirect loops
+  useEffect(() => {
+    const onExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scope?: string; reason?: string }>).detail;
+      if (detail?.scope === 'tenant') {
+        setAuthSession(null);
+        setActiveRole(null);
+        setInviteError(
+          detail.reason || 'Your session expired. Please sign in again to continue.',
+        );
+      }
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, []);
+
+  // Hydrate real tenant operational data from FastAPI in strict production mode
+  useEffect(() => {
+    if (!INITIAL_STRICT_AUTH || !authSession || hostKey === 'root') return;
+    const session = authSession;
+    let cancelled = false;
+
+    async function hydrateFromBackend() {
+      try {
+        const opts: RequestInit = {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000),
+        };
+        const [usersRes, billingRes, invitesRes, sourcesRes, tankersRes, tripsRes, capasRes, settlementsRes] =
+          await Promise.all([
+            fetch('/api/users', opts).catch(() => null),
+            session.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
+            session.role === 'vendor_admin' || session.role === 'client_portal'
+              ? fetch('/api/invites', opts).catch(() => null)
+              : Promise.resolve(null),
+            fetch('/api/water-sources', opts).catch(() => null),
+            fetch('/api/fleet-tankers', opts).catch(() => null),
+            fetch('/api/dispatch-trips', opts).catch(() => null),
+            fetch('/api/capa-incidents', opts).catch(() => null),
+            fetch('/api/settlement-ledger', opts).catch(() => null),
+          ]);
+
+        if (cancelled) return;
+        if (usersRes && usersRes.status === 401) {
+          emitSessionExpired({ scope: 'tenant' });
+          return;
+        }
+
+        const usersJson = usersRes?.ok ? ((await usersRes.json()) as { users?: Array<Record<string, unknown>> }) : null;
+        const billingJson = billingRes?.ok ? ((await billingRes.json()) as Record<string, unknown>) : null;
+        const invitesJson = invitesRes?.ok ? ((await invitesRes.json()) as { invites?: Array<Record<string, unknown>> }) : null;
+        const sourcesJson = sourcesRes?.ok ? ((await sourcesRes.json()) as { water_sources?: Array<Record<string, unknown>> }) : null;
+        const tankersJson = tankersRes?.ok ? ((await tankersRes.json()) as { tankers?: Array<Record<string, unknown>> }) : null;
+        const tripsJson = tripsRes?.ok ? ((await tripsRes.json()) as { trips?: Array<Record<string, unknown>> }) : null;
+        const capasJson = capasRes?.ok ? ((await capasRes.json()) as { incidents?: Array<Record<string, unknown>> }) : null;
+        const settlementsJson = settlementsRes?.ok ? ((await settlementsRes.json()) as { entries?: Array<Record<string, unknown>> }) : null;
+
+        if (cancelled) return;
+
+        updateActiveTenant((cur) => ({
+          ...cur,
+          info: {
+            ...cur.info,
+            subscriptionStatus:
+              (billingJson?.subscription_status as TenantWorkspaceData['info']['subscriptionStatus']) ??
+              cur.info.subscriptionStatus,
+            gracePeriodEndsAt:
+              (billingJson?.grace_period_ends_at as string | undefined) ?? cur.info.gracePeriodEndsAt,
+            planCode:
+              (billingJson?.plan_tier as TenantWorkspaceData['info']['planCode']) ?? cur.info.planCode,
+          },
+          users: usersJson?.users
+            ? usersJson.users.map((u) => ({
+                id: String(u.id ?? ''),
+                email: String(u.email ?? ''),
+                fullName: String(u.full_name ?? u.email ?? ''),
+                role: (normalizeWtsRole(String(u.role ?? 'vendor_admin')) ?? 'vendor_admin') as WtsPortalRole,
+                orgName: String(u.org_name ?? cur.branding.displayName),
+                clientId: u.client_id ? String(u.client_id) : undefined,
+                subcontractorId: u.subcontractor_id ? String(u.subcontractor_id) : undefined,
+                sourceId: u.source_id ? String(u.source_id) : undefined,
+                beneficiaryId: u.beneficiary_id ? Number(u.beneficiary_id) : undefined,
+                isActive: Boolean(u.is_active ?? true),
+                createdAt: String(u.created_at ?? ''),
+              }))
+            : cur.users,
+          platformPayments: Array.isArray(billingJson?.payments)
+            ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
+                id: String(p.id ?? ''),
+                amountUsd: Number(p.amount_usd ?? 0),
+                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
+                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+                paymentRef: String(p.payment_ref ?? ''),
+                status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
+                createdAt: String(p.created_at ?? '').slice(0, 10),
+              }))
+            : cur.platformPayments,
+          portalInvites: invitesJson?.invites ? (invitesJson.invites as unknown as PortalInviteLink[]) : cur.portalInvites,
+          waterSources: sourcesJson?.water_sources ? (sourcesJson.water_sources as unknown as TenantWorkspaceData['waterSources']) : cur.waterSources,
+          fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
+          dispatchTrips: tripsJson?.trips ? (tripsJson.trips as unknown as DispatchTrip[]) : cur.dispatchTrips,
+          capaIncidents: capasJson?.incidents ? (capasJson.incidents as unknown as TenantWorkspaceData['capaIncidents']) : cur.capaIncidents,
+          settlementLedger: settlementsJson?.entries ? (settlementsJson.entries as unknown as TenantWorkspaceData['settlementLedger']) : cur.settlementLedger,
+        }));
+      } catch {
+        // Non-fatal; workspace remains clean without fake seed data
+      }
+    }
+
+    void hydrateFromBackend();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authSession, hostKey]);
+
+  // Handle mid-session 401 cleanly without redirect loops
+  useEffect(() => {
+    const onExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scope?: string; reason?: string }>).detail;
+      if (detail?.scope === 'tenant') {
+        setAuthSession(null);
+        setActiveRole(null);
+        setInviteError(
+          detail.reason || 'Your session expired. Please sign in again to continue.',
+        );
+      }
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, []);
+
+  // Hydrate real tenant operational data from FastAPI in strict production mode
+  useEffect(() => {
+    if (!INITIAL_STRICT_AUTH || !authSession || hostKey === 'root') return;
+    let cancelled = false;
+
+    async function hydrateFromBackend() {
+      try {
+        const opts: RequestInit = {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000),
+        };
+        const [usersRes, billingRes, invitesRes, sourcesRes, tankersRes, tripsRes, capasRes, settlementsRes] =
+          await Promise.all([
+            fetch('/api/users', opts).catch(() => null),
+            authSession.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
+            authSession.role === 'vendor_admin' || authSession.role === 'client_portal'
+              ? fetch('/api/invites', opts).catch(() => null)
+              : Promise.resolve(null),
+            fetch('/api/water-sources', opts).catch(() => null),
+            fetch('/api/fleet-tankers', opts).catch(() => null),
+            fetch('/api/dispatch-trips', opts).catch(() => null),
+            fetch('/api/capa-incidents', opts).catch(() => null),
+            fetch('/api/settlement-ledger', opts).catch(() => null),
+          ]);
+
+        if (cancelled) return;
+        if (usersRes && usersRes.status === 401) {
+          emitSessionExpired({ scope: 'tenant' });
+          return;
+        }
+
+        const usersJson = usersRes?.ok ? ((await usersRes.json()) as { users?: Array<Record<string, unknown>> }) : null;
+        const billingJson = billingRes?.ok ? ((await billingRes.json()) as Record<string, unknown>) : null;
+        const invitesJson = invitesRes?.ok ? ((await invitesRes.json()) as { invites?: Array<Record<string, unknown>> }) : null;
+        const sourcesJson = sourcesRes?.ok ? ((await sourcesRes.json()) as { water_sources?: Array<Record<string, unknown>> }) : null;
+        const tankersJson = tankersRes?.ok ? ((await tankersRes.json()) as { tankers?: Array<Record<string, unknown>> }) : null;
+        const tripsJson = tripsRes?.ok ? ((await tripsRes.json()) as { trips?: Array<Record<string, unknown>> }) : null;
+        const capasJson = capasRes?.ok ? ((await capasRes.json()) as { incidents?: Array<Record<string, unknown>> }) : null;
+        const settlementsJson = settlementsRes?.ok ? ((await settlementsRes.json()) as { entries?: Array<Record<string, unknown>> }) : null;
+
+        if (cancelled) return;
+
+        updateActiveTenant((cur) => ({
+          ...cur,
+          info: {
+            ...cur.info,
+            subscriptionStatus:
+              (billingJson?.subscription_status as TenantWorkspaceData['info']['subscriptionStatus']) ??
+              cur.info.subscriptionStatus,
+            gracePeriodEndsAt:
+              (billingJson?.grace_period_ends_at as string | undefined) ?? cur.info.gracePeriodEndsAt,
+            planCode:
+              (billingJson?.plan_tier as TenantWorkspaceData['info']['planCode']) ?? cur.info.planCode,
+          },
+          users: usersJson?.users
+            ? usersJson.users.map((u) => ({
+                id: String(u.id ?? ''),
+                email: String(u.email ?? ''),
+                fullName: String(u.full_name ?? u.email ?? ''),
+                role: (normalizeWtsRole(String(u.role ?? 'vendor_admin')) ?? 'vendor_admin') as WtsPortalRole,
+                orgName: String(u.org_name ?? cur.branding.displayName),
+                clientId: u.client_id ? String(u.client_id) : undefined,
+                subcontractorId: u.subcontractor_id ? String(u.subcontractor_id) : undefined,
+                sourceId: u.source_id ? String(u.source_id) : undefined,
+                beneficiaryId: u.beneficiary_id ? Number(u.beneficiary_id) : undefined,
+                isActive: Boolean(u.is_active ?? true),
+                createdAt: String(u.created_at ?? ''),
+              }))
+            : cur.users,
+          platformPayments: Array.isArray(billingJson?.payments)
+            ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
+                id: String(p.id ?? ''),
+                amountUsd: Number(p.amount_usd ?? 0),
+                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
+                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+                paymentRef: String(p.payment_ref ?? ''),
+                status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
+                createdAt: String(p.created_at ?? '').slice(0, 10),
+              }))
+            : cur.platformPayments,
+          portalInvites: invitesJson?.invites ? (invitesJson.invites as unknown as PortalInviteLink[]) : cur.portalInvites,
+          waterSources: sourcesJson?.water_sources ? (sourcesJson.water_sources as unknown as TenantWorkspaceData['waterSources']) : cur.waterSources,
+          fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
+          dispatchTrips: tripsJson?.trips ? (tripsJson.trips as unknown as DispatchTrip[]) : cur.dispatchTrips,
+          capaIncidents: capasJson?.incidents ? (capasJson.incidents as unknown as TenantWorkspaceData['capaIncidents']) : cur.capaIncidents,
+          settlementLedger: settlementsJson?.entries ? (settlementsJson.entries as unknown as TenantWorkspaceData['settlementLedger']) : cur.settlementLedger,
+        }));
+      } catch {
+        // Non-fatal; workspace remains clean without fake seed data
+      }
+    }
+
+    void hydrateFromBackend();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authSession, hostKey]);
 
   // Load active platform announcements targeted to this tenant once authenticated
   useEffect(() => {
@@ -1773,6 +2022,7 @@ export default function App() {
       paymentMethodOther: data.paymentMethodOther,
     });
     if (INITIAL_STRICT_AUTH && authSession) {
+      const idemKey = createIdempotencyKey('billing-pay');
       const res = await fetch('/api/billing/payments', {
         method: 'POST',
         credentials: 'include',
@@ -1780,6 +2030,7 @@ export default function App() {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           'X-Requested-With': 'XMLHttpRequest',
+          'Idempotency-Key': idemKey,
         },
         body: JSON.stringify({
           amount_usd: data.amountUsd,
@@ -1788,10 +2039,15 @@ export default function App() {
           payment_ref: data.referenceNo,
           notes: data.receiptName ? `Receipt: ${data.receiptName}` : undefined,
         }),
+        signal: AbortSignal.timeout(15000),
       });
       if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(errBody.detail || 'Unable to submit subscription payment.');
+        const errBody = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+        const reqId = res.headers.get('x-request-id') || errBody.request_id || undefined;
+        if (res.status === 401) {
+          emitSessionExpired({ scope: 'tenant' });
+        }
+        throw new Error(formatApiError(res.status, errBody.detail, reqId));
       }
     }
     updateActiveTenant((cur) => ({

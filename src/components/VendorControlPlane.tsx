@@ -38,6 +38,8 @@ import { CreateInviteFormPayload, PortalInvitesManager } from './PortalInvitesMa
 import { MediaControlPanel } from './MediaControlPanel';
 import { MediaAsset } from '../utils/mediaAndSlides';
 import { useI18n } from '../i18n/I18nContext';
+import { useAsyncLock } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 
 type ControlTab =
   | 'pipeline'
@@ -65,8 +67,8 @@ interface VendorControlPlaneProps {
     subcontractorId?: string;
     sourceId?: string;
     beneficiaryId?: number;
-  }) => { ok: boolean; error?: string };
-  onToggleUserActive: (userId: string) => void;
+  }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  onToggleUserActive: (userId: string) => void | Promise<void>;
   onDispatchTrip: (payload: {
     clientId: string;
     contractId: string;
@@ -76,16 +78,24 @@ interface VendorControlPlaneProps {
     tankerId: string;
     driverName: string;
     volumeLoadedL: number;
-  }) => { ok: boolean; error?: string };
-  onCloseCapa: (capaId: string) => void;
-  onReactivateSource: (sourceId: string) => void;
-  onSettleEntry: (entryId: string, action: 'mark_client_paid' | 'mark_sub_paid') => void;
-  onCreateInvite?: (payload: CreateInviteFormPayload) => {
-    ok: boolean;
-    invite?: PortalInviteLink;
-    error?: string;
-  };
-  onRevokeInvite?: (inviteId: string) => { ok: boolean; error?: string };
+  }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  onCloseCapa: (capaId: string) => void | Promise<void>;
+  onReactivateSource: (sourceId: string) => void | Promise<void>;
+  onSettleEntry: (entryId: string, action: 'mark_client_paid' | 'mark_sub_paid') => void | Promise<void>;
+  onCreateInvite?: (payload: CreateInviteFormPayload) =>
+    | {
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }
+    | Promise<{
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }>;
+  onRevokeInvite?: (inviteId: string) =>
+    | { ok: boolean; error?: string }
+    | Promise<{ ok: boolean; error?: string }>;
   onOpenPreviewInvite?: (invite: PortalInviteLink) => void;
   mediaAssets?: MediaAsset[];
   onChangeMediaAssets?: (next: MediaAsset[]) => void;
@@ -110,6 +120,7 @@ export function VendorControlPlane({
   onMediaAudit,
 }: VendorControlPlaneProps) {
   const { t } = useI18n();
+  const { isLocked, runLocked } = useAsyncLock();
   const [tab, setTab] = useState<ControlTab>('pipeline');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -153,83 +164,91 @@ export function VendorControlPlane({
   const totalApUsd = settlements.reduce((sum, s) => sum + s.subcontractorAmountUsd, 0);
   const deniedAuditCount = auditLogs.filter((a) => a.outcome === 'denied').length;
 
-  function handleUserSubmit(e: FormEvent) {
+  async function handleUserSubmit(e: FormEvent) {
     e.preventDefault();
-    setFeedback(null);
-    if (isWriteBlocked) {
-      setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
-      return;
-    }
-    const res = onCreateUser({
-      role: newRole,
-      fullName: newFullName.trim(),
-      email: newEmail.trim().toLowerCase(),
-      orgName: newOrgName.trim() || workspace.branding.displayName,
-      clientId:
-        newRole === 'client_portal' || newRole === 'beneficiary_portal'
-          ? newScopeId || workspace.clients[0]?.clientId
-          : undefined,
-      subcontractorId:
-        newRole === 'subcontractor_portal'
-          ? newScopeId || workspace.subcontractors[0]?.subcontractorId
-          : undefined,
-      sourceId: newRole === 'water_source_portal' ? newScopeId || sources[0]?.id : undefined,
-      beneficiaryId:
-        newRole === 'beneficiary_portal' ? workspace.facilities[0]?.id : undefined,
+    await runLocked('provision-login', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
+        return;
+      }
+      const res = await Promise.resolve(
+        onCreateUser({
+          role: newRole,
+          fullName: newFullName.trim(),
+          email: newEmail.trim().toLowerCase(),
+          orgName: newOrgName.trim() || workspace.branding.displayName,
+          clientId:
+            newRole === 'client_portal' || newRole === 'beneficiary_portal'
+              ? newScopeId || workspace.clients[0]?.clientId
+              : undefined,
+          subcontractorId:
+            newRole === 'subcontractor_portal'
+              ? newScopeId || workspace.subcontractors[0]?.subcontractorId
+              : undefined,
+          sourceId: newRole === 'water_source_portal' ? newScopeId || sources[0]?.id : undefined,
+          beneficiaryId:
+            newRole === 'beneficiary_portal' ? workspace.facilities[0]?.id : undefined,
+        }),
+      );
+      if (res.ok) {
+        setNewFullName('');
+        setNewEmail('');
+        setNewOrgName('');
+        setFeedback({ kind: 'ok', text: `Created ${WTS_ROLE_LABELS[newRole].label} login.` });
+      } else {
+        setFeedback({ kind: 'err', text: res.error ?? 'Could not create user.' });
+      }
     });
-    if (res.ok) {
-      setNewFullName('');
-      setNewEmail('');
-      setNewOrgName('');
-      setFeedback({ kind: 'ok', text: `Created ${WTS_ROLE_LABELS[newRole].label} login.` });
-    } else {
-      setFeedback({ kind: 'err', text: res.error ?? 'Could not create user.' });
-    }
   }
 
-  function handleDispatchSubmit(e: FormEvent) {
+  async function handleDispatchSubmit(e: FormEvent) {
     e.preventDefault();
-    setFeedback(null);
-    if (isWriteBlocked) {
-      setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
-      return;
-    }
-    const src = sources.find((s) => s.id === dispSourceId);
-    const tnk = tankers.find((k) => k.id === dispTankerId);
-    const fac = workspace.facilities.find((f) => f.id === Number(dispFacilityId));
-    const ctr = workspace.contracts.find((c) => c.clientId === dispClientId);
+    await runLocked('dispatch-trip', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
+        return;
+      }
+      const src = sources.find((s) => s.id === dispSourceId);
+      const tnk = tankers.find((k) => k.id === dispTankerId);
+      const fac = workspace.facilities.find((f) => f.id === Number(dispFacilityId));
+      const ctr = workspace.contracts.find((c) => c.clientId === dispClientId);
 
-    const srcGate = checkSourceApprovalGate(src, qualityTests, dispClientId);
-    if (!srcGate.allowed) {
-      setFeedback({ kind: 'err', text: `Compliance Gate Blocked: ${srcGate.reasons.join(' ')}` });
-      return;
-    }
-    const tnkGate = checkTankerReadinessGate(tnk);
-    if (!tnkGate.allowed) {
-      setFeedback({ kind: 'err', text: `F-01 Gate Blocked: ${tnkGate.reasons.join(' ')}` });
-      return;
-    }
-    if (!fac || !tnk) {
-      setFeedback({ kind: 'err', text: 'Select a valid beneficiary facility and tanker.' });
-      return;
-    }
+      const srcGate = checkSourceApprovalGate(src, qualityTests, dispClientId);
+      if (!srcGate.allowed) {
+        setFeedback({ kind: 'err', text: `Compliance Gate Blocked: ${srcGate.reasons.join(' ')}` });
+        return;
+      }
+      const tnkGate = checkTankerReadinessGate(tnk);
+      if (!tnkGate.allowed) {
+        setFeedback({ kind: 'err', text: `F-01 Gate Blocked: ${tnkGate.reasons.join(' ')}` });
+        return;
+      }
+      if (!fac || !tnk) {
+        setFeedback({ kind: 'err', text: 'Select a valid beneficiary facility and tanker.' });
+        return;
+      }
 
-    const res = onDispatchTrip({
-      clientId: dispClientId,
-      contractId: ctr?.contractId ?? '',
-      beneficiaryId: fac.id,
-      sourceId: dispSourceId,
-      subcontractorId: tnk.subcontractorId,
-      tankerId: tnk.id,
-      driverName: dispDriverName.trim() || 'Assigned Driver',
-      volumeLoadedL: Number(dispVolumeL),
+      const res = await Promise.resolve(
+        onDispatchTrip({
+          clientId: dispClientId,
+          contractId: ctr?.contractId ?? '',
+          beneficiaryId: fac.id,
+          sourceId: dispSourceId,
+          subcontractorId: tnk.subcontractorId,
+          tankerId: tnk.id,
+          driverName: dispDriverName.trim() || 'Assigned Driver',
+          volumeLoadedL: Number(dispVolumeL),
+        }),
+      );
+      if (res.ok) {
+        setDispDriverName('');
+        setFeedback({ kind: 'ok', text: 'Trip dispatched with zero-knowledge dual waybill refs.' });
+      } else {
+        setFeedback({ kind: 'err', text: res.error ?? 'Dispatch failed.' });
+      }
     });
-    if (res.ok) {
-      setDispDriverName('');
-      setFeedback({ kind: 'ok', text: 'Trip dispatched with zero-knowledge dual waybill refs.' });
-    } else {
-      setFeedback({ kind: 'err', text: res.error ?? 'Dispatch failed.' });
-    }
   }
 
   const pipelineStages = [
@@ -473,7 +492,7 @@ export function VendorControlPlane({
               <input
                 type="email"
                 required
-                placeholder="user@organization.example"
+                placeholder="user@company.com"
                 value={newEmail}
                 onChange={(e) => setNewEmail(e.target.value)}
                 className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
@@ -521,14 +540,16 @@ export function VendorControlPlane({
                   ))}
                 </select>
               ) : null}
-              <button
+              <ActionButton
                 type="submit"
                 disabled={isWriteBlocked}
-                className="w-full py-2.5 rounded font-medium text-white disabled:opacity-50"
+                loading={isLocked('provision-login')}
+                loadingLabel="Provisioning..."
+                className="w-full py-2.5 rounded font-medium text-white"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
                 Provision Login
-              </button>
+              </ActionButton>
             </form>
           </section>
         </div>
@@ -649,14 +670,16 @@ export function VendorControlPlane({
                 onChange={(e) => setDispDriverName(e.target.value)}
                 className="px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
               />
-              <button
+              <ActionButton
                 type="submit"
                 disabled={isWriteBlocked}
-                className="py-2 px-3 rounded font-medium text-white inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                loading={isLocked('dispatch-trip')}
+                loadingLabel="Dispatching..."
+                className="py-2 px-3 rounded font-medium text-white"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Dispatch ({Number(dispVolumeL) / 1000}m³)
-              </button>
+              </ActionButton>
             </form>
           </section>
 

@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 import comms_chat_webhooks_service as comms_svc
 import erp_service as svc
 import excel_service as excel_svc
+import idempotency as idem
 import media_and_profile_service as media_svc
 import onboarding_service as onboarding_svc
 import platform_control_service as platform_svc
@@ -62,57 +63,127 @@ app.add_middleware(
     allow_origin_regex=rf"^https?://(([a-z0-9-]+\.)?{_escaped_root}|([a-z0-9-]+\.)?localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Forwarded-Host"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Requested-With",
+        "X-Forwarded-Host",
+        "Idempotency-Key",
+        "X-Request-ID",
+    ],
+    expose_headers=["X-Request-ID", "X-Idempotent-Replayed", "X-Billing-Warning"],
 )
 
 
 @app.exception_handler(ServiceError)
 async def service_error_handler(_request: Request, exc: ServiceError):
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
+    req_id = idem.get_current_request_id()
+    headers = dict(exc.headers or {})
+    if req_id:
+        headers["X-Request-ID"] = req_id
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "request_id": req_id or None},
+        headers=headers,
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException):
+    req_id = idem.get_current_request_id()
+    headers = dict(exc.headers or {})
+    if req_id:
+        headers["X-Request-ID"] = req_id
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "request_id": req_id or None},
+        headers=headers,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Middleware: Tenant Resolution + Isolated Session Lifecycle + Billing Gate
+# Middleware: Correlation ID + Tenant Resolution + Isolated Session + Billing Gate
 # ---------------------------------------------------------------------------
 
 class TenantAndBillingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
-        clean_host = normalize_host(raw_host)
-        request.state.host = clean_host
-        request.state.is_platform_root = True
-        request.state.tenant = None
-        request.state.tenant_db = None
-        request.state.billing_warning = None
-
-        path = request.url.path
-        if path in ("/health", "/docs", "/openapi.json", "/redoc"):
-            return await call_next(request)
-
+        req_id = idem.resolve_request_id(request.headers.get("x-request-id"))
+        token_ctx = idem.REQUEST_ID_CTX.set(req_id)
         try:
-            is_root, tenant = tenant_manager.resolve_request_tenant(raw_host)
-        except ServiceError as exc:
-            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+            raw_host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+            clean_host = normalize_host(raw_host)
+            request.state.request_id = req_id
+            request.state.host = clean_host
+            request.state.is_platform_root = True
+            request.state.tenant = None
+            request.state.tenant_db = None
+            request.state.billing_warning = None
 
-        request.state.is_platform_root = is_root
-        request.state.tenant = tenant
+            path = request.url.path
+            if path in ("/health", "/ready", "/docs", "/openapi.json", "/redoc"):
+                resp = await call_next(request)
+                resp.headers["X-Request-ID"] = req_id
+                return resp
 
-        if tenant is not None:
-            tenant_db = tenant_manager.get_tenant_db(tenant["db_name"])
-            request.state.tenant_db = tenant_db
             try:
-                response = await call_next(request)
-                if request.state.billing_warning:
-                    response.headers["X-Billing-Warning"] = request.state.billing_warning
-                return response
-            finally:
-                if tenant_manager._custom_tenant_factory is None:
-                    tenant_db.close()
+                is_root, tenant = tenant_manager.resolve_request_tenant(raw_host)
+            except ServiceError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": exc.detail, "request_id": req_id},
+                    headers={"X-Request-ID": req_id},
+                )
 
-        return await call_next(request)
+            request.state.is_platform_root = is_root
+            request.state.tenant = tenant
+
+            if tenant is not None:
+                tenant_db = tenant_manager.get_tenant_db(tenant["db_name"])
+                request.state.tenant_db = tenant_db
+                try:
+                    response = await call_next(request)
+                    response.headers["X-Request-ID"] = req_id
+                    if request.state.billing_warning:
+                        response.headers["X-Billing-Warning"] = request.state.billing_warning
+                    return response
+                finally:
+                    if tenant_manager._custom_tenant_factory is None:
+                        tenant_db.close()
+
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            idem.REQUEST_ID_CTX.reset(token_ctx)
 
 
 app.add_middleware(TenantAndBillingMiddleware)
+
+
+def _run_idempotent(
+    request: Request,
+    response: Response,
+    *,
+    scope: str,
+    endpoint: str,
+    payload: Any,
+    status_code: int,
+    handler: Any,
+    master_db: Optional[DBAdapter] = None,
+) -> Any:
+    raw_key = request.headers.get("idempotency-key")
+    result, replayed = idem.execute_idempotent(
+        idempotency_key=raw_key,
+        scope=scope,
+        endpoint=endpoint,
+        payload=payload,
+        status_code=status_code,
+        handler=handler,
+        master_db=master_db,
+    )
+    if replayed:
+        response.headers["X-Idempotent-Replayed"] = "true"
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +448,8 @@ class InvoicePaymentCreateRequest(BaseModel):
     receipt_url: Optional[str] = None
     notes: Optional[str] = None
     auto_confirm: bool = False
+    override_balance_cap: bool = False
+    override_reason: Optional[str] = Field(default=None, max_length=300)
 
 
 class PaymentDecisionRequest(BaseModel):
@@ -412,7 +485,15 @@ def _run_master_migrations_on_startup():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "3.2.0", "mode": "multi-tenant-isolated-db"}
+    return {"status": "ok", "version": "3.3.0", "mode": "multi-tenant-isolated-db"}
+
+
+@app.get("/ready")
+def readiness(master_db: DBAdapter = Depends(get_master_db)):
+    status = platform_svc.get_platform_readiness(master_db)
+    if not status["ready"]:
+        return JSONResponse(status_code=503, content=status)
+    return status
 
 
 @app.get("/api/public/tenant-info")
@@ -524,11 +605,22 @@ def billing_status(
 def billing_submit_payment(
     payload: PlatformPaymentCreateRequest,
     request: Request,
+    response: Response,
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, _ = require_tenant_context(request)
-    return svc.submit_platform_payment(master_db, tenant, payload.model_dump())
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/billing/payments",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: svc.submit_platform_payment(master_db, tenant, body),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +661,9 @@ def admin_create_client(
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return svc.create_client(tenant_db, tenant_id=tenant["id"], payload=payload.model_dump())
+    body = payload.model_dump()
+    body["currency"] = svc.validate_currency_code(body.get("currency"))
+    return svc.create_client(tenant_db, tenant_id=tenant["id"], payload=body)
 
 
 @app.get("/api/admin/contracts")
@@ -590,7 +684,9 @@ def admin_create_contract(
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return svc.create_contract(tenant_db, tenant_id=tenant["id"], payload=payload.model_dump())
+    body = payload.model_dump()
+    body["currency"] = svc.validate_currency_code(body.get("currency"))
+    return svc.create_contract(tenant_db, tenant_id=tenant["id"], payload=body)
 
 
 @app.get("/api/admin/subcontractors")
@@ -608,8 +704,10 @@ def admin_create_subcontractor(
     payload: SubcontractorCreateRequest,
     request: Request,
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
+    svc.enforce_tenant_quota(master_db, tenant, tenant_db, "subcontractors")
     return svc.create_subcontractor(tenant_db, tenant_id=tenant["id"], payload=payload.model_dump())
 
 
@@ -642,8 +740,10 @@ def admin_create_facility(
     payload: FacilityCreateRequest,
     request: Request,
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
+    tenant, tenant_db = require_tenant_context(request)
+    svc.enforce_tenant_quota(master_db, tenant, tenant_db, "facilities")
     return svc.create_facility(tenant_db, payload.model_dump())
 
 
@@ -796,10 +896,22 @@ def admin_list_client_invoices(
 def admin_generate_client_invoice(
     payload: ClientInvoiceGenerateRequest,
     request: Request,
+    response: Response,
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
-    return svc.generate_client_invoice(tenant_db, payload.model_dump())
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/admin/client-invoices",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: svc.generate_client_invoice(tenant_db, body),
+    )
 
 
 @app.patch("/api/admin/client-invoices/{invoice_id}/issue")
@@ -866,10 +978,22 @@ def admin_list_payments(
 def admin_record_payment(
     payload: InvoicePaymentCreateRequest,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
-    return svc.record_invoice_payment(tenant_db, actor=actor, payload=payload.model_dump())
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/admin/payments",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=body),
+    )
 
 
 @app.patch("/api/admin/payments/{payment_id}/decision")
@@ -961,12 +1085,23 @@ def client_invoices(
 def client_submit_payment(
     payload: InvoicePaymentCreateRequest,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
+    tenant, tenant_db = require_tenant_context(request)
     data = payload.model_dump()
     data["auto_confirm"] = False
-    return svc.record_invoice_payment(tenant_db, actor=actor, payload=data)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/client/payments",
+        payload=data,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=data),
+    )
 
 
 @app.get("/api/client/payments")
@@ -1064,11 +1199,23 @@ def subcontractor_list_invoices(
 def subcontractor_submit_invoice(
     payload: SubcontractorInvoiceSubmitRequest,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
-    return svc.submit_subcontractor_invoice(
-        tenant_db, subcontractor_id=actor["sub"], payload=payload.model_dump()
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/subcontractor/invoices",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: svc.submit_subcontractor_invoice(
+            tenant_db, subcontractor_id=actor["sub"], payload=body
+        ),
     )
 
 
@@ -1512,14 +1659,32 @@ def chlorination_calculate(
 def portal_create_user(
     payload: PortalUserCreatePayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return wts.create_portal_user(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        actor=actor,
-        payload=payload.model_dump(),
+    body = payload.model_dump()
+    safe_hash_payload = {k: v for k, v in body.items() if k != "password"}
+
+    def _do():
+        svc.enforce_tenant_quota(master_db, tenant, tenant_db, "users")
+        return wts.create_portal_user(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            payload=body,
+        )
+
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/users",
+        payload=safe_hash_payload,
+        status_code=200,
+        master_db=master_db,
+        handler=_do,
     )
 
 
@@ -1757,14 +1922,26 @@ def portal_list_monthly_plans(
 def portal_create_dispatch_trip(
     payload: DispatchTripCreatePayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return wts.create_dispatch_trip(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        actor=actor,
-        payload=payload.model_dump(),
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/dispatch-trips",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wts.create_dispatch_trip(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            payload=body,
+        ),
     )
 
 
@@ -1888,15 +2065,27 @@ def portal_trip_settle(
     trip_id: str,
     payload: SettlementExecutePayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return wts.settle_trip_ar_ap(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        actor=actor,
-        trip_id=trip_id,
-        payload=payload.model_dump(),
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/dispatch-trips/{trip_id}/settle",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wts.settle_trip_ar_ap(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            trip_id=trip_id,
+            payload=body,
+        ),
     )
 
 
@@ -2003,15 +2192,27 @@ class PortalInviteRedeemPayload(BaseModel):
 def portal_create_invite(
     payload: PortalInviteCreatePayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return wts.create_portal_invite_link(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        tenant_slug=str(tenant["slug"]),
-        actor=actor,
-        payload=payload.model_dump(),
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/invites",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wts.create_portal_invite_link(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            tenant_slug=str(tenant["slug"]),
+            actor=actor,
+            payload=body,
+        ),
     )
 
 
@@ -2050,15 +2251,26 @@ def portal_redeem_invite(
     payload: PortalInviteRedeemPayload,
     request: Request,
     response: Response,
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    result = wts.redeem_portal_invite_link(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        tenant_slug=str(tenant["slug"]),
-        incoming_host=request.state.host,
-        portal_role=payload.portal_role,
-        raw_token=payload.token,
+    body = payload.model_dump()
+    result = _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/invites/redeem",
+        payload={"portal_role": body["portal_role"], "token_hash": idem.canonical_payload_hash(body["token"])},
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wts.redeem_portal_invite_link(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            tenant_slug=str(tenant["slug"]),
+            incoming_host=request.state.host,
+            portal_role=payload.portal_role,
+            raw_token=payload.token,
+        ),
     )
     response.set_cookie(
         key=COOKIE_NAME,
@@ -2335,6 +2547,9 @@ class PlatformHealthOut(StrictModel):
     disk_free_gb: float
     disk_used_pct: float
     latest_backup_at: Optional[str] = None
+    latest_backup_age_hours: Optional[float] = None
+    backup_stale: bool = False
+    backup_verified_count: int = 0
     ssl_cert_expires_at: Optional[str] = None
     ssl_days_remaining: Optional[int] = None
     ssl_subject: Optional[str] = None
@@ -2507,6 +2722,7 @@ class PlatformAuditLogOut(StrictModel):
     after_state: Optional[dict[str, Any]] = None
     reason: Optional[str] = None
     ip_address: Optional[str] = None
+    request_id: Optional[str] = None
     created_at: str
 
 
@@ -3033,15 +3249,26 @@ def platform_list_tenants(
 def platform_provision_tenant(
     payload: TenantProvisionPayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_platform_roles("owner")),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    return platform_svc.provision_platform_tenant(
-        master_db,
-        tenant_manager,
-        actor=actor,
-        payload=payload.model_dump(),
-        ip_address=_extract_client_ip(request),
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope="platform",
+        endpoint="POST:/api/platform/tenants",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: platform_svc.provision_platform_tenant(
+            master_db,
+            tenant_manager,
+            actor=actor,
+            payload=body,
+            ip_address=_extract_client_ip(request),
+        ),
     )
 
 
@@ -3251,17 +3478,28 @@ def platform_review_payment(
     payment_id: str,
     payload: PlatformPaymentReviewPayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    return platform_svc.review_platform_payment(
-        master_db,
-        tenant_manager,
-        actor=actor,
-        payment_id=payment_id,
-        decision=payload.decision,
-        note=payload.note,
-        ip_address=_extract_client_ip(request),
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope="platform",
+        endpoint=f"POST:/api/platform/payments/{payment_id}/review",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: platform_svc.review_platform_payment(
+            master_db,
+            tenant_manager,
+            actor=actor,
+            payment_id=payment_id,
+            decision=payload.decision,
+            note=payload.note,
+            ip_address=_extract_client_ip(request),
+        ),
     )
 
 
@@ -3459,28 +3697,43 @@ def platform_review_vendor_onboarding(
     request_id: str,
     payload: VendorOnboardingReviewPayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_platform_roles("owner")),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    res = onboarding_svc.review_vendor_onboarding_request(
-        master_db,
-        request_id=request_id,
-        actor=actor,
-        decision=payload.decision,
-        reason=payload.reason,
-        dry_run=payload.dry_run,
+    body = payload.model_dump()
+
+    def _do():
+        res = onboarding_svc.review_vendor_onboarding_request(
+            master_db,
+            request_id=request_id,
+            actor=actor,
+            decision=payload.decision,
+            reason=payload.reason,
+            dry_run=payload.dry_run,
+        )
+        platform_svc.write_platform_audit_log(
+            master_db,
+            actor=actor,
+            action=f"onboarding.{payload.decision.strip().lower()}",
+            target_tenant=str((res.get("request") or {}).get("slug") or "") or None,
+            after_state={"request_id": request_id, "decision": payload.decision, "dry_run": payload.dry_run},
+            reason=payload.reason or f"Reviewed onboarding request {request_id}",
+            ip_address=_extract_client_ip(request),
+        )
+        master_db.commit()
+        return res
+
+    return _run_idempotent(
+        request,
+        response,
+        scope="platform",
+        endpoint=f"POST:/api/platform/onboarding/requests/{request_id}/review",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=_do,
     )
-    platform_svc.write_platform_audit_log(
-        master_db,
-        actor=actor,
-        action=f"onboarding.{payload.decision.strip().lower()}",
-        target_tenant=str((res.get("request") or {}).get("slug") or "") or None,
-        after_state={"request_id": request_id, "decision": payload.decision, "dry_run": payload.dry_run},
-        reason=payload.reason or f"Reviewed onboarding request {request_id}",
-        ip_address=_extract_client_ip(request),
-    )
-    master_db.commit()
-    return res
 
 
 # ---------------------------------------------------------------------------

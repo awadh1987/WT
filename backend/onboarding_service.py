@@ -317,15 +317,20 @@ def review_vendor_onboarding_request(
     now = _now_iso()
 
     if clean_decision == "reject":
-        master_db.execute(
+        if str(row.get("status") or "").lower() != "pending_review":
+            raise ServiceError(409, f"Onboarding request is already '{row.get('status')}' and cannot be rejected.")
+        res_upd = master_db.execute(
             """
             UPDATE vendor_onboarding_requests
             SET status = 'rejected', rejection_reason = :reason, reviewed_by = :rev,
                 reviewed_at = :now, updated_at = :now
-            WHERE id = :id
+            WHERE id = :id AND status = 'pending_review'
             """,
             {"reason": (reason or "Rejected by platform operator.").strip(), "rev": reviewer, "now": now, "id": request_id},
         )
+        if getattr(res_upd, "rowcount", 1) == 0:
+            master_db.rollback()
+            raise ServiceError(409, "Onboarding request was already reviewed concurrently.")
         master_db.commit()
         _log_onboarding_audit(
             master_db,
@@ -372,7 +377,9 @@ def review_vendor_onboarding_request(
         ) or {}
         return {"request": _project_request_safe(updated)}
 
-    # Approve -> build config & invoke identical tenant_provisioner pipeline
+    # Approve -> guard against concurrent double-approval
+    if str(row.get("status") or "").lower() != "pending_review":
+        raise ServiceError(409, f"Onboarding request is already '{row.get('status')}' and cannot be approved again.")
     _log_onboarding_audit(
         master_db,
         action="onboarding.approved",

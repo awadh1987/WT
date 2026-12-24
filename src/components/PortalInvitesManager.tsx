@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, Link2, ShieldOff, ShieldCheck } from 'lucide
 import { InvitePortalRole, PortalInviteLink, TenantWorkspaceData } from '../types/erp';
 import { buildPortalSubdomain, listVisibleInvites } from '../utils/portalInvites';
 import { useI18n } from '../i18n/I18nContext';
+import { useAsyncLock } from '../hooks/useAsyncLock';
 
 const INVITE_ROLE_META: Record<
   InvitePortalRole,
@@ -49,12 +50,20 @@ interface PortalInvitesManagerProps {
   boundClientId?: string;
   invites: PortalInviteLink[];
   isWriteBlocked: boolean;
-  onCreateInvite: (payload: CreateInviteFormPayload) => {
-    ok: boolean;
-    invite?: PortalInviteLink;
-    error?: string;
-  };
-  onRevokeInvite: (inviteId: string) => { ok: boolean; error?: string };
+  onCreateInvite: (payload: CreateInviteFormPayload) =>
+    | {
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }
+    | Promise<{
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }>;
+  onRevokeInvite: (inviteId: string) =>
+    | { ok: boolean; error?: string }
+    | Promise<{ ok: boolean; error?: string }>;
   onOpenPreviewInvite?: (invite: PortalInviteLink) => void;
 }
 
@@ -69,6 +78,7 @@ export function PortalInvitesManager({
   onOpenPreviewInvite,
 }: PortalInvitesManagerProps) {
   const { t } = useI18n();
+  const { runLocked } = useAsyncLock();
   const isClientActor = actorRole === 'client_portal';
   const defaultRole: InvitePortalRole = isClientActor ? 'beneficiary_portal' : 'client_portal';
 
@@ -134,45 +144,49 @@ export function PortalInvitesManager({
     }
   }
 
-  function handleSubmit(e: FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    setFeedback(null);
-    if (isWriteBlocked) {
+    await runLocked('create-invite', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({
+          kind: 'err',
+          text: 'Write actions are blocked while subscription is suspended.',
+        });
+        return;
+      }
+
+      const effectiveRole: InvitePortalRole = isClientActor ? 'beneficiary_portal' : portalRole;
+      const res = await Promise.resolve(
+        onCreateInvite({
+          portalRole: effectiveRole,
+          label: label.trim() || `${INVITE_ROLE_META[effectiveRole].label} Invite`,
+          inviteEmail: inviteEmail.trim() || undefined,
+          clientId:
+            effectiveRole === 'client_portal' || effectiveRole === 'beneficiary_portal'
+              ? effectiveClientId
+              : undefined,
+          subcontractorId: effectiveRole === 'subcontractor_portal' ? subcontractorId : undefined,
+          sourceId: effectiveRole === 'water_source_portal' ? sourceId : undefined,
+          beneficiaryId: effectiveRole === 'beneficiary_portal' ? Number(beneficiaryId) : undefined,
+          ttlHours: Number(ttlHours) || 72,
+          singleUse,
+          maxUses: singleUse ? 1 : Number(maxUses) || 5,
+        }),
+      );
+
+      if (!res.ok || !res.invite) {
+        setFeedback({ kind: 'err', text: res.error ?? 'Could not issue portal invite link.' });
+        return;
+      }
+
+      setLatestIssued(res.invite);
+      setLabel('');
+      setInviteEmail('');
       setFeedback({
-        kind: 'err',
-        text: 'Write actions are blocked while subscription is suspended.',
+        kind: 'ok',
+        text: `Hidden ${INVITE_ROLE_META[res.invite.portalRole].label} invite issued for ${res.invite.targetHost}.`,
       });
-      return;
-    }
-
-    const effectiveRole: InvitePortalRole = isClientActor ? 'beneficiary_portal' : portalRole;
-    const res = onCreateInvite({
-      portalRole: effectiveRole,
-      label: label.trim() || `${INVITE_ROLE_META[effectiveRole].label} Invite`,
-      inviteEmail: inviteEmail.trim() || undefined,
-      clientId:
-        effectiveRole === 'client_portal' || effectiveRole === 'beneficiary_portal'
-          ? effectiveClientId
-          : undefined,
-      subcontractorId: effectiveRole === 'subcontractor_portal' ? subcontractorId : undefined,
-      sourceId: effectiveRole === 'water_source_portal' ? sourceId : undefined,
-      beneficiaryId: effectiveRole === 'beneficiary_portal' ? Number(beneficiaryId) : undefined,
-      ttlHours: Number(ttlHours) || 72,
-      singleUse,
-      maxUses: singleUse ? 1 : Number(maxUses) || 5,
-    });
-
-    if (!res.ok || !res.invite) {
-      setFeedback({ kind: 'err', text: res.error ?? 'Could not issue portal invite link.' });
-      return;
-    }
-
-    setLatestIssued(res.invite);
-    setLabel('');
-    setInviteEmail('');
-    setFeedback({
-      kind: 'ok',
-      text: `Hidden ${INVITE_ROLE_META[res.invite.portalRole].label} invite issued for ${res.invite.targetHost}.`,
     });
   }
 
@@ -555,12 +569,14 @@ export function PortalInvitesManager({
                             type="button"
                             disabled={isWriteBlocked}
                             onClick={() => {
-                              const res = onRevokeInvite(inv.id);
-                              setFeedback(
-                                res.ok
-                                  ? { kind: 'ok', text: `Revoked invite link "${inv.label}".` }
-                                  : { kind: 'err', text: res.error ?? 'Could not revoke invite.' },
-                              );
+                              void runLocked(`revoke-invite:${inv.id}`, async () => {
+                                const res = await Promise.resolve(onRevokeInvite(inv.id));
+                                setFeedback(
+                                  res.ok
+                                    ? { kind: 'ok', text: `Revoked invite link "${inv.label}".` }
+                                    : { kind: 'err', text: res.error ?? 'Could not revoke invite.' },
+                                );
+                              });
                             }}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-800/80 text-red-200 hover:bg-red-950/50 text-[10px]"
                           >

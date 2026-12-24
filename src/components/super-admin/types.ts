@@ -1,3 +1,10 @@
+import {
+  createIdempotencyKey,
+  emitSessionExpired,
+  fetchGetWithRetry,
+  formatApiError,
+} from '../../hooks/useAsyncLock';
+
 export type PlatformRole = 'owner' | 'billing_ops' | 'support_readonly';
 export type SaLocale = 'en' | 'ar';
 export type SaSection =
@@ -53,6 +60,9 @@ export interface PlatformOverview {
     disk_free_gb: number;
     disk_used_pct: number;
     latest_backup_at: string | null;
+    latest_backup_age_hours?: number | null;
+    backup_stale?: boolean;
+    backup_verified_count?: number;
     ssl_cert_expires_at: string | null;
     ssl_days_remaining: number | null;
     ssl_subject: string | null;
@@ -116,6 +126,7 @@ export interface PlatformAuditLog {
   after_state: Record<string, unknown> | null;
   reason: string | null;
   ip_address: string | null;
+  request_id?: string | null;
   created_at: string;
 }
 
@@ -288,27 +299,36 @@ export function getPlatformApiBase(): string {
 }
 
 export type SaFetchResult<T> =
-  | { ok: true; data: T; error?: never; status?: number }
-  | { ok: false; data?: never; error: string; status: number };
+  | { ok: true; data: T; error?: never; status?: number; requestId?: string; replayed?: boolean }
+  | { ok: false; data?: never; error: string; status: number; requestId?: string; replayed?: boolean };
 
 export async function saFetch<T>(
   path: string,
-  options: RequestInit = {},
+  options: RequestInit & { idempotencyKey?: string } = {},
 ): Promise<SaFetchResult<T>> {
   try {
+    const method = (options.method || 'GET').toUpperCase();
+    const { idempotencyKey, ...fetchOpts } = options;
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.method && options.method !== 'GET'
-        ? { 'X-Requested-With': 'XMLHttpRequest' }
+      ...(fetchOpts.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(method !== 'GET' ? { 'X-Requested-With': 'XMLHttpRequest' } : {}),
+      ...(method === 'POST'
+        ? { 'Idempotency-Key': idempotencyKey || createIdempotencyKey(path) }
         : {}),
-      ...((options.headers as Record<string, string>) || {}),
+      ...((fetchOpts.headers as Record<string, string>) || {}),
     };
-    const res = await fetch(`${getPlatformApiBase()}${path}`, {
-      ...options,
+    const url = `${getPlatformApiBase()}${path}`;
+    const reqInit: RequestInit = {
+      ...fetchOpts,
+      method,
       credentials: 'include',
       headers,
-    });
+      signal: fetchOpts.signal ?? AbortSignal.timeout(15000),
+    };
+    const res = method === 'GET' ? await fetchGetWithRetry(url, reqInit, 2) : await fetch(url, reqInit);
+    const requestId = res.headers.get('x-request-id') || undefined;
+    const replayed = res.headers.get('x-idempotent-replayed') === 'true';
     const text = await res.text();
     let parsed: Record<string, unknown> = {};
     if (text) {
@@ -318,16 +338,35 @@ export async function saFetch<T>(
         parsed = {};
       }
     }
+    const resolvedReqId = requestId || (parsed.request_id ? String(parsed.request_id) : undefined);
     if (!res.ok) {
+      if (
+        res.status === 401 &&
+        !path.startsWith('/api/platform/auth/login') &&
+        !path.startsWith('/api/platform/auth/me')
+      ) {
+        emitSessionExpired({ scope: 'platform', reason: String(parsed.detail || '') });
+      }
       return {
         ok: false,
-        error: String(parsed.detail || `Request failed (HTTP ${res.status}).`),
+        error: formatApiError(res.status, parsed.detail ? String(parsed.detail) : undefined, resolvedReqId),
         status: res.status,
+        requestId: resolvedReqId,
       };
     }
-    return { ok: true, data: parsed as unknown as T };
+    return {
+      ok: true,
+      data: parsed as unknown as T,
+      status: res.status,
+      requestId: resolvedReqId,
+      replayed,
+    };
   } catch {
-    return { ok: false, error: 'Network error while contacting control plane API.', status: 0 };
+    return {
+      ok: false,
+      error: formatApiError(0, 'Network error or timeout while contacting control plane API.'),
+      status: 0,
+    };
   }
 }
 

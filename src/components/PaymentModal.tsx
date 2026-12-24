@@ -2,6 +2,8 @@ import { FormEvent, useState } from 'react';
 import { Upload, X } from 'lucide-react';
 import { PaymentMethodCode } from '../types/erp';
 import { PAYMENT_METHODS, formatUsd, validatePaymentInput } from '../utils/erpLogic';
+import { useAsyncLock, useUnsavedChangesGuard } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 
 interface NetPayableBreakdown {
   grossAmountUsd: number;
@@ -28,7 +30,7 @@ interface PaymentModalProps {
     receiptName?: string;
     notes?: string;
     autoConfirm: boolean;
-  }) => void;
+  }) => void | Promise<void>;
 }
 
 export function PaymentModal({
@@ -42,6 +44,7 @@ export function PaymentModal({
   onClose,
   onSubmit,
 }: PaymentModalProps) {
+  const { isLocked, runLocked } = useAsyncLock();
   const [amount, setAmount] = useState(defaultAmountUsd > 0 ? defaultAmountUsd.toFixed(2) : '');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethodCode>('kuraimi');
   const [paymentMethodOther, setPaymentMethodOther] = useState('');
@@ -51,29 +54,37 @@ export function PaymentModal({
   const [autoConfirm, setAutoConfirm] = useState(allowAutoConfirm);
   const [error, setError] = useState<string | null>(null);
 
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    const parsedAmount = Number(amount);
-    try {
-      validatePaymentInput({
-        amountUsd: parsedAmount,
-        paymentMethod,
-        paymentMethodOther,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid payment input.');
-      return;
-    }
+  useUnsavedChangesGuard(Boolean(referenceNo.trim() || notes.trim() || receiptName));
 
-    onSubmit({
-      amountUsd: parsedAmount,
-      paymentMethod,
-      paymentMethodOther: paymentMethod === 'other' ? paymentMethodOther.trim() : undefined,
-      referenceNo: referenceNo.trim() || `REF-${Date.now().toString().slice(-6)}`,
-      receiptName: receiptName || undefined,
-      notes: notes.trim() || undefined,
-      autoConfirm,
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    await runLocked('record-payment', async () => {
+      setError(null);
+      const parsedAmount = Number(amount);
+      try {
+        validatePaymentInput({
+          amountUsd: parsedAmount,
+          paymentMethod,
+          paymentMethodOther,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Invalid payment input.');
+        return;
+      }
+
+      try {
+        await onSubmit({
+          amountUsd: parsedAmount,
+          paymentMethod,
+          paymentMethodOther: paymentMethod === 'other' ? paymentMethodOther.trim() : undefined,
+          referenceNo: referenceNo.trim() || `REF-${Date.now().toString().slice(-6)}`,
+          receiptName: receiptName || undefined,
+          notes: notes.trim() || undefined,
+          autoConfirm,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to record payment.');
+      }
     });
   }
 
@@ -263,13 +274,15 @@ export function PaymentModal({
             >
               Cancel
             </button>
-            <button
+            <ActionButton
               type="submit"
+              loading={isLocked('record-payment')}
+              loadingLabel="Submitting..."
               className="px-4 py-2 text-xs font-medium text-white rounded-md"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
               Record Payment
-            </button>
+            </ActionButton>
           </div>
         </form>
       </div>

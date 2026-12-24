@@ -19,6 +19,7 @@ from auth import (
     normalize_role,
 )
 from db_adapter import DBAdapter, ServiceError
+from idempotency import get_current_request_id
 from tenant_provisioner import hash_password_scrypt
 
 # ---------------------------------------------------------------------------
@@ -158,6 +159,10 @@ def log_access_audit(
     actor_user_id = str(actor["sub"]) if actor and actor.get("sub") else None
     actor_role = _actor_role(actor) if actor else "anonymous"
     safe_outcome = "denied" if outcome == "denied" else "allowed"
+    meta = dict(metadata or {})
+    req_id = get_current_request_id()
+    if req_id and "request_id" not in meta:
+        meta["request_id"] = req_id
     tenant_db.execute(
         """
         INSERT INTO access_audit_logs (
@@ -181,7 +186,7 @@ def log_access_audit(
             "outcome": safe_outcome,
             "reason": reason,
             "ip_address": ip_address[:64] if ip_address else None,
-            "metadata_json": json.dumps(dict(metadata or {})),
+            "metadata_json": json.dumps(meta),
         },
     )
     tenant_db.commit()
@@ -1467,7 +1472,13 @@ def create_dispatch_trip(
 
     trip_id = str(uuid.uuid4())
     short_id = uuid.uuid4().hex[:8].upper()
-    waybill_no = str(payload.get("waybill_no") or f"WB-{short_id}")
+    waybill_no = str(payload.get("waybill_no") or f"WB-{short_id}").strip()
+    dup_wb = tenant_db.fetch_one(
+        "SELECT id FROM dispatch_trips WHERE lower(waybill_no) = lower(:wb)",
+        {"wb": waybill_no},
+    )
+    if dup_wb:
+        raise ServiceError(409, f"Duplicate waybill_no '{waybill_no}' already exists.")
     client_ref = str(payload.get("client_waybill_ref") or f"CL-WB-{short_id}")
     sub_ref = str(payload.get("sub_job_ref") or f"JOB-{short_id}")
 
@@ -1832,6 +1843,12 @@ def submit_beneficiary_verification(
     decision = str(payload.get("beneficiary_status", "")).strip().lower()
     if decision not in VALID_BENEFICIARY_DECISIONS:
         raise ServiceError(400, "beneficiary_status must be 'confirmed' or 'rejected'.")
+    cur_ben_status = str(trip.get("beneficiary_status") or "pending").strip().lower()
+    if cur_ben_status in ("confirmed", "rejected"):
+        raise ServiceError(
+            409,
+            f"Trip receipt was already '{cur_ben_status}' and cannot be verified again.",
+        )
 
     seals_intact = bool(payload.get("seals_intact"))
     del_frc = float(payload["delivery_frc_mg_l"]) if payload.get("delivery_frc_mg_l") is not None else None
@@ -2464,6 +2481,9 @@ def update_capa_incident(
     new_status = str(payload.get("status", capa["status"])).strip().lower()
     if new_status not in VALID_CAPA_STATUSES:
         raise ServiceError(400, f"Invalid CAPA status '{new_status}'.")
+    cur_status = str(capa.get("status") or "open").strip().lower()
+    if cur_status == "closed" and new_status != "closed":
+        raise ServiceError(409, "Closed CAPA incidents are immutable and cannot be reopened.")
     closed_at = _now_iso() if new_status == "closed" else capa.get("closed_at")
     tenant_db.execute(
         """
@@ -2920,11 +2940,11 @@ def redeem_portal_invite_link(
     new_count = use_count + 1
     new_status = "redeemed" if (single_use or new_count >= max_uses) else "active"
     now_iso = _now_iso()
-    tenant_db.execute(
+    res_upd = tenant_db.execute(
         """
         UPDATE portal_invite_links
         SET use_count = :use_count, status = :status, redeemed_at = :redeemed_at
-        WHERE id = :id AND tenant_id = :tid
+        WHERE id = :id AND tenant_id = :tid AND status = 'active' AND use_count = :prev_count
         """,
         {
             "use_count": new_count,
@@ -2932,8 +2952,21 @@ def redeem_portal_invite_link(
             "redeemed_at": now_iso,
             "id": str(row["id"]),
             "tid": str(tenant_id),
+            "prev_count": use_count,
         },
     )
+    if getattr(res_upd, "rowcount", 1) == 0:
+        tenant_db.rollback()
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link was already redeemed concurrently.",
+            status_code=409,
+        )
     tenant_db.commit()
 
     session_email = str(row.get("invite_email") or f"invite+{str(row['id'])[:8]}@{row['target_host']}")
