@@ -92,8 +92,8 @@ export function VendorRegistrationModal({
       billingCycleOther: billingCycle === 'other' ? billingCycleOther : undefined,
     });
 
-    if (!result.ok) {
-      setError(result.error);
+    if (!result.ok || !('request' in result)) {
+      setError('error' in result ? result.error : 'Unable to submit onboarding request.');
       return;
     }
     setAdminPassword('');

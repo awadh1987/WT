@@ -952,13 +952,13 @@ export default function App() {
         expectedSlug: activeSlug,
       }).then((res) => {
         if (cancelled) return;
-        if (res.ok) {
+        if (res.ok && 'session' in res) {
           applyAuthenticatedSession(res.session);
         } else {
           setAuthSession(null);
           setActiveRole(null);
           setActiveInviteLabel(null);
-          setInviteError(res.error);
+          setInviteError('error' in res ? res.error : 'Portal invite link is invalid or expired.');
         }
         setAuthChecking(false);
       });
@@ -983,12 +983,12 @@ export default function App() {
       accessAuditLogs: [result.audit, ...(cur.accessAuditLogs ?? [])],
     }));
 
-    if (result.ok) {
+    if (result.ok && 'matched' in result) {
       applyRedeemedInviteInMemory(result.matched);
     } else {
       setActiveRole(null);
       setActiveInviteLabel(null);
-      setInviteError(result.error);
+      setInviteError('error' in result ? result.error : 'Invite redemption failed.');
     }
     // Run once on initial URL load
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1017,8 +1017,8 @@ export default function App() {
         accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
       }));
     }
-    if (!res.ok) {
-      return { ok: false, error: res.error };
+    if (!res.ok || !('request' in res)) {
+      return { ok: false, error: 'error' in res ? res.error : 'Onboarding request failed.' };
     }
     setOnboardingRequests((prev) => [res.request, ...prev]);
     return { ok: true, request: res.request };
@@ -1143,7 +1143,7 @@ export default function App() {
   async function handleVendorLogin(
     email: string,
     password: string,
-  ): Promise<{ ok: true } | { ok: false; error: string }> {
+  ): Promise<{ ok: boolean; error?: string }> {
     if (hostKey === 'root') {
       return { ok: false, error: 'Please sign in from your assigned vendor subdomain.' };
     }
@@ -1162,10 +1162,10 @@ export default function App() {
       password,
       expectedSlug: hostKey,
     });
-    if (!res.ok) {
+    if (!res.ok || !('session' in res)) {
       setAuthSession(null);
       setActiveRole(null);
-      return { ok: false, error: res.error };
+      return { ok: false, error: 'error' in res ? res.error : 'Sign-in failed.' };
     }
 
     if (parsedCurrentHost.requiredRole && parsedCurrentHost.requiredRole !== res.session.role) {
@@ -2267,12 +2267,12 @@ export default function App() {
       maxUses: payload.maxUses,
       rootDomain: CONFIGURED_ROOT_DOMAIN,
     });
-    if (!res.ok) {
+    if (!res.ok || !('invite' in res)) {
       updateActiveTenant((cur) => ({
         ...cur,
         accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
       }));
-      return { ok: false, error: res.error };
+      return { ok: false, error: 'error' in res ? res.error : 'Failed to create portal invite.' };
     }
     updateActiveTenant((cur) => ({
       ...cur,
@@ -2299,12 +2299,12 @@ export default function App() {
       actorRole: activeRole!,
       actorClientId,
     });
-    if (!res.ok) {
+    if (!res.ok || !('invites' in res)) {
       updateActiveTenant((cur) => ({
         ...cur,
         accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
       }));
-      return { ok: false, error: res.error };
+      return { ok: false, error: 'error' in res ? res.error : 'Failed to revoke portal invite.' };
     }
     updateActiveTenant((cur) => ({
       ...cur,
@@ -2336,10 +2336,10 @@ export default function App() {
       portalInvites: res.invites,
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
-    if (res.ok) {
+    if (res.ok && 'matched' in res) {
       applyRedeemedInviteInMemory(res.matched);
     } else {
-      setGateAlert(res.error);
+      setGateAlert('error' in res ? res.error : 'Invite preview failed.');
     }
   }
 
@@ -3295,7 +3295,7 @@ export default function App() {
                   createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName);
                 const first = current[0];
                 if (!first) return;
-                const escalationMsg = {
+                const escalationMsg: ChatThread['messages'][number] = {
                   id: `esc-${Date.now()}`,
                   threadId: first.id,
                   senderRole: 'vendor_admin' as WtsPortalRole,

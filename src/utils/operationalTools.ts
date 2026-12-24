@@ -250,8 +250,8 @@ export function projectWorkspaceForScopedTools(
         .filter((i) => !sid || i.subcontractorId === sid)
         .map((i) => ({
           ...i,
-          clientId: undefined,
-          contractId: undefined,
+          clientId: undefined as string | undefined,
+          contractId: undefined as string | undefined,
         })),
       payments: workspace.payments.filter((p) => p.invoiceType === 'subcontractor'),
       bankAccounts: (workspace.bankAccounts ?? []).filter(

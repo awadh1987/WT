@@ -18,7 +18,7 @@ interface LandingPageProps {
   onVendorLogin?: (
     email: string,
     password: string,
-  ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  ) => Promise<{ ok: boolean; error?: string }>;
   allowDemoBypass?: boolean;
   strictAuth?: boolean;
   onOpenVendorRegistration?: (initialTab?: 'login' | 'register') => void;
@@ -76,7 +76,7 @@ export function LandingPage({
     try {
       const res = await onVendorLogin(trimmedEmail, loginPassword);
       if (!res.ok) {
-        setLoginError(res.error);
+        setLoginError(res.error ?? 'Sign-in failed.');
       } else {
         setLoginPassword('');
       }
