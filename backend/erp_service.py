@@ -1,8 +1,10 @@
 """
-Core ERP Business Services (Phase 2).
-Implements white-label branding sync, facilities CRUD, locked LTA rate reads,
-subcontractor rates, gross margin analytics, 365-day deliveries & WHO verification,
-Client & Subcontractor invoicing (with duplicate-billing guard), and unified payments.
+Core ERP Business Services (Client- & Vendor-Agnostic).
+Implements white-label branding sync, generic clients/contracts/subcontractors registries,
+facilities CRUD, locked contract rate reads, subcontractor rates (per_m3 / per_trip),
+budget cap & monthly variance calculations, gross margin analytics with negative margin detection,
+365-day deliveries & FRC/PoD compliance, Client & Subcontractor invoicing (duplicate-billing guard
+and PoD Gate), and unified payments.
 All database queries are strictly parameterized through DBAdapter.
 """
 
@@ -14,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Mapping, Optional
 
-from auth import create_host_bound_token
+from auth import create_host_bound_token, normalize_role
 from db_adapter import DBAdapter, ServiceError, validate_safe_url
 from tenant_provisioner import validate_hex_color, verify_password_scrypt
 
@@ -29,6 +31,13 @@ PAYMENT_METHODS = [
 VALID_PAYMENT_METHOD_CODES = {m["code"] for m in PAYMENT_METHODS}
 VALID_DELIVERY_STATUSES = {"Pending", "Verified", "Rejected"}
 VALID_SUB_REVIEW_DECISIONS = {"approved", "rejected"}
+VALID_RATE_TYPES = {"per_m3", "per_trip"}
+ADMIN_ROLES = {"tenant_admin", "wac_admin"}
+CLIENT_ROLES = {"client", "client_who"}
+DEFAULT_FRC_MIN_PPM = 0.20
+DEFAULT_FRC_MAX_PPM = 0.50
+BUDGET_WARNING_PCT = 85.0
+BUDGET_HARD_CAP_PCT = 100.0
 
 
 def _round_money(value: Decimal | float) -> float:
@@ -60,7 +69,7 @@ def calculate_unit_rate_m3(
     km_pumpy: float,
 ) -> float:
     """
-    Computes composite USD/m3 delivery rate matching the WHO Yemen LTA & Subcontractor workbooks:
+    Computes composite USD/m3 delivery rate matching client contract & subcontractor rate cards:
     water_cost_m3 + (km_asphalt * asphalt_km_rate) + (km_non_asphalt * non_asphalt_km_rate)
     + (km_pumpy * pumpy_km_rate).
     """
@@ -71,6 +80,159 @@ def calculate_unit_rate_m3(
         + Decimal(str(km_pumpy)) * Decimal(str(pumpy_km_rate))
     )
     return _round_rate(rate)
+
+
+def calculate_client_revenue(delivered_m3: float, client_unit_rate_usd: float) -> float:
+    return _round_money(Decimal(str(max(0.0, delivered_m3))) * Decimal(str(max(0.0, client_unit_rate_usd))))
+
+
+def calculate_monthly_variance(
+    *,
+    planned_m3: float,
+    actual_m3: float,
+    monthly_budget_usd: float,
+    actual_billed_usd: float,
+) -> dict[str, float]:
+    vol_var = Decimal(str(actual_m3)) - Decimal(str(planned_m3))
+    cost_var = Decimal(str(actual_billed_usd)) - Decimal(str(monthly_budget_usd))
+    pct = float(cost_var / Decimal(str(monthly_budget_usd)) * 100) if monthly_budget_usd > 0 else 0.0
+    return {
+        "planned_m3": _round_qty(planned_m3),
+        "actual_m3": _round_qty(actual_m3),
+        "volume_variance_m3": _round_qty(vol_var),
+        "monthly_budget_usd": _round_money(monthly_budget_usd),
+        "actual_billed_usd": _round_money(actual_billed_usd),
+        "cost_variance_usd": _round_money(cost_var),
+        "cost_variance_pct": round(pct, 2),
+    }
+
+
+def evaluate_budget_cap(*, utilized_usd: float, budget_cap_usd: Optional[float]) -> dict[str, Any]:
+    if budget_cap_usd is None or budget_cap_usd <= 0:
+        return {
+            "utilized_usd": _round_money(utilized_usd),
+            "budget_cap_usd": None,
+            "utilization_pct": 0.0,
+            "status": "ok",
+            "warning_threshold_pct": BUDGET_WARNING_PCT,
+            "hard_cap_pct": BUDGET_HARD_CAP_PCT,
+            "message": "No annual budget cap configured.",
+        }
+    pct = round(float(Decimal(str(utilized_usd)) / Decimal(str(budget_cap_usd)) * 100), 2)
+    if pct >= BUDGET_HARD_CAP_PCT:
+        status = "blocked"
+        message = f"Budget hard cap reached ({pct}% >= 100%). Variation Order required before additional billing."
+    elif pct >= BUDGET_WARNING_PCT:
+        status = "warning"
+        message = f"Budget utilization warning ({pct}% >= 85%)."
+    else:
+        status = "ok"
+        message = f"Budget utilization within normal bounds ({pct}%)."
+    return {
+        "utilized_usd": _round_money(utilized_usd),
+        "budget_cap_usd": _round_money(budget_cap_usd),
+        "utilization_pct": pct,
+        "status": status,
+        "warning_threshold_pct": BUDGET_WARNING_PCT,
+        "hard_cap_pct": BUDGET_HARD_CAP_PCT,
+        "message": message,
+    }
+
+
+def calculate_subcontractor_gross_cost(
+    *,
+    rate_type: str,
+    cost_rate_usd: float,
+    verified_m3: float,
+    trip_count: int = 1,
+) -> float:
+    clean_type = str(rate_type or "per_m3").strip().lower()
+    if clean_type == "per_trip":
+        return _round_money(Decimal(str(max(0, trip_count))) * Decimal(str(max(0.0, cost_rate_usd))))
+    return _round_money(Decimal(str(max(0.0, verified_m3))) * Decimal(str(max(0.0, cost_rate_usd))))
+
+
+def calculate_subcontractor_net_payable(
+    *,
+    gross_amount_usd: float,
+    retention_usd: float = 0.0,
+    penalties_usd: float = 0.0,
+    advances_usd: float = 0.0,
+) -> float:
+    net = (
+        Decimal(str(gross_amount_usd))
+        - Decimal(str(max(0.0, retention_usd)))
+        - Decimal(str(max(0.0, penalties_usd)))
+        - Decimal(str(max(0.0, advances_usd)))
+    )
+    return _round_money(max(Decimal("0"), net))
+
+
+def detect_negative_margin(
+    *,
+    client_unit_rate_usd: float,
+    cost_rate_usd: float,
+    rate_type: str = "per_m3",
+    verified_m3: float = 0.0,
+    trip_count: int = 0,
+) -> dict[str, Any]:
+    if str(rate_type or "per_m3").strip().lower() == "per_trip":
+        if verified_m3 > 0 and trip_count > 0:
+            effective_cost = float(Decimal(str(trip_count)) * Decimal(str(cost_rate_usd)) / Decimal(str(verified_m3)))
+        else:
+            effective_cost = float(cost_rate_usd)
+    else:
+        effective_cost = float(cost_rate_usd)
+    effective_cost = _round_rate(effective_cost)
+    is_negative = effective_cost > float(client_unit_rate_usd) and float(client_unit_rate_usd) > 0
+    return {
+        "negative_margin": is_negative,
+        "effective_cost_per_m3": effective_cost,
+        "client_unit_rate_usd": _round_rate(client_unit_rate_usd),
+        "spread_per_m3": _round_rate(Decimal(str(client_unit_rate_usd)) - Decimal(str(effective_cost))),
+    }
+
+
+def evaluate_frc_compliance(
+    frc_ppm: Optional[float],
+    *,
+    min_ppm: float = DEFAULT_FRC_MIN_PPM,
+    max_ppm: float = DEFAULT_FRC_MAX_PPM,
+) -> dict[str, Any]:
+    if frc_ppm is None:
+        return {"value_ppm": None, "min_ppm": min_ppm, "max_ppm": max_ppm, "compliant": False, "status": "missing"}
+    val = float(frc_ppm)
+    if val < min_ppm:
+        return {"value_ppm": val, "min_ppm": min_ppm, "max_ppm": max_ppm, "compliant": False, "status": "low"}
+    if val > max_ppm:
+        return {"value_ppm": val, "min_ppm": min_ppm, "max_ppm": max_ppm, "compliant": False, "status": "high"}
+    return {"value_ppm": val, "min_ppm": min_ppm, "max_ppm": max_ppm, "compliant": True, "status": "compliant"}
+
+
+def is_pod_compliant(delivery: Mapping[str, Any]) -> bool:
+    waybill = str(delivery.get("waybill_no") or "").strip()
+    return bool(delivery.get("pod_signed")) and len(waybill) > 0
+
+
+def _pod_quarantine_reason(delivery: Mapping[str, Any]) -> Optional[str]:
+    reasons: list[str] = []
+    if not delivery.get("pod_signed"):
+        reasons.append("Unsigned PoD (pod_signed is false)")
+    if not str(delivery.get("waybill_no") or "").strip():
+        reasons.append("Missing waybill_no")
+    return "; ".join(reasons) if reasons else None
+
+
+def _get_client_frc_bounds(tenant_db: DBAdapter, client_id: Optional[str]) -> tuple[float, float]:
+    if not client_id:
+        return DEFAULT_FRC_MIN_PPM, DEFAULT_FRC_MAX_PPM
+    row = tenant_db.fetch_one(
+        "SELECT default_frc_min_ppm, default_frc_max_ppm FROM clients WHERE client_id = :client_id",
+        {"client_id": client_id},
+    )
+    if not row:
+        return DEFAULT_FRC_MIN_PPM, DEFAULT_FRC_MAX_PPM
+    return float(row["default_frc_min_ppm"]), float(row["default_frc_max_ppm"])
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +261,7 @@ def get_public_tenant_info(
         if row:
             branding = row
 
-    logo_url = branding.get("logo_url") or tenant.get("logo_url") or "/assets/wac_logo.png"
+    logo_url = branding.get("logo_url") or tenant.get("logo_url") or "/assets/tenant_logo.png"
     favicon_url = branding.get("favicon_url") or tenant.get("favicon_url") or logo_url
     return {
         "is_platform_root": False,
@@ -142,7 +304,7 @@ def update_tenant_branding(
         raise ServiceError(400, "display_name is required.")
 
     logo_url = validate_safe_url(payload.get("logo_url"), "logo_url") or tenant.get(
-        "logo_url", "/assets/wac_logo.png"
+        "logo_url", "/assets/tenant_logo.png"
     )
     favicon_url = validate_safe_url(payload.get("favicon_url"), "favicon_url") or logo_url
 
@@ -307,7 +469,8 @@ def authenticate_tenant_user(
     clean_email = email.strip().lower()
     user = tenant_db.fetch_one(
         """
-        SELECT id, email, password_hash, full_name, role, org_name, is_active
+        SELECT id, email, password_hash, full_name, role, org_name, is_active,
+               vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
         FROM users
         WHERE lower(email) = :email
         """,
@@ -326,6 +489,11 @@ def authenticate_tenant_user(
         tenant_id=str(tenant["id"]),
         tenant_slug=str(tenant["slug"]),
         host=incoming_host,
+        vendor_id=user.get("vendor_id"),
+        client_id=user.get("client_id"),
+        subcontractor_id=user.get("subcontractor_id"),
+        source_id=user.get("source_id"),
+        beneficiary_id=user.get("beneficiary_id"),
     )
     return {
         "access_token": token,
@@ -335,29 +503,222 @@ def authenticate_tenant_user(
             "email": user["email"],
             "full_name": user["full_name"],
             "role": user["role"],
+            "canonical_role": normalize_role(str(user["role"])),
             "org_name": user["org_name"],
             "tenant_slug": tenant["slug"],
+            "vendor_id": user.get("vendor_id"),
+            "client_id": user.get("client_id"),
+            "subcontractor_id": user.get("subcontractor_id"),
+            "source_id": user.get("source_id"),
+            "beneficiary_id": user.get("beneficiary_id"),
         },
     }
 
 
 # ---------------------------------------------------------------------------
-# 3. Locked LTA Rates & Health Facilities
+# 2B. Generic Clients, Contracts & Subcontractors Master Registries
 # ---------------------------------------------------------------------------
 
-def list_lta_rates(tenant_db: DBAdapter) -> list[dict[str, Any]]:
+def list_clients(tenant_db: DBAdapter, *, status: Optional[str] = None) -> list[dict[str, Any]]:
+    if status:
+        return tenant_db.fetch_all(
+            "SELECT * FROM clients WHERE status = :status ORDER BY client_code ASC",
+            {"status": status},
+        )
+    return tenant_db.fetch_all("SELECT * FROM clients ORDER BY client_code ASC")
+
+
+def create_client(
+    tenant_db: DBAdapter, *, tenant_id: str, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    client_code = str(payload.get("client_code", "")).strip().upper()
+    client_name = str(payload.get("client_name", "")).strip()
+    if not client_code or not client_name:
+        raise ServiceError(400, "client_code and client_name are required.")
+    frc_min = float(payload.get("default_frc_min_ppm", DEFAULT_FRC_MIN_PPM))
+    frc_max = float(payload.get("default_frc_max_ppm", DEFAULT_FRC_MAX_PPM))
+    if frc_min < 0 or frc_max > 5.0 or frc_max < frc_min:
+        raise ServiceError(400, "default_frc_min_ppm / default_frc_max_ppm must satisfy 0 <= min <= max <= 5.0.")
+    client_id = str(payload.get("client_id") or uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO clients (
+            client_id, tenant_id, client_code, client_name, currency,
+            default_frc_min_ppm, default_frc_max_ppm, status
+        ) VALUES (
+            :client_id, :tenant_id, :client_code, :client_name, :currency,
+            :frc_min, :frc_max, :status
+        )
+        """,
+        {
+            "client_id": client_id,
+            "tenant_id": tenant_id,
+            "client_code": client_code,
+            "client_name": client_name,
+            "currency": str(payload.get("currency", "USD")).strip().upper() or "USD",
+            "frc_min": frc_min,
+            "frc_max": frc_max,
+            "status": str(payload.get("status", "active")).strip().lower() or "active",
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :id", {"id": client_id}) or {}
+
+
+def list_contracts(
+    tenant_db: DBAdapter,
+    *,
+    client_id: Optional[str] = None,
+    status: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
+    if client_id:
+        clauses.append("c.client_id = :client_id")
+        params["client_id"] = client_id
+    if status:
+        clauses.append("c.status = :status")
+        params["status"] = status
+    where_sql = " AND ".join(clauses)
+    return tenant_db.fetch_all(
+        f"""
+        SELECT c.*, cl.client_code, cl.client_name
+        FROM contracts c
+        LEFT JOIN clients cl ON cl.client_id = c.client_id
+        WHERE {where_sql}
+        ORDER BY c.contract_ref ASC
+        """,
+        params,
+    )
+
+
+def create_contract(
+    tenant_db: DBAdapter, *, tenant_id: str, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    client_id = str(payload.get("client_id", "")).strip()
+    contract_ref = str(payload.get("contract_ref", "")).strip()
+    contract_name = str(payload.get("contract_name", "")).strip()
+    if not client_id or not contract_ref or not contract_name:
+        raise ServiceError(400, "client_id, contract_ref, and contract_name are required.")
+    cap = payload.get("annual_budget_cap_usd")
+    if cap is not None and float(cap) < 0:
+        raise ServiceError(400, "annual_budget_cap_usd must be >= 0.")
+    contract_id = str(payload.get("contract_id") or uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO contracts (
+            contract_id, tenant_id, client_id, contract_ref, contract_name,
+            currency, annual_budget_cap_usd, start_date, valid_until, is_locked, status
+        ) VALUES (
+            :contract_id, :tenant_id, :client_id, :contract_ref, :contract_name,
+            :currency, :cap, :start_date, :valid_until, :is_locked, :status
+        )
+        """,
+        {
+            "contract_id": contract_id,
+            "tenant_id": tenant_id,
+            "client_id": client_id,
+            "contract_ref": contract_ref,
+            "contract_name": contract_name,
+            "currency": str(payload.get("currency", "USD")).strip().upper() or "USD",
+            "cap": float(cap) if cap is not None else None,
+            "start_date": _iso_date(payload["start_date"]) if payload.get("start_date") else None,
+            "valid_until": _iso_date(payload["valid_until"]) if payload.get("valid_until") else None,
+            "is_locked": bool(payload.get("is_locked", True)),
+            "status": str(payload.get("status", "active")).strip().lower() or "active",
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM contracts WHERE contract_id = :id", {"id": contract_id}) or {}
+
+
+def list_subcontractors(tenant_db: DBAdapter, *, status: Optional[str] = None) -> list[dict[str, Any]]:
+    if status:
+        return tenant_db.fetch_all(
+            "SELECT * FROM subcontractors WHERE status = :status ORDER BY vendor_code ASC",
+            {"status": status},
+        )
+    return tenant_db.fetch_all("SELECT * FROM subcontractors ORDER BY vendor_code ASC")
+
+
+def create_subcontractor(
+    tenant_db: DBAdapter, *, tenant_id: str, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    vendor_code = str(payload.get("vendor_code", "")).strip().upper()
+    vendor_name = str(payload.get("vendor_name", "")).strip()
+    if not vendor_code or not vendor_name:
+        raise ServiceError(400, "vendor_code and vendor_name are required.")
+    subcontractor_id = str(payload.get("subcontractor_id") or uuid.uuid4())
+    bank_raw = payload.get("bank_details", {})
+    bank_str = json.dumps(bank_raw) if isinstance(bank_raw, (dict, list)) else (str(bank_raw) if bank_raw else "{}")
+    tenant_db.execute(
+        """
+        INSERT INTO subcontractors (
+            subcontractor_id, tenant_id, user_id, vendor_code, vendor_name,
+            contact_person, phone, bank_details, tax_id, status
+        ) VALUES (
+            :subcontractor_id, :tenant_id, :user_id, :vendor_code, :vendor_name,
+            :contact_person, :phone, :bank_details, :tax_id, :status
+        )
+        """,
+        {
+            "subcontractor_id": subcontractor_id,
+            "tenant_id": tenant_id,
+            "user_id": payload.get("user_id"),
+            "vendor_code": vendor_code,
+            "vendor_name": vendor_name,
+            "contact_person": payload.get("contact_person"),
+            "phone": payload.get("phone"),
+            "bank_details": bank_str,
+            "tax_id": payload.get("tax_id"),
+            "status": str(payload.get("status", "active")).strip().lower() or "active",
+        },
+    )
+    tenant_db.commit()
+    return (
+        tenant_db.fetch_one(
+            "SELECT * FROM subcontractors WHERE subcontractor_id = :id", {"id": subcontractor_id}
+        )
+        or {}
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Locked Contract/LTA Rates & Health Facilities
+# ---------------------------------------------------------------------------
+
+def list_lta_rates(
+    tenant_db: DBAdapter,
+    *,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
+    if client_id:
+        clauses.append("client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
     rows = tenant_db.fetch_all(
-        """
-        SELECT id, hub_fo, destination, lookup_key,
-               water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate,
-               lta_ref, valid_until, is_locked
+        f"""
+        SELECT id, client_id, contract_id, rate_code, hub_fo, governorate, district,
+               destination, distance_band_km, truck_capacity_m3, lookup_key,
+               client_unit_rate_usd, water_cost_m3, asphalt_km_rate,
+               non_asphalt_km_rate, pumpy_km_rate, lta_ref, effective_date, valid_until, is_locked
         FROM lta_rates
+        WHERE {where_sql}
         ORDER BY id ASC
-        """
+        """,
+        params,
     )
     for row in rows:
         row["is_locked"] = bool(row["is_locked"])
         row["valid_until"] = _iso_date(row["valid_until"])
+        if row.get("effective_date"):
+            row["effective_date"] = _iso_date(row["effective_date"])
     return rows
 
 
@@ -366,35 +727,64 @@ def list_facilities(
     *,
     include_lta_rates: bool = True,
     subcontractor_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     if subcontractor_id is not None:
-        # Subcontractor only sees assigned facilities with their own agreed rates (never LTA rates)
+        clauses = ["sr.subcontractor_id = :sub_id", "hf.is_active = TRUE"]
+        params: dict[str, Any] = {"sub_id": subcontractor_id}
+        if client_id:
+            clauses.append("hf.client_id = :client_id")
+            params["client_id"] = client_id
+        if contract_id:
+            clauses.append("hf.contract_id = :contract_id")
+            params["contract_id"] = contract_id
+        where_sql = " AND ".join(clauses)
+        # Subcontractor only sees assigned facilities with their own agreed rates (never client rates)
         return tenant_db.fetch_all(
-            """
-            SELECT hf.id, hf.name, hf.hub_fo, hf.hub_fo_other, hf.destination,
+            f"""
+            SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
+                   hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
+                   hf.destination, hf.category, hf.daily_target_m3, hf.monthly_cap_m3,
                    hf.monthly_liters, hf.duration_months,
                    hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other,
                    hf.is_active,
+                   sr.cost_rate_usd, sr.rate_type,
                    sr.water_cost_m3 AS sub_water_cost_m3,
                    sr.asphalt_km_rate AS sub_asphalt_km_rate,
                    sr.non_asphalt_km_rate AS sub_non_asphalt_km_rate,
                    sr.pumpy_km_rate AS sub_pumpy_km_rate
             FROM health_facilities hf
             JOIN subcontractor_rates sr ON sr.facility_id = hf.id
-            WHERE sr.subcontractor_id = :sub_id AND hf.is_active = TRUE
+            WHERE {where_sql}
             ORDER BY hf.id ASC
             """,
-            {"sub_id": subcontractor_id},
+            params,
         )
+
+    clauses = ["1=1"]
+    params = {}
+    if client_id:
+        clauses.append("hf.client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("hf.contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
 
     if include_lta_rates:
         rows = tenant_db.fetch_all(
-            """
-            SELECT hf.id, hf.name, hf.hub_fo, hf.hub_fo_other, hf.destination,
-                   hf.lta_rate_id, hf.monthly_liters, hf.duration_months,
+            f"""
+            SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
+                   hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
+                   hf.destination, hf.category, hf.assigned_rate_code,
+                   hf.lta_rate_id, hf.daily_target_m3, hf.monthly_cap_m3,
+                   hf.monthly_liters, hf.duration_months,
                    hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other,
                    hf.is_active,
+                   lr.rate_code,
                    lr.lookup_key AS lta_lookup_key,
+                   lr.client_unit_rate_usd,
                    lr.water_cost_m3 AS lta_water_cost_m3,
                    lr.asphalt_km_rate AS lta_asphalt_km_rate,
                    lr.non_asphalt_km_rate AS lta_non_asphalt_km_rate,
@@ -402,8 +792,10 @@ def list_facilities(
                    lr.lta_ref, lr.valid_until
             FROM health_facilities hf
             LEFT JOIN lta_rates lr ON lr.id = hf.lta_rate_id
+            WHERE {where_sql}
             ORDER BY hf.id ASC
-            """
+            """,
+            params,
         )
         for row in rows:
             if row.get("lta_water_cost_m3") is not None:
@@ -416,16 +808,22 @@ def list_facilities(
                     km_non_asphalt=row["km_non_asphalt"],
                     km_pumpy=row["km_pumpy"],
                 )
+            elif row.get("client_unit_rate_usd") is not None:
+                row["lta_unit_rate_m3"] = _round_rate(float(row["client_unit_rate_usd"]))
         return rows
 
     return tenant_db.fetch_all(
-        """
-        SELECT id, name, hub_fo, hub_fo_other, destination,
-               monthly_liters, duration_months,
-               km_asphalt, km_non_asphalt, km_pumpy, road_type_other, is_active
-        FROM health_facilities
-        ORDER BY id ASC
-        """
+        f"""
+        SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
+               hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
+               hf.destination, hf.category, hf.daily_target_m3, hf.monthly_cap_m3,
+               hf.monthly_liters, hf.duration_months,
+               hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other, hf.is_active
+        FROM health_facilities hf
+        WHERE {where_sql}
+        ORDER BY hf.id ASC
+        """,
+        params,
     )
 
 
@@ -462,21 +860,34 @@ def create_facility(tenant_db: DBAdapter, payload: Mapping[str, Any]) -> dict[st
     tenant_db.execute(
         """
         INSERT INTO health_facilities (
-            name, hub_fo, hub_fo_other, destination, lta_rate_id,
-            monthly_liters, duration_months,
+            client_id, contract_id, facility_code,
+            name, hub_fo, hub_fo_other, governorate, district, destination,
+            category, assigned_rate_code, lta_rate_id,
+            daily_target_m3, monthly_cap_m3, monthly_liters, duration_months,
             km_asphalt, km_non_asphalt, km_pumpy, road_type_other, is_active
         ) VALUES (
-            :name, :hub_fo, :hub_fo_other, :destination, :lta_rate_id,
-            :monthly_liters, :duration_months,
+            :client_id, :contract_id, :facility_code,
+            :name, :hub_fo, :hub_fo_other, :governorate, :district, :destination,
+            :category, :assigned_rate_code, :lta_rate_id,
+            :daily_target_m3, :monthly_cap_m3, :monthly_liters, :duration_months,
             :km_asphalt, :km_non_asphalt, :km_pumpy, :road_type_other, TRUE
         )
         """,
         {
+            "client_id": payload.get("client_id"),
+            "contract_id": payload.get("contract_id"),
+            "facility_code": payload.get("facility_code"),
             "name": name,
             "hub_fo": hub_fo,
             "hub_fo_other": hub_fo_other.strip() if isinstance(hub_fo_other, str) else None,
+            "governorate": payload.get("governorate"),
+            "district": payload.get("district"),
             "destination": destination,
+            "category": payload.get("category"),
+            "assigned_rate_code": payload.get("assigned_rate_code"),
             "lta_rate_id": lta_rate_id,
+            "daily_target_m3": payload.get("daily_target_m3"),
+            "monthly_cap_m3": payload.get("monthly_cap_m3"),
             "monthly_liters": monthly_liters,
             "duration_months": duration_months,
             "km_asphalt": km_asphalt,
@@ -500,7 +911,7 @@ def update_facility(
         "SELECT * FROM health_facilities WHERE id = :id", {"id": facility_id}
     )
     if not existing:
-        raise ServiceError(404, f"Health facility {facility_id} not found.")
+        raise ServiceError(404, f"Facility {facility_id} not found.")
 
     merged = {
         "id": facility_id,
@@ -558,18 +969,34 @@ def upsert_subcontractor_rate(tenant_db: DBAdapter, payload: Mapping[str, Any]) 
     if not sub_id or facility_id <= 0:
         raise ServiceError(400, "subcontractor_id and facility_id are required.")
 
-    sub_user = tenant_db.fetch_one(
-        "SELECT id, role FROM users WHERE id = :id", {"id": sub_id}
+    sub_record = tenant_db.fetch_one(
+        "SELECT subcontractor_id, vendor_code, vendor_name FROM subcontractors WHERE subcontractor_id = :id",
+        {"id": sub_id},
     )
-    if not sub_user or sub_user["role"] != "subcontractor":
-        raise ServiceError(404, "Subcontractor user not found.")
+    sub_user = None
+    if not sub_record:
+        sub_user = tenant_db.fetch_one(
+            "SELECT id, role, full_name FROM users WHERE id = :id", {"id": sub_id}
+        )
+        if not sub_user or sub_user["role"] != "subcontractor":
+            raise ServiceError(404, "Subcontractor not found.")
+
+    rate_type = str(payload.get("rate_type", "per_m3")).strip().lower() or "per_m3"
+    if rate_type not in VALID_RATE_TYPES:
+        raise ServiceError(400, f"Invalid rate_type '{rate_type}'. Allowed: {sorted(VALID_RATE_TYPES)}.")
 
     water = float(payload.get("water_cost_m3", 0))
     asphalt = float(payload.get("asphalt_km_rate", 0))
     non_asphalt = float(payload.get("non_asphalt_km_rate", 0))
     pumpy = float(payload.get("pumpy_km_rate", 0))
-    if min(water, asphalt, non_asphalt, pumpy) < 0:
+    cost_rate_usd = float(payload.get("cost_rate_usd", 0))
+    if min(water, asphalt, non_asphalt, pumpy, cost_rate_usd) < 0:
         raise ServiceError(400, "Subcontractor rate components must be >= 0.")
+
+    vendor_code = payload.get("vendor_code") or (sub_record["vendor_code"] if sub_record else None)
+    vendor_name = payload.get("vendor_name") or (
+        sub_record["vendor_name"] if sub_record else (sub_user["full_name"] if sub_user else None)
+    )
 
     existing = tenant_db.fetch_one(
         """
@@ -582,7 +1009,16 @@ def upsert_subcontractor_rate(tenant_db: DBAdapter, payload: Mapping[str, Any]) 
         tenant_db.execute(
             """
             UPDATE subcontractor_rates
-            SET water_cost_m3 = :water,
+            SET client_id = COALESCE(:client_id, client_id),
+                contract_id = COALESCE(:contract_id, contract_id),
+                vendor_code = COALESCE(:vendor_code, vendor_code),
+                vendor_name = COALESCE(:vendor_name, vendor_name),
+                governorate = COALESCE(:governorate, governorate),
+                truck_plate = COALESCE(:truck_plate, truck_plate),
+                truck_capacity_m3 = COALESCE(:truck_capacity_m3, truck_capacity_m3),
+                cost_rate_usd = :cost_rate_usd,
+                rate_type = :rate_type,
+                water_cost_m3 = :water,
                 asphalt_km_rate = :asphalt,
                 non_asphalt_km_rate = :non_asphalt,
                 pumpy_km_rate = :pumpy
@@ -590,6 +1026,15 @@ def upsert_subcontractor_rate(tenant_db: DBAdapter, payload: Mapping[str, Any]) 
             """,
             {
                 "id": existing["id"],
+                "client_id": payload.get("client_id"),
+                "contract_id": payload.get("contract_id"),
+                "vendor_code": vendor_code,
+                "vendor_name": vendor_name,
+                "governorate": payload.get("governorate"),
+                "truck_plate": payload.get("truck_plate"),
+                "truck_capacity_m3": payload.get("truck_capacity_m3"),
+                "cost_rate_usd": cost_rate_usd,
+                "rate_type": rate_type,
                 "water": water,
                 "asphalt": asphalt,
                 "non_asphalt": non_asphalt,
@@ -600,15 +1045,29 @@ def upsert_subcontractor_rate(tenant_db: DBAdapter, payload: Mapping[str, Any]) 
         tenant_db.execute(
             """
             INSERT INTO subcontractor_rates (
-                subcontractor_id, facility_id,
+                subcontractor_id, client_id, contract_id, vendor_code, vendor_name,
+                governorate, facility_id, truck_plate, truck_capacity_m3,
+                cost_rate_usd, rate_type,
                 water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate
             ) VALUES (
-                :sub_id, :facility_id, :water, :asphalt, :non_asphalt, :pumpy
+                :sub_id, :client_id, :contract_id, :vendor_code, :vendor_name,
+                :governorate, :facility_id, :truck_plate, :truck_capacity_m3,
+                :cost_rate_usd, :rate_type,
+                :water, :asphalt, :non_asphalt, :pumpy
             )
             """,
             {
                 "sub_id": sub_id,
+                "client_id": payload.get("client_id"),
+                "contract_id": payload.get("contract_id"),
+                "vendor_code": vendor_code,
+                "vendor_name": vendor_name,
+                "governorate": payload.get("governorate"),
                 "facility_id": facility_id,
+                "truck_plate": payload.get("truck_plate"),
+                "truck_capacity_m3": payload.get("truck_capacity_m3"),
+                "cost_rate_usd": cost_rate_usd,
+                "rate_type": rate_type,
                 "water": water,
                 "asphalt": asphalt,
                 "non_asphalt": non_asphalt,
@@ -629,67 +1088,119 @@ def upsert_subcontractor_rate(tenant_db: DBAdapter, payload: Mapping[str, Any]) 
 
 
 def list_subcontractor_rates(
-    tenant_db: DBAdapter, *, subcontractor_id: Optional[str] = None
+    tenant_db: DBAdapter,
+    *,
+    subcontractor_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
     if subcontractor_id is not None:
-        return tenant_db.fetch_all(
-            """
-            SELECT sr.id, sr.subcontractor_id, sr.facility_id, hf.name AS facility_name,
-                   sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
-            FROM subcontractor_rates sr
-            JOIN health_facilities hf ON hf.id = sr.facility_id
-            WHERE sr.subcontractor_id = :sub_id
-            ORDER BY sr.facility_id ASC
-            """,
-            {"sub_id": subcontractor_id},
-        )
+        clauses.append("sr.subcontractor_id = :sub_id")
+        params["sub_id"] = subcontractor_id
+    if client_id is not None:
+        clauses.append("sr.client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id is not None:
+        clauses.append("sr.contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
     return tenant_db.fetch_all(
-        """
-        SELECT sr.id, sr.subcontractor_id, u.full_name AS subcontractor_name,
-               sr.facility_id, hf.name AS facility_name,
+        f"""
+        SELECT sr.id, sr.subcontractor_id, sr.client_id, sr.contract_id,
+               COALESCE(sr.vendor_code, sc.vendor_code) AS vendor_code,
+               COALESCE(sr.vendor_name, sc.vendor_name, u.full_name) AS subcontractor_name,
+               COALESCE(sr.vendor_name, sc.vendor_name, u.full_name) AS vendor_name,
+               sr.governorate, sr.facility_id, hf.name AS facility_name,
+               sr.truck_plate, sr.truck_capacity_m3,
+               sr.cost_rate_usd, sr.rate_type,
                sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
         FROM subcontractor_rates sr
-        JOIN users u ON u.id = sr.subcontractor_id
+        LEFT JOIN subcontractors sc ON sc.subcontractor_id = sr.subcontractor_id
+        LEFT JOIN users u ON u.id = sr.subcontractor_id
         JOIN health_facilities hf ON hf.id = sr.facility_id
+        WHERE {where_sql}
         ORDER BY sr.facility_id ASC
-        """
+        """,
+        params,
     )
 
 
-def get_gross_margin_analytics(tenant_db: DBAdapter) -> dict[str, Any]:
+def get_gross_margin_analytics(
+    tenant_db: DBAdapter,
+    *,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+) -> dict[str, Any]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
+    if client_id:
+        clauses.append("hf.client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("hf.contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    if subcontractor_id:
+        clauses.append("sr.subcontractor_id = :subcontractor_id")
+        params["subcontractor_id"] = subcontractor_id
+    where_sql = " AND ".join(clauses)
+
     rows = tenant_db.fetch_all(
-        """
+        f"""
         SELECT
             hf.id AS facility_id,
+            hf.client_id,
+            hf.contract_id,
             hf.name AS facility_name,
+            hf.monthly_liters,
+            hf.duration_months,
             hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
+            lr.client_unit_rate_usd AS lta_direct_rate,
             lr.water_cost_m3 AS lta_water,
             lr.asphalt_km_rate AS lta_asphalt,
             lr.non_asphalt_km_rate AS lta_non_asphalt,
             lr.pumpy_km_rate AS lta_pumpy,
+            sr.subcontractor_id,
+            sr.vendor_code,
+            sr.vendor_name,
+            sr.cost_rate_usd AS sub_cost_rate,
+            sr.rate_type AS sub_rate_type,
             sr.water_cost_m3 AS sub_water,
             sr.asphalt_km_rate AS sub_asphalt,
             sr.non_asphalt_km_rate AS sub_non_asphalt,
             sr.pumpy_km_rate AS sub_pumpy,
-            COALESCE(SUM(CASE WHEN d.status = 'Verified' THEN d.qty_liters ELSE 0 END), 0) AS verified_liters
+            COALESCE(SUM(CASE WHEN d.status = 'Verified' THEN d.qty_liters ELSE 0 END), 0) AS verified_liters,
+            COALESCE(SUM(CASE WHEN d.status = 'Verified' THEN COALESCE(d.trip_count, 1) ELSE 0 END), 0) AS verified_trips,
+            COALESCE(SUM(COALESCE(d.planned_m3, 0)), 0) AS planned_m3
         FROM health_facilities hf
         LEFT JOIN lta_rates lr ON lr.id = hf.lta_rate_id
         LEFT JOIN subcontractor_rates sr ON sr.facility_id = hf.id
         LEFT JOIN daily_deliveries d ON d.facility_id = hf.id
-        GROUP BY hf.id, hf.name, hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
-                 lr.water_cost_m3, lr.asphalt_km_rate, lr.non_asphalt_km_rate, lr.pumpy_km_rate,
+        WHERE {where_sql}
+        GROUP BY hf.id, hf.client_id, hf.contract_id, hf.name, hf.monthly_liters, hf.duration_months,
+                 hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
+                 lr.client_unit_rate_usd, lr.water_cost_m3, lr.asphalt_km_rate, lr.non_asphalt_km_rate, lr.pumpy_km_rate,
+                 sr.subcontractor_id, sr.vendor_code, sr.vendor_name, sr.cost_rate_usd, sr.rate_type,
                  sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
         ORDER BY hf.id ASC
-        """
+        """,
+        params,
     )
 
     facilities_summary = []
+    negative_margin_alerts = []
     total_revenue = Decimal("0")
     total_cost = Decimal("0")
     total_m3 = Decimal("0")
+    total_planned_m3 = Decimal("0")
+    total_monthly_budget = Decimal("0")
 
     for r in rows:
-        qty_m3 = Decimal(str(r["verified_liters"])) / Decimal("1000")
+        qty_m3 = float(Decimal(str(r["verified_liters"])) / Decimal("1000"))
+        trips = int(r["verified_trips"] or 0)
+        planned = float(r["planned_m3"] or 0)
         lta_rate = (
             calculate_unit_rate_m3(
                 water_cost_m3=r["lta_water"],
@@ -701,10 +1212,21 @@ def get_gross_margin_analytics(tenant_db: DBAdapter) -> dict[str, Any]:
                 km_pumpy=r["km_pumpy"],
             )
             if r["lta_water"] is not None
-            else 0.0
+            else (float(r["lta_direct_rate"]) if r.get("lta_direct_rate") is not None else 0.0)
         )
-        sub_rate = (
-            calculate_unit_rate_m3(
+
+        rate_type = str(r.get("sub_rate_type") or "per_m3").strip().lower()
+        sub_direct_cost = float(r["sub_cost_rate"]) if r.get("sub_cost_rate") is not None else 0.0
+        if sub_direct_cost > 0:
+            sub_rate = _round_rate(sub_direct_cost)
+            cost_val = calculate_subcontractor_gross_cost(
+                rate_type=rate_type,
+                cost_rate_usd=sub_rate,
+                verified_m3=qty_m3,
+                trip_count=trips,
+            )
+        elif r["sub_water"] is not None:
+            sub_rate = calculate_unit_rate_m3(
                 water_cost_m3=r["sub_water"],
                 asphalt_km_rate=r["sub_asphalt"],
                 non_asphalt_km_rate=r["sub_non_asphalt"],
@@ -713,31 +1235,93 @@ def get_gross_margin_analytics(tenant_db: DBAdapter) -> dict[str, Any]:
                 km_non_asphalt=r["km_non_asphalt"],
                 km_pumpy=r["km_pumpy"],
             )
-            if r["sub_water"] is not None
-            else 0.0
-        )
-        rev = qty_m3 * Decimal(str(lta_rate))
-        cost = qty_m3 * Decimal(str(sub_rate))
+            cost_val = calculate_subcontractor_gross_cost(
+                rate_type="per_m3",
+                cost_rate_usd=sub_rate,
+                verified_m3=qty_m3,
+                trip_count=trips,
+            )
+        else:
+            sub_rate = 0.0
+            cost_val = 0.0
+
+        rev_val = calculate_client_revenue(qty_m3, lta_rate)
+        rev = Decimal(str(rev_val))
+        cost = Decimal(str(cost_val))
         margin = rev - cost
+        monthly_budget_usd = (float(r["monthly_liters"]) / 1000.0) * lta_rate
+        variance = calculate_monthly_variance(
+            planned_m3=planned,
+            actual_m3=qty_m3,
+            monthly_budget_usd=monthly_budget_usd,
+            actual_billed_usd=rev_val,
+        )
+        neg_check = detect_negative_margin(
+            client_unit_rate_usd=lta_rate,
+            cost_rate_usd=sub_rate,
+            rate_type=rate_type,
+            verified_m3=qty_m3,
+            trip_count=trips,
+        )
+
         total_revenue += rev
         total_cost += cost
-        total_m3 += qty_m3
+        total_m3 += Decimal(str(qty_m3))
+        total_planned_m3 += Decimal(str(planned))
+        total_monthly_budget += Decimal(str(monthly_budget_usd))
 
-        facilities_summary.append(
-            {
-                "facility_id": r["facility_id"],
-                "facility_name": r["facility_name"],
-                "verified_m3": _round_qty(qty_m3),
-                "lta_unit_rate_m3": lta_rate,
-                "sub_unit_rate_m3": sub_rate,
-                "revenue_usd": _round_money(rev),
-                "subcontractor_cost_usd": _round_money(cost),
-                "gross_margin_usd": _round_money(margin),
-                "margin_pct": round(float(margin / rev * 100), 2) if rev > 0 else 0.0,
-            }
-        )
+        entry = {
+            "facility_id": r["facility_id"],
+            "client_id": r.get("client_id"),
+            "contract_id": r.get("contract_id"),
+            "subcontractor_id": r.get("subcontractor_id"),
+            "vendor_code": r.get("vendor_code"),
+            "vendor_name": r.get("vendor_name"),
+            "facility_name": r["facility_name"],
+            "verified_m3": _round_qty(qty_m3),
+            "verified_trips": trips,
+            "rate_type": rate_type,
+            "client_unit_rate_usd": lta_rate,
+            "lta_unit_rate_m3": lta_rate,
+            "cost_rate_usd": sub_rate,
+            "sub_unit_rate_m3": neg_check["effective_cost_per_m3"],
+            "revenue_usd": _round_money(rev),
+            "subcontractor_cost_usd": _round_money(cost),
+            "gross_margin_usd": _round_money(margin),
+            "margin_pct": round(float(margin / rev * 100), 2) if rev > 0 else 0.0,
+            "negative_margin": neg_check["negative_margin"],
+            "spread_per_m3": neg_check["spread_per_m3"],
+            "variance": variance,
+        }
+        facilities_summary.append(entry)
+        if neg_check["negative_margin"]:
+            negative_margin_alerts.append(
+                {
+                    "facility_id": r["facility_id"],
+                    "facility_name": r["facility_name"],
+                    "client_unit_rate_usd": lta_rate,
+                    "effective_cost_per_m3": neg_check["effective_cost_per_m3"],
+                    "spread_per_m3": neg_check["spread_per_m3"],
+                    "vendor_code": r.get("vendor_code"),
+                }
+            )
 
     gross_margin = total_revenue - total_cost
+    budget_cap_usd: Optional[float] = None
+    if contract_id:
+        c_row = tenant_db.fetch_one(
+            "SELECT annual_budget_cap_usd FROM contracts WHERE contract_id = :id",
+            {"id": contract_id},
+        )
+        if c_row and c_row.get("annual_budget_cap_usd") is not None:
+            budget_cap_usd = float(c_row["annual_budget_cap_usd"])
+    else:
+        c_rows = tenant_db.fetch_all(
+            "SELECT COALESCE(SUM(annual_budget_cap_usd), 0) AS total_cap FROM contracts WHERE status = 'active'"
+        )
+        if c_rows and float(c_rows[0].get("total_cap") or 0) > 0:
+            budget_cap_usd = float(c_rows[0]["total_cap"])
+
     return {
         "total_verified_m3": _round_qty(total_m3),
         "total_revenue_usd": _round_money(total_revenue),
@@ -746,12 +1330,29 @@ def get_gross_margin_analytics(tenant_db: DBAdapter) -> dict[str, Any]:
         "margin_pct": round(float(gross_margin / total_revenue * 100), 2)
         if total_revenue > 0
         else 0.0,
+        "negative_margin_count": len(negative_margin_alerts),
+        "negative_margin_alerts": negative_margin_alerts,
+        "budget_cap_status": evaluate_budget_cap(
+            utilized_usd=_round_money(total_revenue),
+            budget_cap_usd=budget_cap_usd,
+        ),
+        "monthly_variance": calculate_monthly_variance(
+            planned_m3=float(total_planned_m3),
+            actual_m3=float(total_m3),
+            monthly_budget_usd=float(total_monthly_budget),
+            actual_billed_usd=_round_money(total_revenue),
+        ),
+        "filters": {
+            "client_id": client_id,
+            "contract_id": contract_id,
+            "subcontractor_id": subcontractor_id,
+        },
         "facilities": facilities_summary,
     }
 
 
 # ---------------------------------------------------------------------------
-# 5. Daily Deliveries (365-Day Matrix + Waybill/FRC Compliance + Verification)
+# 5. Daily Deliveries (365-Day Matrix + Waybill/FRC/PoD Compliance + Verification)
 # ---------------------------------------------------------------------------
 
 def create_delivery(
@@ -762,17 +1363,36 @@ def create_delivery(
 ) -> dict[str, Any]:
     facility_id = int(payload.get("facility_id", 0))
     delivery_date = _iso_date(payload.get("delivery_date", ""))
-    qty_liters = int(payload.get("qty_liters", -1))
+    qty_liters_raw = payload.get("qty_liters")
+    delivered_m3_raw = payload.get("delivered_m3")
+    if qty_liters_raw is None and delivered_m3_raw is not None:
+        qty_liters = int(round(float(delivered_m3_raw) * 1000))
+        delivered_m3 = _round_qty(float(delivered_m3_raw))
+    else:
+        qty_liters = int(qty_liters_raw if qty_liters_raw is not None else -1)
+        delivered_m3 = _round_qty(qty_liters / 1000.0) if qty_liters >= 0 else 0.0
+
     if facility_id <= 0 or not delivery_date:
         raise ServiceError(400, "facility_id and delivery_date are required.")
     if qty_liters < 0:
         raise ServiceError(400, "qty_liters must be >= 0.")
 
-    frc = payload.get("frc_mg_l")
-    if frc is not None:
-        frc = float(frc)
+    frc_input = payload.get("frc_chlorine_ppm")
+    if frc_input is None:
+        frc_input = payload.get("frc_mg_l")
+    frc: Optional[float] = None
+    if frc_input is not None:
+        frc = float(frc_input)
         if frc < 0 or frc > 5.0:
-            raise ServiceError(400, "frc_mg_l chlorine reading must be between 0.0 and 5.0 mg/L.")
+            raise ServiceError(400, "FRC chlorine reading must be between 0.0 and 5.0 ppm.")
+
+    trip_count = int(payload.get("trip_count", 1))
+    if trip_count < 0:
+        raise ServiceError(400, "trip_count must be >= 0.")
+
+    planned_m3 = float(payload.get("planned_m3", 0))
+    if planned_m3 < 0:
+        raise ServiceError(400, "planned_m3 must be >= 0.")
 
     if actor["role"] == "subcontractor":
         assigned = tenant_db.fetch_one(
@@ -784,36 +1404,67 @@ def create_delivery(
         )
         if not assigned:
             raise ServiceError(
-                403, "Subcontractor is not assigned to this health facility."
+                403, "Subcontractor is not assigned to this facility."
             )
+
+    client_id = payload.get("client_id")
+    contract_id = payload.get("contract_id")
+    if not client_id or not contract_id:
+        fac_row = tenant_db.fetch_one(
+            "SELECT client_id, contract_id FROM health_facilities WHERE id = :id",
+            {"id": facility_id},
+        )
+        if fac_row:
+            client_id = client_id or fac_row.get("client_id")
+            contract_id = contract_id or fac_row.get("contract_id")
+
+    frc_min, frc_max = _get_client_frc_bounds(tenant_db, client_id)
+    frc_eval = evaluate_frc_compliance(frc, min_ppm=frc_min, max_ppm=frc_max)
 
     tenant_db.execute(
         """
         INSERT INTO daily_deliveries (
-            facility_id, delivery_date, qty_liters,
-            waybill_no, truck_plate, driver_name,
-            frc_mg_l, tanker_clean, status, entered_by, remarks
+            client_id, contract_id, facility_id,
+            subcontractor_id, vendor_code, vendor_name,
+            delivery_date, planned_m3, delivered_m3, qty_liters, trip_count,
+            waybill_no, delivery_note_ref, truck_plate, driver_name,
+            frc_chlorine_ppm, frc_mg_l, tanker_clean, pod_signed,
+            status, entered_by, remarks
         ) VALUES (
-            :facility_id, :delivery_date, :qty_liters,
-            :waybill_no, :truck_plate, :driver_name,
-            :frc_mg_l, :tanker_clean, 'Pending', :entered_by, :remarks
+            :client_id, :contract_id, :facility_id,
+            :subcontractor_id, :vendor_code, :vendor_name,
+            :delivery_date, :planned_m3, :delivered_m3, :qty_liters, :trip_count,
+            :waybill_no, :delivery_note_ref, :truck_plate, :driver_name,
+            :frc_chlorine_ppm, :frc_mg_l, :tanker_clean, :pod_signed,
+            'Pending', :entered_by, :remarks
         )
         """,
         {
+            "client_id": client_id,
+            "contract_id": contract_id,
             "facility_id": facility_id,
+            "subcontractor_id": payload.get("subcontractor_id") or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+            "vendor_code": payload.get("vendor_code"),
+            "vendor_name": payload.get("vendor_name"),
             "delivery_date": delivery_date,
+            "planned_m3": planned_m3,
+            "delivered_m3": delivered_m3,
             "qty_liters": qty_liters,
+            "trip_count": trip_count,
             "waybill_no": payload.get("waybill_no"),
+            "delivery_note_ref": payload.get("delivery_note_ref"),
             "truck_plate": payload.get("truck_plate"),
             "driver_name": payload.get("driver_name"),
+            "frc_chlorine_ppm": frc,
             "frc_mg_l": frc,
             "tanker_clean": bool(payload.get("tanker_clean", True)),
+            "pod_signed": bool(payload.get("pod_signed", False)),
             "entered_by": str(actor["sub"]),
             "remarks": payload.get("remarks"),
         },
     )
     tenant_db.commit()
-    return (
+    created = (
         tenant_db.fetch_one(
             """
             SELECT * FROM daily_deliveries
@@ -824,22 +1475,35 @@ def create_delivery(
         )
         or {}
     )
+    if created:
+        created["frc_compliance"] = frc_eval
+    return created
 
 
 def list_deliveries(
     tenant_db: DBAdapter,
     *,
     facility_id: Optional[int] = None,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     status: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
+    vendor_code: Optional[str] = None,
+    pod_signed: Optional[bool] = None,
 ) -> list[dict[str, Any]]:
     clauses = ["1=1"]
     params: dict[str, Any] = {}
     if facility_id is not None:
         clauses.append("d.facility_id = :facility_id")
         params["facility_id"] = facility_id
+    if client_id:
+        clauses.append("COALESCE(d.client_id, hf.client_id) = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("COALESCE(d.contract_id, hf.contract_id) = :contract_id")
+        params["contract_id"] = contract_id
     if start_date:
         clauses.append("d.delivery_date >= :start_date")
         params["start_date"] = _iso_date(start_date)
@@ -849,9 +1513,15 @@ def list_deliveries(
     if status:
         clauses.append("d.status = :status")
         params["status"] = status
+    if vendor_code:
+        clauses.append("d.vendor_code = :vendor_code")
+        params["vendor_code"] = vendor_code
+    if pod_signed is not None:
+        clauses.append("d.pod_signed = :pod_signed")
+        params["pod_signed"] = bool(pod_signed)
     if subcontractor_id is not None:
         clauses.append(
-            "d.facility_id IN (SELECT facility_id FROM subcontractor_rates WHERE subcontractor_id = :sub_id)"
+            "(d.subcontractor_id = :sub_id OR d.facility_id IN (SELECT facility_id FROM subcontractor_rates WHERE subcontractor_id = :sub_id))"
         )
         params["sub_id"] = subcontractor_id
 
@@ -916,10 +1586,26 @@ def generate_client_invoice(
     if not period_start or not period_end or period_end < period_start:
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
 
-    client_name = str(payload.get("client_name", "WHO Yemen")).strip() or "WHO Yemen"
+    client_id = payload.get("client_id")
+    contract_id = payload.get("contract_id")
+    resolved_client_name = str(payload.get("client_name") or "").strip()
+    currency = str(payload.get("currency") or "USD").strip().upper() or "USD"
+    if client_id:
+        client_row = tenant_db.fetch_one(
+            "SELECT client_name, currency FROM clients WHERE client_id = :id",
+            {"id": client_id},
+        )
+        if client_row:
+            if not resolved_client_name:
+                resolved_client_name = str(client_row["client_name"])
+            if not payload.get("currency") and client_row.get("currency"):
+                currency = str(client_row["currency"])
+    client_name = resolved_client_name or "Client"
+
     tax_usd = float(payload.get("tax_usd", 0.0))
-    if tax_usd < 0:
-        raise ServiceError(400, "tax_usd must be >= 0.")
+    vat_or_fee_usd = float(payload.get("vat_or_fee_usd", 0.0))
+    if tax_usd < 0 or vat_or_fee_usd < 0:
+        raise ServiceError(400, "tax_usd and vat_or_fee_usd must be >= 0.")
 
     is_credit_adjustment = bool(payload.get("is_credit_adjustment", False))
     adjustment_reason = str(payload.get("adjustment_reason", "") or "").strip()
@@ -931,21 +1617,32 @@ def generate_client_invoice(
 
     facility_ids = payload.get("facility_ids")
     params: dict[str, Any] = {"start": period_start, "end": period_end}
-    fac_filter = ""
+    extra_filters: list[str] = []
     if facility_ids:
         placeholders = []
         for idx, fid in enumerate(facility_ids):
             key = f"fid_{idx}"
             placeholders.append(f":{key}")
             params[key] = int(fid)
-        fac_filter = f" AND d.facility_id IN ({', '.join(placeholders)})"
+        extra_filters.append(f"d.facility_id IN ({', '.join(placeholders)})")
+    if client_id:
+        extra_filters.append("COALESCE(d.client_id, hf.client_id) = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        extra_filters.append("COALESCE(d.contract_id, hf.contract_id) = :contract_id")
+        params["contract_id"] = contract_id
+    fac_filter = f" AND {' AND '.join(extra_filters)}" if extra_filters else ""
 
     verified_groups = tenant_db.fetch_all(
         f"""
         SELECT
             hf.id AS facility_id,
+            hf.client_id,
+            hf.contract_id,
             hf.name AS facility_name,
             hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
+            lr.rate_code,
+            lr.client_unit_rate_usd,
             lr.water_cost_m3, lr.asphalt_km_rate, lr.non_asphalt_km_rate, lr.pumpy_km_rate,
             SUM(d.qty_liters) AS total_liters
         FROM daily_deliveries d
@@ -955,7 +1652,9 @@ def generate_client_invoice(
           AND d.delivery_date >= :start
           AND d.delivery_date <= :end
           {fac_filter}
-        GROUP BY hf.id, hf.name, hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
+        GROUP BY hf.id, hf.client_id, hf.contract_id, hf.name,
+                 hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
+                 lr.rate_code, lr.client_unit_rate_usd,
                  lr.water_cost_m3, lr.asphalt_km_rate, lr.non_asphalt_km_rate, lr.pumpy_km_rate
         ORDER BY hf.id ASC
         """,
@@ -965,7 +1664,7 @@ def generate_client_invoice(
     if not verified_groups:
         raise ServiceError(
             400,
-            "No Verified daily deliveries found for the selected date range and facilities.",
+            "No Verified daily deliveries found for the selected date range and filters.",
         )
 
     # Duplicate-billing overlap guard (blocked unless explicit credit/adjustment)
@@ -1022,21 +1721,50 @@ def generate_client_invoice(
             km_non_asphalt=grp["km_non_asphalt"],
             km_pumpy=grp["km_pumpy"],
         )
-        line_total = Decimal(str(_round_money(qty_m3 * Decimal(str(unit_rate)))))
+        line_total = Decimal(str(calculate_client_revenue(float(qty_m3), unit_rate)))
         total_liters += liters
         total_m3 += qty_m3
         subtotal += line_total
         lines.append(
             {
+                "client_id": grp.get("client_id") or client_id,
+                "contract_id": grp.get("contract_id") or contract_id,
                 "facility_id": grp["facility_id"],
+                "rate_code": grp.get("rate_code"),
                 "description": f"{grp['facility_name']} ({period_start} to {period_end})",
                 "qty_m3": _round_qty(qty_m3),
+                "client_unit_rate_usd": unit_rate,
                 "unit_rate_m3": unit_rate,
                 "line_total_usd": float(line_total),
             }
         )
 
-    total_usd = _round_money(subtotal + Decimal(str(tax_usd)))
+    total_usd = _round_money(subtotal + Decimal(str(tax_usd)) + Decimal(str(vat_or_fee_usd)))
+
+    # Contract budget cap evaluation (>=85% warning, >=100% hard cap)
+    budget_cap_status = evaluate_budget_cap(utilized_usd=total_usd, budget_cap_usd=None)
+    if contract_id:
+        c_row = tenant_db.fetch_one(
+            "SELECT annual_budget_cap_usd FROM contracts WHERE contract_id = :id",
+            {"id": contract_id},
+        )
+        if c_row and c_row.get("annual_budget_cap_usd") is not None:
+            prior = tenant_db.fetch_one(
+                """
+                SELECT COALESCE(SUM(total_usd), 0) AS billed
+                FROM client_invoices
+                WHERE contract_id = :id AND status <> 'void'
+                """,
+                {"id": contract_id},
+            )
+            cumulative = float((prior or {}).get("billed") or 0) + total_usd
+            budget_cap_status = evaluate_budget_cap(
+                utilized_usd=cumulative,
+                budget_cap_usd=float(c_row["annual_budget_cap_usd"]),
+            )
+            if budget_cap_status["status"] == "blocked" and bool(payload.get("enforce_budget_cap", False)):
+                raise ServiceError(409, budget_cap_status["message"])
+
     due_date = payload.get("due_date") or (
         date.fromisoformat(period_end) + timedelta(days=30)
     ).isoformat()
@@ -1047,24 +1775,30 @@ def generate_client_invoice(
     tenant_db.execute(
         """
         INSERT INTO client_invoices (
-            id, invoice_no, client_name, period_start, period_end,
-            total_liters, total_m3, subtotal_usd, tax_usd, total_usd,
+            id, invoice_no, client_id, contract_id, client_name, currency,
+            period_start, period_end,
+            total_liters, total_m3, subtotal_usd, vat_or_fee_usd, tax_usd, total_usd,
             paid_usd, due_date, status, notes
         ) VALUES (
-            :id, :invoice_no, :client_name, :period_start, :period_end,
-            :total_liters, :total_m3, :subtotal_usd, :tax_usd, :total_usd,
+            :id, :invoice_no, :client_id, :contract_id, :client_name, :currency,
+            :period_start, :period_end,
+            :total_liters, :total_m3, :subtotal_usd, :vat_or_fee_usd, :tax_usd, :total_usd,
             0, :due_date, 'draft', :notes
         )
         """,
         {
             "id": invoice_id,
             "invoice_no": invoice_no,
+            "client_id": client_id,
+            "contract_id": contract_id,
             "client_name": client_name,
+            "currency": currency,
             "period_start": period_start,
             "period_end": period_end,
             "total_liters": total_liters,
             "total_m3": _round_qty(total_m3),
             "subtotal_usd": _round_money(subtotal),
+            "vat_or_fee_usd": _round_money(vat_or_fee_usd),
             "tax_usd": _round_money(tax_usd),
             "total_usd": total_usd,
             "due_date": _iso_date(due_date),
@@ -1076,9 +1810,11 @@ def generate_client_invoice(
         tenant_db.execute(
             """
             INSERT INTO client_invoice_lines (
-                invoice_id, facility_id, description, qty_m3, unit_rate_m3, line_total_usd
+                invoice_id, client_id, contract_id, facility_id, rate_code,
+                description, qty_m3, client_unit_rate_usd, unit_rate_m3, line_total_usd
             ) VALUES (
-                :invoice_id, :facility_id, :description, :qty_m3, :unit_rate_m3, :line_total_usd
+                :invoice_id, :client_id, :contract_id, :facility_id, :rate_code,
+                :description, :qty_m3, :client_unit_rate_usd, :unit_rate_m3, :line_total_usd
             )
             """,
             {"invoice_id": invoice_id, **line},
@@ -1091,12 +1827,28 @@ def generate_client_invoice(
         "SELECT * FROM client_invoice_lines WHERE invoice_id = :id ORDER BY id ASC",
         {"id": invoice_id},
     )
+    invoice["budget_cap_status"] = budget_cap_status
     return invoice
 
 
-def list_client_invoices(tenant_db: DBAdapter) -> list[dict[str, Any]]:
+def list_client_invoices(
+    tenant_db: DBAdapter,
+    *,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
+    if client_id:
+        clauses.append("client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
     invoices = tenant_db.fetch_all(
-        "SELECT * FROM client_invoices ORDER BY created_at DESC, invoice_no DESC"
+        f"SELECT * FROM client_invoices WHERE {where_sql} ORDER BY created_at DESC, invoice_no DESC",
+        params,
     )
     for inv in invoices:
         inv["lines"] = tenant_db.fetch_all(
@@ -1123,7 +1875,7 @@ def update_client_invoice_status(
 
 
 # ---------------------------------------------------------------------------
-# 7. Subcontractor Invoicing (Submission, Approval/Rejection, Payouts)
+# 7. Subcontractor Invoicing & Payment Certificates (PoD Gate + Net Payable)
 # ---------------------------------------------------------------------------
 
 def submit_subcontractor_invoice(
@@ -1138,69 +1890,189 @@ def submit_subcontractor_invoice(
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
 
     waybill_bundle_url = validate_safe_url(payload.get("waybill_bundle_url"), "waybill_bundle_url")
+    retention_usd = float(payload.get("retention_usd", 0.0))
+    penalties_usd = float(payload.get("penalties_usd", 0.0))
+    advances_usd = float(payload.get("advances_usd", 0.0))
+    if min(retention_usd, penalties_usd, advances_usd) < 0:
+        raise ServiceError(400, "retention_usd, penalties_usd, and advances_usd must be >= 0.")
 
-    delivered_groups = tenant_db.fetch_all(
-        """
+    client_id = payload.get("client_id")
+    contract_id = payload.get("contract_id")
+    require_pod_signed = bool(payload.get("require_pod_signed", True))
+
+    clauses = [
+        "d.delivery_date >= :start",
+        "d.delivery_date <= :end",
+        "d.status IN ('Pending', 'Verified')",
+    ]
+    params: dict[str, Any] = {"sub_id": subcontractor_id, "start": period_start, "end": period_end}
+    if client_id:
+        clauses.append("COALESCE(d.client_id, hf.client_id) = :client_id")
+        params["client_id"] = client_id
+    if contract_id:
+        clauses.append("COALESCE(d.contract_id, hf.contract_id) = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
+
+    candidate_rows = tenant_db.fetch_all(
+        f"""
         SELECT
+            d.id AS delivery_id,
+            d.delivery_date,
+            d.qty_liters,
+            COALESCE(d.trip_count, 1) AS trip_count,
+            d.waybill_no,
+            d.pod_signed,
+            d.truck_plate,
             hf.id AS facility_id,
+            hf.client_id,
+            hf.contract_id,
             hf.name AS facility_name,
             hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
-            sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate,
-            SUM(d.qty_liters) AS total_liters
+            sr.vendor_code, sr.vendor_name,
+            sr.cost_rate_usd, sr.rate_type,
+            sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
         FROM daily_deliveries d
         JOIN health_facilities hf ON hf.id = d.facility_id
         JOIN subcontractor_rates sr
           ON sr.facility_id = hf.id AND sr.subcontractor_id = :sub_id
-        WHERE d.delivery_date >= :start
-          AND d.delivery_date <= :end
-          AND d.status IN ('Pending', 'Verified')
-        GROUP BY hf.id, hf.name, hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
-                 sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
-        ORDER BY hf.id ASC
+        WHERE {where_sql}
+        ORDER BY hf.id ASC, d.delivery_date ASC, d.id ASC
         """,
-        {"sub_id": subcontractor_id, "start": period_start, "end": period_end},
+        params,
     )
-    if not delivered_groups:
+
+    if not candidate_rows:
         raise ServiceError(
             400,
             "No eligible deliveries found for this subcontractor in the selected period.",
+        )
+
+    quarantined_deliveries: list[dict[str, Any]] = []
+    grouped: dict[int, dict[str, Any]] = {}
+    for row in candidate_rows:
+        if require_pod_signed:
+            q_reason = _pod_quarantine_reason(row)
+            if q_reason:
+                quarantined_deliveries.append(
+                    {
+                        "delivery_id": row["delivery_id"],
+                        "facility_id": row["facility_id"],
+                        "delivery_date": _iso_date(row["delivery_date"]),
+                        "waybill_no": row.get("waybill_no"),
+                        "pod_signed": bool(row.get("pod_signed")),
+                        "reason": q_reason,
+                    }
+                )
+                continue
+
+        fid = int(row["facility_id"])
+        if fid not in grouped:
+            grouped[fid] = {
+                "facility_id": fid,
+                "client_id": row.get("client_id") or client_id,
+                "contract_id": row.get("contract_id") or contract_id,
+                "facility_name": row["facility_name"],
+                "truck_plate": row.get("truck_plate"),
+                "km_asphalt": row["km_asphalt"],
+                "km_non_asphalt": row["km_non_asphalt"],
+                "km_pumpy": row["km_pumpy"],
+                "vendor_code": row.get("vendor_code"),
+                "vendor_name": row.get("vendor_name"),
+                "cost_rate_usd": row.get("cost_rate_usd"),
+                "rate_type": str(row.get("rate_type") or "per_m3").strip().lower(),
+                "water_cost_m3": row["water_cost_m3"],
+                "asphalt_km_rate": row["asphalt_km_rate"],
+                "non_asphalt_km_rate": row["non_asphalt_km_rate"],
+                "pumpy_km_rate": row["pumpy_km_rate"],
+                "total_liters": 0,
+                "trip_count": 0,
+            }
+        grouped[fid]["total_liters"] += int(row["qty_liters"])
+        grouped[fid]["trip_count"] += int(row["trip_count"] or 1)
+
+    if not grouped:
+        raise ServiceError(
+            400,
+            f"PoD Gate blocked all {len(quarantined_deliveries)} delivery row(s): signed PoD and waybill_no are required for subcontractor payment certificates.",
         )
 
     branding = tenant_db.fetch_one("SELECT invoice_prefix_sub FROM tenant_branding WHERE id = 1")
     prefix = (branding or {}).get("invoice_prefix_sub") or "INV-SUB-"
     invoice_id = str(uuid.uuid4())
     invoice_no = f"{prefix}{period_start.replace('-', '')}-{invoice_id[:6].upper()}"
+    cert_no = str(payload.get("cert_no") or f"CERT-{period_start[:7].replace('-', '')}-{invoice_id[:6].upper()}")
+    billing_period = str(payload.get("billing_period") or period_start[:7])
 
     total_liters = 0
     total_m3 = Decimal("0")
-    total_usd = Decimal("0")
+    gross_usd = Decimal("0")
     lines = []
+    first_grp = next(iter(grouped.values()))
+    vendor_code = payload.get("vendor_code") or first_grp.get("vendor_code")
+    vendor_name = payload.get("vendor_name") or first_grp.get("vendor_name")
 
-    for grp in delivered_groups:
+    for grp in grouped.values():
         liters = int(grp["total_liters"])
         qty_m3 = Decimal(str(liters)) / Decimal("1000")
-        unit_rate = calculate_unit_rate_m3(
-            water_cost_m3=grp["water_cost_m3"],
-            asphalt_km_rate=grp["asphalt_km_rate"],
-            non_asphalt_km_rate=grp["non_asphalt_km_rate"],
-            pumpy_km_rate=grp["pumpy_km_rate"],
-            km_asphalt=grp["km_asphalt"],
-            km_non_asphalt=grp["km_non_asphalt"],
-            km_pumpy=grp["km_pumpy"],
+        trips = int(grp["trip_count"])
+        rate_type = grp["rate_type"]
+        direct_cost = float(grp["cost_rate_usd"]) if grp.get("cost_rate_usd") is not None else 0.0
+        if direct_cost > 0:
+            cost_rate = _round_rate(direct_cost)
+        else:
+            cost_rate = calculate_unit_rate_m3(
+                water_cost_m3=grp["water_cost_m3"],
+                asphalt_km_rate=grp["asphalt_km_rate"],
+                non_asphalt_km_rate=grp["non_asphalt_km_rate"],
+                pumpy_km_rate=grp["pumpy_km_rate"],
+                km_asphalt=grp["km_asphalt"],
+                km_non_asphalt=grp["km_non_asphalt"],
+                km_pumpy=grp["km_pumpy"],
+            )
+            rate_type = "per_m3"
+
+        line_total = Decimal(
+            str(
+                calculate_subcontractor_gross_cost(
+                    rate_type=rate_type,
+                    cost_rate_usd=cost_rate,
+                    verified_m3=float(qty_m3),
+                    trip_count=trips,
+                )
+            )
         )
-        line_total = Decimal(str(_round_money(qty_m3 * Decimal(str(unit_rate)))))
+        effective_unit_m3 = (
+            _round_rate(line_total / qty_m3) if qty_m3 > 0 else cost_rate
+        )
         total_liters += liters
         total_m3 += qty_m3
-        total_usd += line_total
+        gross_usd += line_total
         lines.append(
             {
+                "subcontractor_id": subcontractor_id,
+                "client_id": grp.get("client_id") or client_id,
+                "contract_id": grp.get("contract_id") or contract_id,
                 "facility_id": grp["facility_id"],
+                "truck_plate": grp.get("truck_plate"),
                 "description": f"Haulage: {grp['facility_name']} ({period_start} to {period_end})",
                 "qty_m3": _round_qty(qty_m3),
-                "unit_rate_m3": unit_rate,
+                "trip_count": trips,
+                "rate_type": rate_type,
+                "cost_rate_usd": cost_rate,
+                "unit_rate_m3": effective_unit_m3,
+                "pod_signed": True,
                 "line_total_usd": float(line_total),
             }
         )
+
+    gross_rounded = _round_money(gross_usd)
+    net_payable_usd = calculate_subcontractor_net_payable(
+        gross_amount_usd=gross_rounded,
+        retention_usd=retention_usd,
+        penalties_usd=penalties_usd,
+        advances_usd=advances_usd,
+    )
 
     due_date = payload.get("due_date") or (
         date.fromisoformat(period_end) + timedelta(days=21)
@@ -1209,24 +2081,39 @@ def submit_subcontractor_invoice(
     tenant_db.execute(
         """
         INSERT INTO subcontractor_invoices (
-            id, invoice_no, subcontractor_id, period_start, period_end,
-            total_liters, total_m3, total_usd, paid_usd, due_date,
+            id, invoice_no, cert_no, subcontractor_id, vendor_code, vendor_name,
+            client_id, contract_id, billing_period, period_start, period_end,
+            total_liters, total_m3, gross_amount_usd, retention_usd, penalties_usd,
+            advances_usd, net_payable_usd, total_usd, paid_usd, due_date,
             status, waybill_bundle_url, notes
         ) VALUES (
-            :id, :invoice_no, :sub_id, :period_start, :period_end,
-            :total_liters, :total_m3, :total_usd, 0, :due_date,
+            :id, :invoice_no, :cert_no, :sub_id, :vendor_code, :vendor_name,
+            :client_id, :contract_id, :billing_period, :period_start, :period_end,
+            :total_liters, :total_m3, :gross_amount_usd, :retention_usd, :penalties_usd,
+            :advances_usd, :net_payable_usd, :total_usd, 0, :due_date,
             'submitted', :waybill_bundle_url, :notes
         )
         """,
         {
             "id": invoice_id,
             "invoice_no": invoice_no,
+            "cert_no": cert_no,
             "sub_id": subcontractor_id,
+            "vendor_code": vendor_code,
+            "vendor_name": vendor_name,
+            "client_id": client_id,
+            "contract_id": contract_id,
+            "billing_period": billing_period,
             "period_start": period_start,
             "period_end": period_end,
             "total_liters": total_liters,
             "total_m3": _round_qty(total_m3),
-            "total_usd": _round_money(total_usd),
+            "gross_amount_usd": gross_rounded,
+            "retention_usd": _round_money(retention_usd),
+            "penalties_usd": _round_money(penalties_usd),
+            "advances_usd": _round_money(advances_usd),
+            "net_payable_usd": net_payable_usd,
+            "total_usd": net_payable_usd,
             "due_date": _iso_date(due_date),
             "waybill_bundle_url": waybill_bundle_url,
             "notes": payload.get("notes"),
@@ -1236,9 +2123,13 @@ def submit_subcontractor_invoice(
         tenant_db.execute(
             """
             INSERT INTO subcontractor_invoice_lines (
-                invoice_id, facility_id, description, qty_m3, unit_rate_m3, line_total_usd
+                invoice_id, subcontractor_id, client_id, contract_id, facility_id,
+                truck_plate, description, qty_m3, trip_count, rate_type,
+                cost_rate_usd, unit_rate_m3, pod_signed, line_total_usd
             ) VALUES (
-                :invoice_id, :facility_id, :description, :qty_m3, :unit_rate_m3, :line_total_usd
+                :invoice_id, :subcontractor_id, :client_id, :contract_id, :facility_id,
+                :truck_plate, :description, :qty_m3, :trip_count, :rate_type,
+                :cost_rate_usd, :unit_rate_m3, :pod_signed, :line_total_usd
             )
             """,
             {"invoice_id": invoice_id, **line},
@@ -1251,25 +2142,33 @@ def submit_subcontractor_invoice(
         "SELECT * FROM subcontractor_invoice_lines WHERE invoice_id = :id ORDER BY id ASC",
         {"id": invoice_id},
     )
+    inv["quarantined_deliveries"] = quarantined_deliveries
     return inv
 
 
 def list_subcontractor_invoices(
-    tenant_db: DBAdapter, *, subcontractor_id: Optional[str] = None
+    tenant_db: DBAdapter,
+    *,
+    subcontractor_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: dict[str, Any] = {}
     if subcontractor_id is not None:
-        invoices = tenant_db.fetch_all(
-            """
-            SELECT * FROM subcontractor_invoices
-            WHERE subcontractor_id = :sub_id
-            ORDER BY created_at DESC, invoice_no DESC
-            """,
-            {"sub_id": subcontractor_id},
-        )
-    else:
-        invoices = tenant_db.fetch_all(
-            "SELECT * FROM subcontractor_invoices ORDER BY created_at DESC, invoice_no DESC"
-        )
+        clauses.append("subcontractor_id = :sub_id")
+        params["sub_id"] = subcontractor_id
+    if client_id is not None:
+        clauses.append("client_id = :client_id")
+        params["client_id"] = client_id
+    if contract_id is not None:
+        clauses.append("contract_id = :contract_id")
+        params["contract_id"] = contract_id
+    where_sql = " AND ".join(clauses)
+    invoices = tenant_db.fetch_all(
+        f"SELECT * FROM subcontractor_invoices WHERE {where_sql} ORDER BY created_at DESC, invoice_no DESC",
+        params,
+    )
     for inv in invoices:
         inv["lines"] = tenant_db.fetch_all(
             "SELECT * FROM subcontractor_invoice_lines WHERE invoice_id = :id ORDER BY id ASC",
@@ -1362,9 +2261,9 @@ def record_invoice_payment(
     if invoice_type not in ("client", "subcontractor"):
         raise ServiceError(400, "invoice_type must be 'client' or 'subcontractor'.")
 
-    # Strict RBAC enforcement inside payment service
+    # Strict RBAC enforcement inside payment service (supports generic and legacy roles)
     role = actor["role"]
-    if role == "client_who" and invoice_type != "client":
+    if role in CLIENT_ROLES and invoice_type != "client":
         raise ServiceError(403, "Client users can only submit receipts for client invoices.")
     if role == "subcontractor":
         raise ServiceError(403, "Subcontractors cannot record payouts; view payouts via GET /api/subcontractor/payouts.")
@@ -1388,7 +2287,7 @@ def record_invoice_payment(
         raise ServiceError(400, f"Cannot record payment on a {invoice['status']} invoice.")
 
     # Admin-recorded payments can be auto-confirmed when auto_confirm=True; client submissions start pending
-    status = "confirmed" if (role == "wac_admin" and bool(payload.get("auto_confirm", False))) else "pending"
+    status = "confirmed" if (role in ADMIN_ROLES and bool(payload.get("auto_confirm", False))) else "pending"
     payment_id = str(uuid.uuid4())
     tenant_db.execute(
         """

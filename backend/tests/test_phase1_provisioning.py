@@ -46,8 +46,8 @@ def _pg_to_sqlite_ddl(sql_text: str) -> str:
         "INSERT INTO tenants (\n    id,\n    slug,",
     )
     out = out.replace(
-        "SELECT\n    'wac-ye',",
-        "SELECT\n    '11111111-1111-4111-8111-111111111111',\n    'wac-ye',",
+        "SELECT\n    'wac',",
+        "SELECT\n    '11111111-1111-4111-8111-111111111111',\n    'wac',",
     )
     out = out.replace(
         "INSERT INTO platform_subscriptions (\n    tenant_id,",
@@ -62,8 +62,8 @@ def _pg_to_sqlite_ddl(sql_text: str) -> str:
 
 class TestPhase1SchemasAndProvisioning(unittest.TestCase):
     def test_slug_validation_blocks_injection(self):
-        self.assertEqual(tp.validate_slug("wac-ye"), "wac-ye")
-        self.assertEqual(tp.build_db_name("wac-ye"), "tenant_wac_ye")
+        self.assertEqual(tp.validate_slug("wac"), "wac")
+        self.assertEqual(tp.build_db_name("wac"), "tenant_wac")
         self.assertEqual(tp.build_db_name("Demo-Org-1"), "tenant_demo_org_1")
 
         bad_slugs = [
@@ -91,16 +91,16 @@ class TestPhase1SchemasAndProvisioning(unittest.TestCase):
 
     def test_provisioner_dry_run_and_billing_cycle_other(self):
         cfg = tp.build_provision_config(
-            slug="wac-ye",
+            slug="wac",
             org_name="Alwehda Alarabia Oil Services Co Ltd",
-            subdomain="wac-ye.water-erp.online",
+            subdomain="wac.wts-ye.online",
             plan_code="enterprise",
             billing_cycle="other",
             billing_cycle_other="Bi-Annual Milestone",
         )
         result = tp.provision_tenant_db(cfg, dry_run=True)
-        self.assertEqual(result["db_name"], "tenant_wac_ye")
-        self.assertEqual(result["subdomain"], "wac-ye.water-erp.online")
+        self.assertEqual(result["db_name"], "tenant_wac")
+        self.assertEqual(result["subdomain"], "wac.wts-ye.online")
         self.assertTrue(result["dry_run"])
 
         with self.assertRaises(ValueError):
@@ -144,16 +144,16 @@ class TestPhase1SchemasAndProvisioning(unittest.TestCase):
         self.assertEqual([p[0] for p in plans], ["starter", "pro", "enterprise"])
 
         wac = conn.execute(
-            "SELECT slug, subdomain, db_name, subscription_status FROM tenants WHERE slug = 'wac-ye'"
+            "SELECT slug, subdomain, db_name, subscription_status FROM tenants WHERE slug = 'wac'"
         ).fetchone()
-        self.assertEqual(wac, ("wac-ye", "wac-ye.water-erp.online", "tenant_wac_ye", "active"))
+        self.assertEqual(wac, ("wac", "wac.wts-ye.online", "tenant_wac", "active"))
         conn.close()
 
     def test_tenant_schema_28_lta_rates_and_isolation(self):
         raw_sql = TENANT_SQL_PATH.read_text(encoding="utf-8")
         sqlite_ddl = _pg_to_sqlite_ddl(raw_sql)
 
-        # Provision two completely isolated databases: tenant_wac_ye and tenant_demo
+        # Provision two completely isolated databases: tenant_wac and tenant_demo
         db_wac = sqlite3.connect(":memory:")
         db_demo = sqlite3.connect(":memory:")
         db_wac.executescript(sqlite_ddl)
@@ -194,12 +194,12 @@ class TestPhase1SchemasAndProvisioning(unittest.TestCase):
         ).fetchone()
         self.assertEqual(abyan, (1.0, 0.85, 0.95, 1.2))
 
-        # Insert tenant-specific facility & user into tenant_wac_ye and confirm zero leakage to tenant_demo
+        # Insert tenant-specific facility & user into tenant_wac and confirm zero leakage to tenant_demo
         db_wac.execute(
             "INSERT INTO users (id, email, password_hash, full_name, role, org_name) VALUES (?, ?, ?, ?, 'wac_admin', ?)",
             (
                 "33333333-3333-4333-8333-333333333333",
-                "admin@wac-ye.water-erp.online",
+                "admin@wac.wts-ye.online",
                 tp.hash_password_scrypt("SecureWacAdmin!2026"),
                 "WAC Admin",
                 "Alwehda Alarabia Oil Services Co Ltd",

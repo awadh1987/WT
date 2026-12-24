@@ -1,5 +1,22 @@
 export type PortalRole = 'wac_admin' | 'client_who' | 'subcontractor';
 
+export type GenericPortalRole = 'tenant_admin' | 'client' | 'subcontractor';
+
+export type WtsPortalRole =
+  | 'vendor_admin'
+  | 'water_source_portal'
+  | 'subcontractor_portal'
+  | 'client_portal'
+  | 'beneficiary_portal';
+
+export type AnyPortalRole = WtsPortalRole | PortalRole | GenericPortalRole;
+
+export type RateType = 'per_m3' | 'per_trip';
+
+export type EntityStatus = 'active' | 'inactive' | 'suspended' | 'archived';
+
+export type ContractStatus = 'draft' | 'active' | 'expired' | 'closed';
+
 export type SubscriptionStatus = 'trial' | 'active' | 'past_due' | 'suspended';
 
 export type DeliveryStatus = 'Pending' | 'Verified' | 'Rejected';
@@ -27,6 +44,52 @@ export interface PaymentMethodOption {
   label: string;
 }
 
+export interface Client {
+  clientId: string;
+  tenantId: string;
+  clientCode: string;
+  clientName: string;
+  currency: string;
+  defaultFrcMinPpm: number;
+  defaultFrcMaxPpm: number;
+  status: Extract<EntityStatus, 'active' | 'inactive' | 'archived'>;
+}
+
+export interface Contract {
+  contractId: string;
+  tenantId: string;
+  clientId: string;
+  contractRef: string;
+  contractName: string;
+  currency: string;
+  annualBudgetCapUsd: number;
+  startDate: string;
+  validUntil: string;
+  isLocked: boolean;
+  status: ContractStatus;
+}
+
+export interface BankDetails {
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  ibanOrSwift: string;
+  currency: string;
+}
+
+export interface Subcontractor {
+  subcontractorId: string;
+  tenantId: string;
+  userId?: string;
+  vendorCode: string;
+  vendorName: string;
+  contactPerson: string;
+  phone: string;
+  bankDetails: BankDetails;
+  taxId: string;
+  status: Extract<EntityStatus, 'active' | 'inactive' | 'suspended'>;
+}
+
 export interface TenantBranding {
   displayName: string;
   logoUrl: string;
@@ -38,13 +101,7 @@ export interface TenantBranding {
   invoicePrefixClient: string;
   invoicePrefixSub: string;
   taxId: string;
-  bankDetails: {
-    bankName: string;
-    accountName: string;
-    accountNumber: string;
-    ibanOrSwift: string;
-    currency: string;
-  };
+  bankDetails: BankDetails;
   footerText: string;
   supportEmail: string;
   supportPhone: string;
@@ -70,11 +127,20 @@ export interface PublicTenantInfo {
 
 export interface HealthFacility {
   id: number;
+  clientId?: string;
+  contractId?: string;
+  facilityCode?: string;
   name: string;
   hubFo: string;
   hubFoOther?: string;
+  governorate?: string;
+  district?: string;
   destination: string;
+  category?: string;
+  assignedRateCode?: string;
   ltaRateId: number;
+  dailyTargetM3?: number;
+  monthlyCapM3?: number;
   monthlyLiters: number;
   durationMonths: number;
   kmAsphalt: number;
@@ -88,7 +154,16 @@ export interface SubcontractorRate {
   id: number;
   subcontractorId: string;
   subcontractorName: string;
+  vendorCode?: string;
+  vendorName?: string;
+  clientId?: string;
+  contractId?: string;
+  governorate?: string;
   facilityId: number;
+  truckPlate?: string;
+  truckCapacityM3?: number;
+  costRateUsd?: number;
+  rateType?: RateType;
   waterCostM3: number;
   asphaltKmRate: number;
   nonAsphaltKmRate: number;
@@ -97,36 +172,61 @@ export interface SubcontractorRate {
 
 export interface DailyDelivery {
   id: number;
+  clientId?: string;
+  contractId?: string;
   facilityId: number;
+  subcontractorId?: string;
+  vendorCode?: string;
+  vendorName?: string;
   deliveryDate: string; // YYYY-MM-DD
+  plannedM3?: number;
+  deliveredM3?: number;
   qtyLiters: number;
+  tripCount?: number;
   waybillNo: string;
+  deliveryNoteRef?: string;
   truckPlate: string;
   driverName: string;
+  frcChlorinePpm?: number | null;
   frcMgL: number | null;
   tankerClean: boolean;
+  podSigned?: boolean;
   status: DeliveryStatus;
   remarks?: string;
 }
 
 export interface InvoiceLine {
+  clientId?: string;
+  contractId?: string;
+  subcontractorId?: string;
   facilityId: number;
   facilityName: string;
+  rateCode?: string;
+  truckPlate?: string;
   description: string;
   qtyM3: number;
+  tripCount?: number;
+  rateType?: RateType;
+  clientUnitRateUsd?: number;
+  costRateUsd?: number;
   unitRateM3: number;
+  podSigned?: boolean;
   lineTotalUsd: number;
 }
 
 export interface ClientInvoice {
   id: string;
   invoiceNo: string;
+  clientId?: string;
+  contractId?: string;
   clientName: string;
+  currency?: string;
   periodStart: string;
   periodEnd: string;
   totalLiters: number;
   totalM3: number;
   subtotalUsd: number;
+  vatOrFeeUsd?: number;
   taxUsd: number;
   totalUsd: number;
   paidUsd: number;
@@ -139,12 +239,23 @@ export interface ClientInvoice {
 export interface SubcontractorInvoice {
   id: string;
   invoiceNo: string;
+  certNo?: string;
   subcontractorId: string;
   subcontractorName: string;
+  vendorCode?: string;
+  vendorName?: string;
+  clientId?: string;
+  contractId?: string;
+  billingPeriod?: string;
   periodStart: string;
   periodEnd: string;
   totalLiters: number;
   totalM3: number;
+  grossAmountUsd?: number;
+  retentionUsd?: number;
+  penaltiesUsd?: number;
+  advancesUsd?: number;
+  netPayableUsd?: number;
   totalUsd: number;
   paidUsd: number;
   dueDate: string;
@@ -180,9 +291,294 @@ export interface PlatformPaymentRecord {
   createdAt: string;
 }
 
+export type WaterSourceApprovalStatus =
+  | 'pending_test'
+  | 'pending_client_approval'
+  | 'approved'
+  | 'suspended'
+  | 'rejected';
+
+export type WaterQualityTestType = 'baseline' | 'periodic' | 'incident_retest';
+
+export type ClientApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export type TankerF01Status = 'pass' | 'fail' | 'expired';
+
+export type MonthlyPlanStatus = 'draft' | 'approved' | 'in_progress' | 'completed' | 'cancelled';
+
+export type DispatchTripStatus =
+  | 'scheduled'
+  | 'loading'
+  | 'in_transit'
+  | 'delivered_pending_sub_proof'
+  | 'delivered_pending_beneficiary'
+  | 'confirmed'
+  | 'rejected';
+
+export type BeneficiaryReceiptStatus = 'pending' | 'confirmed' | 'rejected';
+
+export type CapaIncidentType =
+  | 'water_quality'
+  | 'seal_broken'
+  | 'delay'
+  | 'breakdown'
+  | 'security'
+  | 'short_volume';
+
+export type CapaSeverity = 'high' | 'medium' | 'low';
+
+export type CapaStatus = 'open' | 'in_progress' | 'closed';
+
+export type BankAccountOwnerType = 'vendor' | 'subcontractor';
+
+export type ClientInvoiceGreenLightStatus = 'locked' | 'green_lit' | 'invoiced' | 'paid';
+
+export type SubcontractorPayoutStatus = 'pending_proof' | 'verified' | 'paid';
+
+export type AuditOutcome = 'allowed' | 'denied';
+
+export interface TenantUser {
+  id: string;
+  email: string;
+  fullName: string;
+  role: AnyPortalRole;
+  orgName: string;
+  vendorId?: string;
+  clientId?: string;
+  subcontractorId?: string;
+  sourceId?: string;
+  beneficiaryId?: number;
+  createdByUserId?: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface WaterSource {
+  id: string;
+  tenantId: string;
+  vendorId: string;
+  name: string;
+  code: string;
+  governorate: string;
+  district?: string;
+  gpsLat?: number;
+  gpsLng?: number;
+  ownerName?: string;
+  ownerPhone?: string;
+  authorityApprovalNo?: string;
+  dailyCapacityM3: number;
+  costPerM3Usd: number;
+  approvalStatus: WaterSourceApprovalStatus;
+  isBackup: boolean;
+  createdAt: string;
+}
+
+export interface WaterQualityTest {
+  id: string;
+  sourceId: string;
+  clientId: string;
+  contractId?: string;
+  testType: WaterQualityTestType;
+  ph?: number;
+  turbidityNtu?: number;
+  frcMgL?: number;
+  tds?: number;
+  fecalColiformCfu?: number;
+  labName: string;
+  certificateRef: string;
+  submittedByVendorId?: string;
+  clientApprovalStatus: ClientApprovalStatus;
+  clientApprovedBy?: string;
+  clientApprovedAt?: string;
+  expiresAt?: string;
+  createdAt?: string;
+}
+
+export interface FleetTanker {
+  id: string;
+  subcontractorId: string;
+  plateNo: string;
+  internalCode?: string;
+  capacityM3: number;
+  tankMaterial?: string;
+  isBackupFleet: boolean;
+  lastSterilizationDate?: string;
+  nextSterilizationDue?: string;
+  quarterlyF01Status: TankerF01Status;
+  quarterlyF01Due?: string;
+  active: boolean;
+  createdAt?: string;
+}
+
+export interface MonthlyPlan {
+  id: string;
+  clientId: string;
+  contractId: string;
+  beneficiaryId: number;
+  monthYyyyMm: string;
+  targetLiters: number;
+  approvedSourceId?: string;
+  assignedSubcontractorId?: string;
+  status: MonthlyPlanStatus;
+  createdAt?: string;
+}
+
+export interface DispatchTrip {
+  id: string;
+  waybillNo: string;
+  clientWaybillRef?: string;
+  subJobRef?: string;
+  planId?: string;
+  sourceId: string;
+  subcontractorId: string;
+  tankerId: string;
+  beneficiaryId: number;
+  clientId: string;
+  contractId?: string;
+  driverName: string;
+  driverPhone?: string;
+  // F-04 Readiness
+  f04Ok: boolean;
+  f04CheckedAt?: string;
+  // F-05 Filling & Chlorination
+  volumeLoadedL?: number;
+  chlorineMethod?: string;
+  chlorineDosageG?: number;
+  contactTimeMinutes?: number;
+  sourceFrcMgL?: number;
+  sourceTurbidityNtu?: number;
+  topHatchSealId?: string;
+  dischargeValveSealId?: string;
+  departedAt?: string;
+  // F-06 Delivery & Beneficiary Verification
+  arrivedAt?: string;
+  sealsIntact?: boolean;
+  deliveryFrcMgL?: number;
+  deliveryTurbidityNtu?: number;
+  tasteOk?: boolean;
+  visualOk?: boolean;
+  smellOk?: boolean;
+  volumeReceivedL?: number;
+  beneficiaryStatus: BeneficiaryReceiptStatus;
+  beneficiaryConfirmedAt?: string;
+  beneficiaryNotes?: string;
+  status: DispatchTripStatus;
+  clientInvoiceGreenLight?: ClientInvoiceGreenLightStatus;
+  subcontractorPayoutStatus?: SubcontractorPayoutStatus;
+  etaAt?: string;
+  createdAt?: string;
+}
+
+export interface CapaIncident {
+  id: string;
+  tripId?: string;
+  sourceId?: string;
+  tankerId?: string;
+  incidentType: CapaIncidentType;
+  severity: CapaSeverity;
+  slaHours: number;
+  rootCause?: string;
+  correctiveAction?: string;
+  status: CapaStatus;
+  dueAt?: string;
+  closedAt?: string;
+  createdAt?: string;
+}
+
+export interface BankAccount {
+  id: string;
+  tenantId: string;
+  ownerType: BankAccountOwnerType;
+  ownerId: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  ibanOrSwift?: string;
+  currency: string;
+  isPrimary: boolean;
+  isActive: boolean;
+  createdAt?: string;
+}
+
+export interface SettlementLedgerEntry {
+  id: string;
+  tenantId: string;
+  tripId?: string;
+  clientInvoiceId?: string;
+  subcontractorInvoiceId?: string;
+  clientId: string;
+  subcontractorId: string;
+  vendorBankAccountId?: string;
+  subcontractorBankAccountId?: string;
+  clientAmountUsd: number;
+  subcontractorAmountUsd: number;
+  grossMarginUsd: number;
+  clientInvoiceGreenLight: ClientInvoiceGreenLightStatus;
+  subcontractorPayoutStatus: SubcontractorPayoutStatus;
+  referenceNo?: string;
+  notes?: string;
+  updatedAt?: string;
+  createdAt?: string;
+}
+
+export interface AccessAuditLog {
+  id: string;
+  tenantId: string;
+  actorUserId?: string;
+  actorRole: AnyPortalRole | 'super_admin';
+  action: string;
+  resourceType: string;
+  resourceId?: string;
+  targetRole?: string;
+  outcome: AuditOutcome;
+  reason?: string;
+  ipAddress?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type InvitePortalRole =
+  | 'client_portal'
+  | 'subcontractor_portal'
+  | 'water_source_portal'
+  | 'beneficiary_portal';
+
+export type PortalInviteStatus = 'active' | 'redeemed' | 'revoked' | 'expired';
+
+export interface PortalInviteLink {
+  id: string;
+  tenantId: string;
+  portalRole: InvitePortalRole;
+  tokenHash: string;
+  /** Held strictly in memory for issuance copy/preview; omitted in persisted/redacted views. */
+  rawToken?: string;
+  label: string;
+  targetHost: string;
+  inviteUrl: string;
+  invitePath: string;
+  previewPath: string;
+  inviteEmail?: string;
+  clientId?: string;
+  subcontractorId?: string;
+  sourceId?: string;
+  beneficiaryId?: number;
+  singleUse: boolean;
+  maxUses: number;
+  useCount: number;
+  status: PortalInviteStatus;
+  expiresAt: string;
+  redeemedAt?: string;
+  revokedAt?: string;
+  createdByRole: WtsPortalRole;
+  createdAt: string;
+}
+
 export interface TenantWorkspaceData {
   info: PublicTenantInfo;
   branding: TenantBranding;
+  clients: Client[];
+  contracts: Contract[];
+  subcontractors: Subcontractor[];
   facilities: HealthFacility[];
   subcontractorRates: SubcontractorRate[];
   deliveries: DailyDelivery[];
@@ -190,4 +586,15 @@ export interface TenantWorkspaceData {
   subcontractorInvoices: SubcontractorInvoice[];
   payments: InvoicePayment[];
   platformPayments: PlatformPaymentRecord[];
+  users?: TenantUser[];
+  waterSources?: WaterSource[];
+  waterQualityTests?: WaterQualityTest[];
+  fleetTankers?: FleetTanker[];
+  monthlyPlans?: MonthlyPlan[];
+  dispatchTrips?: DispatchTrip[];
+  capaIncidents?: CapaIncident[];
+  bankAccounts?: BankAccount[];
+  settlementLedger?: SettlementLedgerEntry[];
+  accessAuditLogs?: AccessAuditLog[];
+  portalInvites?: PortalInviteLink[];
 }

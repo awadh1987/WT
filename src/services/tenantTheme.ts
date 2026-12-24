@@ -29,7 +29,9 @@ export function applyWhiteLabelTheme(params: {
     link.rel = 'icon';
     document.head.appendChild(link);
   }
-  link.href = params.faviconUrl || '/assets/wac_logo.png';
+  const neutralFavicon =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230F766E'/%3E%3Cpath d='M16 6c-4 6-7 9.6-7 13a7 7 0 0 0 14 0c0-3.4-3-7-7-13z' fill='%23FFFFFF'/%3E%3C/svg%3E";
+  link.href = params.isPlatformRoot ? neutralFavicon : params.faviconUrl || neutralFavicon;
 }
 
 export interface ApiTenantInfoResponse {

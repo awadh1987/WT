@@ -3,10 +3,21 @@ import { Upload, X } from 'lucide-react';
 import { PaymentMethodCode } from '../types/erp';
 import { PAYMENT_METHODS, formatUsd, validatePaymentInput } from '../utils/erpLogic';
 
+interface NetPayableBreakdown {
+  grossAmountUsd: number;
+  retentionUsd: number;
+  penaltiesUsd: number;
+  advancesUsd: number;
+  netPayableUsd: number;
+}
+
 interface PaymentModalProps {
   title: string;
   subtitle: string;
   defaultAmountUsd: number;
+  counterpartyLabel?: string;
+  counterpartyName?: string;
+  netPayableBreakdown?: NetPayableBreakdown;
   allowAutoConfirm?: boolean;
   onClose: () => void;
   onSubmit: (data: {
@@ -24,6 +35,9 @@ export function PaymentModal({
   title,
   subtitle,
   defaultAmountUsd,
+  counterpartyLabel,
+  counterpartyName,
+  netPayableBreakdown,
   allowAutoConfirm = false,
   onClose,
   onSubmit,
@@ -68,9 +82,9 @@ export function PaymentModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="payment-modal-title"
-      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-md border border-slate-700 rounded-lg bg-[#0F172A] p-6 space-y-5">
+      <div className="w-full max-w-md border border-slate-700 rounded-lg bg-[#0F172A] p-6 space-y-4 my-auto">
         <div className="flex items-start justify-between gap-4">
           <div>
             <h3 id="payment-modal-title" className="text-base font-semibold text-slate-50">
@@ -87,6 +101,41 @@ export function PaymentModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {(counterpartyName || netPayableBreakdown) && (
+          <div className="rounded-md border border-slate-800 bg-[#0B1120] p-3 text-xs space-y-1.5">
+            {counterpartyName && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">{counterpartyLabel ?? 'Counterparty'}</span>
+                <span className="font-medium text-slate-100 text-right">{counterpartyName}</span>
+              </div>
+            )}
+            {netPayableBreakdown && (
+              <dl className="pt-1.5 mt-1.5 border-t border-slate-800/80 space-y-1 font-mono tabular-nums">
+                <div className="flex justify-between text-slate-400">
+                  <dt className="font-sans">Gross Cost</dt>
+                  <dd>{formatUsd(netPayableBreakdown.grossAmountUsd)}</dd>
+                </div>
+                <div className="flex justify-between text-amber-300/90">
+                  <dt className="font-sans">Retention</dt>
+                  <dd>- {formatUsd(netPayableBreakdown.retentionUsd)}</dd>
+                </div>
+                <div className="flex justify-between text-amber-300/90">
+                  <dt className="font-sans">Penalties</dt>
+                  <dd>- {formatUsd(netPayableBreakdown.penaltiesUsd)}</dd>
+                </div>
+                <div className="flex justify-between text-amber-300/90">
+                  <dt className="font-sans">Advances</dt>
+                  <dd>- {formatUsd(netPayableBreakdown.advancesUsd)}</dd>
+                </div>
+                <div className="flex justify-between text-emerald-300 font-semibold border-t border-slate-800 pt-1">
+                  <dt className="font-sans">Net Payable</dt>
+                  <dd>{formatUsd(netPayableBreakdown.netPayableUsd)}</dd>
+                </div>
+              </dl>
+            )}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div className="space-y-1.5">
@@ -133,7 +182,7 @@ export function PaymentModal({
                 type="text"
                 value={paymentMethodOther}
                 onChange={(e) => setPaymentMethodOther(e.target.value)}
-                placeholder="e.g. CAC Bank Aden Escrow Transfer"
+                placeholder="e.g. Regional Bank Escrow Transfer"
                 className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
               />
             </div>

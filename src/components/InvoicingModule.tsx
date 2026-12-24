@@ -1,14 +1,24 @@
-import { FormEvent, useState } from 'react';
-import { Check, CreditCard, Eye, FileText, X } from 'lucide-react';
+import { FormEvent, useMemo, useState } from 'react';
+import { Check, CreditCard, Eye, FileText, ShieldAlert, X } from 'lucide-react';
 import {
+  Client,
   ClientInvoice,
+  Contract,
   InvoicePayment,
   PaymentMethodCode,
   PortalRole,
+  Subcontractor,
   SubcontractorInvoice,
   TenantWorkspaceData,
 } from '../types/erp';
-import { formatPaymentMethodLabel, formatUsd } from '../utils/erpLogic';
+import {
+  calculateSubcontractorGrossCost,
+  calculateSubcontractorNetPayable,
+  formatPaymentMethodLabel,
+  formatUsd,
+  getFacilitySubUnitRate,
+  partitionDeliveriesByPodGate,
+} from '../utils/erpLogic';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import { PaymentModal } from './PaymentModal';
 
@@ -16,10 +26,15 @@ interface InvoicingModuleProps {
   mode: 'client' | 'subcontractor';
   role: PortalRole;
   workspace: TenantWorkspaceData;
+  selectedClientId: string;
+  selectedSubcontractorId: string;
+  onChangeMode: (nextMode: 'client' | 'subcontractor') => void;
   isWriteBlocked: boolean;
   onGenerateClientInvoice: (params: {
     periodStart: string;
     periodEnd: string;
+    clientId?: string;
+    contractId?: string;
     clientName: string;
     isCreditAdjustment: boolean;
     adjustmentReason?: string;
@@ -28,8 +43,13 @@ interface InvoicingModuleProps {
   onSubmitSubInvoice: (params: {
     periodStart: string;
     periodEnd: string;
+    subcontractorId?: string;
+    clientId?: string;
+    retentionUsd?: number;
+    penaltiesUsd?: number;
+    advancesUsd?: number;
     waybillBundleRef?: string;
-  }) => void;
+  }) => SubcontractorInvoice;
   onReviewSubInvoice: (invoiceId: string, decision: 'approved' | 'rejected') => void;
   onRecordPayment: (params: {
     invoiceType: 'client' | 'subcontractor';
@@ -50,6 +70,9 @@ export function InvoicingModule({
   mode,
   role,
   workspace,
+  selectedClientId,
+  selectedSubcontractorId,
+  onChangeMode,
   isWriteBlocked,
   onGenerateClientInvoice,
   onUpdateClientInvoiceStatus,
@@ -58,13 +81,46 @@ export function InvoicingModule({
   onRecordPayment,
   onDecidePayment,
 }: InvoicingModuleProps) {
-  // Default to February 2026 so Verified deliveries generate immediately on first click
+  const clientMap = useMemo(() => {
+    const m = new Map<string, Client>();
+    for (const c of workspace.clients) m.set(c.clientId, c);
+    return m;
+  }, [workspace.clients]);
+
+  const contractMap = useMemo(() => {
+    const m = new Map<string, Contract>();
+    for (const c of workspace.contracts) m.set(c.contractId, c);
+    return m;
+  }, [workspace.contracts]);
+
+  const subMap = useMemo(() => {
+    const m = new Map<string, Subcontractor>();
+    for (const s of workspace.subcontractors) m.set(s.subcontractorId, s);
+    return m;
+  }, [workspace.subcontractors]);
+
+  const activeClient = selectedClientId !== 'all' ? clientMap.get(selectedClientId) : undefined;
+  const activeSub =
+    selectedSubcontractorId !== 'all' ? subMap.get(selectedSubcontractorId) : undefined;
+
+  // Default to February 2026 so seeded Verified & unsigned PoD deliveries are visible immediately
   const [periodStart, setPeriodStart] = useState('2026-02-01');
   const [periodEnd, setPeriodEnd] = useState('2026-02-28');
-  const [clientName, setClientName] = useState('WHO Yemen — Aden Field Office');
+  const [formClientId, setFormClientId] = useState<string>(
+    selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId ?? '',
+  );
+  const [formSubId, setFormSubId] = useState<string>(
+    selectedSubcontractorId !== 'all'
+      ? selectedSubcontractorId
+      : workspace.subcontractors[0]?.subcontractorId ?? '',
+  );
+  const [clientNameOverride, setClientNameOverride] = useState('');
   const [isCreditAdj, setIsCreditAdj] = useState(false);
   const [adjReason, setAdjReason] = useState('');
-  const [waybillBundleRef, setWaybillBundleRef] = useState('BUNDLE-MAR-2026-SIGNED.pdf');
+  const [waybillBundleRef, setWaybillBundleRef] = useState('BUNDLE-2026-02-SIGNED.pdf');
+  const [retentionInput, setRetentionInput] = useState('0');
+  const [penaltiesInput, setPenaltiesInput] = useState('0');
+  const [advancesInput, setAdvancesInput] = useState('0');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
@@ -76,7 +132,126 @@ export function InvoicingModule({
     id: string;
     invoiceNo: string;
     remainingUsd: number;
+    counterpartyLabel: string;
+    counterpartyName: string;
+    netPayableBreakdown?: {
+      grossAmountUsd: number;
+      retentionUsd: number;
+      penaltiesUsd: number;
+      advancesUsd: number;
+      netPayableUsd: number;
+    };
   } | null>(null);
+
+  // Resolved generator target IDs (keep synchronized with global selector when active)
+  const effectiveFormClientId =
+    selectedClientId !== 'all' ? selectedClientId : formClientId || workspace.clients[0]?.clientId || '';
+  const effectiveFormSubId =
+    selectedSubcontractorId !== 'all'
+      ? selectedSubcontractorId
+      : formSubId || workspace.subcontractors[0]?.subcontractorId || '';
+
+  const formClientObj = clientMap.get(effectiveFormClientId);
+  const formSubObj = subMap.get(effectiveFormSubId);
+  const displayedClientName = clientNameOverride || formClientObj?.clientName || 'Client';
+
+  // Live PoD Gate & Net Payable preview for Subcontractor Payment Certificate generator
+  const podGatePreview = useMemo(() => {
+    if (mode !== 'subcontractor') return null;
+    const inPeriod = workspace.deliveries.filter((d) => {
+      if (d.deliveryDate < periodStart || d.deliveryDate > periodEnd) return false;
+      if (d.status === 'Rejected' || d.qtyLiters <= 0) return false;
+      if (effectiveFormSubId && d.subcontractorId && d.subcontractorId !== effectiveFormSubId) {
+        return false;
+      }
+      if (selectedClientId !== 'all') {
+        const fac = workspace.facilities.find((f) => f.id === d.facilityId);
+        if ((d.clientId ?? fac?.clientId) !== selectedClientId) return false;
+      }
+      return true;
+    });
+    const partitioned = partitionDeliveriesByPodGate(inPeriod, { strictBoolean: true });
+    let grossUsd = 0;
+    for (const d of partitioned.eligible) {
+      const fac = workspace.facilities.find((f) => f.id === d.facilityId);
+      if (!fac) continue;
+      const rateRow = workspace.subcontractorRates.find(
+        (r) =>
+          r.facilityId === fac.id &&
+          (!effectiveFormSubId || r.subcontractorId === effectiveFormSubId),
+      );
+      const rateType = rateRow?.rateType ?? 'per_m3';
+      const costRateUsd =
+        rateRow?.costRateUsd && rateRow.costRateUsd > 0
+          ? rateRow.costRateUsd
+          : getFacilitySubUnitRate(fac, workspace.subcontractorRates, effectiveFormSubId);
+      grossUsd += calculateSubcontractorGrossCost({
+        verifiedM3: d.deliveredM3 ?? d.qtyLiters / 1000,
+        costRateUsd,
+        rateType,
+        tripCount: d.tripCount ?? 1,
+      });
+    }
+    const retentionUsd = Math.max(0, Number(retentionInput) || 0);
+    const penaltiesUsd = Math.max(0, Number(penaltiesInput) || 0);
+    const advancesUsd = Math.max(0, Number(advancesInput) || 0);
+    const netPayableUsd = calculateSubcontractorNetPayable({
+      grossAmountUsd: grossUsd,
+      retentionUsd,
+      penaltiesUsd,
+      advancesUsd,
+    });
+    return {
+      eligibleCount: partitioned.eligible.length,
+      quarantined: partitioned.quarantined,
+      grossUsd,
+      retentionUsd,
+      penaltiesUsd,
+      advancesUsd,
+      netPayableUsd,
+    };
+  }, [
+    mode,
+    workspace.deliveries,
+    workspace.facilities,
+    workspace.subcontractorRates,
+    periodStart,
+    periodEnd,
+    effectiveFormSubId,
+    selectedClientId,
+    retentionInput,
+    penaltiesInput,
+    advancesInput,
+  ]);
+
+  const visibleClientInvoices = useMemo(() => {
+    if (selectedClientId === 'all') return workspace.clientInvoices;
+    return workspace.clientInvoices.filter((inv) => inv.clientId === selectedClientId);
+  }, [workspace.clientInvoices, selectedClientId]);
+
+  const visibleSubInvoices = useMemo(() => {
+    return workspace.subcontractorInvoices.filter((inv) => {
+      if (selectedSubcontractorId !== 'all' && inv.subcontractorId !== selectedSubcontractorId) {
+        return false;
+      }
+      if (selectedClientId !== 'all' && inv.clientId && inv.clientId !== selectedClientId) {
+        return false;
+      }
+      return true;
+    });
+  }, [workspace.subcontractorInvoices, selectedClientId, selectedSubcontractorId]);
+
+  const visibleInvoiceIds = useMemo(() => {
+    return new Set(
+      mode === 'client'
+        ? visibleClientInvoices.map((i) => i.id)
+        : visibleSubInvoices.map((i) => i.id),
+    );
+  }, [mode, visibleClientInvoices, visibleSubInvoices]);
+
+  const filteredPayments = workspace.payments.filter(
+    (p) => p.invoiceType === mode && visibleInvoiceIds.has(p.invoiceId),
+  );
 
   function applyQuickPreset(preset: 'jan' | 'feb' | 'mar' | 'q1') {
     if (preset === 'jan') {
@@ -100,47 +275,117 @@ export function InvoicingModule({
     setActionSuccess(null);
     try {
       if (mode === 'client') {
+        const matchedContract = workspace.contracts.find(
+          (c) => c.clientId === effectiveFormClientId,
+        );
         onGenerateClientInvoice({
           periodStart,
           periodEnd,
-          clientName,
+          clientId: effectiveFormClientId || undefined,
+          contractId: matchedContract?.contractId,
+          clientName: displayedClientName,
           isCreditAdjustment: isCreditAdj,
           adjustmentReason: adjReason,
         });
-        setActionSuccess(`Generated Client Invoice from Verified deliveries (${periodStart} to ${periodEnd}).`);
+        setActionSuccess(
+          `Generated Client Invoice for ${formClientObj?.clientCode ?? 'client'} from verified deliveries (${periodStart} to ${periodEnd}).`,
+        );
         setIsCreditAdj(false);
         setAdjReason('');
+        setClientNameOverride('');
       } else {
-        onSubmitSubInvoice({
+        if (podGatePreview && podGatePreview.eligibleCount === 0) {
+          throw new Error(
+            'PoD Gate blocked certificate generation: no signed Waybill/PoD deliveries found in the selected period.',
+          );
+        }
+        const created = onSubmitSubInvoice({
           periodStart,
           periodEnd,
+          subcontractorId: effectiveFormSubId || undefined,
+          clientId: selectedClientId !== 'all' ? selectedClientId : undefined,
+          retentionUsd: Math.max(0, Number(retentionInput) || 0),
+          penaltiesUsd: Math.max(0, Number(penaltiesInput) || 0),
+          advancesUsd: Math.max(0, Number(advancesInput) || 0),
           waybillBundleRef,
         });
-        setActionSuccess(`Submitted Subcontractor Invoice for Admin approval (${periodStart} to ${periodEnd}).`);
+        setActionSuccess(
+          `Submitted Payment Certificate ${created.invoiceNo} (Net Payable ${formatUsd(created.netPayableUsd ?? created.totalUsd)}). Unsigned PoD trips were excluded by the PoD Gate.`,
+        );
+        setRetentionInput('0');
+        setPenaltiesInput('0');
+        setAdvancesInput('0');
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to generate invoice.');
     }
   }
 
-  const filteredPayments = workspace.payments.filter((p) => p.invoiceType === mode);
+  const previewClientObj = previewInvoice
+    ? clientMap.get(previewInvoice.invoice.clientId ?? '')
+    : undefined;
+  const previewContractObj = previewInvoice
+    ? contractMap.get(previewInvoice.invoice.contractId ?? '')
+    : undefined;
+  const previewSubObj =
+    previewInvoice && previewInvoice.type === 'subcontractor'
+      ? subMap.get((previewInvoice.invoice as SubcontractorInvoice).subcontractorId)
+      : undefined;
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-slate-800 pb-5">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-5">
         <div>
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-            {mode === 'client' ? 'Client Invoicing (WHO Yemen LTA)' : 'Subcontractor Invoicing & Payouts'}
+            {mode === 'client'
+              ? `Client Invoicing${activeClient ? ` — ${activeClient.clientName} (${activeClient.clientCode})` : ''}`
+              : `Subcontractor Payment Certificates${activeSub ? ` — ${activeSub.vendorName} (${activeSub.vendorCode})` : ''}`}
           </h2>
           <p className="text-sm text-slate-400 mt-1">
             {mode === 'client'
-              ? 'Compile invoices strictly from WHO-Verified deliveries with duplicate-period protection, white-label PDF preview, and receipt tracking.'
-              : 'Submit fleet haulage invoices from delivered volume, review approvals, and track Al-Kuraimi / Bank / Wire / Other payouts.'}
+              ? 'Compile invoices strictly from client-verified deliveries with duplicate-period protection, white-label PDF preview, and receipt tracking.'
+              : 'Generate payment certificates strictly from PoD-signed trips, apply retention/penalties/advances, and track vendor payouts.'}
           </p>
         </div>
+
+        {/* Explicit Tab Toggle for Admin between Client Invoices & Subcontractor Payment Certificates */}
+        {role === 'wac_admin' && (
+          <div
+            role="tablist"
+            aria-label="Switch invoicing ledger"
+            className="inline-flex items-center p-1 bg-[#0F172A] border border-slate-800 rounded-lg shrink-0"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'client'}
+              onClick={() => onChangeMode('client')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+                mode === 'client' ? 'text-white' : 'text-slate-300 hover:text-white'
+              }`}
+              style={mode === 'client' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+            >
+              Client Invoices
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'subcontractor'}
+              onClick={() => onChangeMode('subcontractor')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+                mode === 'subcontractor' ? 'text-white' : 'text-slate-300 hover:text-white'
+              }`}
+              style={
+                mode === 'subcontractor' ? { backgroundColor: 'var(--brand-primary)' } : undefined
+              }
+            >
+              Subcontractor Payment Certificates
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Generator Bar (Admin for Client mode; Subcontractor or Admin for Subcontractor mode) */}
+      {/* Generator Bar */}
       {((mode === 'client' && role === 'wac_admin') ||
         (mode === 'subcontractor' && (role === 'subcontractor' || role === 'wac_admin'))) && (
         <form
@@ -151,7 +396,7 @@ export function InvoicingModule({
             <h3 className="text-sm font-semibold text-slate-100">
               {mode === 'client'
                 ? 'Generate Client Invoice from Verified Deliveries'
-                : 'Submit Subcontractor Invoice from Delivered Volume'}
+                : 'Generate Subcontractor Payment Certificate (PoD-Gated)'}
             </h3>
             <div className="flex items-center gap-1.5 text-xs">
               <span className="text-slate-500">Range preset:</span>
@@ -197,113 +442,278 @@ export function InvoicingModule({
 
             {mode === 'client' ? (
               <div className="space-y-1">
-                <label htmlFor="inv-client-name" className="block text-xs text-slate-400">
-                  Client / Agency Name
+                <label htmlFor="inv-client-select" className="block text-xs text-slate-400">
+                  Client / Agency
                 </label>
-                <input
-                  id="inv-client-name"
-                  type="text"
-                  value={clientName}
-                  onChange={(e) => setClientName(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
-                />
+                <select
+                  id="inv-client-select"
+                  value={effectiveFormClientId}
+                  onChange={(e) => {
+                    setFormClientId(e.target.value);
+                    setClientNameOverride('');
+                  }}
+                  disabled={selectedClientId !== 'all'}
+                  className="w-full px-3 py-2 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-70"
+                >
+                  {workspace.clients.map((c) => (
+                    <option key={c.clientId} value={c.clientId}>
+                      {c.clientCode} — {c.clientName}
+                    </option>
+                  ))}
+                </select>
               </div>
             ) : (
               <div className="space-y-1">
-                <label htmlFor="inv-wb-bundle" className="block text-xs text-slate-400">
-                  Signed Waybill Bundle Ref
+                <label htmlFor="inv-sub-select" className="block text-xs text-slate-400">
+                  Subcontractor / Vendor
                 </label>
-                <input
-                  id="inv-wb-bundle"
-                  type="text"
-                  value={waybillBundleRef}
-                  onChange={(e) => setWaybillBundleRef(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
-                />
+                <select
+                  id="inv-sub-select"
+                  value={effectiveFormSubId}
+                  onChange={(e) => setFormSubId(e.target.value)}
+                  disabled={selectedSubcontractorId !== 'all'}
+                  className="w-full px-3 py-2 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-70"
+                >
+                  {workspace.subcontractors.map((s) => (
+                    <option key={s.subcontractorId} value={s.subcontractorId}>
+                      {s.vendorCode} — {s.vendorName}
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
 
             <button
               type="submit"
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
+              disabled={mode === 'subcontractor' && podGatePreview?.eligibleCount === 0}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
               <FileText className="w-3.5 h-3.5" aria-hidden="true" />
-              {mode === 'client' ? 'Generate from Verified' : 'Submit Invoice'}
+              {mode === 'client' ? 'Generate from Verified' : 'Issue Payment Certificate'}
             </button>
           </div>
 
-          {mode === 'client' && (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+          {mode === 'client' ? (
+            <div className="space-y-3 pt-1">
+              <div className="space-y-1 max-w-md">
+                <label htmlFor="inv-client-name" className="block text-xs text-slate-400">
+                  Bill-To Display Label (Optional Override)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={isCreditAdj}
-                  onChange={(e) => setIsCreditAdj(e.target.checked)}
-                />
-                Credit / Adjustment Invoice (overrides duplicate-period guard)
-              </label>
-              {isCreditAdj && (
-                <input
+                  id="inv-client-name"
                   type="text"
-                  aria-label="Adjustment reason"
-                  value={adjReason}
-                  onChange={(e) => setAdjReason(e.target.value)}
-                  placeholder="Required adjustment reason..."
-                  className="flex-1 px-3 py-1.5 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  value={displayedClientName}
+                  onChange={(e) => setClientNameOverride(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
                 />
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={isCreditAdj}
+                    onChange={(e) => setIsCreditAdj(e.target.checked)}
+                  />
+                  Credit / Adjustment Invoice (overrides duplicate-period guard)
+                </label>
+                {isCreditAdj && (
+                  <input
+                    type="text"
+                    aria-label="Adjustment reason"
+                    value={adjReason}
+                    onChange={(e) => setAdjReason(e.target.value)}
+                    placeholder="Required adjustment reason..."
+                    className="flex-1 px-3 py-1.5 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  />
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="space-y-1">
+                  <label htmlFor="inv-wb-bundle" className="block text-xs text-slate-400">
+                    Signed Waybill Bundle Ref
+                  </label>
+                  <input
+                    id="inv-wb-bundle"
+                    type="text"
+                    value={waybillBundleRef}
+                    onChange={(e) => setWaybillBundleRef(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="inv-retention" className="block text-xs text-slate-400">
+                    Retention (USD)
+                  </label>
+                  <input
+                    id="inv-retention"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={retentionInput}
+                    onChange={(e) => setRetentionInput(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="inv-penalties" className="block text-xs text-slate-400">
+                    Penalties (USD)
+                  </label>
+                  <input
+                    id="inv-penalties"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={penaltiesInput}
+                    onChange={(e) => setPenaltiesInput(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="inv-advances" className="block text-xs text-slate-400">
+                    Advances (USD)
+                  </label>
+                  <input
+                    id="inv-advances"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={advancesInput}
+                    onChange={(e) => setAdvancesInput(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  />
+                </div>
+              </div>
+
+              {/* Live PoD Gate & Net Payable Preview */}
+              {podGatePreview && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                  <div
+                    className={`rounded-md border px-3.5 py-2.5 flex items-start gap-2.5 ${
+                      podGatePreview.quarantined.length > 0
+                        ? 'border-amber-700/60 bg-amber-950/25 text-amber-200'
+                        : 'border-emerald-800/60 bg-emerald-950/20 text-emerald-200'
+                    }`}
+                  >
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div className="space-y-0.5">
+                      <div className="font-medium">
+                        PoD Gate: {podGatePreview.eligibleCount} signed trip
+                        {podGatePreview.eligibleCount === 1 ? '' : 's'} eligible ·{' '}
+                        {podGatePreview.quarantined.length} unsigned trip
+                        {podGatePreview.quarantined.length === 1 ? '' : 's'} blocked
+                      </div>
+                      {podGatePreview.quarantined.length > 0 && (
+                        <div className="text-[11px] font-mono text-amber-300/90">
+                          Blocked Waybills:{' '}
+                          {podGatePreview.quarantined
+                            .map((q) => q.waybillNo || `#${q.deliveryId}`)
+                            .join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-md border border-slate-800 bg-[#0B1120] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 font-mono tabular-nums">
+                    <div>
+                      <span className="font-sans text-slate-400">Gross: </span>
+                      <span className="text-slate-100">{formatUsd(podGatePreview.grossUsd)}</span>
+                    </div>
+                    <div>
+                      <span className="font-sans text-slate-400">Deductions: </span>
+                      <span className="text-amber-300">
+                        -{' '}
+                        {formatUsd(
+                          podGatePreview.retentionUsd +
+                            podGatePreview.penaltiesUsd +
+                            podGatePreview.advancesUsd,
+                        )}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-sans text-slate-400">Net Payable: </span>
+                      <span className="text-emerald-300 font-semibold">
+                        {formatUsd(podGatePreview.netPayableUsd)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
           )}
 
           {actionError && (
-            <p role="alert" className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2">
+            <p
+              role="alert"
+              className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2"
+            >
               {actionError}
             </p>
           )}
           {actionSuccess && (
-            <p role="status" className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2">
+            <p
+              role="status"
+              className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2"
+            >
               {actionSuccess}
             </p>
           )}
         </form>
       )}
 
-      {/* Invoices Table */}
+      {/* Invoices / Payment Certificates Table */}
       <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-100">
-            {mode === 'client' ? 'Client Invoices' : 'Subcontractor Invoices'}
+            {mode === 'client' ? 'Client Invoices' : 'Subcontractor Payment Certificates'}
           </h3>
           <span className="text-xs font-mono text-slate-400">
-            {mode === 'client' ? workspace.clientInvoices.length : workspace.subcontractorInvoices.length} total
+            {mode === 'client' ? visibleClientInvoices.length : visibleSubInvoices.length} total
           </span>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
-                <th className="py-2.5 px-4">Invoice No</th>
-                <th className="py-2.5 px-4">{mode === 'client' ? 'Client' : 'Subcontractor'}</th>
-                <th className="py-2.5 px-4">Period</th>
-                <th className="py-2.5 px-4 text-right">Volume (m³)</th>
-                <th className="py-2.5 px-4 text-right">Total (USD)</th>
-                <th className="py-2.5 px-4 text-right">Paid (USD)</th>
-                <th className="py-2.5 px-4">Status</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {mode === 'client'
-                ? workspace.clientInvoices.map((inv) => {
+          {mode === 'client' ? (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
+                  <th className="py-2.5 px-4">Invoice No</th>
+                  <th className="py-2.5 px-4">Client</th>
+                  <th className="py-2.5 px-4">Period</th>
+                  <th className="py-2.5 px-4 text-right">Volume (m³)</th>
+                  <th className="py-2.5 px-4 text-right">Total (USD)</th>
+                  <th className="py-2.5 px-4 text-right">Paid (USD)</th>
+                  <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {visibleClientInvoices.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 px-4 text-center text-slate-400">
+                      No client invoices match the selected filter.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleClientInvoices.map((inv) => {
                     const remaining = Math.max(0, inv.totalUsd - inv.paidUsd);
+                    const clObj = clientMap.get(inv.clientId ?? '');
                     return (
                       <tr key={inv.id} className="hover:bg-slate-800/30">
                         <td className="py-3 px-4 font-mono font-medium text-slate-100 whitespace-nowrap">
                           {inv.invoiceNo}
                         </td>
-                        <td className="py-3 px-4 text-slate-300">{inv.clientName}</td>
+                        <td className="py-3 px-4 text-slate-300">
+                          {inv.clientName}
+                          {clObj && (
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                              ({clObj.clientCode})
+                            </span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
                           {inv.periodStart} → {inv.periodEnd}
                         </td>
@@ -354,6 +764,8 @@ export function InvoicingModule({
                                   id: inv.id,
                                   invoiceNo: inv.invoiceNo,
                                   remainingUsd: remaining,
+                                  counterpartyLabel: 'Client',
+                                  counterpartyName: inv.clientName,
                                 })
                               }
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-emerald-300 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/70 rounded"
@@ -366,36 +778,90 @@ export function InvoicingModule({
                       </tr>
                     );
                   })
-                : workspace.subcontractorInvoices.map((inv) => {
-                    const remaining = Math.max(0, inv.totalUsd - inv.paidUsd);
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left border-collapse text-[11px]">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
+                  <th className="py-2.5 px-3">Cert No / Vendor</th>
+                  <th className="py-2.5 px-2">Period</th>
+                  <th className="py-2.5 px-2 text-right">m³</th>
+                  <th className="py-2.5 px-2 text-right">Gross</th>
+                  <th className="py-2.5 px-2 text-right">Retention</th>
+                  <th className="py-2.5 px-2 text-right">Penalties</th>
+                  <th className="py-2.5 px-2 text-right">Advances</th>
+                  <th className="py-2.5 px-2 text-right">Net Payable</th>
+                  <th className="py-2.5 px-2 text-right">Paid</th>
+                  <th className="py-2.5 px-2">Status</th>
+                  <th className="py-2.5 px-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {visibleSubInvoices.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-8 px-4 text-center text-slate-400 text-xs">
+                      No payment certificates match the selected filter.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleSubInvoices.map((inv) => {
+                    const gross = inv.grossAmountUsd ?? inv.totalUsd;
+                    const retention = inv.retentionUsd ?? 0;
+                    const penalties = inv.penaltiesUsd ?? 0;
+                    const advances = inv.advancesUsd ?? 0;
+                    const netPayable = inv.netPayableUsd ?? inv.totalUsd;
+                    const remaining = Math.max(0, netPayable - inv.paidUsd);
+                    const vendorDisplay = inv.vendorName ?? inv.subcontractorName;
                     return (
                       <tr key={inv.id} className="hover:bg-slate-800/30">
-                        <td className="py-3 px-4 font-mono font-medium text-slate-100 whitespace-nowrap">
-                          {inv.invoiceNo}
+                        <td className="py-2.5 px-3 max-w-[205px]" title={vendorDisplay}>
+                          <div className="font-mono font-medium text-slate-100 whitespace-nowrap">
+                            {inv.invoiceNo}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {inv.vendorCode ? `${inv.vendorCode} · ` : ''}
+                            {vendorDisplay}
+                          </div>
                         </td>
-                        <td className="py-3 px-4 text-slate-300">{inv.subcontractorName}</td>
-                        <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
-                          {inv.periodStart} → {inv.periodEnd}
+                        <td className="py-2.5 px-2 font-mono text-[10px] text-slate-400 whitespace-nowrap leading-tight">
+                          <div>{inv.periodStart}</div>
+                          <div>→ {inv.periodEnd}</div>
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
                           {inv.totalM3.toFixed(1)}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
-                          {formatUsd(inv.totalUsd)}
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                          {formatUsd(gross)}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-400">
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-amber-300/90 whitespace-nowrap">
+                          {retention > 0 ? `-${formatUsd(retention)}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-amber-300/90 whitespace-nowrap">
+                          {penalties > 0 ? `-${formatUsd(penalties)}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-amber-300/90 whitespace-nowrap">
+                          {advances > 0 ? `-${formatUsd(advances)}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums font-semibold text-slate-100 whitespace-nowrap">
+                          {formatUsd(netPayable)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-400 whitespace-nowrap">
                           {formatUsd(inv.paidUsd)}
                         </td>
-                        <td className="py-3 px-4 capitalize font-medium text-slate-200 whitespace-nowrap">
+                        <td className="py-2.5 px-2 capitalize font-medium text-slate-200 whitespace-nowrap">
                           {inv.status.replace('_', ' ')}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
                           <button
                             type="button"
-                            onClick={() => setPreviewInvoice({ type: 'subcontractor', invoice: inv })}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-slate-200 bg-slate-800 hover:bg-slate-700 rounded"
+                            onClick={() =>
+                              setPreviewInvoice({ type: 'subcontractor', invoice: inv })
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 text-slate-200 bg-slate-800 hover:bg-slate-700 rounded"
                           >
-                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                            <Eye className="w-3 h-3" aria-hidden="true" />
                             PDF
                           </button>
                           {role === 'wac_admin' && inv.status === 'submitted' && (
@@ -410,7 +876,7 @@ export function InvoicingModule({
                                     setActionError(err instanceof Error ? err.message : 'Blocked');
                                   }
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-emerald-300 bg-emerald-950/60 border border-emerald-800/70 rounded"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-1 text-emerald-300 bg-emerald-950/60 border border-emerald-800/70 rounded"
                               >
                                 <Check className="w-3 h-3" aria-hidden="true" />
                                 Approve
@@ -425,7 +891,7 @@ export function InvoicingModule({
                                     setActionError(err instanceof Error ? err.message : 'Blocked');
                                   }
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-red-300 bg-red-950/50 border border-red-800/60 rounded"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-1 text-red-300 bg-red-950/50 border border-red-800/60 rounded"
                               >
                                 <X className="w-3 h-3" aria-hidden="true" />
                                 Reject
@@ -443,21 +909,32 @@ export function InvoicingModule({
                                     id: inv.id,
                                     invoiceNo: inv.invoiceNo,
                                     remainingUsd: remaining,
+                                    counterpartyLabel: 'Vendor / Subcontractor',
+                                    counterpartyName: vendorDisplay,
+                                    netPayableBreakdown: {
+                                      grossAmountUsd: gross,
+                                      retentionUsd: retention,
+                                      penaltiesUsd: penalties,
+                                      advancesUsd: advances,
+                                      netPayableUsd: netPayable,
+                                    },
                                   })
                                 }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-white rounded"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-white rounded"
                                 style={{ backgroundColor: 'var(--brand-primary)' }}
                               >
-                                <CreditCard className="w-3.5 h-3.5" aria-hidden="true" />
-                                Pay Fleet
+                                <CreditCard className="w-3 h-3" aria-hidden="true" />
+                                Pay
                               </button>
                             )}
                         </td>
                       </tr>
                     );
-                  })}
-            </tbody>
-          </table>
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 
@@ -471,14 +948,14 @@ export function InvoicingModule({
         </div>
 
         {filteredPayments.length === 0 ? (
-          <div className="p-6 text-xs text-slate-400">No payments recorded yet.</div>
+          <div className="p-6 text-xs text-slate-400">No payments recorded for the current filter.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
                   <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-4">Invoice</th>
+                  <th className="py-2.5 px-4">Invoice / Cert</th>
                   <th className="py-2.5 px-4">Method</th>
                   <th className="py-2.5 px-4">Reference</th>
                   <th className="py-2.5 px-4 text-right">Amount (USD)</th>
@@ -505,8 +982,8 @@ export function InvoicingModule({
                           pay.status === 'confirmed'
                             ? 'text-emerald-400'
                             : pay.status === 'rejected'
-                            ? 'text-red-400'
-                            : 'text-amber-400'
+                              ? 'text-red-400'
+                              : 'text-amber-400'
                         }
                       >
                         {pay.status}
@@ -548,6 +1025,9 @@ export function InvoicingModule({
           branding={workspace.branding}
           invoiceType={previewInvoice.type}
           invoice={previewInvoice.invoice}
+          client={previewClientObj}
+          contract={previewContractObj}
+          subcontractor={previewSubObj}
           onClose={() => setPreviewInvoice(null)}
         />
       )}
@@ -562,8 +1042,11 @@ export function InvoicingModule({
                 : 'Record Client Payment'
               : 'Record Subcontractor Payout'
           }
-          subtitle={`Invoice ${paymentTarget.invoiceNo} · Remaining balance ${formatUsd(paymentTarget.remainingUsd)}`}
+          subtitle={`${paymentTarget.type === 'client' ? 'Invoice' : 'Certificate'} ${paymentTarget.invoiceNo} · Remaining ${formatUsd(paymentTarget.remainingUsd)}`}
           defaultAmountUsd={paymentTarget.remainingUsd}
+          counterpartyLabel={paymentTarget.counterpartyLabel}
+          counterpartyName={paymentTarget.counterpartyName}
+          netPayableBreakdown={paymentTarget.netPayableBreakdown}
           allowAutoConfirm={role === 'wac_admin'}
           onClose={() => setPaymentTarget(null)}
           onSubmit={(data) => {

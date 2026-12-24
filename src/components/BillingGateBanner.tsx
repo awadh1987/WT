@@ -1,4 +1,5 @@
 import { AlertTriangle, Lock } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import { PortalRole, SubscriptionStatus } from '../types/erp';
 
 interface BillingGateBannerProps {
@@ -14,16 +15,19 @@ export function BillingGateBanner({
   role,
   onGoToBilling,
 }: BillingGateBannerProps) {
+  const { t, locale } = useI18n();
+
   if (status === 'active' || status === 'trial') {
     return null;
   }
 
   const isSuspended = status === 'suspended';
+  const dateStr = gracePeriodEndsAt ? gracePeriodEndsAt.slice(0, 10) : '';
 
   return (
     <div
       role="alert"
-      className={`rounded-lg border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+      className={`rounded-lg border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-start ${
         isSuspended
           ? 'bg-red-950/40 border-red-800/80 text-red-100'
           : 'bg-amber-950/40 border-amber-700/70 text-amber-100'
@@ -37,14 +41,16 @@ export function BillingGateBanner({
         )}
         <div className="text-xs leading-relaxed">
           <span className="font-semibold">
-            {isSuspended
-              ? 'Read-Only Mode (HTTP 402 Billing Gate Active): '
-              : 'Subscription Past Due (Grace Period Active): '}
+            {isSuspended ? t('gate.suspendedTitle') : t('gate.pastDueTitle')}:{' '}
           </span>
           <span>
             {isSuspended
-              ? 'Operational write actions (deliveries, facilities, invoicing) are paused until the platform subscription invoice is settled. All read views and Billing endpoints remain accessible.'
-              : `Please submit subscription payment before ${gracePeriodEndsAt ? gracePeriodEndsAt.slice(0, 10) : 'grace expiry'} to avoid read-only suspension.`}
+              ? locale === 'ar'
+                ? 'تم إيقاف عمليات الإدخال والتعديل مؤقتاً حتى تسوية فاتورة الاشتراك. تبقى شاشات العرض والفوترة متاحة.'
+                : 'Operational write actions (deliveries, facilities, invoicing) are paused until the platform subscription invoice is settled. All read views and Billing endpoints remain accessible.'
+              : locale === 'ar'
+                ? `يرجى سداد الاشتراك قبل ${dateStr || 'انتهاء فترة السماح'} لتجنب التحويل إلى وضع القراءة فقط.`
+                : `Please submit subscription payment before ${dateStr || 'grace expiry'} to avoid read-only suspension.`}
           </span>
         </div>
       </div>
@@ -59,7 +65,7 @@ export function BillingGateBanner({
               : 'bg-amber-600 hover:bg-amber-500 text-slate-950'
           }`}
         >
-          Open Billing &amp; Pay
+          {t('gate.goToBilling')}
         </button>
       )}
     </div>

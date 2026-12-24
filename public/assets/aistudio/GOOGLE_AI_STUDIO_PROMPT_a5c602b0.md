@@ -15,8 +15,8 @@ Build a complete, production-ready, **white-labeled multi-tenant SaaS Water Truc
   - Control Plane DB (`wac_platform_master`): stores `tenants`, `super_admins`, `billing_plans`, `platform_invoices`, and `payment_methods`.
   - Data Plane DBs (`tenant_<slug>`): each tenant gets a dedicated PostgreSQL database provisioned by `backend/tenant_provisioner.py`. Zero shared business tables across tenants.
 - **Subdomain-Isolated Home Landing Page:**
-  - Root host (`water-erp.online`): SaaS platform marketing, pricing tiers, onboarding, and `super_admin` login.
-  - Tenant subdomain (`<slug>.water-erp.online`, e.g., `wac-ye.water-erp.online`): strictly isolated to that tenant's white-label brand, logo, favicon, colors, and portal entry buttons (**Admin**, **Client Portal**, **Subcontractor Portal**).
+  - Root host (`wts-ye.online`): SaaS platform marketing, pricing tiers, onboarding, and `super_admin` login.
+  - Tenant subdomain (`<slug>.wts-ye.online`, e.g., `wac.wts-ye.online`): strictly isolated to that tenant's white-label brand, logo, favicon, colors, and portal entry buttons (**Admin**, **Client Portal**, **Subcontractor Portal**).
 - **Host-Bound Sessions & RBAC:** JWT/cookies bound to exact `Host` and `tenant_id` (`HTTP 403` on mismatch).
 - **UI Standard:** Every customizable form and dropdown (payment methods, bank names, hubs, road types, billing cycles) must include an **`"Other"`** option that reveals a custom text input.
 
@@ -37,7 +37,7 @@ Build a complete, production-ready, **white-labeled multi-tenant SaaS Water Truc
    - **Subcontractor Invoicing:** `subcontractor_invoices` (`id`, `invoice_no`, `subcontractor_id`, `period_start`, `period_end`, `total_liters`, `total_m3`, `total_usd`, `paid_usd`, `status` [`draft`, `submitted`, `approved`, `partially_paid`, `paid`, `rejected`], `due_date`, `waybill_bundle_url`) and `subcontractor_invoice_lines`.
    - **Payments Ledger (Inside Tenant):** `invoice_payments` (`id`, `invoice_type` [`client`, `subcontractor`], `invoice_id`, `amount_usd`, `payment_method` [`bank_transfer`, `kuraimi`, `cash`, `cheque`, `wire_usd`, `other`], `payment_method_other`, `reference_no`, `receipt_url`, `paid_at`, `recorded_by`, `status` [`pending`, `confirmed`, `rejected`]).
 3. Update `backend/tenant_provisioner.py` to create `tenant_<slug>`, apply `tenant_schema.sql`, and seed initial branding + default Admin user.
-4. **Verification Gate:** Boot `docker compose up -d`, run `tenant_provisioner.py wac-ye "Alwehda Alarabia Oil Services Co Ltd" wac-ye.water-erp.online`, and verify both DBs exist and are isolated.
+4. **Verification Gate:** Boot `docker compose up -d`, run `tenant_provisioner.py wac "Alwehda Alarabia Oil Services Co Ltd" wac.wts-ye.online`, and verify both DBs exist and are isolated.
 
 ---
 
@@ -76,5 +76,5 @@ Build a complete, production-ready, **white-labeled multi-tenant SaaS Water Truc
 
 ## Phase 4: Excel Round-Trip, Deployment & Final Audit
 1. Implement `openpyxl` import/export matching both `WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx` and `WAC_Subcontractor_Water_Trucking_Template-v1.xlsx`.
-2. Finalize `docker-compose.yml` and `deploy/nginx.conf` for wildcard subdomain routing (`*.water-erp.online`).
-3. Verify zero-leakage between `tenant_wac_ye` and a second test tenant (`tenant_demo`), test invoice generation end-to-end, and deliver deployment instructions.
+2. Finalize `docker-compose.yml` and `deploy/nginx.conf` for wildcard subdomain routing (`*.wts-ye.online`).
+3. Verify zero-leakage between `tenant_wac` and a second test tenant (`tenant_demo`), test invoice generation end-to-end, and deliver deployment instructions.

@@ -5,13 +5,22 @@ import {
   applyConfirmedPaymentToClientInvoice,
   assertWriteAllowed,
   build365DayCalendar,
+  buildMarginReconciliation,
+  calculateClientRevenue,
   calculateExecutiveKpis,
+  calculateMonthlyVariance,
+  calculateSubcontractorGrossCost,
+  calculateSubcontractorNetPayable,
   calculateUnitRateM3,
+  detectNegativeMargin,
+  evaluateBudgetCapAlert,
   generateClientInvoiceFromDeliveries,
   generateSubcontractorInvoiceFromDeliveries,
+  isFrcWithinClientSpec,
+  partitionDeliveriesByPodGate,
   validatePaymentInput,
 } from './erpLogic';
-import { ClientInvoice, DailyDelivery, HealthFacility, SubcontractorRate } from '../types/erp';
+import { ClientInvoice, Contract, DailyDelivery, HealthFacility, SubcontractorRate } from '../types/erp';
 
 const SAMPLE_FACILITY: HealthFacility = {
   id: 1,
@@ -227,4 +236,216 @@ test('subcontractor invoicing, Other payment validation, status transitions, and
 
   assert.throws(() => assertWriteAllowed('suspended'), BillingGateBlockedError);
   assert.doesNotThrow(() => assertWriteAllowed('active'));
+});
+
+test('Phase 2 client/vendor-agnostic formulas: revenue, variance, budget caps, per_trip/per_m3 cost, and net payable', () => {
+  assert.equal(calculateClientRevenue(25, 11.4), 285);
+
+  const variance = calculateMonthlyVariance({
+    plannedM3: 100,
+    actualM3: 85,
+    monthlyBudgetUsd: 1000,
+    actualBilledUsd: 900,
+  });
+  assert.equal(variance.volumeVarianceM3, -15);
+  assert.equal(variance.costVarianceUsd, -100);
+  assert.equal(variance.costVariancePct, -10);
+
+  assert.equal(evaluateBudgetCapAlert(800, 1000).status, 'ok');
+  assert.equal(evaluateBudgetCapAlert(850, 1000).status, 'warning');
+  assert.equal(evaluateBudgetCapAlert(1000, 1000).status, 'blocked');
+
+  assert.equal(
+    calculateSubcontractorGrossCost({ rateType: 'per_m3', costRateUsd: 8.1, verifiedM3: 20 }),
+    162,
+  );
+  assert.equal(
+    calculateSubcontractorGrossCost({ rateType: 'per_trip', costRateUsd: 95, verifiedM3: 20, tripCount: 3 }),
+    285,
+  );
+  assert.equal(
+    calculateSubcontractorNetPayable({
+      grossAmountUsd: 1000,
+      retentionUsd: 100,
+      penaltiesUsd: 50,
+      advancesUsd: 25,
+    }),
+    825,
+  );
+  // Clamps at 0 so deductions never produce negative payout
+  assert.equal(
+    calculateSubcontractorNetPayable({
+      grossAmountUsd: 100,
+      retentionUsd: 200,
+    }),
+    0,
+  );
+});
+
+test('Phase 2 negative margin detection, multi-client FRC compliance, PoD Gate, and scoped margin reconciliation', () => {
+  const negM3 = detectNegativeMargin({
+    clientUnitRateUsd: 10,
+    costRateUsd: 12,
+    rateType: 'per_m3',
+  });
+  assert.equal(negM3.negativeMargin, true);
+  assert.equal(negM3.spreadPerM3, -2);
+
+  const negTrip = detectNegativeMargin({
+    clientUnitRateUsd: 10,
+    costRateUsd: 250,
+    rateType: 'per_trip',
+    verifiedM3: 20,
+    tripCount: 1,
+  });
+  assert.equal(negTrip.negativeMargin, true);
+  assert.equal(negTrip.effectiveCostPerM3, 12.5);
+
+  const posCheck = detectNegativeMargin({
+    clientUnitRateUsd: 11.4,
+    costRateUsd: 8.1,
+    rateType: 'per_m3',
+  });
+  assert.equal(posCheck.negativeMargin, false);
+
+  assert.equal(
+    isFrcWithinClientSpec({ frcMgL: 0.25 }, { defaultFrcMinPpm: 0.3, defaultFrcMaxPpm: 0.6 }).status,
+    'low',
+  );
+  assert.equal(
+    isFrcWithinClientSpec({ frcMgL: 0.45 }, { defaultFrcMinPpm: 0.3, defaultFrcMaxPpm: 0.6 }).compliant,
+    true,
+  );
+  assert.equal(
+    isFrcWithinClientSpec({ frcMgL: 0.7 }, { defaultFrcMinPpm: 0.3, defaultFrcMaxPpm: 0.6 }).status,
+    'high',
+  );
+
+  const unicefFac: HealthFacility = {
+    ...SAMPLE_FACILITY,
+    id: 10,
+    clientId: 'client-unicef',
+    contractId: 'contract-unicef-1',
+  };
+  const lossRate: SubcontractorRate = {
+    ...SAMPLE_SUB_RATE,
+    id: 10,
+    facilityId: 10,
+    subcontractorId: 'vendor-sahar',
+    vendorCode: 'SAHAR',
+    vendorName: 'Sahar Fleet',
+    rateType: 'per_m3',
+    costRateUsd: 14,
+  };
+  const deliveries: DailyDelivery[] = [
+    {
+      id: 101,
+      facilityId: 10,
+      clientId: 'client-unicef',
+      contractId: 'contract-unicef-1',
+      subcontractorId: 'vendor-sahar',
+      deliveryDate: '2026-06-02',
+      qtyLiters: 20000,
+      deliveredM3: 20,
+      tripCount: 2,
+      waybillNo: 'WB-SIGNED',
+      truckPlate: 'ADN-9',
+      driverName: 'Omar',
+      frcMgL: 0.45,
+      tankerClean: true,
+      podSigned: true,
+      status: 'Verified',
+    },
+    {
+      id: 102,
+      facilityId: 10,
+      clientId: 'client-unicef',
+      contractId: 'contract-unicef-1',
+      subcontractorId: 'vendor-sahar',
+      deliveryDate: '2026-06-03',
+      qtyLiters: 10000,
+      deliveredM3: 10,
+      tripCount: 1,
+      waybillNo: 'WB-UNSIGNED',
+      truckPlate: 'ADN-9',
+      driverName: 'Omar',
+      frcMgL: 0.45,
+      tankerClean: true,
+      podSigned: false,
+      status: 'Verified',
+    },
+    {
+      id: 103,
+      facilityId: 10,
+      clientId: 'client-unicef',
+      contractId: 'contract-unicef-1',
+      subcontractorId: 'vendor-sahar',
+      deliveryDate: '2026-06-04',
+      qtyLiters: 5000,
+      deliveredM3: 5,
+      tripCount: 1,
+      waybillNo: '',
+      truckPlate: 'ADN-9',
+      driverName: 'Omar',
+      frcMgL: 0.45,
+      tankerClean: true,
+      podSigned: true,
+      status: 'Verified',
+    },
+  ];
+
+  const partitioned = partitionDeliveriesByPodGate(deliveries, { strictBoolean: true });
+  assert.equal(partitioned.eligible.length, 1);
+  assert.equal(partitioned.quarantined.length, 2);
+
+  // Payment certificate excludes unsigned and missing-waybill deliveries and applies deductions
+  const cert = generateSubcontractorInvoiceFromDeliveries({
+    facilities: [unicefFac],
+    deliveries,
+    subcontractorRates: [lossRate],
+    existingInvoices: [],
+    subcontractorId: 'vendor-sahar',
+    subcontractorName: 'Sahar Fleet',
+    periodStart: '2026-06-01',
+    periodEnd: '2026-06-30',
+    invoicePrefix: 'CERT-',
+    retentionUsd: 30,
+    penaltiesUsd: 10,
+    advancesUsd: 40,
+    strictPodSigned: true,
+  });
+  assert.equal(cert.grossAmountUsd, 280); // 20 m3 * $14
+  assert.equal(cert.netPayableUsd, 200); // 280 - 30 - 10 - 40
+  assert.equal(cert.totalUsd, 200);
+
+  const contracts: Contract[] = [
+    {
+      contractId: 'contract-unicef-1',
+      tenantId: 'wac',
+      clientId: 'client-unicef',
+      contractRef: 'UNICEF-2026',
+      contractName: 'UNICEF Yemen Water Trucking LTA',
+      startDate: '2026-01-01',
+      validUntil: '2026-12-31',
+      isLocked: true,
+      annualBudgetCapUsd: 460,
+      currency: 'USD',
+      status: 'active',
+    },
+  ];
+  const reconc = buildMarginReconciliation({
+    facilities: [SAMPLE_FACILITY, unicefFac],
+    deliveries,
+    subcontractorRates: [SAMPLE_SUB_RATE, lossRate],
+    contracts,
+    clientId: 'client-unicef',
+    subcontractorId: 'vendor-sahar',
+  });
+  assert.equal(reconc.rows.length, 1);
+  assert.equal(reconc.totalVerifiedM3, 35);
+  assert.equal(reconc.totalRevenueUsd, 399); // 35 m3 * $11.40/m3
+  assert.equal(reconc.totalSubcontractorCostUsd, 490); // 35 m3 * $14.00/m3
+  assert.equal(reconc.grossMarginUsd, -91); // 399 - 490
+  assert.equal(reconc.negativeMarginCount, 1);
+  assert.equal(reconc.budgetCapAlert.status, 'warning'); // 399 / 460 = 86.74% >= 85%
 });

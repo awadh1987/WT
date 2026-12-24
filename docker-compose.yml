@@ -43,7 +43,7 @@ services:
       MASTER_DB: ${MASTER_DB:-wac_platform_master}
       REDIS_URL: redis://redis:6379/0
       TENANT_CACHE_TTL_SECONDS: ${TENANT_CACHE_TTL_SECONDS:-300}
-      ROOT_DOMAIN: ${ROOT_DOMAIN:-water-erp.online}
+      ROOT_DOMAIN: ${ROOT_DOMAIN:-wts-ye.online}
       DEFAULT_TENANT_ADMIN_PASSWORD: ${DEFAULT_TENANT_ADMIN_PASSWORD:-}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
     ports:
@@ -68,7 +68,7 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./deploy/nginx.conf:/etc/nginx/conf.d/water-erp.conf:ro
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/wts-ye.conf:ro
     depends_on:
       backend:
         condition: service_healthy

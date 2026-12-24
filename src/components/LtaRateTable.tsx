@@ -1,12 +1,40 @@
 import { useMemo, useState } from 'react';
 import { Lock, Search } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
+import { HealthFacility, PortalRole, SubcontractorRate } from '../types/erp';
+import {
+  detectNegativeMargin,
+  getEffectiveClientUnitRate,
+  getFacilitySubUnitRate,
+} from '../utils/erpLogic';
 
 const HUBS = ['All Hubs', 'Aden FO', 'Mukalla FO', "Sana'a FO", 'Ibb FO', 'Hodeidah FO', "Sa'ada FO"];
 
-export function LtaRateTable() {
+interface LtaRateTableProps {
+  role?: PortalRole;
+  clientName?: string;
+  clientCode?: string;
+  contractRef?: string;
+  validUntil?: string;
+  facilities?: HealthFacility[];
+  subcontractorRates?: SubcontractorRate[];
+  selectedSubcontractorId?: string;
+}
+
+export function LtaRateTable({
+  role = 'client_who',
+  clientName,
+  clientCode,
+  contractRef,
+  validUntil,
+  facilities = [],
+  subcontractorRates = [],
+  selectedSubcontractorId,
+}: LtaRateTableProps) {
   const [selectedHub, setSelectedHub] = useState<string>('All Hubs');
   const [query, setQuery] = useState<string>('');
+
+  const showVendorMargin = role === 'wac_admin';
 
   const filteredRates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -21,17 +49,21 @@ export function LtaRateTable() {
     });
   }, [selectedHub, query]);
 
+  const titleLabel = clientName
+    ? `${clientName} (${clientCode ?? 'Client'}) Rate Card`
+    : 'Client Contract Rate Card (All Clients)';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-2 border-b border-slate-800 pb-5">
         <div className="flex flex-wrap items-baseline justify-between gap-4">
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-            UNICEF / WHO Yemen LTA Rate Card
+            {titleLabel}
           </h2>
           <div className="flex items-center gap-3 text-xs font-mono text-slate-400 tabular-nums">
-            <span>Ref: LRPS-9176019</span>
+            <span>Ref: {contractRef ?? 'LRPS-9176019'}</span>
             <span aria-hidden="true">·</span>
-            <span>Valid until 2028-06-20</span>
+            <span>Valid until {validUntil ?? '2028-06-20'}</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-[#D9A726]">
               <Lock className="w-3.5 h-3.5" aria-hidden="true" />
@@ -40,9 +72,10 @@ export function LtaRateTable() {
           </div>
         </div>
         <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
-          Seeded automatically into every isolated tenant database via{' '}
-          <code className="text-slate-200">backend/tenant_schema.sql</code>. Water and road-surface
-          km rates are locked for Client LTA billing and restricted from Subcontractor portals.
+          Data-driven client contract rates seeded into each isolated tenant database.
+          {showVendorMargin
+            ? ' Displays Client Unit Rate (USD/m³) alongside linked Subcontractor Cost Rate and Margin %.'
+            : ' Locked for client billing and strictly restricted from Subcontractor portals.'}
         </p>
       </div>
 
@@ -102,7 +135,7 @@ export function LtaRateTable() {
 
         {filteredRates.length === 0 ? (
           <div className="p-10 text-center space-y-3">
-            <p className="text-sm text-slate-300">No LTA destinations matched your filter.</p>
+            <p className="text-sm text-slate-300">No rate destinations matched your filter.</p>
             <button
               type="button"
               onClick={() => {
@@ -127,41 +160,118 @@ export function LtaRateTable() {
                   <th className="py-2.5 px-4 text-right">Asphalt ($/km)</th>
                   <th className="py-2.5 px-4 text-right">Non-Asphalt ($/km)</th>
                   <th className="py-2.5 px-4 text-right">Pumpy ($/km)</th>
+                  {showVendorMargin && (
+                    <>
+                      <th className="py-2.5 px-4 text-right">Client Unit Rate (USD/m³)</th>
+                      <th className="py-2.5 px-4 text-right">Subcontractor Cost Rate</th>
+                      <th className="py-2.5 px-4 text-right">Margin %</th>
+                    </>
+                  )}
                   <th className="py-2.5 px-4 text-right">Valid Until</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 text-sm">
-                {filteredRates.map((row) => (
-                  <tr key={row.id} className="hover:bg-slate-800/35 transition-colors">
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-500 tabular-nums">
-                      {row.id}
-                    </td>
-                    <td className="py-2.5 px-4 text-xs text-slate-300 whitespace-nowrap">
-                      {row.hubFo}
-                    </td>
-                    <td className="py-2.5 px-4 text-sm font-medium text-slate-100 whitespace-nowrap">
-                      {row.destination}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono text-xs text-slate-400 whitespace-nowrap">
-                      {row.lookupKey}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-100 tabular-nums">
-                      ${row.waterCostM3.toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
-                      ${row.asphaltKmRate.toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
-                      ${row.nonAsphaltKmRate.toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
-                      ${row.pumpyKmRate.toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap">
-                      {row.validUntil}
-                    </td>
-                  </tr>
-                ))}
+                {filteredRates.map((row) => {
+                  const linkedFac = facilities.find((f) => f.ltaRateId === row.id);
+                  const linkedSubRate = linkedFac
+                    ? subcontractorRates.find(
+                        (sr) =>
+                          sr.facilityId === linkedFac.id &&
+                          (!selectedSubcontractorId || sr.subcontractorId === selectedSubcontractorId),
+                      )
+                    : undefined;
+                  const clientUnitRate = linkedFac ? getEffectiveClientUnitRate(linkedFac) : 0;
+                  const subCostRate = linkedFac
+                    ? getFacilitySubUnitRate(linkedFac, subcontractorRates, selectedSubcontractorId)
+                    : 0;
+                  const rateType = linkedSubRate?.rateType ?? 'per_m3';
+                  const negCheck = linkedFac && linkedSubRate
+                    ? detectNegativeMargin({
+                        clientUnitRateUsd: clientUnitRate,
+                        costRateUsd: subCostRate,
+                        rateType,
+                        verifiedM3: rateType === 'per_trip' ? linkedSubRate.truckCapacityM3 ?? 20 : 1,
+                        tripCount: 1,
+                      })
+                    : null;
+                  const marginPct =
+                    negCheck && clientUnitRate > 0
+                      ? (negCheck.spreadPerM3 / clientUnitRate) * 100
+                      : 0;
+                  const isNeg = showVendorMargin && Boolean(negCheck?.negativeMargin);
+
+                  return (
+                    <tr
+                      key={row.id}
+                      className={
+                        isNeg
+                          ? 'bg-red-950/30 hover:bg-red-950/45 transition-colors'
+                          : 'hover:bg-slate-800/35 transition-colors'
+                      }
+                    >
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-500 tabular-nums">
+                        {row.id}
+                      </td>
+                      <td className="py-2.5 px-4 text-xs text-slate-300 whitespace-nowrap">
+                        {row.hubFo}
+                      </td>
+                      <td className="py-2.5 px-4 text-sm font-medium text-slate-100 whitespace-nowrap">
+                        {row.destination}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-xs text-slate-400 whitespace-nowrap">
+                        {row.lookupKey}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-100 tabular-nums">
+                        ${row.waterCostM3.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
+                        ${row.asphaltKmRate.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
+                        ${row.nonAsphaltKmRate.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums">
+                        ${row.pumpyKmRate.toFixed(2)}
+                      </td>
+                      {showVendorMargin && (
+                        <>
+                          <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-100 tabular-nums">
+                            {linkedFac ? `$${clientUnitRate.toFixed(2)}` : '—'}
+                          </td>
+                          <td
+                            className={`py-2.5 px-4 text-right font-mono text-xs tabular-nums ${
+                              isNeg ? 'text-red-300 font-semibold' : 'text-emerald-300'
+                            }`}
+                          >
+                            {linkedSubRate
+                              ? `$${subCostRate.toFixed(2)}/${rateType === 'per_trip' ? 'trip' : 'm³'}`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-xs tabular-nums">
+                            {linkedSubRate && linkedFac ? (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
+                                  isNeg
+                                    ? 'bg-red-950 text-red-300 border border-red-700/80'
+                                    : marginPct < 15
+                                      ? 'bg-amber-950/70 text-amber-300 border border-amber-700/60'
+                                      : 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
+                                }`}
+                              >
+                                {marginPct.toFixed(1)}%
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        </>
+                      )}
+                      <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap">
+                        {row.validUntil}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

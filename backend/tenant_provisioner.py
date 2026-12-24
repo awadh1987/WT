@@ -49,6 +49,37 @@ class TenantProvisionConfig:
     admin_password: Optional[str] = None
 
 
+RESERVED_SLUGS: frozenset[str] = frozenset(
+    {
+        "www",
+        "admin",
+        "api",
+        "vendor",
+        "wac",
+        "root",
+        "app",
+        "auth",
+        "mail",
+        "smtp",
+        "ftp",
+        "cdn",
+        "static",
+        "assets",
+        "status",
+        "health",
+        "billing",
+        "support",
+        "help",
+        "portal",
+        "master",
+        "platform",
+        "system",
+        "superadmin",
+        "localhost",
+    }
+)
+
+
 def validate_slug(slug: str) -> str:
     cleaned = slug.strip().lower()
     if not SLUG_PATTERN.match(cleaned):
@@ -56,6 +87,22 @@ def validate_slug(slug: str) -> str:
             "Invalid tenant slug. Use 3-50 lowercase letters, numbers, or hyphens "
             "(must start and end with an alphanumeric character)."
         )
+    return cleaned
+
+
+def validate_onboarding_slug(
+    slug: str,
+    *,
+    existing_slugs: Optional[set[str]] = None,
+) -> str:
+    """Strict validation for new self-registered vendor slugs (blocks reserved names & collisions)."""
+    cleaned = validate_slug(slug)
+    if "--" in cleaned:
+        raise ValueError(f"Slug '{cleaned}' cannot contain consecutive hyphens.")
+    if cleaned in RESERVED_SLUGS:
+        raise ValueError(f"Slug '{cleaned}' is reserved and cannot be registered.")
+    if existing_slugs and cleaned in {s.strip().lower() for s in existing_slugs}:
+        raise ValueError(f"Slug '{cleaned}' is already registered or pending review.")
     return cleaned
 
 
@@ -116,11 +163,11 @@ def build_provision_config(
     plan_code: str = "enterprise",
     billing_cycle: str = "monthly",
     billing_cycle_other: Optional[str] = None,
-    logo_url: str = "/assets/wac_logo.png",
-    favicon_url: str = "/assets/wac_logo.png",
-    brand_primary: str = "#1B54B2",
-    brand_secondary: str = "#1E8FBC",
-    brand_accent: str = "#B88B00",
+    logo_url: str = "",
+    favicon_url: str = "",
+    brand_primary: str = "#0F766E",
+    brand_secondary: str = "#0284C7",
+    brand_accent: str = "#D97706",
     admin_email: Optional[str] = None,
     admin_full_name: str = "Tenant Administrator",
     admin_password: Optional[str] = None,
@@ -130,7 +177,7 @@ def build_provision_config(
     if not clean_org:
         raise ValueError("org_name must not be empty.")
 
-    root_domain = os.getenv("ROOT_DOMAIN", "water-erp.online").strip().lower()
+    root_domain = os.getenv("ROOT_DOMAIN", "wts-ye.online").strip().lower()
     resolved_subdomain = (subdomain or f"{valid_slug}.{root_domain}").strip().lower()
 
     clean_plan = plan_code.strip().lower()
@@ -339,11 +386,11 @@ def provision_tenant_db(config: TenantProvisionConfig, *, dry_run: bool = False)
                 ),
             )
 
-            # Seed default Tenant Admin account
+            # Seed default Prime Vendor Admin account (canonical 5-portal role)
             tcur.execute(
                 """
                 INSERT INTO users (email, password_hash, full_name, role, org_name, is_active)
-                VALUES (%s, %s, %s, 'wac_admin', %s, TRUE)
+                VALUES (%s, %s, %s, 'vendor_admin', %s, TRUE)
                 ON CONFLICT (email) DO NOTHING
                 """,
                 (config.admin_email, password_hash, config.admin_full_name, config.org_name),
@@ -363,9 +410,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Provision an isolated PostgreSQL database for a Water Trucking ERP tenant."
     )
-    parser.add_argument("slug", help="Tenant slug (e.g., wac-ye)")
+    parser.add_argument("slug", help="Tenant slug (e.g., wac)")
     parser.add_argument("org_name", help="Organization display name")
-    parser.add_argument("subdomain", nargs="?", default=None, help="Subdomain (e.g., wac-ye.water-erp.online)")
+    parser.add_argument("subdomain", nargs="?", default=None, help="Subdomain (e.g., <slug>.wts-ye.online)")
     parser.add_argument("--plan", default="enterprise", choices=sorted(ALLOWED_PLANS))
     parser.add_argument("--billing-cycle", default="monthly", choices=sorted(ALLOWED_CYCLES))
     parser.add_argument("--billing-cycle-other", default=None)

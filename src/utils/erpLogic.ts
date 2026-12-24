@@ -1,16 +1,24 @@
 import { LTA_RATES_28, LtaRateRow } from '../data/phase1Schema';
 import {
+  Client,
   ClientInvoice,
+  Contract,
   DailyDelivery,
   HealthFacility,
   InvoiceLine,
   InvoicePayment,
   PaymentMethodCode,
   PaymentMethodOption,
+  RateType,
   SubcontractorInvoice,
   SubcontractorRate,
   SubscriptionStatus,
 } from '../types/erp';
+
+export const DEFAULT_FRC_MIN_PPM = 0.2;
+export const DEFAULT_FRC_MAX_PPM = 0.5;
+export const BUDGET_WARNING_PCT = 85;
+export const BUDGET_HARD_CAP_PCT = 100;
 
 export const PAYMENT_METHODS: PaymentMethodOption[] = [
   { code: 'bank_transfer', label: 'Bank Transfer' },
@@ -150,18 +158,431 @@ export function getFacilityLtaUnitRate(facility: HealthFacility): number {
   return calculateUnitRateM3(rate, facility);
 }
 
+export function getEffectiveClientUnitRate(facility: HealthFacility): number {
+  const computed = getFacilityLtaUnitRate(facility);
+  if (computed > 0) return computed;
+  const rateRow = findLtaRate(facility.ltaRateId);
+  return rateRow?.clientUnitRateUsd ?? 0;
+}
+
 export function getFacilitySubUnitRate(
   facility: HealthFacility,
   subRates: SubcontractorRate[],
+  subcontractorId?: string,
 ): number {
-  const match = subRates.find((r) => r.facilityId === facility.id);
+  const match = subRates.find(
+    (r) =>
+      r.facilityId === facility.id &&
+      (!subcontractorId || r.subcontractorId === subcontractorId),
+  );
   if (!match) return 0;
+  if (match.costRateUsd !== undefined && match.costRateUsd > 0) {
+    return roundRate(match.costRateUsd);
+  }
   return calculateUnitRateM3(match, facility);
 }
 
 export function calculateFacilityContractBudgetUsd(facility: HealthFacility): number {
   const totalM3 = (facility.monthlyLiters * facility.durationMonths) / 1000;
-  return roundMoney(totalM3 * getFacilityLtaUnitRate(facility));
+  return roundMoney(totalM3 * getEffectiveClientUnitRate(facility));
+}
+
+export function calculateClientRevenue(deliveredM3: number, clientUnitRateUsd: number): number {
+  return roundMoney(Math.max(0, deliveredM3) * Math.max(0, clientUnitRateUsd));
+}
+
+export interface MonthlyVarianceResult {
+  plannedM3: number;
+  actualM3: number;
+  volumeVarianceM3: number;
+  monthlyBudgetUsd: number;
+  actualBilledUsd: number;
+  costVarianceUsd: number;
+  costVariancePct: number;
+}
+
+export function calculateMonthlyVariance(params: {
+  plannedM3: number;
+  actualM3: number;
+  monthlyBudgetUsd: number;
+  actualBilledUsd: number;
+}): MonthlyVarianceResult {
+  const volumeVarianceM3 = Math.round((params.actualM3 - params.plannedM3) * 1000) / 1000;
+  const costVarianceUsd = roundMoney(params.actualBilledUsd - params.monthlyBudgetUsd);
+  const costVariancePct =
+    params.monthlyBudgetUsd > 0
+      ? roundMoney((costVarianceUsd / params.monthlyBudgetUsd) * 100)
+      : 0;
+  return {
+    plannedM3: Math.round(params.plannedM3 * 1000) / 1000,
+    actualM3: Math.round(params.actualM3 * 1000) / 1000,
+    volumeVarianceM3,
+    monthlyBudgetUsd: roundMoney(params.monthlyBudgetUsd),
+    actualBilledUsd: roundMoney(params.actualBilledUsd),
+    costVarianceUsd,
+    costVariancePct,
+  };
+}
+
+export type BudgetCapStatus = 'ok' | 'warning' | 'blocked';
+
+export interface BudgetCapAlert {
+  utilizedUsd: number;
+  budgetCapUsd: number | null;
+  utilizationPct: number;
+  status: BudgetCapStatus;
+  warningThresholdPct: number;
+  hardCapPct: number;
+  message: string;
+}
+
+export function evaluateBudgetCapAlert(
+  utilizedUsd: number,
+  budgetCapUsd?: number | null,
+): BudgetCapAlert {
+  if (budgetCapUsd === undefined || budgetCapUsd === null || budgetCapUsd <= 0) {
+    return {
+      utilizedUsd: roundMoney(utilizedUsd),
+      budgetCapUsd: null,
+      utilizationPct: 0,
+      status: 'ok',
+      warningThresholdPct: BUDGET_WARNING_PCT,
+      hardCapPct: BUDGET_HARD_CAP_PCT,
+      message: 'No annual contract budget cap configured.',
+    };
+  }
+  const utilizationPct = roundMoney((utilizedUsd / budgetCapUsd) * 100);
+  if (utilizationPct >= BUDGET_HARD_CAP_PCT) {
+    return {
+      utilizedUsd: roundMoney(utilizedUsd),
+      budgetCapUsd: roundMoney(budgetCapUsd),
+      utilizationPct,
+      status: 'blocked',
+      warningThresholdPct: BUDGET_WARNING_PCT,
+      hardCapPct: BUDGET_HARD_CAP_PCT,
+      message: `Budget hard cap reached (${utilizationPct}% >= 100%). Variation Order required.`,
+    };
+  }
+  if (utilizationPct >= BUDGET_WARNING_PCT) {
+    return {
+      utilizedUsd: roundMoney(utilizedUsd),
+      budgetCapUsd: roundMoney(budgetCapUsd),
+      utilizationPct,
+      status: 'warning',
+      warningThresholdPct: BUDGET_WARNING_PCT,
+      hardCapPct: BUDGET_HARD_CAP_PCT,
+      message: `Budget utilization warning (${utilizationPct}% >= 85%).`,
+    };
+  }
+  return {
+    utilizedUsd: roundMoney(utilizedUsd),
+    budgetCapUsd: roundMoney(budgetCapUsd),
+    utilizationPct,
+    status: 'ok',
+    warningThresholdPct: BUDGET_WARNING_PCT,
+    hardCapPct: BUDGET_HARD_CAP_PCT,
+    message: `Budget utilization within normal range (${utilizationPct}%).`,
+  };
+}
+
+export function calculateSubcontractorGrossCost(params: {
+  rateType?: RateType;
+  costRateUsd: number;
+  verifiedM3: number;
+  tripCount?: number;
+}): number {
+  const rateType = params.rateType ?? 'per_m3';
+  const rate = Math.max(0, params.costRateUsd);
+  if (rateType === 'per_trip') {
+    return roundMoney(Math.max(0, params.tripCount ?? 1) * rate);
+  }
+  return roundMoney(Math.max(0, params.verifiedM3) * rate);
+}
+
+export function calculateSubcontractorNetPayable(params: {
+  grossAmountUsd: number;
+  retentionUsd?: number;
+  penaltiesUsd?: number;
+  advancesUsd?: number;
+}): number {
+  const net =
+    params.grossAmountUsd -
+    Math.max(0, params.retentionUsd ?? 0) -
+    Math.max(0, params.penaltiesUsd ?? 0) -
+    Math.max(0, params.advancesUsd ?? 0);
+  return roundMoney(Math.max(0, net));
+}
+
+export interface NegativeMarginCheck {
+  negativeMargin: boolean;
+  effectiveCostPerM3: number;
+  clientUnitRateUsd: number;
+  spreadPerM3: number;
+}
+
+export function detectNegativeMargin(params: {
+  clientUnitRateUsd: number;
+  costRateUsd: number;
+  rateType?: RateType;
+  verifiedM3?: number;
+  tripCount?: number;
+}): NegativeMarginCheck {
+  const rateType = params.rateType ?? 'per_m3';
+  let effectiveCostPerM3 = params.costRateUsd;
+  if (
+    rateType === 'per_trip' &&
+    params.verifiedM3 &&
+    params.verifiedM3 > 0 &&
+    params.tripCount &&
+    params.tripCount > 0
+  ) {
+    effectiveCostPerM3 = (params.tripCount * params.costRateUsd) / params.verifiedM3;
+  }
+  effectiveCostPerM3 = roundRate(effectiveCostPerM3);
+  const clientRate = roundRate(params.clientUnitRateUsd);
+  return {
+    negativeMargin: clientRate > 0 && effectiveCostPerM3 > clientRate,
+    effectiveCostPerM3,
+    clientUnitRateUsd: clientRate,
+    spreadPerM3: roundRate(clientRate - effectiveCostPerM3),
+  };
+}
+
+export interface FrcComplianceResult {
+  valuePpm: number | null;
+  minPpm: number;
+  maxPpm: number;
+  compliant: boolean;
+  status: 'compliant' | 'low' | 'high' | 'missing';
+}
+
+export function isFrcWithinClientSpec(
+  delivery: Pick<DailyDelivery, 'frcMgL' | 'frcChlorinePpm'>,
+  client?: Pick<Client, 'defaultFrcMinPpm' | 'defaultFrcMaxPpm'>,
+): FrcComplianceResult {
+  const minPpm = client?.defaultFrcMinPpm ?? DEFAULT_FRC_MIN_PPM;
+  const maxPpm = client?.defaultFrcMaxPpm ?? DEFAULT_FRC_MAX_PPM;
+  const valuePpm = delivery.frcChlorinePpm ?? delivery.frcMgL ?? null;
+  if (valuePpm === null || !Number.isFinite(valuePpm)) {
+    return { valuePpm: null, minPpm, maxPpm, compliant: false, status: 'missing' };
+  }
+  if (valuePpm < minPpm) {
+    return { valuePpm, minPpm, maxPpm, compliant: false, status: 'low' };
+  }
+  if (valuePpm > maxPpm) {
+    return { valuePpm, minPpm, maxPpm, compliant: false, status: 'high' };
+  }
+  return { valuePpm, minPpm, maxPpm, compliant: true, status: 'compliant' };
+}
+
+export function isPodCompliant(
+  delivery: Pick<DailyDelivery, 'waybillNo' | 'podSigned'>,
+  options?: { strictBoolean?: boolean },
+): boolean {
+  const hasWaybill = Boolean(delivery.waybillNo && delivery.waybillNo.trim().length > 0);
+  if (!hasWaybill) return false;
+  if (options?.strictBoolean) return delivery.podSigned === true;
+  return delivery.podSigned !== false;
+}
+
+export function partitionDeliveriesByPodGate(
+  deliveries: DailyDelivery[],
+  options?: { strictBoolean?: boolean },
+): {
+  eligible: DailyDelivery[];
+  quarantined: { deliveryId: number; facilityId: number; waybillNo: string; reason: string }[];
+} {
+  const eligible: DailyDelivery[] = [];
+  const quarantined: { deliveryId: number; facilityId: number; waybillNo: string; reason: string }[] = [];
+  for (const d of deliveries) {
+    const reasons: string[] = [];
+    if (!d.waybillNo || !d.waybillNo.trim()) {
+      reasons.push('Missing waybill_no');
+    }
+    if (options?.strictBoolean ? d.podSigned !== true : d.podSigned === false) {
+      reasons.push('Unsigned PoD (podSigned is false)');
+    }
+    if (reasons.length > 0) {
+      quarantined.push({
+        deliveryId: d.id,
+        facilityId: d.facilityId,
+        waybillNo: d.waybillNo,
+        reason: reasons.join('; '),
+      });
+    } else {
+      eligible.push(d);
+    }
+  }
+  return { eligible, quarantined };
+}
+
+export interface FacilityMarginRow {
+  facilityId: number;
+  facilityName: string;
+  clientId?: string;
+  contractId?: string;
+  subcontractorId?: string;
+  vendorCode?: string;
+  vendorName?: string;
+  rateType: RateType;
+  verifiedM3: number;
+  verifiedTrips: number;
+  clientUnitRateUsd: number;
+  costRateUsd: number;
+  effectiveCostPerM3: number;
+  revenueUsd: number;
+  subcontractorCostUsd: number;
+  grossMarginUsd: number;
+  marginPct: number;
+  negativeMargin: boolean;
+  spreadPerM3: number;
+  variance: MonthlyVarianceResult;
+}
+
+export function buildMarginReconciliation(params: {
+  facilities: HealthFacility[];
+  deliveries: DailyDelivery[];
+  subcontractorRates: SubcontractorRate[];
+  contracts?: Contract[];
+  clientId?: string;
+  contractId?: string;
+  subcontractorId?: string;
+}): {
+  totalVerifiedM3: number;
+  totalRevenueUsd: number;
+  totalSubcontractorCostUsd: number;
+  grossMarginUsd: number;
+  marginPct: number;
+  negativeMarginCount: number;
+  negativeMarginAlerts: FacilityMarginRow[];
+  budgetCapAlert: BudgetCapAlert;
+  rows: FacilityMarginRow[];
+} {
+  const filteredFacilities = params.facilities.filter(
+    (f) =>
+      (!params.clientId || f.clientId === params.clientId) &&
+      (!params.contractId || f.contractId === params.contractId),
+  );
+  const rows: FacilityMarginRow[] = [];
+  let totalVerifiedM3 = 0;
+  let totalRevenueUsd = 0;
+  let totalSubcontractorCostUsd = 0;
+
+  for (const fac of filteredFacilities) {
+    const rateEntry = params.subcontractorRates.find(
+      (r) =>
+        r.facilityId === fac.id &&
+        (!params.subcontractorId || r.subcontractorId === params.subcontractorId),
+    );
+    if (params.subcontractorId && !rateEntry) continue;
+
+    const facDeliveries = params.deliveries.filter(
+      (d) =>
+        d.facilityId === fac.id &&
+        d.status === 'Verified' &&
+        (!params.clientId || !d.clientId || d.clientId === params.clientId) &&
+        (!params.contractId || !d.contractId || d.contractId === params.contractId) &&
+        (!params.subcontractorId || !d.subcontractorId || d.subcontractorId === params.subcontractorId),
+    );
+
+    const verifiedM3 = facDeliveries.reduce(
+      (sum, d) => sum + (d.deliveredM3 ?? d.qtyLiters / 1000),
+      0,
+    );
+    const verifiedTrips = facDeliveries.reduce((sum, d) => sum + (d.tripCount ?? 1), 0);
+    const plannedM3 = facDeliveries.reduce((sum, d) => sum + (d.plannedM3 ?? 0), 0);
+
+    const clientUnitRateUsd = getEffectiveClientUnitRate(fac);
+    const rateType: RateType = rateEntry?.rateType ?? 'per_m3';
+    const costRateUsd = rateEntry
+      ? rateEntry.costRateUsd && rateEntry.costRateUsd > 0
+        ? roundRate(rateEntry.costRateUsd)
+        : calculateUnitRateM3(rateEntry, fac)
+      : 0;
+
+    const revenueUsd = calculateClientRevenue(verifiedM3, clientUnitRateUsd);
+    const subcontractorCostUsd = rateEntry
+      ? calculateSubcontractorGrossCost({
+          rateType,
+          costRateUsd,
+          verifiedM3,
+          tripCount: verifiedTrips,
+        })
+      : 0;
+    const grossMarginUsd = roundMoney(revenueUsd - subcontractorCostUsd);
+    const marginPct = revenueUsd > 0 ? roundMoney((grossMarginUsd / revenueUsd) * 100) : 0;
+    const negCheck = detectNegativeMargin({
+      clientUnitRateUsd,
+      costRateUsd,
+      rateType,
+      verifiedM3,
+      tripCount: verifiedTrips,
+    });
+    const monthlyBudgetUsd = roundMoney((fac.monthlyLiters / 1000) * clientUnitRateUsd);
+    const variance = calculateMonthlyVariance({
+      plannedM3,
+      actualM3: verifiedM3,
+      monthlyBudgetUsd,
+      actualBilledUsd: revenueUsd,
+    });
+
+    totalVerifiedM3 += verifiedM3;
+    totalRevenueUsd += revenueUsd;
+    totalSubcontractorCostUsd += subcontractorCostUsd;
+
+    rows.push({
+      facilityId: fac.id,
+      facilityName: fac.name,
+      clientId: fac.clientId,
+      contractId: fac.contractId,
+      subcontractorId: rateEntry?.subcontractorId,
+      vendorCode: rateEntry?.vendorCode,
+      vendorName: rateEntry?.vendorName ?? rateEntry?.subcontractorName,
+      rateType,
+      verifiedM3: Math.round(verifiedM3 * 1000) / 1000,
+      verifiedTrips,
+      clientUnitRateUsd,
+      costRateUsd,
+      effectiveCostPerM3: negCheck.effectiveCostPerM3,
+      revenueUsd,
+      subcontractorCostUsd,
+      grossMarginUsd,
+      marginPct,
+      negativeMargin: negCheck.negativeMargin,
+      spreadPerM3: negCheck.spreadPerM3,
+      variance,
+    });
+  }
+
+  const revenueRounded = roundMoney(totalRevenueUsd);
+  const costRounded = roundMoney(totalSubcontractorCostUsd);
+  const grossMarginUsd = roundMoney(revenueRounded - costRounded);
+  const marginPct = revenueRounded > 0 ? roundMoney((grossMarginUsd / revenueRounded) * 100) : 0;
+  const negativeMarginAlerts = rows.filter((r) => r.negativeMargin);
+
+  let budgetCapUsd: number | null = null;
+  if (params.contracts && params.contracts.length > 0) {
+    const matchedContracts = params.contracts.filter(
+      (c) =>
+        c.status === 'active' &&
+        (!params.clientId || c.clientId === params.clientId) &&
+        (!params.contractId || c.contractId === params.contractId),
+    );
+    const sumCap = matchedContracts.reduce((sum, c) => sum + (c.annualBudgetCapUsd ?? 0), 0);
+    if (sumCap > 0) budgetCapUsd = sumCap;
+  }
+
+  return {
+    totalVerifiedM3: Math.round(totalVerifiedM3 * 1000) / 1000,
+    totalRevenueUsd: revenueRounded,
+    totalSubcontractorCostUsd: costRounded,
+    grossMarginUsd,
+    marginPct,
+    negativeMarginCount: negativeMarginAlerts.length,
+    negativeMarginAlerts,
+    budgetCapAlert: evaluateBudgetCapAlert(revenueRounded, budgetCapUsd),
+    rows,
+  };
 }
 
 export interface ExecutiveKpis {
@@ -174,6 +595,9 @@ export interface ExecutiveKpis {
   subcontractorCostUsd: number;
   grossMarginUsd: number;
   marginPct: number;
+  budgetUtilizationPct?: number;
+  budgetAlertStatus?: BudgetCapStatus;
+  negativeMarginCount?: number;
 }
 
 export function calculateExecutiveKpis(params: {
@@ -181,27 +605,79 @@ export function calculateExecutiveKpis(params: {
   deliveries: DailyDelivery[];
   subcontractorRates: SubcontractorRate[];
   clientInvoices: ClientInvoice[];
+  contracts?: Contract[];
+  clientId?: string;
+  contractId?: string;
+  subcontractorId?: string;
 }): ExecutiveKpis {
-  const facilityMap = new Map(params.facilities.map((f) => [f.id, f]));
+  const scopedFacilities = params.facilities.filter(
+    (f) =>
+      (!params.clientId || f.clientId === params.clientId) &&
+      (!params.contractId || f.contractId === params.contractId),
+  );
+  const facilityMap = new Map(scopedFacilities.map((f) => [f.id, f]));
   const contractedBudgetUsd = roundMoney(
-    params.facilities.reduce((sum, f) => sum + calculateFacilityContractBudgetUsd(f), 0),
+    scopedFacilities.reduce((sum, f) => sum + calculateFacilityContractBudgetUsd(f), 0),
   );
 
-  let verifiedLiters = 0;
+  let verifiedM3Total = 0;
   let deliveredUsd = 0;
   let subcontractorCostUsd = 0;
+  let negativeMarginCount = 0;
+  const flaggedFacs = new Set<number>();
 
   for (const d of params.deliveries) {
     if (d.status !== 'Verified') continue;
+    if (params.clientId && d.clientId && d.clientId !== params.clientId) continue;
+    if (params.contractId && d.contractId && d.contractId !== params.contractId) continue;
+    if (params.subcontractorId && d.subcontractorId && d.subcontractorId !== params.subcontractorId) continue;
     const fac = facilityMap.get(d.facilityId);
     if (!fac) continue;
-    const m3 = d.qtyLiters / 1000;
-    verifiedLiters += d.qtyLiters;
-    deliveredUsd += m3 * getFacilityLtaUnitRate(fac);
-    subcontractorCostUsd += m3 * getFacilitySubUnitRate(fac, params.subcontractorRates);
+    const m3 = d.deliveredM3 ?? d.qtyLiters / 1000;
+    const trips = d.tripCount ?? 1;
+    const clientRate = getEffectiveClientUnitRate(fac);
+    const subEntry = params.subcontractorRates.find(
+      (r) =>
+        r.facilityId === fac.id &&
+        (!params.subcontractorId || r.subcontractorId === params.subcontractorId),
+    );
+    const rateType: RateType = subEntry?.rateType ?? 'per_m3';
+    const subRate = subEntry
+      ? subEntry.costRateUsd && subEntry.costRateUsd > 0
+        ? roundRate(subEntry.costRateUsd)
+        : calculateUnitRateM3(subEntry, fac)
+      : 0;
+    verifiedM3Total += m3;
+    deliveredUsd += calculateClientRevenue(m3, clientRate);
+    if (subEntry) {
+      subcontractorCostUsd += calculateSubcontractorGrossCost({
+        rateType,
+        costRateUsd: subRate,
+        verifiedM3: m3,
+        tripCount: trips,
+      });
+      if (
+        !flaggedFacs.has(fac.id) &&
+        detectNegativeMargin({
+          clientUnitRateUsd: clientRate,
+          costRateUsd: subRate,
+          rateType,
+          verifiedM3: m3,
+          tripCount: trips,
+        }).negativeMargin
+      ) {
+        flaggedFacs.add(fac.id);
+        negativeMarginCount += 1;
+      }
+    }
   }
 
-  const activeInvoices = params.clientInvoices.filter((inv) => inv.status !== 'void');
+  const activeInvoices = params.clientInvoices.filter(
+    (inv) =>
+      inv.status !== 'void' &&
+      (!params.clientId || inv.clientId === params.clientId) &&
+      (!params.contractId || inv.contractId === params.contractId),
+  );
   const invoicedUsd = roundMoney(activeInvoices.reduce((sum, inv) => sum + inv.totalUsd, 0));
   const paidUsd = roundMoney(activeInvoices.reduce((sum, inv) => sum + inv.paidUsd, 0));
   const outstandingUsd = roundMoney(Math.max(0, invoicedUsd - paidUsd));
@@ -210,16 +686,32 @@ export function calculateExecutiveKpis(params: {
   const grossMarginUsd = roundMoney(deliveredRounded - subCostRounded);
   const marginPct = deliveredRounded > 0 ? roundMoney((grossMarginUsd / deliveredRounded) * 100) : 0;
 
+  let capBudget: number | null = contractedBudgetUsd > 0 ? contractedBudgetUsd : null;
+  if (params.contracts && params.contracts.length > 0) {
+    const matched = params.contracts.filter(
+      (c) =>
+        c.status === 'active' &&
+        (!params.clientId || c.clientId === params.clientId) &&
+        (!params.contractId || c.contractId === params.contractId),
+    );
+    const sumCap = matched.reduce((sum, c) => sum + (c.annualBudgetCapUsd ?? 0), 0);
+    if (sumCap > 0) capBudget = sumCap;
+  }
+  const capAlert = evaluateBudgetCapAlert(deliveredRounded, capBudget);
+
   return {
     contractedBudgetUsd,
     deliveredUsd: deliveredRounded,
-    verifiedM3: Math.round((verifiedLiters / 1000) * 1000) / 1000,
+    verifiedM3: Math.round(verifiedM3Total * 1000) / 1000,
     invoicedUsd,
     paidUsd,
     outstandingUsd,
     subcontractorCostUsd: subCostRounded,
     grossMarginUsd,
     marginPct,
+    budgetUtilizationPct: capAlert.utilizationPct,
+    budgetAlertStatus: capAlert.status,
+    negativeMarginCount,
   };
 }
 
@@ -324,6 +816,10 @@ export function generateClientInvoiceFromDeliveries(params: {
   periodEnd: string;
   clientName: string;
   invoicePrefix: string;
+  clientId?: string;
+  contractId?: string;
+  currency?: string;
+  vatOrFeeUsd?: number;
   taxUsd?: number;
   isCreditAdjustment?: boolean;
   adjustmentReason?: string;
@@ -335,13 +831,23 @@ export function generateClientInvoiceFromDeliveries(params: {
     throw new Error('Provide an explicit adjustment reason for a credit/adjustment invoice.');
   }
 
-  const facilityMap = new Map(params.facilities.map((f) => [f.id, f]));
+  const facilityMap = new Map(
+    params.facilities
+      .filter(
+        (f) =>
+          (!params.clientId || f.clientId === params.clientId) &&
+          (!params.contractId || f.contractId === params.contractId),
+      )
+      .map((f) => [f.id, f]),
+  );
   const groupedLiters = new Map<number, number>();
 
   for (const d of params.deliveries) {
     if (d.status !== 'Verified') continue;
     if (d.deliveryDate < params.periodStart || d.deliveryDate > params.periodEnd) continue;
-    if (d.qtyLiters <= 0) continue;
+    if (d.qtyLiters <= 0 || !facilityMap.has(d.facilityId)) continue;
+    if (params.clientId && d.clientId && d.clientId !== params.clientId) continue;
+    if (params.contractId && d.contractId && d.contractId !== params.contractId) continue;
     groupedLiters.set(d.facilityId, (groupedLiters.get(d.facilityId) ?? 0) + d.qtyLiters);
   }
 
@@ -372,22 +878,27 @@ export function generateClientInvoiceFromDeliveries(params: {
     const fac = facilityMap.get(facilityId);
     if (!fac) continue;
     const qtyM3 = Math.round((liters / 1000) * 1000) / 1000;
-    const unitRateM3 = getFacilityLtaUnitRate(fac);
-    const lineTotalUsd = roundMoney(qtyM3 * unitRateM3);
+    const unitRateM3 = getEffectiveClientUnitRate(fac);
+    const lineTotalUsd = calculateClientRevenue(qtyM3, unitRateM3);
     totalLiters += liters;
     subtotalUsd += lineTotalUsd;
     lines.push({
       facilityId,
+      clientId: fac.clientId ?? params.clientId,
+      contractId: fac.contractId ?? params.contractId,
+      rateCode: fac.assignedRateCode,
       facilityName: fac.name,
       description: `${fac.name} — Verified Water Trucking (${params.periodStart} to ${params.periodEnd})`,
       qtyM3,
+      clientUnitRateUsd: unitRateM3,
       unitRateM3,
       lineTotalUsd,
     });
   }
 
   const taxUsd = roundMoney(params.taxUsd ?? 0);
-  const totalUsd = roundMoney(subtotalUsd + taxUsd);
+  const vatOrFeeUsd = roundMoney(params.vatOrFeeUsd ?? 0);
+  const totalUsd = roundMoney(subtotalUsd + taxUsd + vatOrFeeUsd);
   const seq = String(params.existingInvoices.length + 1).padStart(3, '0');
   const prefix = params.isCreditAdjustment
     ? `${params.invoicePrefix}ADJ-`
@@ -398,12 +909,16 @@ export function generateClientInvoiceFromDeliveries(params: {
   return {
     id: `cl-inv-${Date.now()}-${seq}`,
     invoiceNo: `${prefix}${params.periodStart.slice(0, 7).replace('-', '')}-${seq}`,
-    clientName: params.clientName || 'WHO Yemen',
+    clientId: params.clientId,
+    contractId: params.contractId,
+    clientName: params.clientName.trim() || 'Client',
+    currency: params.currency ?? 'USD',
     periodStart: params.periodStart,
     periodEnd: params.periodEnd,
     totalLiters,
     totalM3: Math.round((totalLiters / 1000) * 1000) / 1000,
     subtotalUsd: roundMoney(subtotalUsd),
+    vatOrFeeUsd,
     taxUsd,
     totalUsd,
     paidUsd: 0,
@@ -424,6 +939,16 @@ export function generateSubcontractorInvoiceFromDeliveries(params: {
   periodStart: string;
   periodEnd: string;
   invoicePrefix: string;
+  clientId?: string;
+  contractId?: string;
+  vendorCode?: string;
+  vendorName?: string;
+  certNo?: string;
+  billingPeriod?: string;
+  retentionUsd?: number;
+  penaltiesUsd?: number;
+  advancesUsd?: number;
+  strictPodSigned?: boolean;
   waybillBundleRef?: string;
 }): SubcontractorInvoice {
   if (!params.periodStart || !params.periodEnd || params.periodEnd < params.periodStart) {
@@ -433,44 +958,100 @@ export function generateSubcontractorInvoiceFromDeliveries(params: {
   const facilityMap = new Map(params.facilities.map((f) => [f.id, f]));
   const subRateMap = new Map(
     params.subcontractorRates
-      .filter((r) => r.subcontractorId === params.subcontractorId)
+      .filter(
+        (r) =>
+          r.subcontractorId === params.subcontractorId &&
+          (!params.clientId || !r.clientId || r.clientId === params.clientId) &&
+          (!params.contractId || !r.contractId || r.contractId === params.contractId),
+      )
       .map((r) => [r.facilityId, r]),
   );
 
-  const groupedLiters = new Map<number, number>();
-  for (const d of params.deliveries) {
-    if (d.status === 'Rejected') continue;
-    if (d.deliveryDate < params.periodStart || d.deliveryDate > params.periodEnd) continue;
-    if (d.qtyLiters <= 0 || !subRateMap.has(d.facilityId)) continue;
-    groupedLiters.set(d.facilityId, (groupedLiters.get(d.facilityId) ?? 0) + d.qtyLiters);
+  const periodCandidates = params.deliveries.filter(
+    (d) =>
+      d.status !== 'Rejected' &&
+      d.deliveryDate >= params.periodStart &&
+      d.deliveryDate <= params.periodEnd &&
+      d.qtyLiters > 0 &&
+      subRateMap.has(d.facilityId) &&
+      (!params.clientId || !d.clientId || d.clientId === params.clientId) &&
+      (!params.contractId || !d.contractId || d.contractId === params.contractId),
+  );
+
+  if (periodCandidates.length === 0) {
+    throw new Error('No eligible deliveries found for your assigned facilities in this period.');
   }
 
-  if (groupedLiters.size === 0) {
-    throw new Error('No eligible deliveries found for your assigned facilities in this period.');
+  // Enforce PoD Gate: block unsigned deliveries or missing waybill numbers
+  const { eligible, quarantined } = partitionDeliveriesByPodGate(periodCandidates, {
+    strictBoolean: params.strictPodSigned,
+  });
+
+  if (eligible.length === 0) {
+    throw new Error(
+      `PoD Gate blocked all ${quarantined.length} delivery row(s): signed PoD and waybill number are required for payment certificates.`,
+    );
+  }
+
+  const grouped = new Map<number, { liters: number; trips: number }>();
+  for (const d of eligible) {
+    const prev = grouped.get(d.facilityId) ?? { liters: 0, trips: 0 };
+    grouped.set(d.facilityId, {
+      liters: prev.liters + d.qtyLiters,
+      trips: prev.trips + (d.tripCount ?? 1),
+    });
   }
 
   const lines: InvoiceLine[] = [];
   let totalLiters = 0;
-  let totalUsd = 0;
+  let grossAmountUsd = 0;
 
-  for (const [facilityId, liters] of groupedLiters.entries()) {
+  for (const [facilityId, agg] of grouped.entries()) {
     const fac = facilityMap.get(facilityId);
     const rate = subRateMap.get(facilityId);
     if (!fac || !rate) continue;
-    const qtyM3 = Math.round((liters / 1000) * 1000) / 1000;
-    const unitRateM3 = calculateUnitRateM3(rate, fac);
-    const lineTotalUsd = roundMoney(qtyM3 * unitRateM3);
-    totalLiters += liters;
-    totalUsd += lineTotalUsd;
+    const qtyM3 = Math.round((agg.liters / 1000) * 1000) / 1000;
+    const rateType: RateType = rate.rateType ?? 'per_m3';
+    const costRateUsd =
+      rate.costRateUsd && rate.costRateUsd > 0
+        ? roundRate(rate.costRateUsd)
+        : calculateUnitRateM3(rate, fac);
+    const lineTotalUsd = calculateSubcontractorGrossCost({
+      rateType,
+      costRateUsd,
+      verifiedM3: qtyM3,
+      tripCount: agg.trips,
+    });
+    const effectiveUnitM3 = qtyM3 > 0 ? roundRate(lineTotalUsd / qtyM3) : costRateUsd;
+    totalLiters += agg.liters;
+    grossAmountUsd += lineTotalUsd;
     lines.push({
       facilityId,
+      clientId: fac.clientId ?? params.clientId,
+      contractId: fac.contractId ?? params.contractId,
+      subcontractorId: params.subcontractorId,
       facilityName: fac.name,
       description: `Haulage: ${fac.name} (${params.periodStart} to ${params.periodEnd})`,
       qtyM3,
-      unitRateM3,
+      tripCount: agg.trips,
+      rateType,
+      costRateUsd,
+      unitRateM3: effectiveUnitM3,
+      podSigned: true,
       lineTotalUsd,
     });
   }
+
+  const grossRounded = roundMoney(grossAmountUsd);
+  const retentionUsd = roundMoney(Math.max(0, params.retentionUsd ?? 0));
+  const penaltiesUsd = roundMoney(Math.max(0, params.penaltiesUsd ?? 0));
+  const advancesUsd = roundMoney(Math.max(0, params.advancesUsd ?? 0));
+  const netPayableUsd = calculateSubcontractorNetPayable({
+    grossAmountUsd: grossRounded,
+    retentionUsd,
+    penaltiesUsd,
+    advancesUsd,
+  });
 
   const seq = String(params.existingInvoices.length + 1).padStart(3, '0');
   const dueDateObj = new Date(`${params.periodEnd}T00:00:00Z`);
@@ -479,17 +1060,32 @@ export function generateSubcontractorInvoiceFromDeliveries(params: {
   return {
     id: `sub-inv-${Date.now()}-${seq}`,
     invoiceNo: `${params.invoicePrefix}${params.periodStart.slice(0, 7).replace('-', '')}-${seq}`,
+    certNo: params.certNo ?? `CERT-${params.periodStart.slice(0, 7).replace('-', '')}-${seq}`,
     subcontractorId: params.subcontractorId,
     subcontractorName: params.subcontractorName,
+    vendorCode: params.vendorCode,
+    vendorName: params.vendorName ?? params.subcontractorName,
+    clientId: params.clientId,
+    contractId: params.contractId,
+    billingPeriod: params.billingPeriod ?? params.periodStart.slice(0, 7),
     periodStart: params.periodStart,
     periodEnd: params.periodEnd,
     totalLiters,
     totalM3: Math.round((totalLiters / 1000) * 1000) / 1000,
-    totalUsd: roundMoney(totalUsd),
+    grossAmountUsd: grossRounded,
+    retentionUsd,
+    penaltiesUsd,
+    advancesUsd,
+    netPayableUsd,
+    totalUsd: netPayableUsd,
     paidUsd: 0,
     dueDate: dueDateObj.toISOString().slice(0, 10),
     status: 'submitted',
     waybillBundleRef: params.waybillBundleRef || undefined,
+    notes:
+      quarantined.length > 0
+        ? `PoD Gate excluded ${quarantined.length} unsigned/missing-waybill row(s).`
+        : undefined,
     lines,
   };
 }

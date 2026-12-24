@@ -46,5 +46,5 @@ if __name__ == "__main__":
         sys.exit(1)
     slug = sys.argv[1]
     org = sys.argv[2]
-    sub = sys.argv[3] if len(sys.argv) > 3 else f"{slug}.water-erp.online"
+    sub = sys.argv[3] if len(sys.argv) > 3 else f"{slug}.wts-ye.online"
     provision_tenant_db(slug, org, sub)

@@ -12,31 +12,109 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from auth import normalize_host
+from auth import (
+    classify_host,
+    classify_host_surface,
+    normalize_host,
+)
 from db_adapter import DBAdapter, ServiceError, validate_db_name
 
-ROOT_DOMAIN = os.getenv("ROOT_DOMAIN", "water-erp.online").strip().lower()
+ROOT_DOMAIN = os.getenv("ROOT_DOMAIN", "wts-ye.online").strip().lower()
 TENANT_CACHE_TTL_SECONDS = int(os.getenv("TENANT_CACHE_TTL_SECONDS", "300"))
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 
+_PARTY_PREFIXES = ("src-", "c-", "s-", "b-")
 
-def resolve_slug_from_host(host: str, root_domain: str = ROOT_DOMAIN) -> Optional[str]:
+
+def _strip_party_prefix(label: str) -> str:
+    for prefix in _PARTY_PREFIXES:
+        if label.startswith(prefix) and len(label) > len(prefix):
+            return label[len(prefix):]
+    return label
+
+
+def is_allowed_platform_host(
+    host: str,
+    root_domain: str = ROOT_DOMAIN,
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+    allowed_preview_suffixes: Optional[tuple[str, ...]] = None,
+) -> bool:
+    return (
+        classify_host(
+            host,
+            root_domain,
+            app_env=app_env,
+            allow_preview_hosts=allow_preview_hosts,
+            allowed_preview_suffixes=allowed_preview_suffixes,
+        )
+        != "rejected"
+    )
+
+
+def resolve_slug_from_host(
+    host: str,
+    root_domain: str = ROOT_DOMAIN,
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+    allowed_preview_suffixes: Optional[tuple[str, ...]] = None,
+) -> Optional[str]:
     """
-    Extract tenant subdomain slug from Host or X-Forwarded-Host header.
-    Returns None on platform root hosts (water-erp.online, www.water-erp.online, localhost, 127.0.0.1).
+    Extract tenant slug from Host or X-Forwarded-Host header under the wts-ye.online hierarchy:
+      - Apex / Control:       wts-ye.online, www.wts-ye.online, vendor.wts-ye.online -> None
+      - Vendor tenant host:   <slug>.vendor.wts-ye.online or <slug>.wts-ye.online -> <slug>
+      - Isolated party host:  c-<slug>., s-<slug>., src-<slug>., b-<slug>. -> <slug>
+      - Dev / preview hosts:  localhost, 127.0.0.1, AI Studio sandbox preview -> None (non-prod only)
+    Rejects any host outside the approved hierarchy / preview allowlist (HTTP 403).
     """
     clean_host = normalize_host(host)
     clean_root = root_domain.strip().lower()
-    if not clean_host or clean_host in (clean_root, f"www.{clean_root}", "localhost", "127.0.0.1"):
+    policy = classify_host(
+        clean_host,
+        clean_root,
+        app_env=app_env,
+        allow_preview_hosts=allow_preview_hosts,
+        allowed_preview_suffixes=allowed_preview_suffixes,
+    )
+    if policy == "rejected":
+        raise ServiceError(403, f"Unapproved host '{clean_host}'. Expected '{clean_root}' hierarchy.")
+    if policy == "preview_allowlist":
         return None
+    if clean_host in (
+        clean_root,
+        f"www.{clean_root}",
+        f"vendor.{clean_root}",
+        "localhost",
+        "127.0.0.1",
+    ):
+        return None
+    vendor_suffix = f".vendor.{clean_root}"
+    if clean_host.endswith(vendor_suffix):
+        sub_part = clean_host[: -len(vendor_suffix)]
+        return sub_part.split(".")[0] if sub_part else None
     suffix = f".{clean_root}"
     if clean_host.endswith(suffix):
-        sub_part = clean_host[: -len(suffix)]
-        return sub_part.split(".")[0] if sub_part else None
-    # Custom domain or local subdomain (e.g. wac-ye.localhost)
+        labels = [p for p in clean_host[: -len(suffix)].split(".") if p]
+        if not labels:
+            return None
+        if len(labels) >= 2 and any(labels[0].startswith(p) and len(labels[0]) > len(p) for p in _PARTY_PREFIXES):
+            return labels[-1]
+        return _strip_party_prefix(labels[0])
+    # Local subdomain (e.g. wac.localhost, c-wac.localhost, c-who.acme.localhost)
     if clean_host.endswith(".localhost"):
-        return clean_host[: -len(".localhost")].split(".")[0]
+        labels = [p for p in clean_host[: -len(".localhost")].split(".") if p]
+        if not labels:
+            return None
+        if len(labels) >= 2 and any(labels[0].startswith(p) and len(labels[0]) > len(p) for p in _PARTY_PREFIXES):
+            return labels[-1]
+        return _strip_party_prefix(labels[0])
     return clean_host
+
+
+def get_host_surface(host: str, root_domain: str = ROOT_DOMAIN) -> str:
+    return classify_host_surface(host, root_domain)
 
 
 class TenantCache:

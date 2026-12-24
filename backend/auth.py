@@ -1,8 +1,15 @@
 """
-Host-Bound JWT / Cookie Authentication & Strict RBAC Guards (Phase 2).
+Host-Bound JWT / Cookie Authentication & Strict 5-Portal RBAC Guards.
 - Uses HMAC-SHA256 tokens signed with JWT_SECRET_KEY from environment (in-memory CSPRNG fallback).
 - Binds every session token to exact `host` and `tenant_id` (HTTP 403 on mismatch).
-- Enforces strict portal RBAC for `wac_admin`, `client_who`, and `subcontractor`.
+- Enforces strict zero-knowledge portal RBAC across the 5 canonical WTS portals:
+  1. `vendor_admin` (Prime Vendor Control Plane)
+  2. `water_source_portal` (Multi Water Sources)
+  3. `subcontractor_portal` (Multi Subcontractors)
+  4. `client_portal` (Multi Clients / Donors)
+  5. `beneficiary_portal` (Multi Beneficiaries / End Users)
+- Retains legacy role aliases (`tenant_admin`, `wac_admin`, `client`, `client_who`,
+  `subcontractor`) strictly for backward compatibility with existing suites.
 - Verifies Origin / X-Requested-With on cookie-authenticated mutations.
 """
 
@@ -13,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any, Mapping, Optional
@@ -25,8 +33,329 @@ DEFAULT_TOKEN_TTL_SECONDS = int(os.getenv("JWT_TTL_SECONDS", "28800"))  # 8 hour
 
 _RUNTIME_FALLBACK_SECRET = secrets.token_hex(32)
 
-VALID_ROLES = {"wac_admin", "client_who", "subcontractor", "super_admin"}
+CANONICAL_PORTAL_ROLES: frozenset[str] = frozenset(
+    {
+        "vendor_admin",
+        "water_source_portal",
+        "subcontractor_portal",
+        "client_portal",
+        "beneficiary_portal",
+    }
+)
+
+LEGACY_ROLE_ALIASES: dict[str, str] = {
+    "tenant_admin": "vendor_admin",
+    "wac_admin": "vendor_admin",
+    "client": "client_portal",
+    "client_who": "client_portal",
+    "subcontractor": "subcontractor_portal",
+}
+
+VALID_ROLES: set[str] = set(CANONICAL_PORTAL_ROLES) | set(LEGACY_ROLE_ALIASES.keys()) | {"super_admin"}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+PORTAL_SCOPE_KEYS: tuple[str, ...] = (
+    "vendor_id",
+    "client_id",
+    "subcontractor_id",
+    "source_id",
+    "beneficiary_id",
+)
+
+ROOT_DOMAIN = os.getenv("ROOT_DOMAIN", "wts-ye.online").strip().lower()
+APP_ENV = os.getenv("APP_ENV", os.getenv("NODE_ENV", "development")).strip().lower()
+ALLOW_PREVIEW_HOSTS = os.getenv("ALLOW_PREVIEW_HOSTS", "").strip().lower() == "true"
+ALLOWED_PREVIEW_HOST_SUFFIXES = tuple(
+    entry.strip().lower()
+    for entry in os.getenv("ALLOWED_PREVIEW_HOST_SUFFIXES", "").split(",")
+    if entry.strip()
+)
+# Strict pattern for Google AI Studio Cloud Run preview/dev sandbox URLs
+AI_STUDIO_SANDBOX_HOST_RE = re.compile(r"^ais-(?:dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$")
+
+INVITE_PORTAL_ROLES: frozenset[str] = frozenset(
+    {
+        "client_portal",
+        "subcontractor_portal",
+        "water_source_portal",
+        "beneficiary_portal",
+    }
+)
+
+# Isolated party subdomain prefixes under wts-ye.online (order matters: src- before s-)
+PORTAL_SUBDOMAIN_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("src-", "water_source_portal"),
+    ("c-", "client_portal"),
+    ("s-", "subcontractor_portal"),
+    ("b-", "beneficiary_portal"),
+)
+
+ROLE_TO_SUBDOMAIN_PREFIX: dict[str, str] = {
+    "client_portal": "c-",
+    "subcontractor_portal": "s-",
+    "water_source_portal": "src-",
+    "beneficiary_portal": "b-",
+}
+
+
+def _match_preview_entry(clean_host: str, entries: tuple[str, ...]) -> bool:
+    for raw in entries:
+        entry = raw.strip().lower()
+        if not entry:
+            continue
+        if entry.startswith("*."):
+            suffix = entry[1:]  # keeps leading dot
+            if clean_host.endswith(suffix) and len(clean_host) > len(suffix):
+                return True
+        elif entry.startswith("."):
+            if clean_host.endswith(entry) and len(clean_host) > len(entry):
+                return True
+        elif clean_host == entry:
+            return True
+    return False
+
+
+def is_preview_mode_enabled(
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+) -> bool:
+    env_val = (app_env if app_env is not None else APP_ENV).strip().lower()
+    explicit = allow_preview_hosts if allow_preview_hosts is not None else ALLOW_PREVIEW_HOSTS
+    return explicit or env_val != "production"
+
+
+def classify_host(
+    raw_host: Optional[str],
+    root_domain: str = ROOT_DOMAIN,
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+    allowed_preview_suffixes: Optional[tuple[str, ...]] = None,
+) -> str:
+    """
+    Classify host into: 'wts_hierarchy', 'loopback', 'preview_allowlist', or 'rejected'.
+    Strict production mode (APP_ENV=production without ALLOW_PREVIEW_HOSTS=true) accepts
+    ONLY the configured root_domain hierarchy (e.g. wts-ye.online).
+    """
+    clean_host = normalize_host(raw_host)
+    clean_root = root_domain.strip().lower()
+    if not clean_host:
+        return "rejected"
+    if clean_host in (clean_root, f"www.{clean_root}", f"vendor.{clean_root}") or clean_host.endswith(
+        f".{clean_root}"
+    ):
+        return "wts_hierarchy"
+
+    if not is_preview_mode_enabled(app_env=app_env, allow_preview_hosts=allow_preview_hosts):
+        return "rejected"
+
+    if clean_host in ("localhost", "127.0.0.1") or clean_host.endswith(".localhost"):
+        return "loopback"
+
+    if AI_STUDIO_SANDBOX_HOST_RE.match(clean_host):
+        return "preview_allowlist"
+
+    suffixes = (
+        allowed_preview_suffixes
+        if allowed_preview_suffixes is not None
+        else ALLOWED_PREVIEW_HOST_SUFFIXES
+    )
+    if suffixes and _match_preview_entry(clean_host, suffixes):
+        return "preview_allowlist"
+
+    return "rejected"
+
+
+def build_portal_host(
+    tenant_slug: str,
+    portal_role: str,
+    root_domain: str = ROOT_DOMAIN,
+) -> str:
+    """Build canonical isolated host for a given tenant slug and portal role."""
+    clean_slug = tenant_slug.strip().lower()
+    clean_root = root_domain.strip().lower()
+    canonical = normalize_role(portal_role)
+    if canonical == "vendor_admin":
+        return f"{clean_slug}.vendor.{clean_root}"
+    prefix = ROLE_TO_SUBDOMAIN_PREFIX.get(canonical)
+    if not prefix:
+        raise ServiceError(400, f"Unsupported portal role for subdomain mapping: {portal_role}")
+    return f"{prefix}{clean_slug}.{clean_root}"
+
+
+def classify_host_surface(
+    raw_host: Optional[str],
+    root_domain: str = ROOT_DOMAIN,
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+    allowed_preview_suffixes: Optional[tuple[str, ...]] = None,
+) -> str:
+    """
+    Phase 9 surface classifier returning one of:
+      - 'apex'           (wts-ye.online, www.wts-ye.online)
+      - 'party_portal'   (c-*, s-*, src-*, b-* flat or nested partner hosts)
+      - 'vendor_tenant'  (<slug>.wts-ye.online, <slug>.vendor.wts-ye.online, vendor.wts-ye.online)
+      - 'preview'        (loopback / AI Studio sandbox hosts outside strict production)
+      - 'rejected'       (anything else)
+    """
+    policy = classify_host(
+        raw_host,
+        root_domain,
+        app_env=app_env,
+        allow_preview_hosts=allow_preview_hosts,
+        allowed_preview_suffixes=allowed_preview_suffixes,
+    )
+    if policy == "rejected":
+        return "rejected"
+    clean_host = normalize_host(raw_host)
+    clean_root = root_domain.strip().lower()
+    if clean_host in (clean_root, f"www.{clean_root}"):
+        return "apex"
+    if policy == "preview_allowlist" or clean_host in ("localhost", "127.0.0.1"):
+        return "preview"
+    if clean_host == f"vendor.{clean_root}" or clean_host.endswith(f".vendor.{clean_root}"):
+        return "vendor_tenant"
+    sub_label = ""
+    if clean_host.endswith(f".{clean_root}"):
+        sub_label = clean_host[: -(len(clean_root) + 1)].split(".")[0]
+    elif clean_host.endswith(".localhost"):
+        sub_label = clean_host[: -len(".localhost")].split(".")[0]
+    for prefix, _role in PORTAL_SUBDOMAIN_PREFIXES:
+        if sub_label.startswith(prefix) and len(sub_label) > len(prefix):
+            return "party_portal"
+    return "vendor_tenant"
+
+
+def infer_portal_role_from_host(
+    raw_host: Optional[str],
+    root_domain: str = ROOT_DOMAIN,
+) -> Optional[str]:
+    """
+    Returns the strictly required canonical portal role if the host uses an isolated
+    vendor or party prefix (vendor., c-, s-, src-, b-).
+    Supports both:
+      - Flat:   c-<slug>.wts-ye.online
+      - Nested: c-<party>.<slug>.wts-ye.online
+    Returns None for generic tenant hosts (<slug>.wts-ye.online), apex, dev loopback, or preview hosts.
+    """
+    clean_host = normalize_host(raw_host)
+    clean_root = root_domain.strip().lower()
+    if not clean_host or clean_host in (clean_root, f"www.{clean_root}", "localhost", "127.0.0.1"):
+        return None
+    if clean_host == f"vendor.{clean_root}" or clean_host.endswith(f".vendor.{clean_root}"):
+        return "vendor_admin"
+    sub_label = ""
+    if clean_host.endswith(f".{clean_root}"):
+        sub_label = clean_host[: -(len(clean_root) + 1)].split(".")[0]
+    elif clean_host.endswith(".localhost"):
+        sub_label = clean_host[: -len(".localhost")].split(".")[0]
+    for prefix, role in PORTAL_SUBDOMAIN_PREFIXES:
+        if sub_label.startswith(prefix) and len(sub_label) > len(prefix):
+            return role
+    return None
+
+
+def is_valid_hierarchy_host(
+    raw_host: Optional[str],
+    root_domain: str = ROOT_DOMAIN,
+    *,
+    app_env: Optional[str] = None,
+    allow_preview_hosts: Optional[bool] = None,
+    allowed_preview_suffixes: Optional[tuple[str, ...]] = None,
+) -> bool:
+    """Allow root domain hierarchy always, plus scoped loopback/preview hosts only outside strict production."""
+    return (
+        classify_host(
+            raw_host,
+            root_domain,
+            app_env=app_env,
+            allow_preview_hosts=allow_preview_hosts,
+            allowed_preview_suffixes=allowed_preview_suffixes,
+        )
+        != "rejected"
+    )
+
+
+def hash_invite_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+
+
+def create_portal_invite_token(
+    *,
+    invite_id: str,
+    tenant_id: str,
+    tenant_slug: str,
+    portal_role: str,
+    target_host: str,
+    expires_at_epoch: int,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    beneficiary_id: Optional[str | int] = None,
+) -> str:
+    canonical = normalize_role(portal_role)
+    if canonical not in INVITE_PORTAL_ROLES:
+        raise ServiceError(400, f"Portal invites are only allowed for external portals, not '{portal_role}'.")
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "WTS-INVITE"}
+    payload: dict[str, Any] = {
+        "jti": str(invite_id),
+        "nonce": secrets.token_urlsafe(12),
+        "tenant_id": str(tenant_id),
+        "tenant_slug": tenant_slug.strip().lower(),
+        "portal_role": canonical,
+        "target_host": normalize_host(target_host),
+        "iat": now,
+        "exp": int(expires_at_epoch),
+    }
+    for key, val in (
+        ("client_id", client_id),
+        ("subcontractor_id", subcontractor_id),
+        ("source_id", source_id),
+        ("beneficiary_id", beneficiary_id),
+    ):
+        if val is not None and str(val).strip() != "":
+            payload[key] = str(val)
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = hmac.new(_get_jwt_secret(), signing_input, hashlib.sha256).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(signature)}"
+
+
+def decode_portal_invite_token(token: str) -> dict[str, Any]:
+    if not token or token.count(".") != 2:
+        raise ServiceError(401, "Invalid or malformed invite token.")
+    header_b64, payload_b64, sig_b64 = token.split(".")
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    expected_sig = hmac.new(_get_jwt_secret(), signing_input, hashlib.sha256).digest()
+    try:
+        actual_sig = _b64url_decode(sig_b64)
+    except Exception:
+        raise ServiceError(401, "Invalid invite token signature encoding.")
+    if not hmac.compare_digest(expected_sig, actual_sig):
+        raise ServiceError(401, "Invalid invite token signature.")
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        raise ServiceError(401, "Corrupted invite token payload.")
+    if header.get("alg") != "HS256" or header.get("typ") != "WTS-INVITE":
+        raise ServiceError(401, "Unsupported invite token type.")
+    exp = payload.get("exp")
+    if not isinstance(exp, int) or exp < int(time.time()):
+        raise ServiceError(401, "Portal invite link has expired.")
+    return payload
+
+
+def normalize_role(role: Optional[str]) -> str:
+    """Maps legacy role aliases to canonical 5-portal roles while preserving super_admin."""
+    raw = (role or "").strip()
+    if raw in LEGACY_ROLE_ALIASES:
+        return LEGACY_ROLE_ALIASES[raw]
+    return raw
 
 
 def _get_jwt_secret() -> bytes:
@@ -63,6 +392,11 @@ def create_host_bound_token(
     tenant_slug: str,
     host: str,
     ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS,
+    vendor_id: Optional[str] = None,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    beneficiary_id: Optional[str | int] = None,
 ) -> str:
     if role not in VALID_ROLES:
         raise ServiceError(400, f"Unsupported role: {role}")
@@ -72,17 +406,29 @@ def create_host_bound_token(
 
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
-    payload = {
+    payload: dict[str, Any] = {
         "sub": str(user_id),
         "email": email.strip().lower(),
         "full_name": full_name,
         "role": role,
+        "canonical_role": normalize_role(role),
         "tenant_id": str(tenant_id),
         "tenant_slug": tenant_slug,
         "host": clean_host,
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
+
+    optional_scopes = {
+        "vendor_id": vendor_id,
+        "client_id": client_id,
+        "subcontractor_id": subcontractor_id,
+        "source_id": source_id,
+        "beneficiary_id": beneficiary_id,
+    }
+    for key, val in optional_scopes.items():
+        if val is not None and str(val).strip() != "":
+            payload[key] = str(val)
 
     header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -178,6 +524,11 @@ def verify_host_and_tenant_binding(
     """
     token_host = normalize_host(str(claims.get("host", "")))
     request_host = normalize_host(incoming_host)
+    if not is_valid_hierarchy_host(request_host):
+        raise ServiceError(
+            403,
+            f"Unapproved host '{request_host}'. Requests must use the '{ROOT_DOMAIN}' hierarchy.",
+        )
     if not token_host or token_host != request_host:
         raise ServiceError(
             403,
@@ -187,6 +538,13 @@ def verify_host_and_tenant_binding(
         raise ServiceError(
             403,
             "Session tenant mismatch: cross-tenant token replay is forbidden.",
+        )
+    expected_host_role = infer_portal_role_from_host(request_host)
+    token_role = normalize_role(str(claims.get("canonical_role") or claims.get("role") or ""))
+    if expected_host_role is not None and token_role != expected_host_role:
+        raise ServiceError(
+            403,
+            f"Portal subdomain mismatch: host '{request_host}' permits only '{expected_host_role}', not '{token_role}'.",
         )
 
 
@@ -210,10 +568,93 @@ def authenticate_request_context(
         tenant_id=str(tenant["id"]),
     )
 
-    role = claims.get("role")
-    if allowed_roles is not None and role not in allowed_roles:
-        raise ServiceError(
-            403,
-            f"Access denied: role '{role}' is not permitted on this endpoint.",
-        )
+    role = str(claims.get("role", ""))
+    canonical_role = normalize_role(str(claims.get("canonical_role") or role))
+    claims.setdefault("canonical_role", canonical_role)
+    if allowed_roles is not None:
+        normalized_allowed = {normalize_role(r) for r in allowed_roles}
+        if role not in allowed_roles and canonical_role not in normalized_allowed:
+            raise ServiceError(
+                403,
+                f"Access denied: role '{role}' is not permitted on this endpoint.",
+            )
     return claims
+
+
+def can_provision_role(
+    actor_claims: Mapping[str, Any],
+    target_role: str,
+    *,
+    target_client_id: Optional[str] = None,
+) -> bool:
+    """
+    Hierarchical user provisioning firewall:
+    - vendor_admin can create/manage users across all 5 portals in the same tenant.
+    - client_portal can create/manage client_portal and beneficiary_portal users ONLY
+      when target_client_id matches the actor's own client_id.
+    - All other portals cannot provision cross-portal user accounts.
+    """
+    actor_canonical = normalize_role(
+        str(actor_claims.get("canonical_role") or actor_claims.get("role") or "")
+    )
+    target_canonical = normalize_role(target_role)
+    if target_canonical not in CANONICAL_PORTAL_ROLES:
+        return False
+
+    if actor_canonical == "vendor_admin":
+        return True
+
+    if actor_canonical == "client_portal":
+        actor_client = str(actor_claims.get("client_id") or "").strip()
+        req_client = str(target_client_id or "").strip()
+        if not actor_client or not req_client or actor_client != req_client:
+            return False
+        return target_canonical in {"client_portal", "beneficiary_portal"}
+
+    return False
+
+
+def has_party_scope_access(
+    actor_claims: Mapping[str, Any],
+    *,
+    resource_client_id: Optional[str] = None,
+    resource_subcontractor_id: Optional[str] = None,
+    resource_source_id: Optional[str] = None,
+    resource_beneficiary_id: Optional[str | int] = None,
+) -> bool:
+    """
+    Enforces strict per-portal zero-knowledge resource ownership checks.
+    """
+    canonical = normalize_role(
+        str(actor_claims.get("canonical_role") or actor_claims.get("role") or "")
+    )
+    if canonical == "vendor_admin":
+        return True
+
+    if canonical == "client_portal":
+        actor_client = str(actor_claims.get("client_id") or "").strip()
+        return bool(actor_client and resource_client_id and str(resource_client_id) == actor_client)
+
+    if canonical == "subcontractor_portal":
+        actor_sub = str(actor_claims.get("subcontractor_id") or "").strip()
+        return bool(
+            actor_sub and resource_subcontractor_id and str(resource_subcontractor_id) == actor_sub
+        )
+
+    if canonical == "water_source_portal":
+        actor_src = str(actor_claims.get("source_id") or "").strip()
+        return bool(actor_src and resource_source_id and str(resource_source_id) == actor_src)
+
+    if canonical == "beneficiary_portal":
+        actor_client = str(actor_claims.get("client_id") or "").strip()
+        actor_ben = str(actor_claims.get("beneficiary_id") or "").strip()
+        if not actor_ben or resource_beneficiary_id is None:
+            return False
+        if str(resource_beneficiary_id) != actor_ben:
+            return False
+        if resource_client_id is not None:
+            return bool(actor_client and str(resource_client_id) == actor_client)
+        return True
+
+    return False
+

@@ -1,7 +1,17 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Check, FileSpreadsheet, Plus, X } from 'lucide-react';
-import { DailyDelivery, DeliveryStatus, HealthFacility, PortalRole, TenantWorkspaceData } from '../types/erp';
-import { build365DayCalendar } from '../utils/erpLogic';
+import { AlertTriangle, Check, CheckSquare, FileSpreadsheet, Plus, Square, X } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
+import {
+  Client,
+  DailyDelivery,
+  DeliveryStatus,
+  HealthFacility,
+  PortalRole,
+  Subcontractor,
+  TenantWorkspaceData,
+  WtsPortalRole,
+} from '../types/erp';
+import { build365DayCalendar, isFrcWithinClientSpec } from '../utils/erpLogic';
 import { ExcelRoundTripModal } from './ExcelRoundTripModal';
 
 interface DeliveryMatrix365Props {
@@ -9,10 +19,15 @@ interface DeliveryMatrix365Props {
   facilities: HealthFacility[];
   deliveries: DailyDelivery[];
   role: PortalRole;
+  portalRole?: WtsPortalRole;
+  selectedClientId: string;
+  selectedSubcontractorId: string;
   isWriteBlocked: boolean;
   onUpsertDelivery: (payload: Omit<DailyDelivery, 'id'>) => void;
   onImportDeliveries: (payloads: Omit<DailyDelivery, 'id'>[]) => void;
   onVerifyDelivery: (deliveryId: number, status: DeliveryStatus, remarks?: string) => void;
+  onTogglePodSigned: (deliveryId: number, podSigned: boolean) => void;
+  onOpenExcelModal?: () => void;
 }
 
 const MONTH_FILTERS = [
@@ -36,32 +51,132 @@ export function DeliveryMatrix365({
   facilities,
   deliveries,
   role,
+  portalRole,
+  selectedClientId,
+  selectedSubcontractorId,
   isWriteBlocked,
   onUpsertDelivery,
   onImportDeliveries,
   onVerifyDelivery,
+  onTogglePodSigned,
+  onOpenExcelModal,
 }: DeliveryMatrix365Props) {
+  const { t } = useI18n();
   const calendar = useMemo(() => build365DayCalendar(2026), []);
-  // Default to Feb so seeded Verified/Pending/Rejected cells are immediately visible on first paint
+  // Default to Feb so seeded Verified/Pending/Rejected/Unsigned cells are visible immediately
   const [monthFilter, setMonthFilter] = useState<string>('1');
-  const [editingCell, setEditingCell] = useState<{ facilityId: number; isoDate: string } | null>(null);
+  const [editingCell, setEditingCell] = useState<{ facilityId: number; isoDate: string } | null>(
+    null,
+  );
   const [inlineLiters, setInlineLiters] = useState('');
   const [showLogModal, setShowLogModal] = useState(false);
   const [showExcelModal, setShowExcelModal] = useState(false);
 
-  // Waybill / FRC new entry form state
-  const [logFacilityId, setLogFacilityId] = useState<number>(facilities[0]?.id ?? 1);
+  const clientMap = useMemo(() => {
+    const m = new Map<string, Client>();
+    for (const c of workspace.clients) m.set(c.clientId, c);
+    return m;
+  }, [workspace.clients]);
+
+  const subcontractorMap = useMemo(() => {
+    const m = new Map<string, Subcontractor>();
+    for (const s of workspace.subcontractors) m.set(s.subcontractorId, s);
+    return m;
+  }, [workspace.subcontractors]);
+
+  const activeClient = selectedClientId !== 'all' ? clientMap.get(selectedClientId) : undefined;
+  const activeSubcontractor =
+    selectedSubcontractorId !== 'all' ? subcontractorMap.get(selectedSubcontractorId) : undefined;
+
+  // Scope facilities and deliveries by active Client & Subcontractor selectors
+  const scopedFacilities = useMemo(() => {
+    let list = facilities;
+    if (selectedClientId !== 'all') {
+      list = list.filter((f) => f.clientId === selectedClientId);
+    }
+    if (selectedSubcontractorId !== 'all' && role !== 'client_who') {
+      const assignedIds = new Set(
+        workspace.subcontractorRates
+          .filter((r) => r.subcontractorId === selectedSubcontractorId)
+          .map((r) => r.facilityId),
+      );
+      const deliveredIds = new Set(
+        deliveries
+          .filter((d) => d.subcontractorId === selectedSubcontractorId)
+          .map((d) => d.facilityId),
+      );
+      list = list.filter((f) => assignedIds.has(f.id) || deliveredIds.has(f.id));
+    }
+    return list;
+  }, [facilities, deliveries, selectedClientId, selectedSubcontractorId, role, workspace.subcontractorRates]);
+
+  const scopedDeliveries = useMemo(() => {
+    return deliveries.filter((d) => {
+      if (selectedClientId !== 'all') {
+        const fac = facilities.find((f) => f.id === d.facilityId);
+        const delClientId = d.clientId ?? fac?.clientId;
+        if (delClientId !== selectedClientId) return false;
+      }
+      if (selectedSubcontractorId !== 'all' && role !== 'client_who') {
+        if (d.subcontractorId !== selectedSubcontractorId) return false;
+      }
+      return true;
+    });
+  }, [deliveries, facilities, selectedClientId, selectedSubcontractorId, role]);
+
+  const canEditDeliveries = role === 'wac_admin' || role === 'subcontractor';
+  const canVerifyDeliveries = role === 'wac_admin' || role === 'client_who';
+  const showSubcontractorCol = role !== 'client_who';
+
+  // Log Delivery & Waybill modal state
+  const defaultLogClientId =
+    selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId ?? '';
+  const defaultLogSubId =
+    selectedSubcontractorId !== 'all'
+      ? selectedSubcontractorId
+      : workspace.subcontractors[0]?.subcontractorId ?? '';
+
+  const [logClientId, setLogClientId] = useState<string>(defaultLogClientId);
+  const [logSubcontractorId, setLogSubcontractorId] = useState<string>(defaultLogSubId);
+  const [logFacilityId, setLogFacilityId] = useState<number>(scopedFacilities[0]?.id ?? facilities[0]?.id ?? 1);
   const [logDate, setLogDate] = useState('2026-02-12');
   const [logLiters, setLogLiters] = useState('25000');
   const [logWaybill, setLogWaybill] = useState('WB-26-0212');
   const [logPlate, setLogPlate] = useState('ADN-4421');
   const [logDriver, setLogDriver] = useState('Saleh Naji');
-  const [logFrc, setLogFrc] = useState('0.45');
+  const [logFrc, setLogFrc] = useState('0.40');
   const [logClean, setLogClean] = useState(true);
+  const [logPodSigned, setLogPodSigned] = useState(true);
   const [logError, setLogError] = useState<string | null>(null);
 
-  const canEditDeliveries = role === 'wac_admin' || role === 'subcontractor';
-  const canVerifyDeliveries = role === 'wac_admin' || role === 'client_who';
+  const modalClient = clientMap.get(logClientId) ?? workspace.clients[0];
+  const modalFacilities = useMemo(() => {
+    const matched = facilities.filter((f) => !logClientId || f.clientId === logClientId);
+    return matched.length > 0 ? matched : facilities;
+  }, [facilities, logClientId]);
+
+  const modalFrcCheck = useMemo(() => {
+    const parsed = logFrc.trim() ? Number(logFrc) : null;
+    return isFrcWithinClientSpec(
+      { frcChlorinePpm: parsed, frcMgL: parsed },
+      modalClient,
+    );
+  }, [logFrc, modalClient]);
+
+  function openLogModal() {
+    const nextClientId =
+      selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId ?? '';
+    const nextSubId =
+      selectedSubcontractorId !== 'all'
+        ? selectedSubcontractorId
+        : workspace.subcontractors[0]?.subcontractorId ?? '';
+    const candidateFacs = facilities.filter((f) => !nextClientId || f.clientId === nextClientId);
+    setLogClientId(nextClientId);
+    setLogSubcontractorId(nextSubId);
+    setLogFacilityId((candidateFacs[0] ?? scopedFacilities[0] ?? facilities[0])?.id ?? 1);
+    setLogError(null);
+    setShowLogModal(true);
+  }
 
   const visibleDays = useMemo(() => {
     if (monthFilter === 'all') return calendar.days;
@@ -77,11 +192,24 @@ export function DeliveryMatrix365({
 
   const deliveryLookup = useMemo(() => {
     const map = new Map<string, DailyDelivery>();
-    for (const d of deliveries) {
+    for (const d of scopedDeliveries) {
       map.set(`${d.facilityId}|${d.deliveryDate}`, d);
     }
     return map;
-  }, [deliveries]);
+  }, [scopedDeliveries]);
+
+  const frcAlertsCount = useMemo(() => {
+    return scopedDeliveries.filter((d) => {
+      const fac = facilities.find((f) => f.id === d.facilityId);
+      const client = clientMap.get(d.clientId ?? fac?.clientId ?? '');
+      return !isFrcWithinClientSpec(d, client).compliant;
+    }).length;
+  }, [scopedDeliveries, facilities, clientMap]);
+
+  const unsignedPodCount = useMemo(
+    () => scopedDeliveries.filter((d) => d.podSigned === false).length,
+    [scopedDeliveries],
+  );
 
   function startInlineEdit(facilityId: number, isoDate: string, existing?: DailyDelivery) {
     if (!canEditDeliveries) return;
@@ -93,15 +221,35 @@ export function DeliveryMatrix365({
     setEditingCell(null);
     const parsed = Number(inlineLiters);
     if (!Number.isFinite(parsed) || parsed < 0 || inlineLiters.trim() === '') return;
+    const fac = facilities.find((f) => f.id === facilityId);
+    const rate = workspace.subcontractorRates.find(
+      (r) =>
+        r.facilityId === facilityId &&
+        (selectedSubcontractorId === 'all' || r.subcontractorId === selectedSubcontractorId),
+    );
+    const subObj = subcontractorMap.get(
+      existing?.subcontractorId ??
+        (selectedSubcontractorId !== 'all' ? selectedSubcontractorId : rate?.subcontractorId ?? ''),
+    );
+    const liters = Math.round(parsed);
+    const frcVal = existing?.frcChlorinePpm ?? existing?.frcMgL ?? 0.4;
     onUpsertDelivery({
+      clientId: existing?.clientId ?? fac?.clientId,
+      contractId: existing?.contractId ?? fac?.contractId,
       facilityId,
+      subcontractorId: subObj?.subcontractorId ?? existing?.subcontractorId,
+      vendorCode: subObj?.vendorCode ?? existing?.vendorCode,
+      vendorName: subObj?.vendorName ?? existing?.vendorName,
       deliveryDate: isoDate,
-      qtyLiters: Math.round(parsed),
+      qtyLiters: liters,
+      deliveredM3: liters / 1000,
       waybillNo: existing?.waybillNo || `WB-${isoDate.replace(/-/g, '')}-${facilityId}`,
-      truckPlate: existing?.truckPlate || 'ADN-4421',
+      truckPlate: existing?.truckPlate || rate?.truckPlate || 'ADN-4421',
       driverName: existing?.driverName || 'Assigned Driver',
-      frcMgL: existing?.frcMgL ?? 0.45,
+      frcChlorinePpm: frcVal,
+      frcMgL: frcVal,
       tankerClean: existing?.tankerClean ?? true,
+      podSigned: existing?.podSigned ?? true,
       status: existing?.status ?? 'Pending',
       remarks: existing?.remarks,
     });
@@ -116,43 +264,62 @@ export function DeliveryMatrix365({
       setLogError('Delivered quantity (liters) must be greater than 0.');
       return;
     }
-    if (frc !== null && (frc < 0 || frc > 5)) {
-      setLogError('FRC chlorine reading must be between 0.0 and 5.0 mg/L.');
+    if (frc !== null && (!Number.isFinite(frc) || frc < 0 || frc > 5)) {
+      setLogError('FRC chlorine reading must be between 0.0 and 5.0 ppm.');
       return;
     }
+    const fac = facilities.find((f) => f.id === logFacilityId);
+    const resolvedClientId = logClientId || fac?.clientId || workspace.clients[0]?.clientId;
+    const resolvedContract =
+      workspace.contracts.find((c) => c.contractId === fac?.contractId) ??
+      workspace.contracts.find((c) => c.clientId === resolvedClientId);
+    const resolvedSub =
+      subcontractorMap.get(logSubcontractorId) ?? workspace.subcontractors[0];
+
     onUpsertDelivery({
+      clientId: resolvedClientId,
+      contractId: resolvedContract?.contractId,
       facilityId: logFacilityId,
+      subcontractorId: resolvedSub?.subcontractorId,
+      vendorCode: resolvedSub?.vendorCode,
+      vendorName: resolvedSub?.vendorName,
       deliveryDate: logDate,
       qtyLiters: Math.round(liters),
-      waybillNo: logWaybill.trim() || `WB-${logDate}`,
+      deliveredM3: Math.round(liters) / 1000,
+      waybillNo: logWaybill.trim() || `WB-${logDate}-${logFacilityId}`,
       truckPlate: logPlate.trim() || 'TBD',
       driverName: logDriver.trim() || 'TBD',
+      frcChlorinePpm: frc,
       frcMgL: frc,
       tankerClean: logClean,
+      podSigned: logPodSigned,
       status: 'Pending',
     });
     setShowLogModal(false);
   }
 
+  const frcRangeLabel = activeClient
+    ? `${activeClient.clientCode} target FRC: ${activeClient.defaultFrcMinPpm.toFixed(1)}–${activeClient.defaultFrcMaxPpm.toFixed(1)} ppm`
+    : 'Client-specific FRC thresholds applied';
+
+  const statusColumnLabel = activeClient ? `${activeClient.clientCode} Status` : 'Client Status';
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-slate-800 pb-5">
-        <div>
+        <div className="text-start">
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-            365-Day Water Delivery Matrix &amp; Compliance Log
+            {t('tool.matrix.title')}
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Grouped Month, ISO Week (W1–W53), and Yemen weekend shading (Fri–Sat).{' '}
-            {canEditDeliveries
-              ? 'Click any day cell to edit delivered liters inline.'
-              : 'Review daily deliveries and verify or reject Waybill/FRC entries below.'}
+            {t('tool.matrix.subtitle')}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setShowExcelModal(true)}
+            onClick={() => (onOpenExcelModal ? onOpenExcelModal() : setShowExcelModal(true))}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4 text-[#1E8FBC]" aria-hidden="true" />
@@ -161,7 +328,7 @@ export function DeliveryMatrix365({
           {canEditDeliveries && (
             <button
               type="button"
-              onClick={() => setShowLogModal(true)}
+              onClick={openLogModal}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
@@ -173,11 +340,11 @@ export function DeliveryMatrix365({
       </div>
 
       {/* Month Scope Selector + Legend */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="flex flex-col gap-3">
         <div
           role="group"
           aria-label="Filter 365-day calendar by month"
-          className="flex flex-wrap items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg"
+          className="flex flex-nowrap overflow-x-auto items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg w-fit max-w-full"
         >
           {MONTH_FILTERS.map((m) => (
             <button
@@ -200,11 +367,19 @@ export function DeliveryMatrix365({
         <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-sm bg-emerald-900/90 border border-emerald-600/70 inline-block" />
-            Delivered (qty &gt; 0)
+            Delivered
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-red-400 inline-block" />
+            FRC out of spec ({frcAlertsCount})
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block" />
+            Unsigned PoD ({unsignedPodCount})
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-sm bg-amber-950/60 border border-amber-700/50 inline-block" />
-            Fri–Sat Yemen Weekend
+            Fri–Sat Weekend
           </span>
         </div>
       </div>
@@ -218,7 +393,7 @@ export function DeliveryMatrix365({
               <tr className="bg-slate-900/80 border-b border-slate-800 text-slate-300">
                 <th
                   rowSpan={4}
-                  className="sticky left-0 z-10 bg-slate-900 px-4 py-2 text-left font-semibold border-r border-slate-800 min-w-[210px]"
+                  className="sticky left-0 z-10 bg-slate-900 px-4 py-2 text-left font-semibold border-r border-slate-800 min-w-[220px]"
                 >
                   Health Facility
                 </th>
@@ -232,7 +407,7 @@ export function DeliveryMatrix365({
                   <th
                     key={span.monthIndex}
                     colSpan={span.count}
-                    className="px-2 py-1.5 text-center font-semibold border-r border-slate-800"
+                    className="px-3 py-1.5 text-left font-semibold border-r border-slate-800"
                   >
                     {span.label}
                   </th>
@@ -244,7 +419,7 @@ export function DeliveryMatrix365({
                 {visibleDays.map((day) => (
                   <th
                     key={`wk-${day.isoDate}`}
-                    className={`px-1 py-1 text-center font-normal border-r border-slate-800/60 min-w-[54px] ${
+                    className={`px-1 py-1 text-center font-normal border-r border-slate-800/60 min-w-[56px] ${
                       day.isYemenWeekend ? 'bg-amber-950/30' : ''
                     }`}
                   >
@@ -267,7 +442,7 @@ export function DeliveryMatrix365({
                 ))}
               </tr>
 
-              {/* Row 4: Weekday (Fri-Sat shaded as Yemen Weekend) */}
+              {/* Row 4: Weekday (Fri-Sat shaded) */}
               <tr className="bg-slate-900/40 border-b border-slate-800 text-slate-400">
                 {visibleDays.map((day) => (
                   <th
@@ -283,96 +458,154 @@ export function DeliveryMatrix365({
             </thead>
 
             <tbody className="divide-y divide-slate-800/80">
-              {facilities.map((fac) => {
-                const visibleSumLiters = visibleDays.reduce((acc, day) => {
-                  const del = deliveryLookup.get(`${fac.id}|${day.isoDate}`);
-                  return acc + (del ? del.qtyLiters : 0);
-                }, 0);
+              {scopedFacilities.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={2 + visibleDays.length}
+                    className="py-8 px-4 text-center text-xs text-slate-400"
+                  >
+                    No facilities match the active client/vendor filter.
+                  </td>
+                </tr>
+              ) : (
+                scopedFacilities.map((fac) => {
+                  const facClient = clientMap.get(fac.clientId ?? '');
+                  const visibleSumLiters = visibleDays.reduce((acc, day) => {
+                    const del = deliveryLookup.get(`${fac.id}|${day.isoDate}`);
+                    return acc + (del ? del.qtyLiters : 0);
+                  }, 0);
 
-                return (
-                  <tr key={fac.id} className="hover:bg-slate-800/25">
-                    <td className="sticky left-0 z-10 bg-[#0F172A] px-4 py-2.5 border-r border-slate-800 font-medium text-slate-100">
-                      <div className="truncate max-w-[195px]" title={fac.name}>
-                        {fac.name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 font-mono">{fac.destination}</div>
-                    </td>
-
-                    <td className="px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold">
-                      {(visibleSumLiters / 1000).toFixed(1)}
-                    </td>
-
-                    {visibleDays.map((day) => {
-                      const entry = deliveryLookup.get(`${fac.id}|${day.isoDate}`);
-                      const isEditing =
-                        editingCell?.facilityId === fac.id && editingCell?.isoDate === day.isoDate;
-                      const hasQty = Boolean(entry && entry.qtyLiters > 0);
-
-                      return (
-                        <td
-                          key={`${fac.id}-${day.isoDate}`}
-                          className={`p-0.5 text-center border-r border-slate-800/60 font-mono tabular-nums ${
-                            hasQty
-                              ? entry?.status === 'Rejected'
-                                ? 'bg-red-950/55 text-red-300'
-                                : 'bg-emerald-950/75 text-emerald-300'
-                              : day.isYemenWeekend
-                              ? 'bg-amber-950/25 text-slate-600'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          {isEditing ? (
-                            <input
-                              type="number"
-                              min={0}
-                              step={1000}
-                              autoFocus
-                              aria-label={`Liters for ${fac.name} on ${day.isoDate}`}
-                              value={inlineLiters}
-                              onChange={(e) => setInlineLiters(e.target.value)}
-                              onBlur={() => commitInlineEdit(fac.id, day.isoDate, entry)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') commitInlineEdit(fac.id, day.isoDate, entry);
-                                if (e.key === 'Escape') setEditingCell(null);
-                              }}
-                              className="w-14 px-1 py-1 text-center text-xs bg-[#0B1120] border border-[#1E8FBC] rounded text-white focus:outline-none"
-                            />
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={!canEditDeliveries}
-                              title={
-                                entry
-                                  ? `${entry.qtyLiters.toLocaleString()} L · ${entry.waybillNo} · ${entry.status}`
-                                  : `Day ${day.dayIndex} (${day.isoDate})`
-                              }
-                              onClick={() => startInlineEdit(fac.id, day.isoDate, entry)}
-                              className={`w-full py-1.5 px-1 rounded text-[11px] ${
-                                canEditDeliveries ? 'hover:bg-slate-700/40 cursor-pointer' : 'cursor-default'
-                              }`}
-                            >
-                              {hasQty ? `${(entry!.qtyLiters / 1000).toFixed(0)}k` : '—'}
-                            </button>
+                  return (
+                    <tr key={fac.id} className="hover:bg-slate-800/25">
+                      <td className="sticky left-0 z-10 bg-[#0F172A] px-4 py-2.5 border-r border-slate-800 font-medium text-slate-100">
+                        <div className="truncate max-w-[205px]" title={fac.name}>
+                          {fac.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5">
+                          <span>{fac.destination}</span>
+                          {facClient && (
+                            <span className="text-slate-400">· {facClient.clientCode}</span>
                           )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold">
+                        {(visibleSumLiters / 1000).toFixed(1)}
+                      </td>
+
+                      {visibleDays.map((day) => {
+                        const entry = deliveryLookup.get(`${fac.id}|${day.isoDate}`);
+                        const isEditing =
+                          editingCell?.facilityId === fac.id &&
+                          editingCell?.isoDate === day.isoDate;
+                        const hasQty = Boolean(entry && entry.qtyLiters > 0);
+                        const entryClient = entry
+                          ? clientMap.get(entry.clientId ?? fac.clientId ?? '')
+                          : facClient;
+                        const frcCheck = entry
+                          ? isFrcWithinClientSpec(entry, entryClient)
+                          : null;
+                        const isFrcFlagged = Boolean(frcCheck && !frcCheck.compliant);
+                        const isUnsignedPod = Boolean(entry && entry.podSigned === false);
+
+                        const tooltipParts: string[] = [];
+                        if (entry) {
+                          tooltipParts.push(
+                            `${entry.qtyLiters.toLocaleString()} L`,
+                            entry.waybillNo,
+                            entryClient?.clientCode ?? 'Client',
+                            entry.status,
+                          );
+                          if (frcCheck) {
+                            tooltipParts.push(
+                              `FRC ${frcCheck.valuePpm !== null ? `${frcCheck.valuePpm.toFixed(2)} ppm` : 'missing'} (${frcCheck.minPpm}–${frcCheck.maxPpm}${isFrcFlagged ? ' OUT OF SPEC' : ''})`,
+                            );
+                          }
+                          tooltipParts.push(isUnsignedPod ? 'PoD UNSIGNED' : 'PoD Signed');
+                        } else {
+                          tooltipParts.push(`Day ${day.dayIndex} (${day.isoDate})`);
+                        }
+
+                        return (
+                          <td
+                            key={`${fac.id}-${day.isoDate}`}
+                            className={`p-0.5 text-center border-r border-slate-800/60 font-mono tabular-nums ${
+                              hasQty
+                                ? entry?.status === 'Rejected' || isFrcFlagged
+                                  ? 'bg-red-950/55 text-red-300'
+                                  : isUnsignedPod
+                                    ? 'bg-amber-950/45 text-amber-200'
+                                    : 'bg-emerald-950/75 text-emerald-300'
+                                : day.isYemenWeekend
+                                  ? 'bg-amber-950/25 text-slate-600'
+                                  : 'text-slate-600'
+                            }`}
+                          >
+                            {isEditing ? (
+                              <input
+                                type="number"
+                                min={0}
+                                step={1000}
+                                autoFocus
+                                aria-label={`Liters for ${fac.name} on ${day.isoDate}`}
+                                value={inlineLiters}
+                                onChange={(e) => setInlineLiters(e.target.value)}
+                                onBlur={() => commitInlineEdit(fac.id, day.isoDate, entry)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter')
+                                    commitInlineEdit(fac.id, day.isoDate, entry);
+                                  if (e.key === 'Escape') setEditingCell(null);
+                                }}
+                                className="w-14 px-1 py-1 text-center text-xs bg-[#0B1120] border border-[#1E8FBC] rounded text-white focus:outline-none"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={!canEditDeliveries}
+                                title={tooltipParts.join(' · ')}
+                                onClick={() => startInlineEdit(fac.id, day.isoDate, entry)}
+                                className={`relative w-full py-1.5 px-1 rounded text-[11px] ${
+                                  canEditDeliveries
+                                    ? 'hover:bg-slate-700/40 cursor-pointer'
+                                    : 'cursor-default'
+                                }`}
+                              >
+                                {hasQty ? `${(entry!.qtyLiters / 1000).toFixed(0)}k` : '—'}
+                                {(isFrcFlagged || isUnsignedPod) && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="absolute top-0.5 right-0.5 flex gap-0.5"
+                                  >
+                                    {isFrcFlagged && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-red-400" />
+                                    )}
+                                    {isUnsignedPod && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                                    )}
+                                  </span>
+                                )}
+                              </button>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
       </div>
 
-      {/* Waybill / FRC Compliance & WHO Verification Ledger */}
+      {/* Waybill / FRC Compliance & Client Verification Ledger */}
       <section aria-labelledby="waybill-log-heading" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 id="waybill-log-heading" className="text-base font-semibold text-slate-100">
-            Waybill / DN &amp; FRC Chlorine Compliance Log
+            Waybill / DN, FRC Chlorine &amp; PoD Compliance Log
           </h3>
           <span className="text-xs font-mono text-slate-400">
-            {deliveries.length} recorded deliveries · WHO target FRC: 0.2–0.5 mg/L
+            {scopedDeliveries.length} recorded deliveries · {frcRangeLabel}
           </span>
         </div>
 
@@ -381,92 +614,172 @@ export function DeliveryMatrix365({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
-                  <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-4">Facility</th>
-                  <th className="py-2.5 px-4 text-right">Volume (L)</th>
-                  <th className="py-2.5 px-4">Waybill / DN</th>
-                  <th className="py-2.5 px-4">Tanker &amp; Driver</th>
-                  <th className="py-2.5 px-4 text-right">FRC (mg/L)</th>
-                  <th className="py-2.5 px-4">Hygiene</th>
-                  <th className="py-2.5 px-4">WHO Status</th>
-                  {canVerifyDeliveries && <th className="py-2.5 px-4 text-right">Verification</th>}
+                  <th className="py-2.5 px-3">Date</th>
+                  <th className="py-2.5 px-3">Client</th>
+                  {showSubcontractorCol && <th className="py-2.5 px-3">Vendor</th>}
+                  <th className="py-2.5 px-3">Facility</th>
+                  <th className="py-2.5 px-3 text-right">Vol (L)</th>
+                  <th className="py-2.5 px-3">Waybill / DN</th>
+                  <th className="py-2.5 px-3">Tanker &amp; Driver</th>
+                  <th className="py-2.5 px-3 text-right">FRC (ppm)</th>
+                  <th className="py-2.5 px-3">PoD Signed</th>
+                  <th className="py-2.5 px-3">Hygiene</th>
+                  <th className="py-2.5 px-3">{statusColumnLabel}</th>
+                  {canVerifyDeliveries && <th className="py-2.5 px-3 text-right">Verification</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {[...deliveries]
-                  .sort((a, b) => b.deliveryDate.localeCompare(a.deliveryDate))
-                  .map((del) => {
-                    const fac = facilities.find((f) => f.id === del.facilityId);
-                    const lowFrc = del.frcMgL !== null && del.frcMgL < 0.2;
-                    return (
-                      <tr key={del.id} className="hover:bg-slate-800/30">
-                        <td className="py-2.5 px-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                          {del.deliveryDate}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-100 font-medium">
-                          {fac?.name ?? `Facility #${del.facilityId}`}
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
-                          {del.qtyLiters.toLocaleString('en-US')}
-                        </td>
-                        <td className="py-2.5 px-4 font-mono text-slate-300 whitespace-nowrap">
-                          {del.waybillNo}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-300 whitespace-nowrap">
-                          {del.truckPlate} · {del.driverName}
-                        </td>
-                        <td
-                          className={`py-2.5 px-4 text-right font-mono tabular-nums ${
-                            lowFrc ? 'text-red-400 font-semibold' : 'text-slate-200'
+                {scopedDeliveries.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={showSubcontractorCol ? 12 : 11}
+                      className="py-8 px-4 text-center text-xs text-slate-400"
+                    >
+                      No delivery records match the current filter.
+                    </td>
+                  </tr>
+                ) : (
+                  [...scopedDeliveries]
+                    .sort((a, b) => b.deliveryDate.localeCompare(a.deliveryDate))
+                    .map((del) => {
+                      const fac = facilities.find((f) => f.id === del.facilityId);
+                      const delClient = clientMap.get(del.clientId ?? fac?.clientId ?? '');
+                      const delSub = subcontractorMap.get(del.subcontractorId ?? '');
+                      const frcCheck = isFrcWithinClientSpec(del, delClient);
+                      const isPodOk = del.podSigned !== false;
+                      const rejectReason = `Rejected during ${delClient?.clientCode ?? 'client'} compliance audit`;
+
+                      return (
+                        <tr
+                          key={del.id}
+                          className={`hover:bg-slate-800/30 ${
+                            !frcCheck.compliant
+                              ? 'bg-red-950/15'
+                              : !isPodOk
+                                ? 'bg-amber-950/15'
+                                : ''
                           }`}
                         >
-                          {del.frcMgL !== null ? del.frcMgL.toFixed(2) : '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-300">
-                          {del.tankerClean ? 'Clean' : 'Flagged'}
-                        </td>
-                        <td className="py-2.5 px-4 font-medium whitespace-nowrap">
-                          <span
-                            className={
-                              del.status === 'Verified'
-                                ? 'text-emerald-400'
-                                : del.status === 'Rejected'
-                                ? 'text-red-400'
-                                : 'text-amber-400'
-                            }
+                          <td className="py-2.5 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                            {del.deliveryDate}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-200 whitespace-nowrap">
+                            {delClient?.clientCode ?? '—'}
+                          </td>
+                          {showSubcontractorCol && (
+                            <td className="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                              {del.vendorCode ?? delSub?.vendorCode ?? '—'}
+                            </td>
+                          )}
+                          <td className="py-2.5 px-3 text-slate-100 font-medium max-w-[200px] truncate" title={fac?.name}>
+                            {fac?.name ?? `Facility #${del.facilityId}`}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-100">
+                            {del.qtyLiters.toLocaleString('en-US')}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-300 whitespace-nowrap">
+                            {del.waybillNo}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                            {del.truckPlate} · {del.driverName}
+                          </td>
+                          <td
+                            title={`Client threshold: ${frcCheck.minPpm.toFixed(1)}–${frcCheck.maxPpm.toFixed(1)} ppm (${frcCheck.status})`}
+                            className={`py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                              frcCheck.compliant
+                                ? 'text-emerald-300'
+                                : frcCheck.status === 'high'
+                                  ? 'text-amber-300 font-semibold'
+                                  : 'text-red-400 font-semibold'
+                            }`}
                           >
-                            {del.status}
-                          </span>
-                        </td>
-                        {canVerifyDeliveries && (
-                          <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-2">
-                            {del.status !== 'Verified' && (
-                              <button
-                                type="button"
-                                onClick={() => onVerifyDelivery(del.id, 'Verified')}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-300 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/70 rounded"
-                              >
-                                <Check className="w-3 h-3" aria-hidden="true" />
-                                Verify
-                              </button>
-                            )}
-                            {del.status !== 'Rejected' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onVerifyDelivery(del.id, 'Rejected', 'Rejected during WHO audit')
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-300 bg-red-950/50 hover:bg-red-900/50 border border-red-800/60 rounded"
-                              >
-                                <X className="w-3 h-3" aria-hidden="true" />
-                                Reject
-                              </button>
+                            <span className="inline-flex items-center justify-end gap-1">
+                              {!frcCheck.compliant && (
+                                <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              )}
+                              {frcCheck.valuePpm !== null ? frcCheck.valuePpm.toFixed(2) : '—'}
+                            </span>
+                            {!frcCheck.compliant && (
+                              <span className="block text-[10px] font-sans font-normal text-slate-400">
+                                Spec {frcCheck.minPpm.toFixed(1)}–{frcCheck.maxPpm.toFixed(1)}
+                              </span>
                             )}
                           </td>
-                        )}
-                      </tr>
-                    );
-                  })}
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {canEditDeliveries || canVerifyDeliveries ? (
+                              <button
+                                type="button"
+                                onClick={() => onTogglePodSigned(del.id, !isPodOk)}
+                                title={
+                                  isPodOk
+                                    ? 'PoD signed — eligible for payment certificates. Click to mark unsigned.'
+                                    : 'Unsigned PoD — blocked from subcontractor payment certificates. Click to mark signed.'
+                                }
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium ${
+                                  isPodOk
+                                    ? 'text-emerald-300 bg-emerald-950/50 border-emerald-800/70 hover:bg-emerald-900/50'
+                                    : 'text-amber-300 bg-amber-950/50 border-amber-700/70 hover:bg-amber-900/50'
+                                }`}
+                              >
+                                {isPodOk ? (
+                                  <CheckSquare className="w-3 h-3" aria-hidden="true" />
+                                ) : (
+                                  <Square className="w-3 h-3" aria-hidden="true" />
+                                )}
+                                {isPodOk ? 'Signed' : 'Unsigned'}
+                              </button>
+                            ) : (
+                              <span className={isPodOk ? 'text-emerald-300' : 'text-amber-300'}>
+                                {isPodOk ? 'Signed' : 'Unsigned'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                            {del.tankerClean ? 'Clean' : 'Flagged'}
+                          </td>
+                          <td className="py-2.5 px-3 font-medium whitespace-nowrap">
+                            <span
+                              className={
+                                del.status === 'Verified'
+                                  ? 'text-emerald-400'
+                                  : del.status === 'Rejected'
+                                    ? 'text-red-400'
+                                    : 'text-amber-400'
+                              }
+                            >
+                              {del.status}
+                            </span>
+                          </td>
+                          {canVerifyDeliveries && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                              {del.status !== 'Verified' && (
+                                <button
+                                  type="button"
+                                  onClick={() => onVerifyDelivery(del.id, 'Verified')}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-300 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/70 rounded"
+                                >
+                                  <Check className="w-3 h-3" aria-hidden="true" />
+                                  Verify
+                                </button>
+                              )}
+                              {del.status !== 'Rejected' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onVerifyDelivery(del.id, 'Rejected', rejectReason)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-300 bg-red-950/50 hover:bg-red-900/50 border border-red-800/60 rounded"
+                                >
+                                  <X className="w-3 h-3" aria-hidden="true" />
+                                  Reject
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })
+                )}
               </tbody>
             </table>
           </div>
@@ -497,6 +810,51 @@ export function DeliveryMatrix365({
             </div>
 
             <form onSubmit={handleLogSubmit} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="dl-client" className="block text-xs font-medium text-slate-300">
+                    Client
+                  </label>
+                  <select
+                    id="dl-client"
+                    value={logClientId}
+                    onChange={(e) => {
+                      const nextClientId = e.target.value;
+                      setLogClientId(nextClientId);
+                      const firstFac = facilities.find((f) => f.clientId === nextClientId);
+                      if (firstFac) setLogFacilityId(firstFac.id);
+                    }}
+                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                  >
+                    {workspace.clients.map((c) => (
+                      <option key={c.clientId} value={c.clientId}>
+                        {c.clientCode} — {c.clientName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {showSubcontractorCol && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="dl-sub" className="block text-xs font-medium text-slate-300">
+                      Subcontractor / Vendor
+                    </label>
+                    <select
+                      id="dl-sub"
+                      value={logSubcontractorId}
+                      onChange={(e) => setLogSubcontractorId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                    >
+                      {workspace.subcontractors.map((s) => (
+                        <option key={s.subcontractorId} value={s.subcontractorId}>
+                          {s.vendorCode} — {s.vendorName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
               <div className="space-y-1.5">
                 <label htmlFor="dl-fac" className="block text-xs font-medium text-slate-300">
                   Health Facility
@@ -507,7 +865,7 @@ export function DeliveryMatrix365({
                   onChange={(e) => setLogFacilityId(Number(e.target.value))}
                   className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
                 >
-                  {facilities.map((f) => (
+                  {modalFacilities.map((f) => (
                     <option key={f.id} value={f.id}>
                       {f.name} ({f.destination})
                     </option>
@@ -559,7 +917,12 @@ export function DeliveryMatrix365({
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="dl-frc" className="block text-xs font-medium text-slate-300">
-                    FRC Chlorine (mg/L)
+                    FRC Chlorine (ppm){' '}
+                    {modalClient && (
+                      <span className="text-slate-500 font-mono">
+                        ({modalClient.defaultFrcMinPpm.toFixed(1)}–{modalClient.defaultFrcMaxPpm.toFixed(1)})
+                      </span>
+                    )}
                   </label>
                   <input
                     id="dl-frc"
@@ -569,8 +932,15 @@ export function DeliveryMatrix365({
                     max={5}
                     value={logFrc}
                     onChange={(e) => setLogFrc(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                    className={`w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border rounded-md text-slate-100 ${
+                      !modalFrcCheck.compliant ? 'border-red-500/80' : 'border-slate-700'
+                    }`}
                   />
+                  {!modalFrcCheck.compliant && (
+                    <p className="text-[11px] text-amber-300">
+                      Out of {modalClient?.clientCode ?? 'client'} FRC range ({modalFrcCheck.minPpm.toFixed(1)}–{modalFrcCheck.maxPpm.toFixed(1)} ppm).
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -601,14 +971,24 @@ export function DeliveryMatrix365({
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={logClean}
-                  onChange={(e) => setLogClean(e.target.checked)}
-                />
-                Tanker passed WASH cleanliness inspection
-              </label>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                <label className="flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={logClean}
+                    onChange={(e) => setLogClean(e.target.checked)}
+                  />
+                  Tanker passed WASH cleanliness inspection
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={logPodSigned}
+                    onChange={(e) => setLogPodSigned(e.target.checked)}
+                  />
+                  Proof of Delivery (PoD) signed
+                </label>
+              </div>
 
               {isWriteBlocked && (
                 <p role="alert" className="text-xs text-red-400">
@@ -641,10 +1021,14 @@ export function DeliveryMatrix365({
           </div>
         </div>
       )}
+
       {showExcelModal && (
         <ExcelRoundTripModal
           workspace={workspace}
           role={role}
+          portalRole={portalRole}
+          selectedClientId={selectedClientId}
+          selectedSubcontractorId={selectedSubcontractorId}
           isWriteBlocked={isWriteBlocked}
           onImportDeliveries={onImportDeliveries}
           onClose={() => setShowExcelModal(false)}

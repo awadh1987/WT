@@ -26,7 +26,7 @@ services:
       POSTGRES_USER: wac_admin
       POSTGRES_PASSWORD: change_me_in_prod
       MASTER_DB: wac_platform_master
-      ROOT_DOMAIN: water-erp.online
+      ROOT_DOMAIN: wts-ye.online
     volumes:
       - ./backend:/app
     command: sh -c "pip install fastapi uvicorn pydantic sqlalchemy psycopg2-binary redis && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"

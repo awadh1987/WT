@@ -1,448 +1,277 @@
 import { FormEvent, useState } from 'react';
-import { ArrowRight, Building2, Check, Shield, Truck, Users } from 'lucide-react';
-import { BILLING_PLANS, validateTenantSlug } from '../data/phase1Schema';
-import { PortalRole, TenantWorkspaceData } from '../types/erp';
-import { HUB_OPTIONS } from '../utils/erpLogic';
+import { ArrowRight, Building2, Database, Globe, Lock, Search, Shield, ShieldCheck, Users } from 'lucide-react';
+import { ROOT_DOMAIN } from '../data/phase1Schema';
+import { useI18n } from '../i18n/I18nContext';
+import { TenantWorkspaceData, WtsPortalRole } from '../types/erp';
+import { APEX_SEED_MEDIA, MediaAsset, createVendorSeedMedia } from '../utils/mediaAndSlides';
+import { LanguageSwitcher } from './LanguageSwitcher';
+import { MotionSlideDeck } from './MotionSlideDeck';
 
-export type HostPreviewKey = 'root' | 'wac-ye' | 'demo';
+export type HostPreviewKey = string;
 
 interface LandingPageProps {
   hostKey: HostPreviewKey;
+  rootDomain?: string;
   onChangeHostKey: (key: HostPreviewKey) => void;
   activeTenant: TenantWorkspaceData | null;
-  onEnterPortal: (role: PortalRole) => void;
+  onEnterPortal: (role: WtsPortalRole) => void;
+  onOpenVendorRegistration?: (initialTab?: 'login' | 'register') => void;
+  onLookupVendorWorkspace?: (rawSlugOrHost: string) => { ok: boolean; error?: string };
+  showHostSwitcher?: boolean;
+  availableHostKeys?: { key: string; label: string }[];
+  vendorMedia?: MediaAsset[];
 }
 
 export function LandingPage({
   hostKey,
+  rootDomain = ROOT_DOMAIN,
   onChangeHostKey,
   activeTenant,
   onEnterPortal,
+  onOpenVendorRegistration,
+  onLookupVendorWorkspace,
+  showHostSwitcher = false,
+  availableHostKeys,
+  vendorMedia,
 }: LandingPageProps) {
+  const { t, dir } = useI18n();
   const [logoError, setLogoError] = useState(false);
+  const [lookupInput, setLookupInput] = useState('');
+  const [lookupError, setLookupError] = useState<string | null>(null);
 
-  // Root-host onboarding form state (with mandatory "Other" custom options)
-  const [onboardOrg, setOnboardOrg] = useState('');
-  const [onboardSlug, setOnboardSlug] = useState('');
-  const [onboardEmail, setOnboardEmail] = useState('');
-  const [onboardPlan, setOnboardPlan] = useState('pro');
-  const [onboardCycle, setOnboardCycle] = useState('monthly');
-  const [onboardCycleOther, setOnboardCycleOther] = useState('');
-  const [onboardHub, setOnboardHub] = useState('Aden FO');
-  const [onboardHubOther, setOnboardHubOther] = useState('');
-  const [onboardError, setOnboardError] = useState<string | null>(null);
-  const [onboardSuccess, setOnboardSuccess] = useState<string | null>(null);
-
-  function handleOnboardingSubmit(e: FormEvent) {
+  function handleWorkspaceLookup(e: FormEvent) {
     e.preventDefault();
-    setOnboardError(null);
-    setOnboardSuccess(null);
-
-    if (!onboardOrg.trim() || !onboardEmail.trim()) {
-      setOnboardError('Organization name and administrator email are required.');
+    setLookupError(null);
+    const cleaned = lookupInput.trim().toLowerCase();
+    if (!cleaned) {
+      setLookupError(t('apex.lookupErrorEmpty', { domain: rootDomain }));
       return;
     }
-    const slugCheck = validateTenantSlug(onboardSlug);
-    if (!slugCheck.valid) {
-      setOnboardError(slugCheck.error ?? 'Enter a valid subdomain slug.');
+    if (onLookupVendorWorkspace) {
+      const res = onLookupVendorWorkspace(cleaned);
+      if (!res.ok) {
+        setLookupError(res.error ?? t('apex.lookupErrorInvalid', { domain: rootDomain }));
+      }
       return;
     }
-    if (onboardCycle === 'other' && !onboardCycleOther.trim()) {
-      setOnboardError('Specify your custom billing cycle when "Other" is selected.');
+    const suffix = `.${rootDomain.toLowerCase()}`;
+    const slug = cleaned.endsWith(suffix) ? cleaned.slice(0, -suffix.length) : cleaned;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(slug) || slug.includes('--')) {
+      setLookupError(t('apex.lookupErrorInvalid', { domain: rootDomain }));
       return;
     }
-    if (onboardHub === 'Other' && !onboardHubOther.trim()) {
-      setOnboardError('Specify your primary Field Office / Hub when "Other" is selected.');
-      return;
-    }
-
-    const dbName = `tenant_${slugCheck.normalized.replace(/-/g, '_')}`;
-    setOnboardSuccess(
-      `Provisioning request queued for ${slugCheck.normalized}.water-erp.online (isolated DB: ${dbName}).`,
-    );
-    setOnboardOrg('');
-    setOnboardSlug('');
-    setOnboardEmail('');
-    setOnboardCycleOther('');
-    setOnboardHubOther('');
+    onChangeHostKey(slug);
   }
 
+  // Explicit apex/root host guard so tenant homes can never expose registration actions.
+  const isApexHost = hostKey === 'root' || !activeTenant;
+
   // -------------------------------------------------------------------------
-  // A. ROOT HOST (water-erp.online): SaaS Marketing, Pricing & Onboarding
+  // A. APEX / ROOT HOST (wts-ye.online / www.wts-ye.online)
+  // 100% platform-neutral WTS SaaS landing — NO operator login form,
+  // NO tenant-specific links, NO external partner portal directories.
   // -------------------------------------------------------------------------
-  if (hostKey === 'root' || !activeTenant) {
+  if (isApexHost) {
     return (
-      <div className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
+      <div dir={dir} className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
         <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20">
-          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
-            <a
-              href="#top"
-              className="text-base font-semibold tracking-tight text-slate-50 whitespace-nowrap shrink-0"
-            >
-              Water Trucking ERP
-            </a>
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-md bg-[#1B54B2] flex items-center justify-center text-white text-xs font-bold shrink-0">
+                {t('brand.short')}
+              </div>
+              <div className="min-w-0 text-start">
+                <div className="text-sm font-semibold tracking-tight text-slate-50 truncate">
+                  {t('brand.name')}
+                </div>
+                <div className="text-[11px] font-mono text-slate-400 truncate dir-ltr text-start">
+                  {rootDomain}
+                </div>
+              </div>
+            </div>
 
-            <nav aria-label="Platform navigation" className="hidden md:flex items-center gap-6 text-sm text-slate-300">
-              <a href="#isolation" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
-                Isolation
-              </a>
-              <a href="#pricing" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
-                Pricing
-              </a>
-              <a href="#onboarding" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
-                Onboarding
-              </a>
-              <button
-                type="button"
-                onClick={() => onChangeHostKey('wac-ye')}
-                className="hover:text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                WAC Tenant Demo
-              </button>
-            </nav>
-
-            <button
-              type="button"
-              onClick={() => onChangeHostKey('wac-ye')}
-              className="px-4 py-2 text-xs font-medium text-white rounded-md transition-colors whitespace-nowrap shrink-0"
-              style={{ backgroundColor: 'var(--brand-primary)' }}
-            >
-              Launch Tenant Portal
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <LanguageSwitcher compact />
+              {onOpenVendorRegistration && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVendorRegistration('login')}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-[#1B54B2] hover:bg-[#1E62CC] rounded-md transition-colors whitespace-nowrap"
+                >
+                  {t('apex.registerCta')}
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
-        <main id="top" className="flex-1 max-w-6xl w-full mx-auto px-6 py-14 space-y-20">
-          {/* Hero */}
-          <section className="max-w-3xl space-y-6">
-            <p className="text-xs font-mono text-[#1E8FBC]">
-              water-erp.online · Multi-Tenant Water Trucking SaaS
-            </p>
-            <h1 className="text-4xl lg:text-5xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
-              White-labeled water trucking ERP with dedicated PostgreSQL isolation per operator.
-            </h1>
-            <p className="text-base text-slate-400 leading-relaxed max-w-2xl">
-              Manage 365-day health facility deliveries, locked UNICEF/WHO LTA rate cards,
-              Waybill and FRC chlorine compliance, dual Client and Subcontractor invoicing, and
-              automated HTTP 402 subscription billing gates from your own branded subdomain.
-            </p>
-            <div className="flex flex-wrap items-center gap-4 pt-2">
-              <a
-                href="#onboarding"
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-md transition-colors"
-                style={{ backgroundColor: 'var(--brand-primary)' }}
-              >
-                Provision Dedicated Tenant
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
-              </a>
-              <button
-                type="button"
-                onClick={() => onChangeHostKey('wac-ye')}
-                className="px-5 py-2.5 text-sm font-medium text-slate-200 border border-slate-700 hover:bg-slate-800/70 rounded-md transition-colors"
-              >
-                Preview wac-ye.water-erp.online
-              </button>
-            </div>
-          </section>
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-10 sm:space-y-12">
+          {/* Platform-Neutral Panoramic Motion Stage (Apex media only) */}
+          <MotionSlideDeck
+            assets={APEX_SEED_MEDIA}
+            onCtaClick={(url) => {
+              if (url === '#register-workspace' && onOpenVendorRegistration) {
+                onOpenVendorRegistration('register');
+              } else if (url === '#workspace-lookup') {
+                document.getElementById('vendor-workspace-lookup')?.focus();
+                document.getElementById('vendor-workspace-lookup')?.scrollIntoView({ behavior: 'smooth' });
+              }
+            }}
+          />
 
-          {/* Isolation Architecture */}
-          <section id="isolation" className="space-y-6 border-t border-slate-800 pt-14">
-            <div className="max-w-2xl space-y-2">
-              <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-                Strict database-per-tenant isolation
-              </h2>
-              <p className="text-sm text-slate-400">
-                Every operator receives an isolated PostgreSQL database (
-                <code className="font-mono text-slate-200">tenant_&lt;slug&gt;</code>), host-bound
-                sessions, and separate portals for Admins, Humanitarian Clients, and Fleet
-                Subcontractors.
+          {/* Platform-Neutral Hero */}
+          <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start">
+            <div className="lg:col-span-7 space-y-6 text-start">
+              <p className="text-xs font-medium text-sky-400">
+                {t('apex.kicker', { domain: rootDomain })}
               </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-slate-100">01. Zero Shared Business Tables</h3>
-                <p className="text-sm text-slate-400 leading-relaxed">
-                  Deliveries, LTA rates, subcontractor margins, and invoices live exclusively inside
-                  each tenant&apos;s dedicated PostgreSQL instance.
-                </p>
-              </div>
-              <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-slate-100">02. Strict Portal RBAC</h3>
-                <p className="text-sm text-slate-400 leading-relaxed">
-                  Clients verify deliveries and pay invoices without seeing subcontractor rates or
-                  margins. Subcontractors log waybills without seeing LTA pricing.
-                </p>
-              </div>
-              <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-slate-100">03. Subdomain White-Labeling</h3>
-                <p className="text-sm text-slate-400 leading-relaxed">
-                  Logo, favicon, color palette, invoice prefixes, tax ID, and bank remittance blocks
-                  load dynamically for each{' '}
-                  <code className="font-mono text-slate-200">&lt;slug&gt;.water-erp.online</code>{' '}
-                  host.
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {/* Pricing Plans */}
-          <section id="pricing" className="space-y-6 border-t border-slate-800 pt-14">
-            <div className="space-y-2">
-              <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-                Transparent multi-tenant plans
-              </h2>
-              <p className="text-sm text-slate-400">
-                All tiers include dedicated PostgreSQL provisioning, white-label branding, and
-                automated billing gate management.
+              <h1 className="text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
+                {t('apex.heroTitle')}
+              </h1>
+              <p className="text-sm sm:text-base text-slate-400 leading-relaxed max-w-2xl">
+                {t('apex.heroSubtitle', { placeholder: `<slug>.${rootDomain}` })}
               </p>
-            </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {BILLING_PLANS.map((plan) => (
-                <div
-                  key={plan.code}
-                  className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 flex flex-col justify-between gap-6"
-                >
-                  <div>
-                    <div className="flex items-baseline justify-between">
-                      <h3 className="text-lg font-semibold text-slate-50">{plan.name}</h3>
-                      <span className="text-xs font-mono text-slate-400">{plan.code}</span>
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1">{plan.audience}</p>
-                    <div className="mt-5 flex items-baseline gap-1.5">
-                      <span className="text-3xl font-semibold font-mono text-slate-50 tabular-nums">
-                        ${plan.monthlyPriceUsd}
-                      </span>
-                      <span className="text-xs text-slate-400">USD / month</span>
-                    </div>
-                  </div>
-                  <dl className="border-t border-slate-800 pt-4 space-y-2.5 text-sm">
-                    <div className="flex justify-between">
-                      <dt className="text-slate-400">Health facilities</dt>
-                      <dd className="font-mono text-slate-100 tabular-nums">Up to {plan.maxFacilities}</dd>
-                    </div>
-                    <div className="flex justify-between">
-                      <dt className="text-slate-400">Subcontractors</dt>
-                      <dd className="font-mono text-slate-100 tabular-nums">Up to {plan.maxSubcontractors}</dd>
-                    </div>
-                    <div className="flex justify-between">
-                      <dt className="text-slate-400">Custom domain</dt>
-                      <dd className="text-slate-200">{plan.customDomain ? 'Included' : 'Subdomain only'}</dd>
-                    </div>
-                  </dl>
-                  <a
-                    href="#onboarding"
-                    onClick={() => setOnboardPlan(plan.code)}
-                    className="w-full text-center px-4 py-2 text-xs font-medium text-white rounded-md transition-colors"
-                    style={{
-                      backgroundColor:
-                        plan.code === 'enterprise' ? 'var(--brand-primary)' : '#1E293B',
-                    }}
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                {onOpenVendorRegistration && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenVendorRegistration('register')}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-slate-100 bg-teal-700 hover:bg-teal-600 rounded-md transition-colors"
                   >
-                    Select {plan.name}
-                  </a>
-                </div>
-              ))}
+                    {t('authModal.tabRegister')}
+                    <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* External Redirect Only: Existing Vendor Workspace Lookup */}
+            <aside className="lg:col-span-5 border border-slate-800 rounded-lg bg-[#0F172A] p-5 sm:p-6 space-y-5 text-start">
+              <div className="space-y-2">
+                <div className="w-10 h-10 rounded-md bg-slate-800 border border-slate-700 flex items-center justify-center text-sky-400">
+                  <Building2 className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <h2 className="text-lg font-semibold text-slate-50">
+                  {t('apex.lookupTitle')}
+                </h2>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {t('apex.lookupSubtitle')}
+                </p>
+              </div>
+
+              <form onSubmit={handleWorkspaceLookup} noValidate className="space-y-3">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vendor-workspace-lookup"
+                    className="block text-xs font-medium text-slate-300 text-start"
+                  >
+                    {t('apex.lookupLabel')}
+                  </label>
+                  <div className="flex items-center rounded-md border border-slate-700 bg-[#0B1120] focus-within:border-sky-400">
+                    <Search className="w-4 h-4 text-slate-500 ms-3 shrink-0" aria-hidden="true" />
+                    <input
+                      id="vendor-workspace-lookup"
+                      type="text"
+                      dir="ltr"
+                      value={lookupInput}
+                      onChange={(e) => {
+                        setLookupInput(e.target.value);
+                        if (lookupError) setLookupError(null);
+                      }}
+                      placeholder={t('apex.lookupPlaceholder', { domain: rootDomain })}
+                      className="w-full min-w-0 px-3 py-2.5 text-sm font-mono bg-transparent text-slate-100 placeholder:text-slate-500 focus:outline-none text-start"
+                    />
+                  </div>
+                </div>
+
+                {lookupError && (
+                  <p
+                    role="alert"
+                    className="text-xs text-red-300 bg-red-950/50 border border-red-900/70 rounded-md px-3 py-2 text-start"
+                  >
+                    {lookupError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md transition-colors"
+                >
+                  {t('apex.lookupButton')}
+                  <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+                </button>
+              </form>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                {t('apex.lookupNote')}
+              </p>
+            </aside>
           </section>
 
-          {/* Tenant Onboarding Form */}
-          <section id="onboarding" className="border-t border-slate-800 pt-14 grid grid-cols-1 lg:grid-cols-12 gap-8">
-            <div className="lg:col-span-5 space-y-3">
-              <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
-                Onboard a new tenant workspace
+          {/* Compact Neutral Trust Strip */}
+          <section
+            aria-label="Platform capabilities"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
+          >
+            {[
+              { icon: ShieldCheck, label: t('apex.trust.zeroKnowledge') },
+              { icon: Database, label: t('apex.trust.isolatedDb') },
+              { icon: Lock, label: t('apex.trust.inviteOnly') },
+              { icon: Globe, label: t('apex.trust.bilingual') },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <div
+                  key={item.label}
+                  className="flex items-center gap-2.5 rounded-lg border border-slate-800/90 bg-[#0F172A]/80 px-4 py-3 text-xs font-medium text-slate-200"
+                >
+                  <Icon className="w-4 h-4 text-teal-400 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{item.label}</span>
+                </div>
+              );
+            })}
+          </section>
+
+          {/* Neutral Architecture Summary */}
+          <section className="border-t border-slate-800 pt-10 sm:pt-12 grid grid-cols-1 md:grid-cols-3 gap-6 text-start">
+            <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
+              <h2 className="text-base font-semibold text-slate-100">
+                {t('apex.feature1Title')}
               </h2>
               <p className="text-sm text-slate-400 leading-relaxed">
-                Reserve your organization&apos;s subdomain and provision an isolated PostgreSQL
-                database pre-loaded with all 28 locked Yemen LTA destinations (
-                <code className="font-mono text-slate-200">LRPS-9176019</code>).
+                {t('apex.feature1Body', { db: 'tenant_<slug>' })}
               </p>
-              <div className="pt-4 space-y-2 text-xs text-slate-400">
-                <p className="font-medium text-slate-200">Active Tenant Subdomain Previews</p>
-                <div className="flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onChangeHostKey('wac-ye')}
-                    className="text-[#1E8FBC] hover:underline font-mono"
-                  >
-                    wac-ye.water-erp.online
-                  </button>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={() => onChangeHostKey('demo')}
-                    className="text-[#1E8FBC] hover:underline font-mono"
-                  >
-                    demo.water-erp.online
-                  </button>
-                </div>
-              </div>
             </div>
-
-            <form
-              onSubmit={handleOnboardingSubmit}
-              noValidate
-              className="lg:col-span-7 border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-4"
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-org" className="block text-xs font-medium text-slate-300">
-                    Organization Name
-                  </label>
-                  <input
-                    id="ob-org"
-                    type="text"
-                    value={onboardOrg}
-                    onChange={(e) => setOnboardOrg(e.target.value)}
-                    placeholder="e.g. Red Sea Water Logistics Ltd"
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-slug" className="block text-xs font-medium text-slate-300">
-                    Subdomain Slug
-                  </label>
-                  <input
-                    id="ob-slug"
-                    type="text"
-                    value={onboardSlug}
-                    onChange={(e) => setOnboardSlug(e.target.value)}
-                    placeholder="e.g. redsea-ye"
-                    className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-email" className="block text-xs font-medium text-slate-300">
-                    Admin Email
-                  </label>
-                  <input
-                    id="ob-email"
-                    type="email"
-                    value={onboardEmail}
-                    onChange={(e) => setOnboardEmail(e.target.value)}
-                    placeholder="admin@company.com"
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-plan" className="block text-xs font-medium text-slate-300">
-                    Plan Tier
-                  </label>
-                  <select
-                    id="ob-plan"
-                    value={onboardPlan}
-                    onChange={(e) => setOnboardPlan(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
-                  >
-                    {BILLING_PLANS.map((p) => (
-                      <option key={p.code} value={p.code}>
-                        {p.name} (${p.monthlyPriceUsd}/mo)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-hub" className="block text-xs font-medium text-slate-300">
-                    Primary Field Office / Hub
-                  </label>
-                  <select
-                    id="ob-hub"
-                    value={onboardHub}
-                    onChange={(e) => setOnboardHub(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
-                  >
-                    {HUB_OPTIONS.map((hub) => (
-                      <option key={hub} value={hub}>
-                        {hub}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-cycle" className="block text-xs font-medium text-slate-300">
-                    Billing Cycle
-                  </label>
-                  <select
-                    id="ob-cycle"
-                    value={onboardCycle}
-                    onChange={(e) => setOnboardCycle(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
-                  >
-                    <option value="monthly">Monthly</option>
-                    <option value="quarterly">Quarterly</option>
-                    <option value="annual">Annual</option>
-                    <option value="other">Other (Specify)</option>
-                  </select>
-                </div>
-              </div>
-
-              {onboardHub === 'Other' && (
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-hub-other" className="block text-xs font-medium text-slate-300">
-                    Specify Primary Field Office / Hub
-                  </label>
-                  <input
-                    id="ob-hub-other"
-                    type="text"
-                    value={onboardHubOther}
-                    onChange={(e) => setOnboardHubOther(e.target.value)}
-                    placeholder="e.g. Marib East Operations Hub"
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
-                  />
-                </div>
-              )}
-
-              {onboardCycle === 'other' && (
-                <div className="space-y-1.5">
-                  <label htmlFor="ob-cycle-other" className="block text-xs font-medium text-slate-300">
-                    Specify Custom Billing Cycle
-                  </label>
-                  <input
-                    id="ob-cycle-other"
-                    type="text"
-                    value={onboardCycleOther}
-                    onChange={(e) => setOnboardCycleOther(e.target.value)}
-                    placeholder="e.g. Bi-Annual LTA Milestone"
-                    className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
-                  />
-                </div>
-              )}
-
-              {onboardError && (
-                <p role="alert" className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2">
-                  {onboardError}
-                </p>
-              )}
-              {onboardSuccess && (
-                <p role="status" className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2 inline-flex items-center gap-2 w-full">
-                  <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>{onboardSuccess}</span>
-                </p>
-              )}
-
-              <button
-                type="submit"
-                className="w-full px-4 py-2.5 text-sm font-medium text-white rounded-md transition-colors"
-                style={{ backgroundColor: 'var(--brand-primary)' }}
-              >
-                Request Tenant Provisioning
-              </button>
-            </form>
+            <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
+              <h2 className="text-base font-semibold text-slate-100">
+                {t('apex.feature2Title')}
+              </h2>
+              <p className="text-sm text-slate-400 leading-relaxed">
+                {t('apex.feature2Body')}
+              </p>
+            </div>
+            <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-6 space-y-2">
+              <h2 className="text-base font-semibold text-slate-100">
+                {t('apex.feature3Title')}
+              </h2>
+              <p className="text-sm text-slate-400 leading-relaxed">
+                {t('apex.feature3Body', { status: 'pending_review' })}
+              </p>
+            </div>
           </section>
         </main>
 
-        <footer className="border-t border-slate-800 py-5 px-6">
+        <footer className="border-t border-slate-800 py-5 px-4 sm:px-6">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-400">
-            <span>Water Trucking Multi-Tenant SaaS ERP · Root Host (water-erp.online)</span>
-            <HostPreviewSwitcher hostKey={hostKey} onChangeHostKey={onChangeHostKey} />
+            <span>{t('apex.footer', { domain: rootDomain })}</span>
+            {showHostSwitcher && availableHostKeys && (
+              <HostPreviewSwitcher
+                hostKey={hostKey}
+                onChangeHostKey={onChangeHostKey}
+                availableHostKeys={availableHostKeys}
+              />
+            )}
           </div>
         </footer>
       </div>
@@ -450,17 +279,19 @@ export function LandingPage({
   }
 
   // -------------------------------------------------------------------------
-  // B. SUBDOMAIN-ISOLATED TENANT HOME LANDING PAGE (<slug>.water-erp.online)
-  // Strictly isolated to activeTenant's white-label branding & 3 portal entries.
+  // B. STANDALONE VENDOR SUBDOMAIN (<slug>.wts-ye.online)
+  // Strictly isolated to activeTenant's branding & invite-only partner hosts.
   // -------------------------------------------------------------------------
   const { branding, info } = activeTenant;
+  const tenantSlug = info.slug ?? hostKey;
+  const tenantSubdomain = info.subdomain ?? `${tenantSlug}.${rootDomain}`;
 
   return (
-    <div className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
+    <div dir={dir} className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
       <header className="border-b border-slate-800 bg-[#0B1120]">
-        <div className="max-w-5xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            {!logoError ? (
+            {!logoError && branding.logoUrl ? (
               <img
                 src={branding.logoUrl}
                 alt={branding.displayName}
@@ -473,7 +304,7 @@ export function LandingPage({
                 className="h-9 w-9 rounded flex items-center justify-center text-xs font-bold text-white shrink-0"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
-                {info.slug?.slice(0, 3).toUpperCase()}
+                {tenantSlug.slice(0, 3).toUpperCase()}
               </div>
             )}
             <span className="text-base font-semibold text-slate-50 truncate">
@@ -481,133 +312,146 @@ export function LandingPage({
             </span>
           </div>
 
-          <div className="flex items-center gap-4 text-xs text-slate-400 font-mono shrink-0">
-            <span className="hidden sm:inline">{info.subdomain}</span>
+          <div className="flex items-center gap-3 text-xs text-slate-400 shrink-0">
+            <span className="hidden sm:inline font-mono dir-ltr">{tenantSubdomain}</span>
+            <LanguageSwitcher compact />
             <button
               type="button"
-              onClick={() => onEnterPortal('wac_admin')}
-              className="px-4 py-2 text-xs font-sans font-medium text-white rounded-md transition-colors whitespace-nowrap"
+              onClick={() => onEnterPortal('vendor_admin')}
+              className="px-4 py-2 text-xs font-medium text-white rounded-md transition-colors whitespace-nowrap"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
-              Admin Sign In
+              {t('vendorHome.signInBtn')}
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-6 py-16 flex flex-col justify-center space-y-12">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-10 flex flex-col justify-center space-y-8 text-start">
+        {/* Per-Vendor Scoped Panoramic Motion Stage */}
+        <MotionSlideDeck
+          assets={
+            vendorMedia && vendorMedia.length > 0
+              ? vendorMedia
+              : createVendorSeedMedia(tenantSlug, branding.displayName, branding.primaryColor)
+          }
+          compact
+          onCtaClick={(url) => {
+            if (url === '#vendor-signin') {
+              onEnterPortal('vendor_admin');
+            }
+          }}
+        />
+
         <div className="space-y-4 max-w-2xl">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-400">
-            <span>{info.subdomain}</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span className="dir-ltr">{tenantSubdomain}</span>
             <span aria-hidden="true">·</span>
-            <span>Dedicated Workspace</span>
+            <span className="font-sans">{t('vendorHome.dedicatedWorkspace')}</span>
             <span aria-hidden="true">·</span>
-            <span>Tax ID: {branding.taxId}</span>
+            <span className="tabular-nums">{t('vendorHome.taxId', { taxId: branding.taxId })}</span>
           </div>
-          <h1 className="text-3xl lg:text-4xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
-            {branding.displayName} Water Trucking Operations Portal
+          <h1 className="text-2xl sm:text-3xl lg:text-4xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
+            {t('vendorHome.title', { name: branding.displayName })}
           </h1>
           <p className="text-sm text-slate-400 leading-relaxed">
-            Select your authorized portal below to access isolated delivery schedules, waybill
-            verification, and invoicing. Sessions are host-bound to{' '}
-            <code className="text-slate-200">{info.subdomain}</code>.
+            {t('vendorHome.subtitle', { host: tenantSubdomain })}
           </p>
         </div>
 
-        {/* 3 Role-Isolated Portal Entry Cards */}
+        {/* Locked Home Entry: Prime Vendor Control Plane Only */}
         <section
-          aria-label="Portal selection"
-          className="grid grid-cols-1 md:grid-cols-3 gap-6"
+          aria-label={t('vendorHome.signInBtn')}
+          className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch"
         >
           <button
             type="button"
-            onClick={() => onEnterPortal('wac_admin')}
-            className="text-left border border-slate-800 hover:border-slate-600 rounded-lg bg-[#0F172A] p-6 flex flex-col justify-between gap-6 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E8FBC]"
+            onClick={() => onEnterPortal('vendor_admin')}
+            className="lg:col-span-7 text-start border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0F172A] p-6 sm:p-7 flex flex-col justify-between gap-6 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E8FBC]"
           >
-            <div className="space-y-3">
+            <div className="space-y-4">
               <div
-                className="w-10 h-10 rounded-md flex items-center justify-center text-white"
+                className="w-11 h-11 rounded-md flex items-center justify-center text-white"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
                 <Shield className="w-5 h-5" aria-hidden="true" />
               </div>
-              <h2 className="text-lg font-semibold text-slate-50">Admin Portal</h2>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                Executive KPIs, facilities, locked LTA rates, subcontractor margins, Client &amp;
-                Subcontractor invoicing, white-label branding, and subscription billing.
-              </p>
+              <div className="space-y-2">
+                <h2 className="text-xl font-semibold text-slate-50">
+                  {t('vendorHome.cardTitle')}
+                </h2>
+                <p className="text-sm text-slate-400 leading-relaxed">
+                  {t('vendorHome.cardBody', { name: branding.displayName })}
+                </p>
+              </div>
             </div>
-            <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-100">
-              Enter Admin Portal
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <span className="inline-flex items-center gap-2 text-sm font-medium text-slate-50">
+                {t('vendorHome.enterCta')}
+                <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+              </span>
+            </div>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onEnterPortal('client_who')}
-            className="text-left border border-slate-800 hover:border-slate-600 rounded-lg bg-[#0F172A] p-6 flex flex-col justify-between gap-6 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E8FBC]"
-          >
+          <div className="lg:col-span-5 rounded-lg border border-slate-800 bg-[#0F172A]/70 p-6 flex flex-col justify-between gap-5">
             <div className="space-y-3">
-              <div
-                className="w-10 h-10 rounded-md flex items-center justify-center text-white"
-                style={{ backgroundColor: 'var(--brand-secondary)' }}
-              >
-                <Building2 className="w-5 h-5" aria-hidden="true" />
+              <div className="w-10 h-10 rounded-md flex items-center justify-center bg-slate-800 text-slate-200">
+                <Lock className="w-5 h-5" aria-hidden="true" />
               </div>
-              <h2 className="text-lg font-semibold text-slate-50">Client Portal</h2>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                Contracted health facilities, daily delivery &amp; FRC chlorine verification,
-                downloadable Client Invoices, and payment receipt submission.
+              <h2 className="text-base font-semibold text-slate-100">
+                {t('vendorHome.inviteTitle')}
+              </h2>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {t('vendorHome.inviteBody', { name: branding.displayName })}
               </p>
+              <dl className="space-y-1.5 text-[11px] text-slate-300 pt-1">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt className="text-slate-400">{t('vendorHome.inviteClients')}</dt>
+                  <dd className="font-mono dir-ltr">c-&lt;party&gt;.{tenantSlug}.{rootDomain}</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt className="text-slate-400">{t('vendorHome.inviteSubs')}</dt>
+                  <dd className="font-mono dir-ltr">s-&lt;party&gt;.{tenantSlug}.{rootDomain}</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt className="text-slate-400">{t('vendorHome.inviteSources')}</dt>
+                  <dd className="font-mono dir-ltr">src-&lt;party&gt;.{tenantSlug}.{rootDomain}</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt className="text-slate-400">{t('vendorHome.inviteBeneficiaries')}</dt>
+                  <dd className="font-mono dir-ltr">b-&lt;party&gt;.{tenantSlug}.{rootDomain}</dd>
+                </div>
+              </dl>
             </div>
-            <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-100">
-              Enter Client Portal
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onEnterPortal('subcontractor')}
-            className="text-left border border-slate-800 hover:border-slate-600 rounded-lg bg-[#0F172A] p-6 flex flex-col justify-between gap-6 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E8FBC]"
-          >
-            <div className="space-y-3">
-              <div
-                className="w-10 h-10 rounded-md flex items-center justify-center text-white"
-                style={{ backgroundColor: 'var(--brand-accent)' }}
-              >
-                <Truck className="w-5 h-5" aria-hidden="true" />
-              </div>
-              <h2 className="text-lg font-semibold text-slate-50">Subcontractor Portal</h2>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                365-day delivery matrix entry, Waybill/DN &amp; tanker hygiene compliance logs,
-                Subcontractor Invoice submission, and payout tracking.
-              </p>
-            </div>
-            <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-100">
-              Enter Subcontractor Portal
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
-            </span>
-          </button>
+            <p className="text-[11px] text-slate-500">
+              {t('vendorHome.inviteHelp')}
+            </p>
+          </div>
         </section>
 
         <div className="border-t border-slate-800 pt-6 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-400">
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-slate-500" aria-hidden="true" />
-            <span>
-              Support: <span className="text-slate-300">{branding.supportEmail}</span> ·{' '}
-              <span className="font-mono text-slate-300">{branding.supportPhone}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <Users className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              {t('vendorHome.support')}:{' '}
+              <span className="text-slate-300 dir-ltr">{branding.supportEmail}</span> ·{' '}
+              <span className="font-mono text-slate-300 dir-ltr tabular-nums">{branding.supportPhone}</span>
             </span>
           </div>
           <span className="text-slate-500 max-w-md truncate">{branding.footerText}</span>
         </div>
       </main>
 
-      <footer className="border-t border-slate-800 py-4 px-6">
+      <footer className="border-t border-slate-800 py-4 px-4 sm:px-6">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
-          <span>{branding.displayName} · Isolated Tenant Host</span>
-          <HostPreviewSwitcher hostKey={hostKey} onChangeHostKey={onChangeHostKey} />
+          <span>{t('vendorHome.footer', { name: branding.displayName, host: tenantSubdomain })}</span>
+          {showHostSwitcher && availableHostKeys && (
+            <HostPreviewSwitcher
+              hostKey={hostKey}
+              onChangeHostKey={onChangeHostKey}
+              availableHostKeys={availableHostKeys}
+            />
+          )}
         </div>
       </footer>
     </div>
@@ -617,26 +461,21 @@ export function LandingPage({
 function HostPreviewSwitcher({
   hostKey,
   onChangeHostKey,
+  availableHostKeys,
 }: {
   hostKey: HostPreviewKey;
   onChangeHostKey: (k: HostPreviewKey) => void;
+  availableHostKeys: { key: string; label: string }[];
 }) {
   return (
-    <div className="flex items-center gap-2" role="group" aria-label="Switch host subdomain preview">
-      <span className="text-slate-500">Host preview:</span>
-      {(
-        [
-          { key: 'root', label: 'water-erp.online' },
-          { key: 'wac-ye', label: 'wac-ye.water-erp.online' },
-          { key: 'demo', label: 'demo.water-erp.online' },
-        ] as const
-      ).map((item) => (
+    <div className="flex items-center gap-2 flex-wrap" role="group" aria-label="Switch host subdomain preview">
+      {availableHostKeys.map((item) => (
         <button
           key={item.key}
           type="button"
           aria-pressed={hostKey === item.key}
           onClick={() => onChangeHostKey(item.key)}
-          className={`px-2 py-1 rounded font-mono text-xs transition-colors ${
+          className={`px-2 py-1 rounded font-mono text-xs dir-ltr transition-colors ${
             hostKey === item.key
               ? 'bg-slate-800 text-slate-100'
               : 'text-slate-400 hover:text-slate-200'

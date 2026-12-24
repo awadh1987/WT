@@ -1,0 +1,109 @@
+{
+  "version": "5.0",
+  "note": "Side-by-side opt-in workbook adapter metadata. Core database schemas, routes, and services remain 100% client- and vendor-agnostic.",
+  "profiles": [
+    {
+      "id": "generic_wts",
+      "label": "Generic WTS Workbook",
+      "referenceTemplate": "WTS_5_Portal_Generic_Schema",
+      "allowedRoles": [
+        "vendor_admin",
+        "water_source_portal",
+        "subcontractor_portal",
+        "client_portal",
+        "beneficiary_portal"
+      ],
+      "sheets": [
+        "365-Day Deliveries",
+        "Monthly Plans",
+        "Water Quality Tests",
+        "Settlement Ledger"
+      ]
+    },
+    {
+      "id": "client_budget_v9_2",
+      "label": "Client Budget Adapter (v9_2)",
+      "referenceTemplate": "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx",
+      "allowedRoles": ["vendor_admin", "client_portal"],
+      "sheets": [
+        "Executive Dashboard",
+        "Budget Breakdown",
+        "Daily Delivery Log",
+        "Year Calendar",
+        "Periodic Reports",
+        "Reference LTA Rates"
+      ],
+      "redactedForClient": [
+        "subcontractor_id",
+        "vendor_code",
+        "plate_no",
+        "driver_name",
+        "driver_phone",
+        "cost_rate_usd",
+        "subcontractor_amount_usd",
+        "gross_margin_usd",
+        "bank_account"
+      ]
+    },
+    {
+      "id": "subcontractor_template_v1_2",
+      "label": "Subcontractor Template Adapter (v1_2)",
+      "referenceTemplate": "WAC_Subcontractor_Water_Trucking_Template-v1_2.xlsx",
+      "allowedRoles": ["vendor_admin", "subcontractor_portal"],
+      "sheets": [
+        "Executive Dashboard",
+        "Subcontractor Rate Card",
+        "Daily Delivery Log",
+        "Periodic Reports",
+        "Waybill & Trip Log",
+        "Year Calendar"
+      ],
+      "redactedForSubcontractor": [
+        "client_id",
+        "client_code",
+        "client_name",
+        "contract_id",
+        "client_waybill_ref",
+        "client_unit_rate_usd",
+        "client_invoice_id",
+        "client_invoice_green_light",
+        "gross_margin_usd"
+      ]
+    },
+    {
+      "id": "beneficiary_portal",
+      "label": "Beneficiary Receipt Log Adapter",
+      "referenceTemplate": "WTS_Beneficiary_Receipt_Log_v1.xlsx",
+      "allowedRoles": ["vendor_admin", "beneficiary_portal"],
+      "sheets": ["Beneficiary Receipt Log"],
+      "allowedFields": [
+        "client_waybill_ref",
+        "delivery_date",
+        "scheduled_liters",
+        "received_liters",
+        "seal_match",
+        "frc_mg_l",
+        "turbidity_ntu",
+        "taste_ok",
+        "visual_ok",
+        "smell_ok",
+        "beneficiary_status",
+        "notes"
+      ],
+      "forbiddenFields": [
+        "subcontractor_id",
+        "plate_no",
+        "truck_plate",
+        "driver_name",
+        "driver_phone",
+        "source_id",
+        "owner_name",
+        "owner_phone",
+        "unit_rate_usd",
+        "cost_rate_usd",
+        "client_amount_usd",
+        "gross_margin_usd"
+      ]
+    }
+  ]
+}

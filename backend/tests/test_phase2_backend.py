@@ -1,7 +1,7 @@
 """
 Phase 2 Verification Suite (Pytest & unittest compatible).
 Verifies:
-1. Cross-tenant DB isolation (tenant_wac_ye vs tenant_demo) & Host/X-Forwarded-Host routing
+1. Cross-tenant DB isolation (tenant_wac vs tenant_demo) & Host/X-Forwarded-Host routing
 2. Redis cache hits, TTL, and explicit invalidation on branding update
 3. Host-bound JWT & Cookie authentication (HTTP 403 on cross-host/cross-tenant replay & CSRF)
 4. Strict RBAC HTTP 403 guards across wac_admin, client_who, and subcontractor
@@ -57,7 +57,7 @@ class FakeRedisClient:
 class IsolatedERPTestHarness:
     """
     Boots one Control Plane DB (`wac_platform_master`) and two strictly isolated Tenant DBs
-    (`tenant_wac_ye` and `tenant_demo`) using the real Phase 1 SQL schemas.
+    (`tenant_wac` and `tenant_demo`) using the real Phase 1 SQL schemas.
     """
 
     def __init__(self):
@@ -74,7 +74,7 @@ class IsolatedERPTestHarness:
                 plan_id, plan_tier, subscription_status, is_active
             ) VALUES (
                 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                'demo', 'demo.water-erp.online', 'tenant_demo', 'Demo Coastal Logistics',
+                'demo', 'demo.wts-ye.online', 'tenant_demo', 'Demo Coastal Logistics',
                 '/assets/demo_logo.png', '/assets/demo_logo.png', '#0F766E', '#14B8A6', '#D97706',
                 2, 'pro', 'active', 1
             )
@@ -87,7 +87,7 @@ class IsolatedERPTestHarness:
                 plan_id, plan_tier, subscription_status, is_active
             ) VALUES (
                 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-                'disabled-co', 'disabled-co.water-erp.online', 'tenant_disabled_co', 'Disabled Co',
+                'disabled-co', 'disabled-co.wts-ye.online', 'tenant_disabled_co', 'Disabled Co',
                 1, 'starter', 'suspended', 0
             )
             """
@@ -97,7 +97,7 @@ class IsolatedERPTestHarness:
         tenant_ddl = _pg_to_sqlite_ddl(TENANT_SQL_PATH.read_text(encoding="utf-8"))
         self.tenant_conns: dict[str, sqlite3.Connection] = {}
         self.tenant_dbs: dict[str, DBAdapter] = {}
-        for db_name in ("tenant_wac_ye", "tenant_demo"):
+        for db_name in ("tenant_wac", "tenant_demo"):
             conn = sqlite3.connect(":memory:", check_same_thread=False)
             conn.executescript(tenant_ddl)
             self.tenant_conns[db_name] = conn
@@ -109,28 +109,28 @@ class IsolatedERPTestHarness:
         )
         self.tenant_dbs["tenant_demo"].commit()
 
-        # Seed users in tenant_wac_ye (Admin, WHO Client, Subcontractor)
+        # Seed users in tenant_wac (Admin, WHO Client, Subcontractor)
         pw_hash = tp.hash_password_scrypt("StrongPass#2026")
         wac_users = [
-            ("10000000-0000-4000-8000-000000000001", "admin@wac-ye.water-erp.online", "WAC Admin", "wac_admin", "Alwehda Alarabia"),
-            ("10000000-0000-4000-8000-000000000002", "who@wac-ye.water-erp.online", "WHO Aden Focal", "client_who", "WHO Yemen"),
-            ("10000000-0000-4000-8000-000000000003", "fleet@wac-ye.water-erp.online", "Al-Amal Tankers", "subcontractor", "Al-Amal Fleet"),
+            ("10000000-0000-4000-8000-000000000001", "admin@wac.wts-ye.online", "WAC Admin", "wac_admin", "Alwehda Alarabia"),
+            ("10000000-0000-4000-8000-000000000002", "who@wac.wts-ye.online", "WHO Aden Focal", "client_who", "WHO Yemen"),
+            ("10000000-0000-4000-8000-000000000003", "fleet@wac.wts-ye.online", "Al-Amal Tankers", "subcontractor", "Al-Amal Fleet"),
         ]
         for uid, email, name, role, org in wac_users:
-            self.tenant_dbs["tenant_wac_ye"].execute(
+            self.tenant_dbs["tenant_wac"].execute(
                 """
                 INSERT INTO users (id, email, password_hash, full_name, role, org_name, is_active)
                 VALUES (:id, :email, :pw, :name, :role, :org, 1)
                 """,
                 {"id": uid, "email": email, "pw": pw_hash, "name": name, "role": role, "org": org},
             )
-        self.tenant_dbs["tenant_wac_ye"].commit()
+        self.tenant_dbs["tenant_wac"].commit()
 
         # Seed admin in tenant_demo
         self.tenant_dbs["tenant_demo"].execute(
             """
             INSERT INTO users (id, email, password_hash, full_name, role, org_name, is_active)
-            VALUES ('20000000-0000-4000-8000-000000000001', 'admin@demo.water-erp.online', :pw, 'Demo Admin', 'wac_admin', 'Demo Coastal', 1)
+            VALUES ('20000000-0000-4000-8000-000000000001', 'admin@demo.wts-ye.online', :pw, 'Demo Admin', 'wac_admin', 'Demo Coastal', 1)
             """,
             {"pw": pw_hash},
         )
@@ -161,38 +161,38 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
     # 1. Cross-Tenant DB Isolation, Host Resolution & Redis Cache
     # ------------------------------------------------------------------
     def test_cross_tenant_db_isolation_and_host_resolution(self):
-        self.assertIsNone(resolve_slug_from_host("water-erp.online"))
-        self.assertIsNone(resolve_slug_from_host("www.water-erp.online:443"))
-        self.assertEqual(resolve_slug_from_host("wac-ye.water-erp.online:443"), "wac-ye")
-        self.assertEqual(resolve_slug_from_host("demo.water-erp.online"), "demo")
+        self.assertIsNone(resolve_slug_from_host("wts-ye.online"))
+        self.assertIsNone(resolve_slug_from_host("www.wts-ye.online:443"))
+        self.assertEqual(resolve_slug_from_host("wac.wts-ye.online:443"), "wac")
+        self.assertEqual(resolve_slug_from_host("demo.wts-ye.online"), "demo")
 
-        is_root, root_tenant = self.env.manager.resolve_request_tenant("water-erp.online")
+        is_root, root_tenant = self.env.manager.resolve_request_tenant("wts-ye.online")
         self.assertTrue(is_root)
         self.assertIsNone(root_tenant)
 
         # Unknown & inactive tenants must be rejected with HTTP 404
         with self.assertRaises(ServiceError) as ctx_unknown:
-            self.env.manager.resolve_request_tenant("ghost.water-erp.online")
+            self.env.manager.resolve_request_tenant("ghost.wts-ye.online")
         self.assertEqual(ctx_unknown.exception.status_code, 404)
 
         with self.assertRaises(ServiceError) as ctx_inactive:
-            self.env.manager.resolve_request_tenant("disabled-co.water-erp.online")
+            self.env.manager.resolve_request_tenant("disabled-co.wts-ye.online")
         self.assertEqual(ctx_inactive.exception.status_code, 404)
 
-        # Resolve wac-ye & demo; verify Redis caching works on repeat lookup
+        # Resolve wac & demo; verify Redis caching works on repeat lookup
         misses_before = self.env.cache.misses
         hits_before = self.env.cache.hits
-        _, wac_tenant = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
+        _, wac_tenant = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
         self.assertEqual(self.env.cache.misses, misses_before + 1)
-        _, wac_tenant_cached = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
+        _, wac_tenant_cached = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
         self.assertEqual(self.env.cache.hits, hits_before + 1)
-        self.assertEqual(wac_tenant["db_name"], "tenant_wac_ye")
-        self.assertEqual(wac_tenant_cached["db_name"], "tenant_wac_ye")
+        self.assertEqual(wac_tenant["db_name"], "tenant_wac")
+        self.assertEqual(wac_tenant_cached["db_name"], "tenant_wac")
 
-        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.water-erp.online")
+        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.wts-ye.online")
         self.assertEqual(demo_tenant["db_name"], "tenant_demo")
 
-        # Create facility inside tenant_wac_ye and verify zero leakage into tenant_demo
+        # Create facility inside tenant_wac and verify zero leakage into tenant_demo
         wac_db = self.env.manager.get_tenant_db(wac_tenant["db_name"])
         demo_db = self.env.manager.get_tenant_db(demo_tenant["db_name"])
 
@@ -216,29 +216,29 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
     # 2. Host-Bound JWT, Cookie CSRF & Strict RBAC HTTP 403 Guards
     # ------------------------------------------------------------------
     def test_host_bound_jwt_and_rbac_403_isolation(self):
-        _, wac_tenant = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
-        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.water-erp.online")
-        wac_db = self.env.manager.get_tenant_db("tenant_wac_ye")
+        _, wac_tenant = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
+        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.wts-ye.online")
+        wac_db = self.env.manager.get_tenant_db("tenant_wac")
 
         admin_auth = svc.authenticate_tenant_user(
             tenant_db=wac_db,
             tenant=wac_tenant,
-            incoming_host="wac-ye.water-erp.online",
-            email="admin@wac-ye.water-erp.online",
+            incoming_host="wac.wts-ye.online",
+            email="admin@wac.wts-ye.online",
             password="StrongPass#2026",
         )
         client_auth = svc.authenticate_tenant_user(
             tenant_db=wac_db,
             tenant=wac_tenant,
-            incoming_host="wac-ye.water-erp.online",
-            email="who@wac-ye.water-erp.online",
+            incoming_host="wac.wts-ye.online",
+            email="who@wac.wts-ye.online",
             password="StrongPass#2026",
         )
         sub_auth = svc.authenticate_tenant_user(
             tenant_db=wac_db,
             tenant=wac_tenant,
-            incoming_host="wac-ye.water-erp.online",
-            email="fleet@wac-ye.water-erp.online",
+            incoming_host="wac.wts-ye.online",
+            email="fleet@wac.wts-ye.online",
             password="StrongPass#2026",
         )
 
@@ -248,7 +248,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                 method="GET",
                 headers={"Authorization": f"Bearer {admin_auth['access_token']}"},
                 cookies=None,
-                incoming_host="demo.water-erp.online",
+                incoming_host="demo.wts-ye.online",
                 tenant=demo_tenant,
                 allowed_roles={"wac_admin"},
             )
@@ -260,7 +260,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                 method="POST",
                 headers={"Origin": "https://evil.example.com"},
                 cookies={auth.COOKIE_NAME: admin_auth["access_token"]},
-                incoming_host="wac-ye.water-erp.online",
+                incoming_host="wac.wts-ye.online",
                 tenant=wac_tenant,
                 allowed_roles={"wac_admin"},
             )
@@ -269,9 +269,9 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
         # Cookie mutation WITH matching Origin succeeds
         claims = auth.authenticate_request_context(
             method="POST",
-            headers={"Origin": "https://wac-ye.water-erp.online"},
+            headers={"Origin": "https://wac.wts-ye.online"},
             cookies={auth.COOKIE_NAME: admin_auth["access_token"]},
-            incoming_host="wac-ye.water-erp.online",
+            incoming_host="wac.wts-ye.online",
             tenant=wac_tenant,
             allowed_roles={"wac_admin"},
         )
@@ -284,7 +284,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                     method="GET",
                     headers={"Authorization": f"Bearer {client_auth['access_token']}"},
                     cookies=None,
-                    incoming_host="wac-ye.water-erp.online",
+                    incoming_host="wac.wts-ye.online",
                     tenant=wac_tenant,
                     allowed_roles=restricted_roles,
                 )
@@ -312,7 +312,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                     method="GET",
                     headers={"Authorization": f"Bearer {sub_auth['access_token']}"},
                     cookies=None,
-                    incoming_host="wac-ye.water-erp.online",
+                    incoming_host="wac.wts-ye.online",
                     tenant=wac_tenant,
                     allowed_roles=restricted_roles,
                 )
@@ -337,7 +337,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
     # 3. Billing Gate HTTP 402 Enforcement
     # ------------------------------------------------------------------
     def test_billing_gate_402_enforcement(self):
-        suspended_tenant = {"slug": "wac-ye", "subscription_status": "suspended"}
+        suspended_tenant = {"slug": "wac", "subscription_status": "suspended"}
 
         # Operational writes MUST return HTTP 402
         for method, path in (
@@ -369,7 +369,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
         # past_due within grace period -> allowed with warning
         now = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
         grace_tenant = {
-            "slug": "wac-ye",
+            "slug": "wac",
             "subscription_status": "past_due",
             "grace_period_ends_at": (now + timedelta(days=3)).isoformat(),
         }
@@ -381,7 +381,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
 
         # past_due PAST grace period -> HTTP 402
         expired_grace_tenant = {
-            "slug": "wac-ye",
+            "slug": "wac",
             "subscription_status": "past_due",
             "grace_period_ends_at": (now - timedelta(hours=1)).isoformat(),
         }
@@ -395,8 +395,8 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
     # 4. White-Label Branding Sync + Redis Cache Invalidation
     # ------------------------------------------------------------------
     def test_branding_sync_and_redis_invalidation(self):
-        _, wac_tenant = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
-        wac_db = self.env.manager.get_tenant_db("tenant_wac_ye")
+        _, wac_tenant = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
+        wac_db = self.env.manager.get_tenant_db("tenant_wac")
 
         # Reject XSS javascript: URLs in branding
         with self.assertRaises(ServiceError) as xss_ctx:
@@ -409,7 +409,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
             )
         self.assertEqual(xss_ctx.exception.status_code, 400)
 
-        # Update branding in tenant_wac_ye -> syncs to wac_platform_master.tenants + invalidates Redis
+        # Update branding in tenant_wac -> syncs to wac_platform_master.tenants + invalidates Redis
         updated = svc.update_tenant_branding(
             master_db=self.env.master_db,
             tenant_db=wac_db,
@@ -429,25 +429,25 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
         )
         self.assertEqual(updated["org_name"], "WAC Yemen Humanitarian Logistics")
         self.assertEqual(updated["colors"]["primary"], "#0A3D62")
-        self.assertTrue(any("wac-ye" in k for k in self.env.fake_redis.deleted_keys))
+        self.assertTrue(any("wac" in k for k in self.env.fake_redis.deleted_keys))
 
         # Re-fetch from TenantManager -> must pull fresh synced values from wac_platform_master
-        _, refreshed = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
+        _, refreshed = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
         self.assertEqual(refreshed["org_name"], "WAC Yemen Humanitarian Logistics")
         self.assertEqual(refreshed["brand_primary"], "#0A3D62")
         self.assertEqual(refreshed["logo_url"], "/assets/wac_custom.png")
         self.assertEqual(refreshed["favicon_url"], "/assets/wac_favicon.png")
 
         # Verify demo tenant was completely unaffected
-        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.water-erp.online")
+        _, demo_tenant = self.env.manager.resolve_request_tenant("demo.wts-ye.online")
         self.assertEqual(demo_tenant["org_name"], "Demo Coastal Logistics")
 
     # ------------------------------------------------------------------
     # 5. Client & Subcontractor Invoicing, Duplicate Guard & Payments Ledger
     # ------------------------------------------------------------------
     def test_invoicing_duplicate_guard_margins_and_payments(self):
-        _, wac_tenant = self.env.manager.resolve_request_tenant("wac-ye.water-erp.online")
-        wac_db = self.env.manager.get_tenant_db("tenant_wac_ye")
+        _, wac_tenant = self.env.manager.resolve_request_tenant("wac.wts-ye.online")
+        wac_db = self.env.manager.get_tenant_db("tenant_wac")
 
         admin_actor = {"sub": "10000000-0000-4000-8000-000000000001", "role": "wac_admin"}
         client_actor = {"sub": "10000000-0000-4000-8000-000000000002", "role": "client_who"}
@@ -496,6 +496,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                 "driver_name": "Saleh Ali",
                 "frc_mg_l": 0.5,
                 "tanker_clean": True,
+                "pod_signed": True,
             },
         )
         svc.create_delivery(
@@ -507,6 +508,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
                 "qty_liters": 10000,
                 "waybill_no": "WB-2026-002",
                 "frc_mg_l": 0.4,
+                "pod_signed": True,
             },
         )
         d3 = svc.create_delivery(
@@ -740,58 +742,58 @@ if HAS_FASTAPI:
 
         def test_http_end_to_end_isolation_rbac_and_402(self):
             # 1. Subdomain-isolated public tenant info
-            res_root = self.client.get("/api/public/tenant-info", headers={"Host": "water-erp.online"})
+            res_root = self.client.get("/api/public/tenant-info", headers={"Host": "wts-ye.online"})
             self.assertEqual(res_root.status_code, 200)
             self.assertTrue(res_root.json()["is_platform_root"])
 
-            res_wac = self.client.get("/api/public/tenant-info", headers={"X-Forwarded-Host": "wac-ye.water-erp.online"})
+            res_wac = self.client.get("/api/public/tenant-info", headers={"X-Forwarded-Host": "wac.wts-ye.online"})
             self.assertEqual(res_wac.status_code, 200)
-            self.assertEqual(res_wac.json()["slug"], "wac-ye")
+            self.assertEqual(res_wac.json()["slug"], "wac")
 
             # 2. Login as client_who and verify HTTP 403 on margins & subcontractor endpoints
             login_client = self.client.post(
                 "/api/auth/login",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online"},
-                json={"email": "who@wac-ye.water-erp.online", "password": "StrongPass#2026"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online"},
+                json={"email": "who@wac.wts-ye.online", "password": "StrongPass#2026"},
             )
             self.assertEqual(login_client.status_code, 200)
             client_token = login_client.json()["access_token"]
 
             r_margin = self.client.get(
                 "/api/admin/margins",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online", "Authorization": f"Bearer {client_token}"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online", "Authorization": f"Bearer {client_token}"},
             )
             self.assertEqual(r_margin.status_code, 403)
 
             # 3. Suspend tenant and verify HTTP 402 on writes, 200 on GET & /api/billing/payments
-            self.env.master_db.execute("UPDATE tenants SET subscription_status = 'suspended' WHERE slug = 'wac-ye'")
+            self.env.master_db.execute("UPDATE tenants SET subscription_status = 'suspended' WHERE slug = 'wac'")
             self.env.master_db.commit()
-            self.env.manager.invalidate_tenant({"slug": "wac-ye", "subdomain": "wac-ye.water-erp.online"})
+            self.env.manager.invalidate_tenant({"slug": "wac", "subdomain": "wac.wts-ye.online"})
 
             login_admin = self.client.post(
                 "/api/auth/login",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online"},
-                json={"email": "admin@wac-ye.water-erp.online", "password": "StrongPass#2026"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online"},
+                json={"email": "admin@wac.wts-ye.online", "password": "StrongPass#2026"},
             )
             self.assertEqual(login_admin.status_code, 200)
             admin_token = login_admin.json()["access_token"]
 
             r_write = self.client.post(
                 "/api/admin/facilities",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online", "Authorization": f"Bearer {admin_token}"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online", "Authorization": f"Bearer {admin_token}"},
                 json={"name": "Blocked Hospital", "hub_fo": "Aden FO", "destination": "Aden", "monthly_liters": 50000, "duration_months": 6},
             )
             self.assertEqual(r_write.status_code, 402)
 
             r_read = self.client.get(
                 "/api/admin/facilities",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online", "Authorization": f"Bearer {admin_token}"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online", "Authorization": f"Bearer {admin_token}"},
             )
             self.assertEqual(r_read.status_code, 200)
 
             r_billing = self.client.post(
                 "/api/billing/payments",
-                headers={"X-Forwarded-Host": "wac-ye.water-erp.online", "Authorization": f"Bearer {admin_token}"},
+                headers={"X-Forwarded-Host": "wac.wts-ye.online", "Authorization": f"Bearer {admin_token}"},
                 json={"amount_usd": 299.0, "payment_method": "kuraimi", "payment_ref": "KRM-SUB-01"},
             )
             self.assertEqual(r_billing.status_code, 200)

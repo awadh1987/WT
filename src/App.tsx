@@ -5,38 +5,107 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  BarChart3,
   Building2,
   CalendarDays,
+  CalendarRange,
+  ClipboardList,
   CreditCard,
+  Database,
+  Droplets,
   FileSpreadsheet,
+  FileText,
+  Layers,
   LayoutDashboard,
   LogOut,
+  Mail,
   Menu,
+  MessageSquare,
   Palette,
   Receipt,
+  Search,
   Shield,
+  ShieldCheck,
+  Table2,
+  Terminal,
   Truck,
+  UserCircle2,
   X,
 } from 'lucide-react';
 import { AdminBillingPage, AdminBrandingSettings } from './components/AdminBrandingAndBilling';
+import { BeneficiaryPortal } from './components/BeneficiaryPortal';
 import { BillingGateBanner } from './components/BillingGateBanner';
+import { ClientPortal } from './components/ClientPortal';
 import { DeliveryMatrix365 } from './components/DeliveryMatrix365';
+import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FacilitiesAndRates } from './components/FacilitiesAndRates';
 import { InvoicingModule } from './components/InvoicingModule';
 import { HostPreviewKey, LandingPage } from './components/LandingPage';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { OperationalFormsHub } from './components/OperationalFormsHub';
+import { PeriodicReports } from './components/PeriodicReports';
+import { ProvisionerConsole } from './components/ProvisionerConsole';
+import { SchemaExplorer } from './components/SchemaExplorer';
+import { SubcontractorPortal } from './components/SubcontractorPortal';
+import { VendorControlPlane } from './components/VendorControlPlane';
+import { VendorRegistrationModal } from './components/VendorRegistrationModal';
+import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
+import { OfflineQueueBanner } from './components/OfflineQueueBanner';
+import { ProfileSecurityDrawer } from './components/ProfileSecurityDrawer';
+import { ScopedChatHub } from './components/ScopedChatHub';
+import { CommsAndWebhooksHub } from './components/CommsAndWebhooksHub';
+import { WaterSourcePortal } from './components/WaterSourcePortal';
+import { WaybillTripLog } from './components/WaybillTripLog';
+import { YearCalendar } from './components/YearCalendar';
+import {
+  ChatThread,
+  DEFAULT_ESCALATION_RULES,
+  EscalationRule,
+  ExternalShareLink,
+  OutboundCommsLog,
+  WebhookDeliveryLog,
+  WebhookSubscription,
+  createSeedChatThreads,
+} from './utils/commsAndChat';
+import { MediaAsset, createVendorSeedMedia } from './utils/mediaAndSlides';
+import {
+  UserThemePreference,
+  applyEffectiveThemeTokens,
+  loadUserThemePreference,
+  resolveEffectiveTheme,
+  saveUserThemePreference,
+} from './utils/themeSystem';
+import {
+  UserProfileRecord,
+  loadLocalUserProfile,
+  saveLocalUserProfile,
+} from './utils/userProfileAndAuth';
+import {
+  CONTROL_PLANE_TABLES,
+  DATA_PLANE_TABLES,
+  INITIAL_TENANTS,
+  ProvisionedTenant,
+} from './data/phase1Schema';
 import { createInitialTenantDatasets } from './data/seedTenants';
 import { applyBrandingObject, applyWhiteLabelTheme, fetchPublicTenantInfo } from './services/tenantTheme';
+import { useI18n } from './i18n/I18nContext';
 import {
   DailyDelivery,
   DeliveryStatus,
+  DispatchTrip,
   HealthFacility,
   InvoicePayment,
+  MonthlyPlan,
   PaymentMethodCode,
   PortalRole,
   SubscriptionStatus,
+  TankerF01Status,
   TenantBranding,
   TenantWorkspaceData,
+  WaterQualityTest,
+  WaterQualityTestType,
+  WtsPortalRole,
 } from './types/erp';
 import {
   applyConfirmedPaymentToClientInvoice,
@@ -47,117 +116,476 @@ import {
   isWriteBlockedByBillingGate,
   validatePaymentInput,
 } from './utils/erpLogic';
+import {
+  ParsedBeneficiaryReceipt,
+  WorkbookAdapterProfile,
+} from './utils/excelAdapters';
+import {
+  ChlorineProductKey,
+  WTS_PORTAL_ROLES,
+  canProvisionPortalRole,
+  checkSourceApprovalGate,
+  checkTankerReadinessGate,
+  checkWaterQualityTestBounds,
+  createAuditEntry,
+  evaluateBeneficiaryReceipt,
+  normalizeWtsRole,
+} from './utils/wtsFivePortal';
+import { CreateInviteFormPayload } from './components/PortalInvitesManager';
+import {
+  PortalInviteLink,
+} from './types/erp';
+import {
+  HostParseOptions,
+  createPortalInvite,
+  getConfiguredRootDomain,
+  isPreviewModeAllowed,
+  isWalkthroughEnabled,
+  parseInviteRouteFromLocation,
+  parsePreviewHostList,
+  parseWtsHost,
+  redeemPortalInvite,
+  revokePortalInvite,
+} from './utils/portalInvites';
+import { projectWorkspaceForScopedTools } from './utils/operationalTools';
+import {
+  CreateOnboardingParams,
+  VendorOnboardingRequest,
+  canVendorSignIn,
+  createVendorOnboardingRequest,
+  reviewVendorOnboardingRequest,
+} from './utils/vendorOnboarding';
 
 type PortalTab =
+  | 'control-plane'
+  | 'source-home'
+  | 'subcontractor-home'
+  | 'client-home'
+  | 'beneficiary-home'
   | 'dashboard'
+  | 'sub-rate-card'
   | 'matrix'
+  | 'periodic-reports'
+  | 'waybill-log'
+  | 'year-calendar'
   | 'facilities'
   | 'client-invoices'
   | 'sub-invoices'
   | 'branding'
-  | 'billing';
+  | 'billing'
+  | 'provisioner'
+  | 'schema'
+  | 'forms'
+  | 'chat'
+  | 'comms';
 
 interface NavItem {
   id: PortalTab;
   label: string;
+  group: 'portal' | 'tools' | 'governance';
   icon: typeof LayoutDashboard;
-  roles: PortalRole[];
+  roles: WtsPortalRole[];
 }
 
 const PORTAL_NAV_ITEMS: NavItem[] = [
   {
+    id: 'control-plane',
+    label: 'Control Plane (5-Portal)',
+    group: 'portal',
+    icon: Layers,
+    roles: ['vendor_admin'],
+  },
+  {
+    id: 'source-home',
+    label: 'Water Source Portal',
+    group: 'portal',
+    icon: Droplets,
+    roles: ['water_source_portal'],
+  },
+  {
+    id: 'subcontractor-home',
+    label: 'Subcontractor Fleet',
+    group: 'portal',
+    icon: Truck,
+    roles: ['subcontractor_portal'],
+  },
+  {
+    id: 'client-home',
+    label: 'Client Portal',
+    group: 'portal',
+    icon: Building2,
+    roles: ['client_portal'],
+  },
+  {
+    id: 'beneficiary-home',
+    label: 'Beneficiary Receipt',
+    group: 'portal',
+    icon: ShieldCheck,
+    roles: ['beneficiary_portal'],
+  },
+  // 6 Restored Operational Tools (strictly role-filtered & DTO-projected)
+  {
     id: 'dashboard',
     label: 'Executive Dashboard',
+    group: 'tools',
     icon: LayoutDashboard,
-    roles: ['wac_admin', 'client_who', 'subcontractor'],
+    roles: ['vendor_admin', 'client_portal', 'subcontractor_portal'],
+  },
+  {
+    id: 'sub-rate-card',
+    label: 'Subcontractor Rate Card',
+    group: 'tools',
+    icon: Table2,
+    roles: ['vendor_admin'],
   },
   {
     id: 'matrix',
-    label: '365-Day Delivery Matrix',
+    label: 'Daily Delivery Log',
+    group: 'tools',
     icon: CalendarDays,
-    roles: ['wac_admin', 'client_who', 'subcontractor'],
+    roles: ['vendor_admin', 'client_portal', 'subcontractor_portal'],
   },
+  {
+    id: 'periodic-reports',
+    label: 'Periodic Reports',
+    group: 'tools',
+    icon: BarChart3,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'waybill-log',
+    label: 'Waybill & Trip Log',
+    group: 'tools',
+    icon: ClipboardList,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'year-calendar',
+    label: 'Year Calendar',
+    group: 'tools',
+    icon: CalendarRange,
+    roles: WTS_PORTAL_ROLES,
+  },
+  // Forms, Finance & Governance
   {
     id: 'facilities',
     label: 'Facilities & Rate Cards',
+    group: 'governance',
     icon: Building2,
-    roles: ['wac_admin', 'client_who', 'subcontractor'],
+    roles: ['vendor_admin'],
   },
   {
     id: 'client-invoices',
     label: 'Client Invoices',
+    group: 'governance',
     icon: Receipt,
-    roles: ['wac_admin', 'client_who'],
+    roles: ['vendor_admin'],
   },
   {
     id: 'sub-invoices',
-    label: 'Subcontractor Invoices',
+    label: 'Payment Certificates',
+    group: 'governance',
     icon: FileSpreadsheet,
-    roles: ['wac_admin', 'subcontractor'],
+    roles: ['vendor_admin'],
+  },
+  {
+    id: 'forms',
+    label: 'Forms (F-01 to F-09)',
+    group: 'governance',
+    icon: FileText,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'chat',
+    label: 'Scoped Chat & Evidence',
+    group: 'governance',
+    icon: MessageSquare,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'comms',
+    label: 'Comms & Webhooks',
+    group: 'governance',
+    icon: Mail,
+    roles: ['vendor_admin'],
   },
   {
     id: 'branding',
     label: 'White-Label Branding',
+    group: 'governance',
     icon: Palette,
-    roles: ['wac_admin'],
+    roles: ['vendor_admin'],
   },
   {
     id: 'billing',
     label: 'Billing & Subscription',
+    group: 'governance',
     icon: CreditCard,
-    roles: ['wac_admin'],
+    roles: ['vendor_admin'],
+  },
+  {
+    id: 'provisioner',
+    label: 'Tenant Provisioner',
+    group: 'governance',
+    icon: Terminal,
+    roles: ['vendor_admin'],
+  },
+  {
+    id: 'schema',
+    label: 'Schema Explorer',
+    group: 'governance',
+    icon: Database,
+    roles: ['vendor_admin'],
   },
 ];
 
-function detectInitialHostKey(): HostPreviewKey {
-  if (typeof window === 'undefined') return 'wac-ye';
-  const params = new URLSearchParams(window.location.search);
-  const queryHost = params.get('host');
-  if (queryHost === 'root' || queryHost === 'wac-ye' || queryHost === 'demo') {
-    return queryHost;
-  }
-  const hostname = window.location.hostname.toLowerCase();
-  if (hostname === 'water-erp.online' || hostname === 'www.water-erp.online') {
-    return 'root';
-  }
-  if (hostname.startsWith('demo.')) {
-    return 'demo';
-  }
-  return 'wac-ye';
+function defaultTabForRole(role: WtsPortalRole): PortalTab {
+  if (role === 'water_source_portal') return 'source-home';
+  if (role === 'subcontractor_portal') return 'subcontractor-home';
+  if (role === 'client_portal') return 'client-home';
+  if (role === 'beneficiary_portal') return 'beneficiary-home';
+  return 'control-plane';
 }
 
-function detectInitialRole(): PortalRole | null {
+function toLegacyRole(role: WtsPortalRole): PortalRole {
+  if (role === 'client_portal') return 'client_who';
+  if (role === 'subcontractor_portal') return 'subcontractor';
+  return 'wac_admin';
+}
+
+const CONFIGURED_ROOT_DOMAIN = getConfiguredRootDomain({
+  VITE_ROOT_DOMAIN: import.meta.env.VITE_ROOT_DOMAIN,
+});
+
+const CONFIGURED_PREVIEW_HOSTS = parsePreviewHostList(import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS);
+
+function getHostParseOptions(hostname?: string): HostParseOptions {
+  return {
+    appEnv: import.meta.env.VITE_APP_ENV,
+    allowedPreviewHosts: CONFIGURED_PREVIEW_HOSTS,
+    allowPreviewHosts: isPreviewModeAllowed({
+      DEV: import.meta.env.DEV,
+      VITE_APP_ENV: import.meta.env.VITE_APP_ENV,
+      VITE_ALLOW_PREVIEW_HOSTS: import.meta.env.VITE_ALLOW_PREVIEW_HOSTS,
+      VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
+      hostname,
+    }),
+  };
+}
+
+const SHOW_WALKTHROUGH = isWalkthroughEnabled({
+  DEV: import.meta.env.DEV,
+  VITE_ENABLE_PORTAL_WALKTHROUGH: import.meta.env.VITE_ENABLE_PORTAL_WALKTHROUGH,
+});
+
+function detectInitialHostKey(): HostPreviewKey {
+  if (typeof window === 'undefined') return 'root';
+  const params = new URLSearchParams(window.location.search);
+  const queryHost = params.get('host');
+  if (queryHost) {
+    return queryHost.trim().toLowerCase();
+  }
+  const parsed = parseWtsHost(
+    window.location.hostname,
+    CONFIGURED_ROOT_DOMAIN,
+    getHostParseOptions(window.location.hostname),
+  );
+  if (parsed.isRoot) return 'root';
+  if (parsed.tenantSlug) return parsed.tenantSlug;
+  return 'root';
+}
+
+function detectInitialRole(): WtsPortalRole | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
   if (params.get('autostart') === '1') {
-    const roleParam = params.get('role');
-    if (roleParam === 'client_who' || roleParam === 'subcontractor') {
-      return roleParam;
+    const requested = normalizeWtsRole(params.get('role'));
+    if (requested && (requested === 'vendor_admin' || SHOW_WALKTHROUGH)) {
+      return requested;
     }
-    return 'wac_admin';
+    return 'vendor_admin';
   }
   return null;
 }
 
-const ROLE_META: Record<PortalRole, { label: string; shortLabel: string; icon: typeof Shield }> = {
-  wac_admin: { label: 'Tenant Admin', shortLabel: 'Admin', icon: Shield },
-  client_who: { label: 'Client Portal (WHO)', shortLabel: 'Client', icon: Building2 },
-  subcontractor: { label: 'Subcontractor Fleet', shortLabel: 'Fleet', icon: Truck },
+const ROLE_META: Record<
+  WtsPortalRole,
+  { label: string; shortLabel: string; icon: typeof Shield }
+> = {
+  vendor_admin: { label: 'Vendor Control Plane', shortLabel: 'Admin', icon: Shield },
+  water_source_portal: { label: 'Water Sources Portal', shortLabel: 'Source', icon: Droplets },
+  subcontractor_portal: { label: 'Subcontractor Portal', shortLabel: 'Sub', icon: Truck },
+  client_portal: { label: 'Client Portal', shortLabel: 'Client', icon: Building2 },
+  beneficiary_portal: { label: 'Beneficiary Portal', shortLabel: 'Site', icon: ShieldCheck },
 };
 
 export default function App() {
+  const { t, dir, locale, setLocale } = useI18n();
   const [datasets, setDatasets] = useState<Record<string, TenantWorkspaceData>>(() =>
     createInitialTenantDatasets(),
   );
   const [hostKey, setHostKey] = useState<HostPreviewKey>(() => detectInitialHostKey());
-  const [activeRole, setActiveRole] = useState<PortalRole | null>(() => detectInitialRole());
-  const [activeTab, setActiveTab] = useState<PortalTab>('dashboard');
+  const [activeRole, setActiveRole] = useState<WtsPortalRole | null>(() => detectInitialRole());
+  const [activeTab, setActiveTab] = useState<PortalTab>(() => {
+    const initial = detectInitialRole();
+    if (!initial) return 'control-plane';
+    if (typeof window !== 'undefined') {
+      const tabParam = new URLSearchParams(window.location.search).get('tab') as PortalTab | null;
+      if (
+        tabParam &&
+        PORTAL_NAV_ITEMS.some((item) => item.id === tabParam && item.roles.includes(initial))
+      ) {
+        return tabParam;
+      }
+    }
+    return defaultTabForRole(initial);
+  });
+  const [selectedClientId, setSelectedClientId] = useState<string>('all');
+  const [selectedSubcontractorId, setSelectedSubcontractorId] = useState<string>('all');
+  const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<number>(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [excelModalOpen, setExcelModalOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const p = new URLSearchParams(window.location.search);
+    return p.get('excel') === '1' || Boolean(p.get('adapter'));
+  });
+  const [excelInitialProfile, setExcelInitialProfile] = useState<WorkbookAdapterProfile>(() => {
+    if (typeof window === 'undefined') return 'generic_wts';
+    const raw = new URLSearchParams(window.location.search).get('adapter');
+    if (
+      raw === 'client_budget_v9_2' ||
+      raw === 'subcontractor_template_v1_2' ||
+      raw === 'beneficiary_portal'
+    ) {
+      return raw;
+    }
+    return 'generic_wts';
+  });
   const [gateAlert, setGateAlert] = useState<string | null>(null);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [activeInviteLabel, setActiveInviteLabel] = useState<string | null>(null);
   const [logoError, setLogoError] = useState(false);
+  const [provisionedTenants, setProvisionedTenants] = useState<ProvisionedTenant[]>(
+    () => INITIAL_TENANTS,
+  );
+  const [onboardingRequests, setOnboardingRequests] = useState<VendorOnboardingRequest[]>([]);
+  const [registrationModalOpen, setRegistrationModalOpen] = useState(false);
+  const [registrationModalTab, setRegistrationModalTab] = useState<'login' | 'register'>('login');
+  const [schemaPlane, setSchemaPlane] = useState<'data' | 'control'>('data');
+  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
+  const [profileDrawerTab, setProfileDrawerTab] = useState<'profile' | 'security' | 'theme'>('profile');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [vendorMediaBySlug, setVendorMediaBySlug] = useState<Record<string, MediaAsset[]>>({});
+  const [chatThreadsBySlug, setChatThreadsBySlug] = useState<Record<string, ChatThread[]>>({});
+  const [commsLogsBySlug, setCommsLogsBySlug] = useState<Record<string, OutboundCommsLog[]>>({});
+  const [shareLinksBySlug, setShareLinksBySlug] = useState<Record<string, ExternalShareLink[]>>({});
+  const [webhooksBySlug, setWebhooksBySlug] = useState<Record<string, WebhookSubscription[]>>({});
+  const [webhookDeliveriesBySlug, setWebhookDeliveriesBySlug] = useState<
+    Record<string, WebhookDeliveryLog[]>
+  >({});
+  const [escalationRulesBySlug, setEscalationRulesBySlug] = useState<
+    Record<string, EscalationRule[]>
+  >({});
+  const [themePrefVersion, setThemePrefVersion] = useState(0);
+  const [profileVersion, setProfileVersion] = useState(0);
+
+  const isPreviewHostMode = useMemo(
+    () =>
+      isPreviewModeAllowed({
+        DEV: import.meta.env.DEV,
+        VITE_APP_ENV: import.meta.env.VITE_APP_ENV,
+        VITE_ALLOW_PREVIEW_HOSTS: import.meta.env.VITE_ALLOW_PREVIEW_HOSTS,
+        VITE_ALLOWED_PREVIEW_HOSTS: import.meta.env.VITE_ALLOWED_PREVIEW_HOSTS,
+        hostname: typeof window === 'undefined' ? 'localhost' : window.location.hostname,
+      }),
+    [],
+  );
+
+  const parsedCurrentHost = useMemo(
+    () =>
+      typeof window === 'undefined'
+        ? {
+            valid: true,
+            canonicalHost: 'localhost',
+            isRoot: false,
+            isLoopback: true,
+            isPreviewHost: false,
+            hostPolicy: 'loopback' as const,
+            hostClass: 'preview' as const,
+            tenantSlug: null,
+            requiredRole: null,
+          }
+        : parseWtsHost(
+            window.location.hostname,
+            CONFIGURED_ROOT_DOMAIN,
+            getHostParseOptions(window.location.hostname),
+          ),
+    [],
+  );
 
   const activeTenant: TenantWorkspaceData | null =
-    hostKey === 'root' ? null : datasets[hostKey] ?? datasets['wac-ye'];
+    hostKey === 'root' ? null : datasets[hostKey] ?? null;
+
+  const existingVendorSlugs = useMemo(
+    () => [
+      ...new Set([
+        ...provisionedTenants.map((t) => t.slug.toLowerCase()),
+        ...Object.keys(datasets).map((k) => k.toLowerCase()),
+        ...onboardingRequests.map((r) => r.slug.toLowerCase()),
+      ]),
+    ],
+    [provisionedTenants, datasets, onboardingRequests],
+  );
+
+  const availableHostKeys = useMemo(
+    () => [
+      { key: 'root', label: CONFIGURED_ROOT_DOMAIN },
+      ...provisionedTenants
+        .filter((t) => datasets[t.slug])
+        .map((t) => ({ key: t.slug, label: t.subdomain })),
+    ],
+    [provisionedTenants, datasets],
+  );
+
+  // Record preview-host usage or blocked-host denial in accessAuditLogs without exposing secrets
+  useEffect(() => {
+    if (hostKey === 'root' || !activeTenant) return;
+    if (parsedCurrentHost.isPreviewHost) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [
+          createAuditEntry({
+            tenantId: cur.info.tenantId ?? cur.info.slug ?? hostKey,
+            actorRole: 'vendor_admin',
+            action: 'host.preview_allowed',
+            resourceType: 'host_guard',
+            resourceId: parsedCurrentHost.canonicalHost,
+            outcome: 'allowed',
+            reason: `Sandbox preview host allowed under policy '${parsedCurrentHost.hostPolicy}'.`,
+          }),
+          ...(cur.accessAuditLogs ?? []),
+        ],
+      }));
+    } else if (!parsedCurrentHost.valid) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [
+          createAuditEntry({
+            tenantId: cur.info.tenantId ?? cur.info.slug ?? hostKey,
+            actorRole: 'vendor_admin',
+            action: 'host.rejected',
+            resourceType: 'host_guard',
+            resourceId: parsedCurrentHost.canonicalHost || 'unknown',
+            outcome: 'denied',
+            reason: parsedCurrentHost.reason ?? 'Unapproved host blocked.',
+          }),
+          ...(cur.accessAuditLogs ?? []),
+        ],
+      }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Dynamic White-Label Theme Engine: fetch GET /api/public/tenant-info (when backend active)
   // and inject CSS variables (--brand-primary, --brand-secondary, --brand-accent), document.title, & favicon.
@@ -170,7 +598,7 @@ export default function App() {
         primaryColor: '#1B54B2',
         secondaryColor: '#1E8FBC',
         accentColor: '#B88B00',
-        faviconUrl: '/assets/wac_logo.png',
+        faviconUrl: '',
         isPlatformRoot: true,
       });
       return () => {
@@ -258,9 +686,78 @@ export default function App() {
       (item) => item.id === activeTab && item.roles.includes(activeRole),
     );
     if (!allowed) {
-      setActiveTab('dashboard');
+      setActiveTab(defaultTabForRole(activeRole));
     }
   }, [activeRole, activeTab]);
+
+  // Global Ctrl/Cmd+K Command Palette shortcut (active sessions only)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (!activeRole || hostKey === 'root') return;
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeRole, hostKey]);
+
+  const activeScopeSlug = hostKey === 'root' ? 'apex' : (datasets[hostKey]?.info.slug ?? hostKey);
+  const activeUserScopeId = activeRole ? `${activeRole}` : 'anon';
+
+  const activeThemePref = useMemo<UserThemePreference | null>(() => {
+    void themePrefVersion;
+    if (!activeRole || hostKey === 'root') return null;
+    return loadUserThemePreference(activeScopeSlug, activeUserScopeId);
+  }, [activeRole, hostKey, activeScopeSlug, activeUserScopeId, themePrefVersion]);
+
+  useEffect(() => {
+    const tenantRec = hostKey === 'root' ? null : datasets[hostKey];
+    const effective = resolveEffectiveTheme({
+      apexPresetId: 'executive_slate',
+      tenantDefaults: tenantRec
+        ? {
+            primary: tenantRec.branding.primaryColor,
+            secondary: tenantRec.branding.secondaryColor,
+            accent: tenantRec.branding.accentColor,
+          }
+        : undefined,
+      userPreference: activeThemePref,
+    });
+    applyEffectiveThemeTokens(effective);
+  }, [hostKey, datasets, activeThemePref]);
+
+  const activeVendorMedia = useMemo<MediaAsset[]>(() => {
+    if (hostKey === 'root') return [];
+    const tenantRec = datasets[hostKey];
+    if (!tenantRec) return [];
+    const slug = tenantRec.info.slug ?? hostKey;
+    return (
+      vendorMediaBySlug[slug] ??
+      createVendorSeedMedia(slug, tenantRec.branding.displayName, tenantRec.branding.primaryColor)
+    );
+  }, [hostKey, datasets, vendorMediaBySlug]);
+
+  const activeUserProfile = useMemo<UserProfileRecord>(() => {
+    void profileVersion;
+    const role: WtsPortalRole = activeRole ?? 'vendor_admin';
+    const tenantName = hostKey === 'root' ? 'WTS Platform' : (datasets[hostKey]?.branding.displayName ?? activeScopeSlug);
+    const fallback: UserProfileRecord = {
+      userId: activeUserScopeId,
+      tenantSlug: activeScopeSlug,
+      role,
+      displayName: role === 'vendor_admin' ? `${tenantName} Admin` : role.replace(/_/g, ' '),
+      email: `user@${activeScopeSlug}.${CONFIGURED_ROOT_DOMAIN}`,
+      locale,
+      timezone: 'Asia/Aden',
+      avatarInitials: role === 'vendor_admin' ? 'VA' : role.slice(0, 2).toUpperCase(),
+      notifications: { email: true, capa: true, delivery: true, quietHoursEnabled: false },
+      sessionVersion: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    return loadLocalUserProfile(fallback);
+  }, [activeRole, hostKey, datasets, activeScopeSlug, activeUserScopeId, locale, profileVersion]);
 
   function updateActiveTenant(updater: (current: TenantWorkspaceData) => TenantWorkspaceData) {
     if (hostKey === 'root') return;
@@ -274,32 +771,426 @@ export default function App() {
     });
   }
 
+  function resetPortalState(nextRole: WtsPortalRole | null) {
+    // Clear any cached portal/walkthrough session keys to enforce strict isolation across role switches
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.removeItem('wts_portal_token');
+        window.sessionStorage.removeItem('wts_active_role');
+        window.sessionStorage.removeItem('wts_active_scope');
+      }
+    } catch {
+      // ignore storage errors in restricted iframes
+    }
+    setActiveRole(nextRole);
+    setActiveTab(nextRole ? defaultTabForRole(nextRole) : 'control-plane');
+    setSelectedClientId('all');
+    setSelectedSubcontractorId('all');
+    setSelectedSourceId('');
+    setSelectedBeneficiaryId(0);
+    setGateAlert(null);
+    setInviteError(null);
+    setActiveInviteLabel(null);
+    setMobileMenuOpen(false);
+    setExcelModalOpen(false);
+    setExcelInitialProfile('generic_wts');
+  }
+
+  function applyRedeemedInviteInMemory(matched: PortalInviteLink) {
+    setActiveRole(matched.portalRole);
+    setActiveTab(defaultTabForRole(matched.portalRole));
+    setSelectedClientId(matched.clientId ?? 'all');
+    setSelectedSubcontractorId(matched.subcontractorId ?? 'all');
+    setSelectedSourceId(matched.sourceId ?? '');
+    setSelectedBeneficiaryId(matched.beneficiaryId ?? 0);
+    setActiveInviteLabel(matched.label);
+    setInviteError(null);
+    setGateAlert(null);
+    setMobileMenuOpen(false);
+    setExcelModalOpen(false);
+    setExcelInitialProfile('generic_wts');
+  }
+
+  // Redeem hidden invite route (/invite/<portal>/<token> or ?invite=<portal>&token=<token>) strictly in memory
+  useEffect(() => {
+    if (typeof window === 'undefined' || hostKey === 'root' || !activeTenant) return;
+    const route = parseInviteRouteFromLocation(window.location.pathname, window.location.search);
+    if (!route) return;
+
+    const activeSlug = (activeTenant.info.slug ?? hostKey).toLowerCase();
+    if (
+      parsedCurrentHost.tenantSlug &&
+      parsedCurrentHost.tenantSlug.toLowerCase() !== activeSlug
+    ) {
+      const denialAudit = createAuditEntry({
+        tenantId: activeTenant.info.tenantId ?? activeSlug,
+        actorRole: route.portalRole,
+        action: 'host.cross_tenant_denied',
+        resourceType: 'portal_invite_links',
+        resourceId: parsedCurrentHost.canonicalHost,
+        targetRole: route.portalRole,
+        outcome: 'denied',
+        reason: `Cross-tenant host mismatch: '${parsedCurrentHost.canonicalHost}' cannot redeem invite for '${activeSlug}'.`,
+      });
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [denialAudit, ...(cur.accessAuditLogs ?? [])],
+      }));
+      setInviteError(denialAudit.reason ?? 'Cross-tenant host mismatch denied.');
+      return;
+    }
+
+    const result = redeemPortalInvite({
+      invites: activeTenant.portalInvites ?? [],
+      tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
+      incomingHost: window.location.hostname,
+      portalRole: route.portalRole,
+      rawToken: route.token,
+      rootDomain: CONFIGURED_ROOT_DOMAIN,
+      hostOptions: getHostParseOptions(window.location.hostname),
+    });
+
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: result.invites,
+      accessAuditLogs: [result.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+
+    // Scrub invite token from the browser URL bar after redemption attempt
+    try {
+      window.history.replaceState({}, document.title, '/');
+    } catch {
+      // ignore restricted history API errors
+    }
+
+    if (result.ok) {
+      applyRedeemedInviteInMemory(result.matched);
+    } else {
+      setActiveRole(null);
+      setActiveInviteLabel(null);
+      setInviteError(result.error);
+    }
+    // Run once on initial URL load
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function handleOpenExcelAdapter(profile: WorkbookAdapterProfile) {
+    setExcelInitialProfile(profile);
+    setExcelModalOpen(true);
+  }
+
   function handleChangeHostKey(nextKey: HostPreviewKey) {
     setHostKey(nextKey);
-    setActiveRole(null);
-    setActiveTab('dashboard');
-    setGateAlert(null);
-    setMobileMenuOpen(false);
+    resetPortalState(null);
   }
 
-  function handleEnterPortal(role: PortalRole) {
-    setActiveRole(role);
-    setActiveTab('dashboard');
-    setGateAlert(null);
-    setMobileMenuOpen(false);
+  function handleSubmitOnboardingRequest(
+    params: Omit<CreateOnboardingParams, 'existingSlugs'>,
+  ): { ok: true; request: VendorOnboardingRequest } | { ok: false; error: string } {
+    const res = createVendorOnboardingRequest({
+      ...params,
+      existingSlugs: existingVendorSlugs,
+    });
+    if (activeTenant) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+      }));
+    }
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    setOnboardingRequests((prev) => [res.request, ...prev]);
+    return { ok: true, request: res.request };
   }
+
+  function handleReviewOnboardingRequest(
+    requestId: string,
+    decision: 'approve' | 'reject' | 'suspend',
+    reason?: string,
+  ) {
+    const target = onboardingRequests.find((r) => r.id === requestId);
+    if (!target) return;
+
+    const result = reviewVendorOnboardingRequest({
+      request: target,
+      decision,
+      reviewer: activeTenant?.users?.[0]?.email ?? `operator@${CONFIGURED_ROOT_DOMAIN}`,
+      reason,
+      rootDomain: CONFIGURED_ROOT_DOMAIN,
+    });
+
+    setOnboardingRequests((prev) =>
+      prev.map((r) => (r.id === requestId ? result.updated : r)),
+    );
+
+    if (result.provisioned) {
+      const { workspace, tenantRecord } = result.provisioned;
+      setDatasets((prev) => ({
+        ...prev,
+        [tenantRecord.slug]: workspace,
+      }));
+      setProvisionedTenants((prev) => [
+        tenantRecord,
+        ...prev.filter((t) => t.slug !== tenantRecord.slug),
+      ]);
+    } else if (decision === 'suspend') {
+      setProvisionedTenants((prev) =>
+        prev.map((t) =>
+          t.slug === target.slug ? { ...t, subscriptionStatus: 'suspended' } : t,
+        ),
+      );
+      setDatasets((prev) => {
+        const cur = prev[target.slug];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [target.slug]: {
+            ...cur,
+            info: { ...cur.info, subscriptionStatus: 'suspended' },
+          },
+        };
+      });
+    }
+
+    if (activeTenant) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [...result.audits, ...(cur.accessAuditLogs ?? [])],
+      }));
+    }
+  }
+
+  function handleOpenProvisionedTenant(slug: string) {
+    const signInCheck = canVendorSignIn(slug, onboardingRequests, provisionedTenants);
+    if (!signInCheck.allowed) {
+      setGateAlert(signInCheck.reason ?? 'Workspace is not approved for sign-in.');
+      return;
+    }
+    if (!datasets[slug]) {
+      setGateAlert(`Workspace '${slug}' has not been provisioned yet.`);
+      return;
+    }
+    setHostKey(slug);
+    resetPortalState('vendor_admin');
+  }
+
+  function handleLookupVendorWorkspace(rawSlugOrHost: string): { ok: boolean; error?: string } {
+    const cleaned = rawSlugOrHost.trim().toLowerCase();
+    const rootSuffix = `.${CONFIGURED_ROOT_DOMAIN.toLowerCase()}`;
+    const slug = cleaned.endsWith(rootSuffix)
+      ? cleaned.slice(0, -rootSuffix.length).split('.').pop() ?? ''
+      : cleaned;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(slug) || slug.includes('--')) {
+      return {
+        ok: false,
+        error: `Enter a valid lowercase slug or <slug>.${CONFIGURED_ROOT_DOMAIN} host.`,
+      };
+    }
+    const signInCheck = canVendorSignIn(slug, onboardingRequests, provisionedTenants);
+    if (!signInCheck.allowed) {
+      return {
+        ok: false,
+        error: signInCheck.reason ?? `Workspace '${slug}' is not approved for sign-in.`,
+      };
+    }
+    if (!datasets[slug]) {
+      return {
+        ok: false,
+        error: `Workspace '${slug}.${CONFIGURED_ROOT_DOMAIN}' is not provisioned.`,
+      };
+    }
+    if (
+      typeof window !== 'undefined' &&
+      !isPreviewHostMode &&
+      parsedCurrentHost.isRoot &&
+      !parsedCurrentHost.isLoopback
+    ) {
+      window.location.assign(`https://${slug}.${CONFIGURED_ROOT_DOMAIN}`);
+      return { ok: true };
+    }
+    setHostKey(slug);
+    resetPortalState(null);
+    return { ok: true };
+  }
+
+  function handleEnterPortal(role: WtsPortalRole) {
+    const signInCheck = canVendorSignIn(hostKey, onboardingRequests, provisionedTenants);
+    if (hostKey !== 'root' && !signInCheck.allowed) {
+      setInviteError(signInCheck.reason ?? 'This vendor workspace cannot sign in yet.');
+      return;
+    }
+    // Enforce cross-tenant host isolation if request host binds to a different tenant slug
+    if (
+      hostKey !== 'root' &&
+      parsedCurrentHost.tenantSlug &&
+      parsedCurrentHost.tenantSlug.toLowerCase() !== hostKey.toLowerCase()
+    ) {
+      const reason = `HTTP 403 · Host '${parsedCurrentHost.canonicalHost}' is bound to '${parsedCurrentHost.tenantSlug}' and cannot access '${hostKey}'.`;
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [
+          createAuditEntry({
+            tenantId: cur.info.tenantId ?? cur.info.slug ?? hostKey,
+            actorRole: role,
+            action: 'host.cross_tenant_denied',
+            resourceType: 'host_guard',
+            resourceId: parsedCurrentHost.canonicalHost,
+            targetRole: role,
+            outcome: 'denied',
+            reason,
+          }),
+          ...(cur.accessAuditLogs ?? []),
+        ],
+      }));
+      setInviteError(reason);
+      return;
+    }
+    // Only vendor_admin may sign in directly from the locked home screen unless walkthrough is explicitly enabled
+    if (role !== 'vendor_admin' && !SHOW_WALKTHROUGH) {
+      setInviteError('External partner portals require a vendor-issued hidden invite link.');
+      return;
+    }
+    if (parsedCurrentHost.requiredRole && parsedCurrentHost.requiredRole !== role) {
+      setInviteError(
+        `Host '${parsedCurrentHost.canonicalHost}' is locked to '${parsedCurrentHost.requiredRole}'.`,
+      );
+      return;
+    }
+    resetPortalState(role);
+  }
+
+  // Reject unapproved / legacy domains fail-closed
+  if (!parsedCurrentHost.valid) {
+    return (
+      <div
+        dir={dir}
+        className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-6"
+      >
+        <div className="max-w-md w-full rounded-lg border border-red-800/80 bg-[#0F172A] p-6 space-y-3">
+          <div className="text-xs font-mono text-red-400 dir-ltr">
+            {t('common.unapprovedHostBadge')}
+          </div>
+          <h1 className="text-xl font-semibold text-slate-50">
+            {t('common.unapprovedHostTitle')}
+          </h1>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {parsedCurrentHost.reason ??
+              t('common.unapprovedHostFallback', { domain: CONFIGURED_ROOT_DOMAIN })}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const simulatedHostLabel =
+    hostKey === 'root'
+      ? t('common.previewApexLabel', { domain: CONFIGURED_ROOT_DOMAIN })
+      : t('common.previewVendorLabel', {
+          host: activeTenant?.info.subdomain ?? `${hostKey}.${CONFIGURED_ROOT_DOMAIN}`,
+        });
+
+  const previewHostBar = isPreviewHostMode ? (
+    <div
+      role="region"
+      aria-label="Simulated host mode"
+      className="print:hidden bg-slate-950 border-b border-slate-800 px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+    >
+      <div className="flex items-center gap-2 text-slate-300">
+        <span className="font-semibold text-amber-300">{t('common.previewHost')}</span>
+        <span aria-hidden="true">·</span>
+        <span className="font-mono dir-ltr">{hostKey === 'root' ? CONFIGURED_ROOT_DOMAIN : (activeTenant?.info.subdomain ?? `${hostKey}.${CONFIGURED_ROOT_DOMAIN}`)}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {availableHostKeys.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            aria-pressed={hostKey === item.key}
+            onClick={() => handleChangeHostKey(item.key)}
+            className={`px-2 py-0.5 rounded font-mono text-[11px] transition-colors dir-ltr ${
+              hostKey === item.key
+                ? 'bg-sky-700 text-white'
+                : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  ) : null;
 
   // ---------------------------------------------------------------------------
-  // Subdomain-Isolated Landing Page (Root Host OR Tenant Portal Launcher)
+  // Subdomain-Isolated Landing Page (Neutral Apex OR Standalone Vendor Host)
   // ---------------------------------------------------------------------------
   if (hostKey === 'root' || !activeTenant || !activeRole) {
     return (
-      <LandingPage
-        hostKey={hostKey}
-        onChangeHostKey={handleChangeHostKey}
-        activeTenant={activeTenant}
-        onEnterPortal={handleEnterPortal}
-      />
+      <div dir={dir} className="min-h-screen bg-[#0B1120] flex flex-col">
+        {previewHostBar}
+        {inviteError && (
+          <div
+            role="alert"
+            className="bg-red-950/80 border-b border-red-800/80 px-6 py-3 flex items-center justify-between gap-4 text-xs text-red-200"
+          >
+            <span>{t('common.portalInviteDenied', { error: inviteError })}</span>
+            <button
+              type="button"
+              onClick={() => setInviteError(null)}
+              className="text-red-300 hover:text-white px-2 py-0.5"
+            >
+              {t('common.dismiss')}
+            </button>
+          </div>
+        )}
+        {hostKey !== 'root' && !activeTenant && (
+          <div
+            role="alert"
+            className="bg-amber-950/80 border-b border-amber-800/80 px-6 py-3 flex items-center justify-between gap-4 text-xs text-amber-200"
+          >
+            <span>
+              {canVendorSignIn(hostKey, onboardingRequests, provisionedTenants).reason ??
+                `Vendor workspace '${hostKey}' is not provisioned or approved.`}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleChangeHostKey('root')}
+              className="text-amber-200 hover:text-white underline px-2 py-0.5"
+            >
+              {t('common.returnTo', { host: CONFIGURED_ROOT_DOMAIN })}
+            </button>
+          </div>
+        )}
+        <LandingPage
+          hostKey={hostKey}
+          rootDomain={CONFIGURED_ROOT_DOMAIN}
+          onChangeHostKey={handleChangeHostKey}
+          activeTenant={activeTenant}
+          onEnterPortal={handleEnterPortal}
+          onOpenVendorRegistration={
+            hostKey === 'root'
+              ? (tab = 'login') => {
+                  setRegistrationModalTab(tab);
+                  setRegistrationModalOpen(true);
+                }
+              : undefined
+          }
+          onLookupVendorWorkspace={handleLookupVendorWorkspace}
+          showHostSwitcher={SHOW_WALKTHROUGH}
+          availableHostKeys={availableHostKeys}
+          vendorMedia={activeVendorMedia}
+        />
+        {hostKey === 'root' && registrationModalOpen && (
+          <VendorRegistrationModal
+            existingSlugs={existingVendorSlugs}
+            rootDomain={CONFIGURED_ROOT_DOMAIN}
+            initialTab={registrationModalTab}
+            onLookupVendorWorkspace={handleLookupVendorWorkspace}
+            onClose={() => setRegistrationModalOpen(false)}
+            onSubmit={handleSubmitOnboardingRequest}
+          />
+        )}
+      </div>
     );
   }
 
@@ -377,13 +1268,41 @@ export default function App() {
     }
   }
 
+  function handleTogglePodSigned(deliveryId: number, podSigned: boolean) {
+    try {
+      setGateAlert(null);
+      enforceBillingGate();
+      updateActiveTenant((cur) => ({
+        ...cur,
+        deliveries: cur.deliveries.map((d) =>
+          d.id === deliveryId ? { ...d, podSigned } : d,
+        ),
+      }));
+    } catch (err) {
+      setGateAlert(err instanceof Error ? err.message : 'PoD update blocked.');
+    }
+  }
+
   function handleAddFacility(facility: Omit<HealthFacility, 'id' | 'isActive'>) {
     setGateAlert(null);
     enforceBillingGate();
     updateActiveTenant((cur) => {
       const nextId = cur.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
-      const newFacility: HealthFacility = { id: nextId, isActive: true, ...facility };
-      const defaultSub = cur.subcontractorRates[0];
+      const fallbackClient = cur.clients[0];
+      const targetClientId = facility.clientId ?? fallbackClient?.clientId;
+      const targetContract =
+        cur.contracts.find((c) => c.contractId === facility.contractId) ??
+        cur.contracts.find((c) => c.clientId === targetClientId);
+      const newFacility: HealthFacility = {
+        id: nextId,
+        isActive: true,
+        ...facility,
+        clientId: targetClientId,
+        contractId: targetContract?.contractId,
+      };
+      const defaultVendor =
+        cur.subcontractors.find((s) => s.subcontractorId === selectedSubcontractorId) ??
+        cur.subcontractors[0];
       const nextSubId = cur.subcontractorRates.reduce((m, r) => Math.max(m, r.id), 0) + 1;
       return {
         ...cur,
@@ -392,9 +1311,15 @@ export default function App() {
           ...cur.subcontractorRates,
           {
             id: nextSubId,
-            subcontractorId: defaultSub?.subcontractorId ?? 'sub-default',
-            subcontractorName: defaultSub?.subcontractorName ?? 'Assigned Water Fleet',
+            subcontractorId: defaultVendor?.subcontractorId ?? 'sub-default',
+            subcontractorName: defaultVendor?.vendorName ?? 'Assigned Fleet',
+            vendorCode: defaultVendor?.vendorCode,
+            vendorName: defaultVendor?.vendorName,
+            clientId: targetClientId,
+            contractId: targetContract?.contractId,
             facilityId: nextId,
+            costRateUsd: 0,
+            rateType: 'per_m3',
             waterCostM3: 0.75,
             asphaltKmRate: 0.5,
             nonAsphaltKmRate: 0.58,
@@ -408,20 +1333,33 @@ export default function App() {
   function handleGenerateClientInvoice(params: {
     periodStart: string;
     periodEnd: string;
+    clientId?: string;
+    contractId?: string;
     clientName: string;
     isCreditAdjustment: boolean;
     adjustmentReason?: string;
   }) {
     setGateAlert(null);
     enforceBillingGate();
+    const matchedClient = activeTenant!.clients.find((c) => c.clientId === params.clientId);
+    const matchedContract =
+      activeTenant!.contracts.find((c) => c.contractId === params.contractId) ??
+      (matchedClient
+        ? activeTenant!.contracts.find((c) => c.clientId === matchedClient.clientId)
+        : undefined);
     const created = generateClientInvoiceFromDeliveries({
       facilities: activeTenant!.facilities,
       deliveries: activeTenant!.deliveries,
       existingInvoices: activeTenant!.clientInvoices,
       periodStart: params.periodStart,
       periodEnd: params.periodEnd,
-      clientName: params.clientName,
-      invoicePrefix: activeTenant!.branding.invoicePrefixClient,
+      clientId: params.clientId,
+      contractId: matchedContract?.contractId,
+      clientName: params.clientName || matchedClient?.clientName || 'Client',
+      currency: matchedClient?.currency ?? 'USD',
+      invoicePrefix: matchedClient
+        ? `${activeTenant!.branding.invoicePrefixClient}${matchedClient.clientCode}-`
+        : activeTenant!.branding.invoicePrefixClient,
       isCreditAdjustment: params.isCreditAdjustment,
       adjustmentReason: params.adjustmentReason,
     });
@@ -445,27 +1383,51 @@ export default function App() {
   function handleSubmitSubInvoice(params: {
     periodStart: string;
     periodEnd: string;
+    subcontractorId?: string;
+    clientId?: string;
+    retentionUsd?: number;
+    penaltiesUsd?: number;
+    advancesUsd?: number;
     waybillBundleRef?: string;
   }) {
     setGateAlert(null);
     enforceBillingGate();
-    const defaultSub = activeTenant!.subcontractorRates[0];
+    const targetVendor =
+      activeTenant!.subcontractors.find((s) => s.subcontractorId === params.subcontractorId) ??
+      activeTenant!.subcontractors.find((s) => s.subcontractorId === selectedSubcontractorId) ??
+      activeTenant!.subcontractors[0];
+    const targetClientId =
+      params.clientId && params.clientId !== 'all' ? params.clientId : undefined;
+    const matchedContract = targetClientId
+      ? activeTenant!.contracts.find((c) => c.clientId === targetClientId)
+      : undefined;
     const created = generateSubcontractorInvoiceFromDeliveries({
       facilities: activeTenant!.facilities,
       deliveries: activeTenant!.deliveries,
       subcontractorRates: activeTenant!.subcontractorRates,
       existingInvoices: activeTenant!.subcontractorInvoices,
-      subcontractorId: defaultSub?.subcontractorId ?? 'sub-amal',
-      subcontractorName: defaultSub?.subcontractorName ?? 'Al-Amal Water Tankers Fleet',
+      subcontractorId: targetVendor?.subcontractorId ?? 'sub-default',
+      subcontractorName: targetVendor?.vendorName ?? 'Assigned Fleet',
+      vendorCode: targetVendor?.vendorCode,
+      vendorName: targetVendor?.vendorName,
+      clientId: targetClientId,
+      contractId: matchedContract?.contractId,
       periodStart: params.periodStart,
       periodEnd: params.periodEnd,
-      invoicePrefix: activeTenant!.branding.invoicePrefixSub,
+      invoicePrefix: targetVendor
+        ? `${activeTenant!.branding.invoicePrefixSub}${targetVendor.vendorCode}-`
+        : activeTenant!.branding.invoicePrefixSub,
+      retentionUsd: params.retentionUsd,
+      penaltiesUsd: params.penaltiesUsd,
+      advancesUsd: params.advancesUsd,
+      strictPodSigned: true,
       waybillBundleRef: params.waybillBundleRef,
     });
     updateActiveTenant((cur) => ({
       ...cur,
       subcontractorInvoices: [created, ...cur.subcontractorInvoices],
     }));
+    return created;
   }
 
   function handleReviewSubInvoice(invoiceId: string, decision: 'approved' | 'rejected') {
@@ -499,7 +1461,7 @@ export default function App() {
       paymentMethodOther: params.paymentMethodOther,
     });
 
-    const isConfirmed = activeRole === 'wac_admin' && params.autoConfirm;
+    const isConfirmed = activeRole === 'vendor_admin' && params.autoConfirm;
     const newPayment: InvoicePayment = {
       id: `pay-${Date.now()}`,
       invoiceType: params.invoiceType,
@@ -652,15 +1614,644 @@ export default function App() {
     }));
   }
 
+  // ---------------------------------------------------------------------------
+  // 5-Portal Zero-Knowledge Workflow Handlers
+  // ---------------------------------------------------------------------------
+  const boundClientId =
+    selectedClientId !== 'all'
+      ? selectedClientId
+      : activeTenant.clients[0]?.clientId ?? '';
+  const boundSubcontractorId =
+    selectedSubcontractorId !== 'all'
+      ? selectedSubcontractorId
+      : activeTenant.subcontractors[1]?.subcontractorId ??
+        activeTenant.subcontractors[0]?.subcontractorId ??
+        '';
+  const boundSourceId = selectedSourceId || activeTenant.waterSources?.[0]?.id || '';
+  const boundBeneficiaryId =
+    selectedBeneficiaryId || activeTenant.facilities[0]?.id || 0;
+
+  function handleCreatePortalUser(payload: {
+    role: WtsPortalRole;
+    fullName: string;
+    email: string;
+    orgName: string;
+    clientId?: string;
+    subcontractorId?: string;
+    sourceId?: string;
+    beneficiaryId?: number;
+  }): { ok: boolean; error?: string } {
+    const actorClient = activeRole === 'client_portal' ? boundClientId : undefined;
+    if (!canProvisionPortalRole(activeRole!, actorClient, payload.role, payload.clientId)) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [
+          createAuditEntry({
+            tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+            actorRole: activeRole!,
+            action: 'user.create',
+            resourceType: 'user',
+            targetRole: payload.role,
+            outcome: 'denied',
+            reason: 'Role provisioning hierarchy check failed.',
+          }),
+          ...(cur.accessAuditLogs ?? []),
+        ],
+      }));
+      return { ok: false, error: 'You are not authorized to provision this portal role.' };
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      users: [
+        {
+          id: `usr-${Date.now()}`,
+          email: payload.email,
+          fullName: payload.fullName,
+          role: payload.role,
+          orgName: payload.orgName,
+          clientId: payload.clientId,
+          subcontractorId: payload.subcontractorId,
+          sourceId: payload.sourceId,
+          beneficiaryId: payload.beneficiaryId,
+          isActive: true,
+          createdAt: new Date().toISOString(),
+        },
+        ...(cur.users ?? []),
+      ],
+      accessAuditLogs: [
+        createAuditEntry({
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          actorRole: activeRole!,
+          action: 'user.create',
+          resourceType: 'user',
+          targetRole: payload.role,
+          outcome: 'allowed',
+          reason: `Provisioned ${payload.email}`,
+        }),
+        ...(cur.accessAuditLogs ?? []),
+      ],
+    }));
+    return { ok: true };
+  }
+
+  function handleToggleUserActive(userId: string) {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      users: (cur.users ?? []).map((u) =>
+        u.id === userId ? { ...u, isActive: !u.isActive } : u,
+      ),
+    }));
+  }
+
+  function handleSubmitLabTest(payload: {
+    sourceId: string;
+    testType: WaterQualityTestType;
+    ph: number;
+    turbidityNtu: number;
+    frcMgL: number;
+    tds: number;
+    fecalColiformCfu: number;
+    labName: string;
+    certificateRef: string;
+    expiresAt: string;
+  }): { ok: boolean; error?: string } {
+    const clientTarget = activeTenant!.clients[0]?.clientId ?? '';
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterQualityTests: [
+        {
+          id: `wqt-${Date.now()}`,
+          sourceId: payload.sourceId,
+          clientId: clientTarget,
+          contractId: cur.contracts[0]?.contractId,
+          testType: payload.testType,
+          ph: payload.ph,
+          turbidityNtu: payload.turbidityNtu,
+          frcMgL: payload.frcMgL,
+          tds: payload.tds,
+          fecalColiformCfu: payload.fecalColiformCfu,
+          labName: payload.labName,
+          certificateRef: payload.certificateRef,
+          clientApprovalStatus: 'pending',
+          expiresAt: payload.expiresAt,
+          createdAt: new Date().toISOString(),
+        },
+        ...(cur.waterQualityTests ?? []),
+      ],
+      waterSources: (cur.waterSources ?? []).map((s) =>
+        s.id === payload.sourceId ? { ...s, approvalStatus: 'pending_client_approval' } : s,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  function handleReviewLabTest(payload: {
+    testId: string;
+    decision: 'approved' | 'rejected';
+  }): { ok: boolean; error?: string } {
+    const test = (activeTenant!.waterQualityTests ?? []).find((t) => t.id === payload.testId);
+    if (!test) return { ok: false, error: 'Certificate not found.' };
+    if (payload.decision === 'approved') {
+      const bounds = checkWaterQualityTestBounds({
+        ph: test.ph,
+        turbidityNtu: test.turbidityNtu,
+        frcMgL: test.frcMgL,
+        fecalColiformCfu: test.fecalColiformCfu,
+      });
+      if (!bounds.allowed) {
+        return { ok: false, error: bounds.reasons.join(' ') };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterQualityTests: (cur.waterQualityTests ?? []).map((t) =>
+        t.id === payload.testId
+          ? {
+              ...t,
+              clientApprovalStatus: payload.decision,
+              clientApprovedAt: new Date().toISOString(),
+            }
+          : t,
+      ),
+      waterSources: (cur.waterSources ?? []).map((s) =>
+        s.id === test.sourceId
+          ? { ...s, approvalStatus: payload.decision === 'approved' ? 'approved' : 'rejected' }
+          : s,
+      ),
+      accessAuditLogs: [
+        createAuditEntry({
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          actorRole: activeRole!,
+          action: `water_test.${payload.decision}`,
+          resourceType: 'water_quality_test',
+          resourceId: payload.testId,
+          outcome: 'allowed',
+        }),
+        ...(cur.accessAuditLogs ?? []),
+      ],
+    }));
+    return { ok: true };
+  }
+
+  function handleAddTanker(payload: {
+    subcontractorId: string;
+    plateNo: string;
+    internalCode: string;
+    capacityM3: number;
+    tankMaterial: string;
+    isBackupFleet: boolean;
+    quarterlyF01Status: TankerF01Status;
+    quarterlyF01Due: string;
+    nextSterilizationDue: string;
+  }): { ok: boolean; error?: string } {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      fleetTankers: [
+        {
+          id: `tnk-${Date.now()}`,
+          subcontractorId: payload.subcontractorId,
+          plateNo: payload.plateNo,
+          internalCode: payload.internalCode || undefined,
+          capacityM3: payload.capacityM3,
+          tankMaterial: payload.tankMaterial,
+          isBackupFleet: payload.isBackupFleet,
+          quarterlyF01Status: payload.quarterlyF01Status,
+          quarterlyF01Due: payload.quarterlyF01Due,
+          nextSterilizationDue: payload.nextSterilizationDue,
+          active: true,
+          createdAt: new Date().toISOString(),
+        },
+        ...(cur.fleetTankers ?? []),
+      ],
+    }));
+    return { ok: true };
+  }
+
+  function handleSubmitF04F05Proof(payload: {
+    tripId: string;
+    f04Ok: boolean;
+    volumeLoadedL: number;
+    chlorineMethod: ChlorineProductKey;
+    chlorineDosageG: number;
+    contactTimeMinutes: number;
+    sourceFrcMgL: number;
+    sourceTurbidityNtu: number;
+    topHatchSealId: string;
+    dischargeValveSealId: string;
+    submitDeliveryProof: boolean;
+  }): { ok: boolean; error?: string } {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
+        t.id === payload.tripId
+          ? {
+              ...t,
+              f04Ok: payload.f04Ok,
+              f04CheckedAt: new Date().toISOString(),
+              volumeLoadedL: payload.volumeLoadedL,
+              chlorineMethod: payload.chlorineMethod,
+              chlorineDosageG: payload.chlorineDosageG,
+              contactTimeMinutes: payload.contactTimeMinutes,
+              sourceFrcMgL: payload.sourceFrcMgL,
+              sourceTurbidityNtu: payload.sourceTurbidityNtu,
+              topHatchSealId: payload.topHatchSealId,
+              dischargeValveSealId: payload.dischargeValveSealId,
+              departedAt: t.departedAt ?? new Date().toISOString(),
+              arrivedAt: payload.submitDeliveryProof ? new Date().toISOString() : t.arrivedAt,
+              status: payload.submitDeliveryProof ? 'delivered_pending_beneficiary' : 'in_transit',
+            }
+          : t,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  function handleDispatchTrip(payload: {
+    clientId: string;
+    contractId: string;
+    beneficiaryId: number;
+    sourceId: string;
+    subcontractorId: string;
+    tankerId: string;
+    driverName: string;
+    volumeLoadedL: number;
+  }): { ok: boolean; error?: string } {
+    const src = (activeTenant!.waterSources ?? []).find((s) => s.id === payload.sourceId);
+    const tnk = (activeTenant!.fleetTankers ?? []).find((k) => k.id === payload.tankerId);
+    const srcGate = checkSourceApprovalGate(
+      src,
+      activeTenant!.waterQualityTests ?? [],
+      payload.clientId,
+    );
+    if (!srcGate.allowed) return { ok: false, error: srcGate.reasons.join(' ') };
+    const tnkGate = checkTankerReadinessGate(tnk);
+    if (!tnkGate.allowed) return { ok: false, error: tnkGate.reasons.join(' ') };
+
+    const seq = String((activeTenant!.dispatchTrips?.length ?? 0) + 1005);
+    const newTrip: DispatchTrip = {
+      id: `trp-${Date.now()}`,
+      waybillNo: `WB-26-${seq}`,
+      clientWaybillRef: `CWB-26-${seq}`,
+      subJobRef: `JOB-26-${seq}`,
+      sourceId: payload.sourceId,
+      subcontractorId: payload.subcontractorId,
+      tankerId: payload.tankerId,
+      beneficiaryId: payload.beneficiaryId,
+      clientId: payload.clientId,
+      contractId: payload.contractId,
+      driverName: payload.driverName,
+      f04Ok: true,
+      volumeLoadedL: payload.volumeLoadedL,
+      beneficiaryStatus: 'pending',
+      status: 'scheduled',
+      clientInvoiceGreenLight: 'locked',
+      subcontractorPayoutStatus: 'pending_proof',
+      createdAt: new Date().toISOString(),
+    };
+    updateActiveTenant((cur) => ({
+      ...cur,
+      dispatchTrips: [newTrip, ...(cur.dispatchTrips ?? [])],
+    }));
+    return { ok: true };
+  }
+
+  function handleBeneficiaryConfirmReceipt(payload: {
+    tripId: string;
+    decision: 'confirmed' | 'rejected';
+    sealsIntact: boolean;
+    deliveryFrcMgL: number;
+    deliveryTurbidityNtu: number;
+    tasteOk: boolean;
+    visualOk: boolean;
+    smellOk: boolean;
+    volumeReceivedL: number;
+    notes: string;
+  }): { ok: boolean; error?: string; capaCreated?: number } {
+    const trip = (activeTenant!.dispatchTrips ?? []).find((t) => t.id === payload.tripId);
+    if (!trip) return { ok: false, error: 'Trip not found.' };
+    const evaluation = evaluateBeneficiaryReceipt({
+      trip,
+      decision: payload.decision,
+      sealsIntact: payload.sealsIntact,
+      deliveryFrcMgL: payload.deliveryFrcMgL,
+      deliveryTurbidityNtu: payload.deliveryTurbidityNtu,
+      tasteOk: payload.tasteOk,
+      visualOk: payload.visualOk,
+      smellOk: payload.smellOk,
+      volumeReceivedL: payload.volumeReceivedL,
+      notes: payload.notes,
+    });
+    updateActiveTenant((cur) => ({
+      ...cur,
+      dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
+        t.id === payload.tripId
+          ? {
+              ...t,
+              sealsIntact: payload.sealsIntact,
+              deliveryFrcMgL: payload.deliveryFrcMgL,
+              deliveryTurbidityNtu: payload.deliveryTurbidityNtu,
+              tasteOk: payload.tasteOk,
+              visualOk: payload.visualOk,
+              smellOk: payload.smellOk,
+              volumeReceivedL: payload.volumeReceivedL,
+              beneficiaryNotes: payload.notes,
+              beneficiaryStatus: evaluation.accepted ? 'confirmed' : 'rejected',
+              beneficiaryConfirmedAt: new Date().toISOString(),
+              status: evaluation.accepted ? 'confirmed' : 'rejected',
+              clientInvoiceGreenLight: evaluation.accepted ? 'locked' : 'locked',
+            }
+          : t,
+      ),
+      waterSources: evaluation.isolateAssets
+        ? (cur.waterSources ?? []).map((s) =>
+            s.id === trip.sourceId ? { ...s, approvalStatus: 'suspended' } : s,
+          )
+        : cur.waterSources,
+      fleetTankers: evaluation.isolateAssets
+        ? (cur.fleetTankers ?? []).map((k) =>
+            k.id === trip.tankerId ? { ...k, active: false } : k,
+          )
+        : cur.fleetTankers,
+      capaIncidents: [...evaluation.generatedCapas, ...(cur.capaIncidents ?? [])],
+    }));
+    return { ok: true, capaCreated: evaluation.generatedCapas.length };
+  }
+
+  function handleToggleGreenLight(tripId: string): { ok: boolean; error?: string } {
+    const trip = (activeTenant!.dispatchTrips ?? []).find((t) => t.id === tripId);
+    if (!trip || trip.beneficiaryStatus !== 'confirmed') {
+      return { ok: false, error: 'Beneficiary receipt confirmation is required before green-light.' };
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
+        t.id === tripId ? { ...t, clientInvoiceGreenLight: 'green_lit' } : t,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  function handleCloseCapa(capaId: string) {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      capaIncidents: (cur.capaIncidents ?? []).map((c) =>
+        c.id === capaId ? { ...c, status: 'closed', closedAt: new Date().toISOString() } : c,
+      ),
+    }));
+  }
+
+  function handleReactivateSource(sourceId: string) {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterSources: (cur.waterSources ?? []).map((s) =>
+        s.id === sourceId ? { ...s, approvalStatus: 'pending_test' } : s,
+      ),
+    }));
+  }
+
+  function handleSettleEntry(entryId: string, action: 'mark_client_paid' | 'mark_sub_paid') {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      settlementLedger: (cur.settlementLedger ?? []).map((s) =>
+        s.id === entryId
+          ? {
+              ...s,
+              clientInvoiceGreenLight:
+                action === 'mark_client_paid' ? 'paid' : s.clientInvoiceGreenLight,
+              subcontractorPayoutStatus:
+                action === 'mark_sub_paid' ? 'paid' : s.subcontractorPayoutStatus,
+              updatedAt: new Date().toISOString(),
+            }
+          : s,
+      ),
+    }));
+  }
+
+  function handleCreateInvite(payload: CreateInviteFormPayload): {
+    ok: boolean;
+    invite?: PortalInviteLink;
+    error?: string;
+  } {
+    try {
+      setGateAlert(null);
+      enforceBillingGate();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      setGateAlert(msg);
+      return { ok: false, error: msg };
+    }
+    const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
+    const res = createPortalInvite({
+      tenantId: activeTenant!.info.tenantId ?? activeTenant!.info.slug ?? hostKey,
+      tenantSlug: activeTenant!.info.slug ?? hostKey,
+      actorRole: activeRole!,
+      actorClientId,
+      portalRole: payload.portalRole,
+      label: payload.label,
+      inviteEmail: payload.inviteEmail,
+      clientId: payload.clientId,
+      subcontractorId: payload.subcontractorId,
+      sourceId: payload.sourceId,
+      beneficiaryId: payload.beneficiaryId,
+      ttlHours: payload.ttlHours,
+      singleUse: payload.singleUse,
+      maxUses: payload.maxUses,
+      rootDomain: CONFIGURED_ROOT_DOMAIN,
+    });
+    if (!res.ok) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+      }));
+      return { ok: false, error: res.error };
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: [res.invite, ...(cur.portalInvites ?? [])],
+      accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+    return { ok: true, invite: res.invite };
+  }
+
+  function handleRevokeInvite(inviteId: string): { ok: boolean; error?: string } {
+    try {
+      setGateAlert(null);
+      enforceBillingGate();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      setGateAlert(msg);
+      return { ok: false, error: msg };
+    }
+    const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
+    const res = revokePortalInvite({
+      invites: activeTenant!.portalInvites ?? [],
+      inviteId,
+      tenantId: activeTenant!.info.tenantId ?? activeTenant!.info.slug ?? hostKey,
+      actorRole: activeRole!,
+      actorClientId,
+    });
+    if (!res.ok) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+      }));
+      return { ok: false, error: res.error };
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: res.invites,
+      accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+    return { ok: true };
+  }
+
+  function handleOpenPreviewInvite(invite: PortalInviteLink) {
+    if (!invite.rawToken) {
+      setGateAlert('Raw invite token is only available immediately after creation.');
+      return;
+    }
+    const res = redeemPortalInvite({
+      invites: activeTenant!.portalInvites ?? [],
+      tenantId: activeTenant!.info.tenantId ?? activeTenant!.info.slug ?? hostKey,
+      incomingHost: typeof window === 'undefined' ? 'localhost' : window.location.hostname,
+      portalRole: invite.portalRole,
+      rawToken: invite.rawToken,
+      rootDomain: CONFIGURED_ROOT_DOMAIN,
+      hostOptions:
+        typeof window === 'undefined'
+          ? { allowPreviewHosts: true }
+          : getHostParseOptions(window.location.hostname),
+    });
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: res.invites,
+      accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+    if (res.ok) {
+      applyRedeemedInviteInMemory(res.matched);
+    } else {
+      setGateAlert(res.error);
+    }
+  }
+
+  function handleImportMonthlyPlans(plans: MonthlyPlan[]) {
+    setGateAlert(null);
+    enforceBillingGate();
+    updateActiveTenant((cur) => {
+      const next = [...(cur.monthlyPlans ?? [])];
+      for (const plan of plans) {
+        const idx = next.findIndex(
+          (p) => p.beneficiaryId === plan.beneficiaryId && p.monthYyyyMm === plan.monthYyyyMm,
+        );
+        if (idx >= 0) {
+          next[idx] = { ...next[idx], ...plan };
+        } else {
+          next.unshift(plan);
+        }
+      }
+      return { ...cur, monthlyPlans: next };
+    });
+  }
+
+  function handleImportWaterQualityTests(tests: WaterQualityTest[]) {
+    setGateAlert(null);
+    enforceBillingGate();
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterQualityTests: [...tests, ...(cur.waterQualityTests ?? [])],
+    }));
+  }
+
+  function handleImportBeneficiaryReceipts(receipts: ParsedBeneficiaryReceipt[]) {
+    setGateAlert(null);
+    enforceBillingGate();
+    updateActiveTenant((cur) => ({
+      ...cur,
+      dispatchTrips: (cur.dispatchTrips ?? []).map((t) => {
+        const match = receipts.find(
+          (rc) =>
+            (t.clientWaybillRef ?? '').toLowerCase() === rc.clientWaybillRef.toLowerCase() ||
+            t.waybillNo.toLowerCase() === rc.clientWaybillRef.toLowerCase(),
+        );
+        if (!match) return t;
+        return {
+          ...t,
+          volumeReceivedL: match.receivedLiters,
+          sealsIntact: match.sealsIntact,
+          deliveryFrcMgL: match.deliveryFrcMgL,
+          deliveryTurbidityNtu: match.deliveryTurbidityNtu,
+          tasteOk: match.tasteOk,
+          visualOk: match.visualOk,
+          smellOk: match.smellOk,
+          beneficiaryStatus: match.beneficiaryStatus,
+          beneficiaryNotes: match.notes || t.beneficiaryNotes,
+          beneficiaryConfirmedAt: new Date().toISOString(),
+          status: match.beneficiaryStatus === 'confirmed' ? 'confirmed' : 'rejected',
+        };
+      }),
+    }));
+  }
+
+  function handlePortalAuditEvent(event: {
+    action: string;
+    resourceType: string;
+    resourceId?: string;
+    outcome: 'allowed' | 'denied';
+    reason?: string;
+  }) {
+    if (!activeRole) return;
+    updateActiveTenant((cur) => ({
+      ...cur,
+      accessAuditLogs: [
+        createAuditEntry({
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          actorRole: activeRole,
+          action: event.action,
+          resourceType: event.resourceType,
+          resourceId: event.resourceId,
+          outcome: event.outcome,
+          reason: event.reason,
+        }),
+        ...(cur.accessAuditLogs ?? []),
+      ],
+    }));
+  }
+
+  function handleProvisionTenant(tenant: ProvisionedTenant) {
+    setProvisionedTenants((prev) => [tenant, ...prev]);
+    handlePortalAuditEvent({
+      action: 'tenant.provision_dry_run',
+      resourceType: 'platform_tenant',
+      resourceId: tenant.slug,
+      outcome: 'allowed',
+      reason: `Registered ${tenant.subdomain} (${tenant.dbName}).`,
+    });
+  }
+
   const activeNavMeta = visibleNavItems.find((n) => n.id === activeTab) ?? visibleNavItems[0];
-  const roleInfo = ROLE_META[activeRole];
+  const activeClientObj = activeTenant.clients.find((c) => c.clientId === boundClientId);
+  const activeSubObj = activeTenant.subcontractors.find(
+    (s) => s.subcontractorId === boundSubcontractorId,
+  );
+  const legacyRole = toLegacyRole(activeRole);
+  const roleLabel =
+    activeRole === 'client_portal' && activeClientObj
+      ? `${t('role.client_portal')} (${activeClientObj.clientCode})`
+      : activeRole === 'subcontractor_portal' && activeSubObj
+        ? `${t('role.subcontractor_portal')} (${activeSubObj.vendorCode})`
+        : t(`role.${activeRole}`);
+
+  const roleInfo = {
+    ...ROLE_META[activeRole],
+    label: roleLabel,
+  };
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
       {/* Tenant White-Label Identity */}
       <div className="px-5 py-5 border-b border-slate-800 space-y-2">
         <div className="flex items-center gap-3 min-w-0">
-          {!logoError ? (
+          {!logoError && activeTenant.branding.logoUrl ? (
             <img
               src={activeTenant.branding.logoUrl}
               alt={activeTenant.branding.displayName}
@@ -680,89 +2271,105 @@ export default function App() {
             <div className="text-sm font-semibold text-slate-50 truncate">
               {activeTenant.branding.displayName}
             </div>
-            <div className="text-[11px] font-mono text-slate-400 truncate">
+            <div className="text-[11px] font-mono text-slate-400 truncate dir-ltr text-start">
               {activeTenant.info.subdomain}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Role-Filtered Navigation */}
-      <nav aria-label="Portal modules" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {visibleNavItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id;
-          const itemLabel =
-            item.id === 'dashboard' && activeRole === 'subcontractor'
-              ? 'Fleet Dashboard'
-              : item.label;
-
+      {/* Role-Filtered Grouped Navigation */}
+      <nav aria-label="Portal modules" className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
+        {(
+          [
+            { key: 'portal', title: t('nav.group.portal') },
+            { key: 'tools', title: t('nav.group.tools') },
+            { key: 'governance', title: t('nav.group.governance') },
+          ] as const
+        ).map((section) => {
+          const items = visibleNavItems.filter((item) => item.group === section.key);
+          if (items.length === 0) return null;
           return (
-            <button
-              key={item.id}
-              type="button"
-              aria-current={isActive ? 'page' : undefined}
-              onClick={() => {
-                setActiveTab(item.id);
-                setGateAlert(null);
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm rounded-md text-left whitespace-nowrap ${
-                isActive
-                  ? 'text-white font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
-              }`}
-              style={isActive ? { backgroundColor: 'var(--brand-primary)' } : undefined}
-            >
-              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span className="truncate">{itemLabel}</span>
-            </button>
+            <div key={section.key} className="space-y-1">
+              <div className="px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500 text-start">
+                {section.title}
+              </div>
+              {items.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setGateAlert(null);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-2 text-sm rounded-md text-start whitespace-nowrap ${
+                      isActive
+                        ? 'text-white font-medium'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`}
+                    style={isActive ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t(`nav.${item.id}`)}</span>
+                  </button>
+                );
+              })}
+            </div>
           );
         })}
       </nav>
 
       {/* Active Role & Isolation Footer */}
       <div className="p-4 border-t border-slate-800 space-y-3">
-        <div className="space-y-1.5">
-          <div className="text-[11px] text-slate-400">Active Portal Role</div>
-          <div className="grid grid-cols-3 gap-1" role="group" aria-label="Switch portal role">
-            {(['wac_admin', 'client_who', 'subcontractor'] as const).map((r) => (
-              <button
-                key={r}
-                type="button"
-                aria-pressed={activeRole === r}
-                onClick={() => {
-                  setActiveRole(r);
-                  setGateAlert(null);
-                  setMobileMenuOpen(false);
-                }}
-                className={`px-1.5 py-1.5 text-[11px] font-medium rounded text-center truncate ${
-                  activeRole === r
-                    ? 'bg-slate-700 text-white'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {ROLE_META[r].shortLabel}
-              </button>
-            ))}
+        {SHOW_WALKTHROUGH ? (
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-slate-400">Switch Isolated Portal (Dev)</div>
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Switch portal role">
+              {WTS_PORTAL_ROLES.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  aria-pressed={activeRole === r}
+                  onClick={() => resetPortalState(r)}
+                  className={`flex-1 min-w-[30%] px-1.5 py-1.5 text-[11px] font-medium rounded text-center truncate ${
+                    activeRole === r
+                      ? 'bg-slate-700 text-white'
+                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t(`role.${r}.short`)}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="space-y-1 text-[11px] text-start">
+            <div className="text-slate-500">{t('common.lockedSession')}</div>
+            <div className="font-medium text-slate-200 truncate">{t(`role.${activeRole}`)}</div>
+            {activeInviteLabel && (
+              <div className="text-[10px] text-sky-400 truncate">
+                {t('common.invitePrefix')}: {activeInviteLabel}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs">
-          <span className="font-mono text-[11px] text-slate-500 truncate">
-            DB: tenant_{activeTenant.info.slug?.replace('-', '_')}
+          <span className="font-mono text-[11px] text-slate-500 truncate dir-ltr">
+            {t('common.dbPrefix')}: tenant_{activeTenant.info.slug?.replace('-', '_')}
           </span>
           <button
             type="button"
-            onClick={() => {
-              setActiveRole(null);
-              setGateAlert(null);
-              setMobileMenuOpen(false);
-            }}
+            onClick={() => resetPortalState(null)}
             className="inline-flex items-center gap-1 text-slate-400 hover:text-white whitespace-nowrap shrink-0"
           >
-            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-            Portal Home
+            <LogOut className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />
+            {t('common.backHome')}
           </button>
         </div>
       </div>
@@ -770,9 +2377,11 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[#0B1120] text-slate-100 flex">
+    <div dir={dir} className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
+      {previewHostBar}
+      <div className="flex-1 flex min-h-0">
       {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-r border-slate-800 bg-[#0F172A] print:hidden">
+      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-e border-slate-800 bg-[#0F172A] print:hidden">
         {sidebarContent}
       </aside>
 
@@ -788,11 +2397,11 @@ export default function App() {
             className="fixed inset-0 bg-black/70"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <div className="relative w-72 max-w-[85vw] bg-[#0F172A] border-r border-slate-800 h-full z-10 flex flex-col">
+          <div className="relative w-72 max-w-[85vw] bg-[#0F172A] border-e border-slate-800 h-full z-10 flex flex-col">
             <div className="flex justify-end px-4 pt-3">
               <button
                 type="button"
-                aria-label="Close navigation menu"
+                aria-label={t('common.closeMenu')}
                 onClick={() => setMobileMenuOpen(false)}
                 className="p-1.5 text-slate-400 hover:text-white"
               >
@@ -807,46 +2416,169 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar */}
-        <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20 px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4 print:hidden">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <div className="flex items-center gap-3 min-w-[160px] max-w-xs flex-1">
             <button
               type="button"
-              aria-label="Open navigation menu"
+              aria-label={t('common.openMenu')}
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 text-slate-300 hover:text-white border border-slate-800 rounded-md"
+              className="lg:hidden p-1.5 text-slate-300 hover:text-white border border-slate-800 rounded-md shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
-              <div className="text-xs text-slate-400 truncate">
-                {roleInfo.label} · {activeTenant.info.subdomain}
+            <div className="min-w-0 text-start">
+              <div className="text-[11px] text-slate-400 truncate">
+                {roleInfo.label} · <span className="dir-ltr">{activeTenant.info.subdomain}</span>
               </div>
               <h1 className="text-sm font-semibold text-slate-100 truncate">
-                {activeNavMeta?.label ?? 'Dashboard'}
+                {activeNavMeta ? t(`nav.${activeNavMeta.id}`) : t(`role.${activeRole}`)}
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+            {/* Scope selectors strictly bound to active portal role */}
+            {activeRole === 'vendor_admin' && (
+              <>
+                <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
+                  <span>{t('common.activeClientFilter')}</span>
+                  <select
+                    aria-label="Active client filter"
+                    value={selectedClientId}
+                    onChange={(e) => setSelectedClientId(e.target.value)}
+                    className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
+                  >
+                    <option value="all">
+                      {t('common.allClients', { count: activeTenant.clients.length })}
+                    </option>
+                    {activeTenant.clients.map((c) => (
+                      <option key={c.clientId} value={c.clientId}>
+                        {c.clientCode} — {c.clientName}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
+                  <span>{t('common.activeSubFilter')}</span>
+                  <select
+                    aria-label="Active subcontractor filter"
+                    value={selectedSubcontractorId}
+                    onChange={(e) => setSelectedSubcontractorId(e.target.value)}
+                    className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
+                  >
+                    <option value="all">
+                      {t('common.allVendors', { count: activeTenant.subcontractors.length })}
+                    </option>
+                    {activeTenant.subcontractors.map((s) => (
+                      <option key={s.subcontractorId} value={s.subcontractorId}>
+                        {s.vendorCode} — {s.vendorName}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label={t('common.commandPalette')}
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
+              title="Ctrl/Cmd + K"
+            >
+              <Search className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="dir-ltr text-[10px] text-slate-400">⌘K</span>
+            </button>
+
+            <LanguageSwitcher compact />
+
             <button
               type="button"
               onClick={() => {
-                setActiveRole(null);
-                setGateAlert(null);
+                setProfileDrawerTab('profile');
+                setProfileDrawerOpen(true);
               }}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
+              aria-label={t('common.profileSecurity')}
+              title={t('common.profileSecurity')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-200 hover:text-white border border-slate-700 hover:border-slate-500 rounded-md whitespace-nowrap"
             >
-              Switch Subdomain
+              <UserCircle2 className="w-3.5 h-3.5 text-teal-400" aria-hidden="true" />
+              <span className="hidden lg:inline">{t('common.profileSecurity')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setExcelModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">{t('common.excelSync')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => resetPortalState(null)}
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
+            >
+              {t('common.backHome')}
             </button>
           </div>
         </header>
 
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-6 space-y-6">
+          {/* Optional Dev-Only 5-Portal Walkthrough Bar (hidden by default) */}
+          {SHOW_WALKTHROUGH && (
+            <div
+              role="region"
+              aria-label="Demo portal walkthrough"
+              className="print:hidden rounded-lg border border-slate-800 bg-[#0F172A]/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span className="text-[11px] font-medium text-slate-400">
+                Dev Walkthrough (clears session between portals):
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { role: 'vendor_admin', label: '1. Vendor Admin' },
+                    { role: 'water_source_portal', label: '2. Water Source' },
+                    { role: 'subcontractor_portal', label: '3. Subcontractor' },
+                    { role: 'client_portal', label: '4. Client' },
+                    { role: 'beneficiary_portal', label: '5. Beneficiary' },
+                  ] as { role: WtsPortalRole; label: string }[]
+                ).map((step) => {
+                  const isCurrent = activeRole === step.role;
+                  return (
+                    <button
+                      key={step.role}
+                      type="button"
+                      aria-pressed={isCurrent}
+                      onClick={() => resetPortalState(step.role)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                        isCurrent
+                          ? 'text-white'
+                          : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                      }`}
+                      style={isCurrent ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                    >
+                      {step.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {/* Offline / Degraded Field Queue Banner (field roles only) */}
+          <OfflineQueueBanner
+            tenantSlug={activeTenant.info.slug ?? activeScopeSlug}
+            role={activeRole}
+          />
+
           {/* Subscription Billing Gate Banner (past_due or suspended) */}
           <BillingGateBanner
             status={activeTenant.info.subscriptionStatus}
             gracePeriodEndsAt={activeTenant.info.gracePeriodEndsAt}
-            role={activeRole}
+            role={legacyRole}
             onGoToBilling={() => setActiveTab('billing')}
           />
 
@@ -868,45 +2600,315 @@ export default function App() {
             </div>
           )}
 
-          {/* Active Portal Module */}
-          {activeTab === 'dashboard' && (
-            <ExecutiveDashboard
-              key={`dash-${activeTenant.info.slug}-${activeRole}`}
+          {/* 5 ISOLATED PORTAL VIEWS */}
+          {activeRole === 'vendor_admin' && activeTab === 'control-plane' && (
+            <VendorControlPlane
+              key={`cp-${activeTenant.info.slug}`}
               workspace={activeTenant}
-              role={activeRole}
-              onNavigate={(tab) => setActiveTab(tab as PortalTab)}
-            />
-          )}
-
-          {activeTab === 'matrix' && (
-            <DeliveryMatrix365
-              key={`matrix-${activeTenant.info.slug}-${activeRole}`}
-              workspace={activeTenant}
-              facilities={activeTenant.facilities}
-              deliveries={activeTenant.deliveries}
-              role={activeRole}
               isWriteBlocked={isWriteBlocked}
-              onUpsertDelivery={handleUpsertDelivery}
-              onImportDeliveries={handleImportDeliveries}
-              onVerifyDelivery={handleVerifyDelivery}
+              onOpenExcelAdapter={handleOpenExcelAdapter}
+              onCreateUser={handleCreatePortalUser}
+              onToggleUserActive={handleToggleUserActive}
+              onDispatchTrip={handleDispatchTrip}
+              onCloseCapa={handleCloseCapa}
+              onReactivateSource={handleReactivateSource}
+              onSettleEntry={handleSettleEntry}
+              onCreateInvite={handleCreateInvite}
+              onRevokeInvite={handleRevokeInvite}
+              onOpenPreviewInvite={handleOpenPreviewInvite}
+              mediaAssets={activeVendorMedia}
+              onChangeMediaAssets={(nextAssets) => {
+                const slug = activeTenant.info.slug ?? hostKey;
+                setVendorMediaBySlug((prev) => ({ ...prev, [slug]: nextAssets }));
+              }}
+              onMediaAudit={(action, resourceId, outcome, reason) =>
+                handlePortalAuditEvent({
+                  action,
+                  resourceType: 'tenant_media_assets',
+                  resourceId,
+                  outcome,
+                  reason,
+                })
+              }
             />
           )}
 
-          {activeTab === 'facilities' && (
-            <FacilitiesAndRates
-              key={`fac-${activeTenant.info.slug}-${activeRole}`}
-              role={activeRole}
+          {activeRole === 'water_source_portal' && activeTab === 'source-home' && (
+            <WaterSourcePortal
+              key={`src-${activeTenant.info.slug}-${boundSourceId}`}
+              source={(activeTenant.waterSources ?? []).find((s) => s.id === boundSourceId)}
+              qualityTests={activeTenant.waterQualityTests ?? []}
+              dispatchTrips={activeTenant.dispatchTrips ?? []}
+              isWriteBlocked={isWriteBlocked}
+              onSubmitLabTest={handleSubmitLabTest}
+            />
+          )}
+
+          {activeRole === 'subcontractor_portal' && activeTab === 'subcontractor-home' && (
+            <SubcontractorPortal
+              key={`sub-${activeTenant.info.slug}-${boundSubcontractorId}`}
+              subcontractor={activeTenant.subcontractors.find(
+                (s) => s.subcontractorId === boundSubcontractorId,
+              )}
+              tankers={activeTenant.fleetTankers ?? []}
+              dispatchTrips={activeTenant.dispatchTrips ?? []}
+              sources={activeTenant.waterSources ?? []}
+              facilities={activeTenant.facilities}
+              bankAccounts={activeTenant.bankAccounts ?? []}
+              settlementLedger={activeTenant.settlementLedger ?? []}
+              isWriteBlocked={isWriteBlocked}
+              onOpenExcelAdapter={handleOpenExcelAdapter}
+              onAddTanker={handleAddTanker}
+              onSubmitF04F05Proof={handleSubmitF04F05Proof}
+            />
+          )}
+
+          {activeRole === 'client_portal' && activeTab === 'client-home' && (
+            <ClientPortal
+              key={`cl-${activeTenant.info.slug}-${boundClientId}`}
               workspace={activeTenant}
+              client={activeTenant.clients.find((c) => c.clientId === boundClientId)}
+              contracts={activeTenant.contracts}
+              facilities={activeTenant.facilities}
+              waterSources={activeTenant.waterSources ?? []}
+              qualityTests={activeTenant.waterQualityTests ?? []}
+              monthlyPlans={activeTenant.monthlyPlans ?? []}
+              dispatchTrips={activeTenant.dispatchTrips ?? []}
+              beneficiaryUsers={activeTenant.users ?? []}
+              bankAccounts={activeTenant.bankAccounts ?? []}
+              settlementLedger={activeTenant.settlementLedger ?? []}
+              portalInvites={activeTenant.portalInvites ?? []}
+              isWriteBlocked={isWriteBlocked}
+              onOpenExcelAdapter={handleOpenExcelAdapter}
+              onReviewLabTest={handleReviewLabTest}
+              onCreateBeneficiaryUser={(payload) =>
+                handleCreatePortalUser({
+                  role: 'beneficiary_portal',
+                  fullName: payload.fullName,
+                  email: payload.email,
+                  orgName:
+                    activeTenant.facilities.find((f) => f.id === payload.beneficiaryId)?.name ??
+                    'Beneficiary Facility',
+                  clientId: payload.clientId,
+                  beneficiaryId: payload.beneficiaryId,
+                })
+              }
+              onToggleGreenLight={handleToggleGreenLight}
+              onCreateInvite={handleCreateInvite}
+              onRevokeInvite={handleRevokeInvite}
+              onOpenPreviewInvite={handleOpenPreviewInvite}
+            />
+          )}
+
+          {activeRole === 'beneficiary_portal' && activeTab === 'beneficiary-home' && (
+            <BeneficiaryPortal
+              key={`ben-${activeTenant.info.slug}-${boundBeneficiaryId}`}
+              facility={activeTenant.facilities.find((f) => f.id === boundBeneficiaryId)}
+              dispatchTrips={activeTenant.dispatchTrips ?? []}
+              monthlyPlans={activeTenant.monthlyPlans ?? []}
+              isWriteBlocked={isWriteBlocked}
+              onOpenExcelAdapter={handleOpenExcelAdapter}
+              onConfirmReceipt={handleBeneficiaryConfirmReceipt}
+            />
+          )}
+
+          {/* Printable / Exportable Role-Gated Business Forms (F-01 to F-09) */}
+          {activeTab === 'forms' && (
+            <OperationalFormsHub
+              key={`forms-${activeTenant.info.slug}-${activeRole}`}
+              workspace={activeTenant}
+              scope={{
+                role: activeRole,
+                clientId: boundClientId,
+                subcontractorId: boundSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              }}
+              onLogExport={(formCode) =>
+                handlePortalAuditEvent({
+                  action: 'form.export',
+                  resourceType: 'operational_form',
+                  resourceId: formCode,
+                  outcome: 'allowed',
+                  reason: `Exported ${formCode}.`,
+                })
+              }
+            />
+          )}
+
+          {/* 6 Restored Operational Tools (strictly DTO-projected per active role) */}
+          {activeTab === 'dashboard' &&
+            (activeRole === 'vendor_admin' ||
+              activeRole === 'client_portal' ||
+              activeRole === 'subcontractor_portal') && (
+              <ExecutiveDashboard
+                key={`dash-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+                workspace={projectWorkspaceForScopedTools(activeTenant, {
+                  role: activeRole,
+                  clientId: boundClientId,
+                  subcontractorId: boundSubcontractorId,
+                  sourceId: boundSourceId,
+                  beneficiaryId: boundBeneficiaryId,
+                })}
+                role={legacyRole}
+                selectedClientId={
+                  activeRole === 'client_portal' ? boundClientId : selectedClientId
+                }
+                selectedSubcontractorId={
+                  activeRole === 'subcontractor_portal'
+                    ? boundSubcontractorId
+                    : selectedSubcontractorId
+                }
+                onChangeClientId={activeRole === 'vendor_admin' ? setSelectedClientId : undefined}
+                onChangeSubcontractorId={
+                  activeRole === 'vendor_admin' ? setSelectedSubcontractorId : undefined
+                }
+                onNavigate={(tab) => {
+                  const target = tab as PortalTab;
+                  if (
+                    PORTAL_NAV_ITEMS.some(
+                      (i) => i.id === target && i.roles.includes(activeRole),
+                    )
+                  ) {
+                    setActiveTab(target);
+                  } else {
+                    setActiveTab(defaultTabForRole(activeRole));
+                  }
+                }}
+              />
+            )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'sub-rate-card' && (
+            <FacilitiesAndRates
+              key={`sub-rc-${activeTenant.info.slug}`}
+              role={legacyRole}
+              workspace={activeTenant}
+              selectedClientId={selectedClientId}
+              selectedSubcontractorId={selectedSubcontractorId}
+              initialSubTab="sub-rates"
               onAddFacility={handleAddFacility}
             />
           )}
 
-          {activeTab === 'client-invoices' && activeRole !== 'subcontractor' && (
+          {activeTab === 'matrix' &&
+            (activeRole === 'vendor_admin' ||
+              activeRole === 'client_portal' ||
+              activeRole === 'subcontractor_portal') && (() => {
+              const projected = projectWorkspaceForScopedTools(activeTenant, {
+                role: activeRole,
+                clientId: boundClientId,
+                subcontractorId: boundSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              });
+              return (
+                <DeliveryMatrix365
+                  key={`matrix-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+                  workspace={projected}
+                  facilities={projected.facilities}
+                  deliveries={projected.deliveries}
+                  role={legacyRole}
+                  portalRole={activeRole}
+                  selectedClientId={
+                    activeRole === 'client_portal' ? boundClientId : selectedClientId
+                  }
+                  selectedSubcontractorId={
+                    activeRole === 'subcontractor_portal'
+                      ? boundSubcontractorId
+                      : selectedSubcontractorId
+                  }
+                  isWriteBlocked={isWriteBlocked}
+                  onUpsertDelivery={handleUpsertDelivery}
+                  onImportDeliveries={handleImportDeliveries}
+                  onVerifyDelivery={handleVerifyDelivery}
+                  onTogglePodSigned={handleTogglePodSigned}
+                  onOpenExcelModal={() => setExcelModalOpen(true)}
+                />
+              );
+            })()}
+
+          {activeTab === 'periodic-reports' && (
+            <PeriodicReports
+              key={`rep-${activeTenant.info.slug}-${activeRole}`}
+              workspace={activeTenant}
+              scope={{
+                role: activeRole,
+                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              }}
+              onLogExport={(resourceId) =>
+                handlePortalAuditEvent({
+                  action: 'report.export',
+                  resourceType: 'periodic_report',
+                  resourceId,
+                  outcome: 'allowed',
+                  reason: `Exported ${resourceId}.`,
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'waybill-log' && (
+            <WaybillTripLog
+              key={`wb-${activeTenant.info.slug}-${activeRole}`}
+              workspace={activeTenant}
+              scope={{
+                role: activeRole,
+                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              }}
+              onLogExport={(resourceId) =>
+                handlePortalAuditEvent({
+                  action: 'waybill.export',
+                  resourceType: 'waybill_log',
+                  resourceId,
+                  outcome: 'allowed',
+                  reason: `Exported ${resourceId}.`,
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'year-calendar' && (
+            <YearCalendar
+              key={`cal-${activeTenant.info.slug}-${activeRole}`}
+              workspace={activeTenant}
+              scope={{
+                role: activeRole,
+                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              }}
+            />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'facilities' && (
+            <FacilitiesAndRates
+              key={`fac-${activeTenant.info.slug}`}
+              role={legacyRole}
+              workspace={activeTenant}
+              selectedClientId={selectedClientId}
+              selectedSubcontractorId={selectedSubcontractorId}
+              onAddFacility={handleAddFacility}
+            />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'client-invoices' && (
             <InvoicingModule
-              key={`cl-inv-${activeTenant.info.slug}-${activeRole}`}
+              key={`cl-inv-${activeTenant.info.slug}`}
               mode="client"
-              role={activeRole}
+              role={legacyRole}
               workspace={activeTenant}
+              selectedClientId={selectedClientId}
+              selectedSubcontractorId={selectedSubcontractorId}
+              onChangeMode={(nextMode) =>
+                setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
+              }
               isWriteBlocked={isWriteBlocked}
               onGenerateClientInvoice={handleGenerateClientInvoice}
               onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
@@ -917,12 +2919,17 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'sub-invoices' && activeRole !== 'client_who' && (
+          {activeRole === 'vendor_admin' && activeTab === 'sub-invoices' && (
             <InvoicingModule
-              key={`sub-inv-${activeTenant.info.slug}-${activeRole}`}
+              key={`sub-inv-${activeTenant.info.slug}`}
               mode="subcontractor"
-              role={activeRole}
+              role={legacyRole}
               workspace={activeTenant}
+              selectedClientId={selectedClientId}
+              selectedSubcontractorId={selectedSubcontractorId}
+              onChangeMode={(nextMode) =>
+                setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
+              }
               isWriteBlocked={isWriteBlocked}
               onGenerateClientInvoice={handleGenerateClientInvoice}
               onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
@@ -933,16 +2940,19 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'branding' && activeRole === 'wac_admin' && (
+          {activeRole === 'vendor_admin' && activeTab === 'branding' && (
             <AdminBrandingSettings
               key={`brand-${activeTenant.info.slug}`}
               branding={activeTenant.branding}
-              subdomain={activeTenant.info.subdomain ?? 'wac-ye.water-erp.online'}
+              subdomain={
+                activeTenant.info.subdomain ??
+                `${activeTenant.info.slug ?? 'tenant'}.${CONFIGURED_ROOT_DOMAIN}`
+              }
               onSaveBranding={handleSaveBranding}
             />
           )}
 
-          {activeTab === 'billing' && activeRole === 'wac_admin' && (
+          {activeRole === 'vendor_admin' && activeTab === 'billing' && (
             <AdminBillingPage
               key={`bill-${activeTenant.info.slug}`}
               workspace={activeTenant}
@@ -950,7 +2960,298 @@ export default function App() {
               onSubmitPlatformPayment={handleSubmitPlatformPayment}
             />
           )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'provisioner' && (
+            <ProvisionerConsole
+              tenants={provisionedTenants}
+              onProvisionTenant={handleProvisionTenant}
+              onboardingRequests={onboardingRequests}
+              onReviewOnboardingRequest={handleReviewOnboardingRequest}
+              onOpenProvisionedTenant={handleOpenProvisionedTenant}
+            />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'schema' && (
+            <div className="space-y-6">
+              <div
+                role="tablist"
+                aria-label="Database schema plane"
+                className="flex flex-wrap gap-2"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={schemaPlane === 'data'}
+                  onClick={() => setSchemaPlane('data')}
+                  className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors ${
+                    schemaPlane === 'data'
+                      ? 'text-white'
+                      : 'bg-[#0F172A] border border-slate-800 text-slate-300 hover:text-white'
+                  }`}
+                  style={schemaPlane === 'data' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                >
+                  {t('schema.tabData')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={schemaPlane === 'control'}
+                  onClick={() => setSchemaPlane('control')}
+                  className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors ${
+                    schemaPlane === 'control'
+                      ? 'text-white'
+                      : 'bg-[#0F172A] border border-slate-800 text-slate-300 hover:text-white'
+                  }`}
+                  style={schemaPlane === 'control' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                >
+                  {t('schema.tabControl')}
+                </button>
+              </div>
+              {schemaPlane === 'data' ? (
+                <SchemaExplorer
+                  title="Tenant Data Plane Schema"
+                  databaseName={`tenant_${(activeTenant.info.slug ?? 'default').replace(/-/g, '_')}`}
+                  schemaFile="backend/tenant_schema.sql"
+                  description="Per-tenant isolated PostgreSQL schema storing facilities, contracts, deliveries, water sources, tankers, trips, CAPAs, invoices, and access audit logs."
+                  tables={DATA_PLANE_TABLES}
+                />
+              ) : (
+                <SchemaExplorer
+                  title="Platform Control Plane Schema"
+                  databaseName="platform_master"
+                  schemaFile="backend/master_schema.sql"
+                  description="Root SaaS registry managing tenant subdomains, subscription statuses, HTTP 402 billing gates, and billing plans."
+                  tables={CONTROL_PLANE_TABLES}
+                  showBillingPlans
+                />
+              )}
+            </div>
+          )}
+          {activeTab === 'chat' && (
+            <ScopedChatHub
+              tenantSlug={activeScopeSlug}
+              brandName={activeTenant.branding.displayName}
+              activeRole={activeRole}
+              threads={
+                chatThreadsBySlug[activeScopeSlug] ??
+                createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName)
+              }
+              onUpdateThreads={(next) =>
+                setChatThreadsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onAudit={(action, resourceId, outcome, reason) =>
+                handlePortalAuditEvent({
+                  action,
+                  resourceType: 'chat',
+                  resourceId,
+                  outcome,
+                  reason,
+                })
+              }
+            />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'comms' && (
+            <CommsAndWebhooksHub
+              tenantSlug={activeScopeSlug}
+              activeRole={activeRole}
+              quietHoursEnabled={Boolean(activeUserProfile.notifications.quietHoursEnabled)}
+              commsLogs={commsLogsBySlug[activeScopeSlug] ?? []}
+              shareLinks={shareLinksBySlug[activeScopeSlug] ?? []}
+              webhooks={webhooksBySlug[activeScopeSlug] ?? []}
+              webhookDeliveries={webhookDeliveriesBySlug[activeScopeSlug] ?? []}
+              escalationRules={escalationRulesBySlug[activeScopeSlug] ?? DEFAULT_ESCALATION_RULES}
+              onUpdateCommsLogs={(next) =>
+                setCommsLogsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onUpdateShareLinks={(next) =>
+                setShareLinksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onUpdateWebhooks={(next) =>
+                setWebhooksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onUpdateWebhookDeliveries={(next) =>
+                setWebhookDeliveriesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onUpdateEscalationRules={(next) =>
+                setEscalationRulesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+              }
+              onEmitEscalationChat={(rule) => {
+                const current =
+                  chatThreadsBySlug[activeScopeSlug] ??
+                  createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName);
+                const first = current[0];
+                if (!first) return;
+                const escalationMsg = {
+                  id: `esc-${Date.now()}`,
+                  threadId: first.id,
+                  senderRole: 'vendor_admin' as WtsPortalRole,
+                  senderLabel: 'Escalation Engine',
+                  body:
+                    locale === 'ar'
+                      ? `تصعيد تلقائي: ${rule.labelAr}`
+                      : `Automated escalation: ${rule.labelEn}`,
+                  messageType: 'escalation' as const,
+                  deliveryState: 'delivered' as const,
+                  readByRoles: ['vendor_admin' as WtsPortalRole],
+                  isCompliancePinned: true,
+                  attachments: [],
+                  revisions: [],
+                  createdAt: new Date().toISOString(),
+                };
+                setChatThreadsBySlug((prev) => ({
+                  ...prev,
+                  [activeScopeSlug]: current.map((t) =>
+                    t.id === first.id
+                      ? { ...t, updatedAt: escalationMsg.createdAt, messages: [...t.messages, escalationMsg] }
+                      : t,
+                  ),
+                }));
+              }}
+              onAudit={(action, resourceId, outcome, reason) =>
+                handlePortalAuditEvent({
+                  action,
+                  resourceType: 'comms_webhooks',
+                  resourceId,
+                  outcome,
+                  reason,
+                })
+              }
+            />
+          )}
         </main>
+      </div>
+
+      {/* Global Firewall-Safe Excel Round-Trip Modal */}
+      {excelModalOpen && (
+        <ExcelRoundTripModal
+          workspace={activeTenant}
+          role={legacyRole}
+          portalRole={activeRole}
+          initialProfile={excelInitialProfile}
+          selectedClientId={activeRole === 'client_portal' ? boundClientId : selectedClientId}
+          selectedSubcontractorId={
+            activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId
+          }
+          selectedSourceId={boundSourceId}
+          selectedBeneficiaryId={boundBeneficiaryId}
+          isWriteBlocked={isWriteBlocked}
+          onImportDeliveries={handleImportDeliveries}
+          onImportMonthlyPlans={handleImportMonthlyPlans}
+          onImportWaterQualityTests={handleImportWaterQualityTests}
+          onImportBeneficiaryReceipts={handleImportBeneficiaryReceipts}
+          onAuditEvent={(ev) =>
+            handlePortalAuditEvent({
+              action: ev.action,
+              resourceType: 'excel_adapter',
+              resourceId: ev.dataset,
+              outcome: ev.outcome,
+              reason: ev.reason,
+            })
+          }
+          onClose={() => {
+            setExcelModalOpen(false);
+            setExcelInitialProfile('generic_wts');
+          }}
+        />
+      )}
+
+      {/* User Profile, Password Reset & Glass Theme Drawer (all portals) */}
+      <ProfileSecurityDrawer
+        open={profileDrawerOpen}
+        onClose={() => setProfileDrawerOpen(false)}
+        initialTab={profileDrawerTab}
+        profile={activeUserProfile}
+        onSaveProfile={(nextProfile) => {
+          saveLocalUserProfile(nextProfile);
+          setProfileVersion((v) => v + 1);
+        }}
+        themePref={activeThemePref}
+        tenantDefaultColors={{
+          primary: activeTenant.branding.primaryColor,
+          secondary: activeTenant.branding.secondaryColor,
+          accent: activeTenant.branding.accentColor,
+        }}
+        onChangeThemePref={(nextPref) => {
+          saveUserThemePreference(activeScopeSlug, activeUserScopeId, nextPref);
+          setThemePrefVersion((v) => v + 1);
+        }}
+        onAudit={(action, resourceId, outcome, reason) =>
+          handlePortalAuditEvent({
+            action,
+            resourceType: 'user_profiles',
+            resourceId,
+            outcome,
+            reason,
+          })
+        }
+      />
+
+      {/* Role-Scoped Command Palette (Ctrl/Cmd+K) */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        actions={[
+          ...visibleNavItems.map<CommandPaletteAction>((item) => ({
+            id: `nav-${item.id}`,
+            labelEn: t(`nav.${item.id}`),
+            labelAr: t(`nav.${item.id}`),
+            groupEn: item.group,
+            groupAr: item.group,
+            keywords: item.label,
+            onSelect: () => setActiveTab(item.id),
+          })),
+          {
+            id: 'act-profile',
+            labelEn: 'Profile & Account Settings',
+            labelAr: 'الملف الشخصي وإعدادات الحساب',
+            groupEn: 'Account',
+            groupAr: 'الحساب',
+            onSelect: () => {
+              setProfileDrawerTab('profile');
+              setProfileDrawerOpen(true);
+            },
+          },
+          {
+            id: 'act-security',
+            labelEn: 'Password & Self-Service Reset',
+            labelAr: 'كلمة المرور وإعادة التعيين',
+            groupEn: 'Account',
+            groupAr: 'الحساب',
+            onSelect: () => {
+              setProfileDrawerTab('security');
+              setProfileDrawerOpen(true);
+            },
+          },
+          {
+            id: 'act-theme',
+            labelEn: 'Glass Theme & Personal Colors',
+            labelAr: 'المظهر الزجاجي والألوان الشخصية',
+            groupEn: 'Appearance',
+            groupAr: 'المظهر',
+            onSelect: () => {
+              setProfileDrawerTab('theme');
+              setProfileDrawerOpen(true);
+            },
+          },
+          {
+            id: 'act-lang',
+            labelEn: locale === 'en' ? 'Switch Language to Arabic' : 'Switch Language to English',
+            labelAr: locale === 'en' ? 'تبديل اللغة إلى العربية' : 'تبديل اللغة إلى الإنجليزية',
+            groupEn: 'Preferences',
+            groupAr: 'التفضيلات',
+            onSelect: () => setLocale(locale === 'en' ? 'ar' : 'en'),
+          },
+          {
+            id: 'act-excel',
+            labelEn: 'Open Excel Round-Trip Sync',
+            labelAr: 'فتح مزامنة إكسل',
+            groupEn: 'Tools',
+            groupAr: 'الأدوات',
+            onSelect: () => setExcelModalOpen(true),
+          },
+        ]}
+      />
       </div>
     </div>
   );

@@ -71,5 +71,5 @@ INSERT INTO billing_plans (code, name, monthly_price_usd, max_facilities, max_su
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO tenants (slug, subdomain, db_name, org_name, brand_primary, brand_secondary, brand_accent, subscription_status)
-VALUES ('wac-ye', 'wac-ye.water-erp.online', 'tenant_wac_ye', 'Alwehda Alarabia Oil Services Co Ltd', '#1B54B2', '#1E8FBC', '#B88B00', 'active')
+VALUES ('wac', 'wac.wts-ye.online', 'tenant_wac', 'Alwehda Alarabia Oil Services Co Ltd', '#1B54B2', '#1E8FBC', '#B88B00', 'active')
 ON CONFLICT (slug) DO NOTHING;

@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react';
-import { Check, Copy, Database, Plus } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Database, ExternalLink, PauseCircle, Plus, XCircle } from 'lucide-react';
 import {
   BILLING_PLANS,
   ProvisionedTenant,
@@ -8,13 +8,27 @@ import {
   deriveTenantDbName,
   validateTenantSlug,
 } from '../data/phase1Schema';
+import { VendorOnboardingRequest } from '../utils/vendorOnboarding';
 
 interface ProvisionerConsoleProps {
   tenants: ProvisionedTenant[];
   onProvisionTenant: (tenant: ProvisionedTenant) => void;
+  onboardingRequests?: VendorOnboardingRequest[];
+  onReviewOnboardingRequest?: (
+    requestId: string,
+    decision: 'approve' | 'reject' | 'suspend',
+    reason?: string,
+  ) => void;
+  onOpenProvisionedTenant?: (slug: string) => void;
 }
 
-export function ProvisionerConsole({ tenants, onProvisionTenant }: ProvisionerConsoleProps) {
+export function ProvisionerConsole({
+  tenants,
+  onProvisionTenant,
+  onboardingRequests = [],
+  onReviewOnboardingRequest,
+  onOpenProvisionedTenant,
+}: ProvisionerConsoleProps) {
   const [slug, setSlug] = useState('demo-water');
   const [orgName, setOrgName] = useState('Aden Coastal Logistics Ltd');
   const [planCode, setPlanCode] = useState('pro');
@@ -33,9 +47,9 @@ export function ProvisionerConsole({ tenants, onProvisionTenant }: ProvisionerCo
   const previewDbName = slugCheck.valid ? deriveTenantDbName(slugCheck.normalized) : 'tenant_<slug>';
 
   const liveCliCommand = buildProvisionerCliCommand({
-    slug: slugCheck.valid ? slugCheck.normalized : 'wac-ye',
+    slug: slugCheck.valid ? slugCheck.normalized : 'wac',
     orgName: orgName.trim() || 'Alwehda Alarabia Oil Services Co Ltd',
-    subdomain: slugCheck.valid ? `${slugCheck.normalized}.${ROOT_DOMAIN}` : `wac-ye.${ROOT_DOMAIN}`,
+    subdomain: slugCheck.valid ? `${slugCheck.normalized}.${ROOT_DOMAIN}` : `wac.${ROOT_DOMAIN}`,
     planCode,
     billingCycle,
     billingCycleOther,
@@ -127,6 +141,130 @@ export function ProvisionerConsole({ tenants, onProvisionTenant }: ProvisionerCo
         </p>
       </div>
 
+      {/* Phase 8: Vendor Onboarding Review Queue */}
+      <section
+        aria-label="Vendor onboarding review queue"
+        className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden"
+      >
+        <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">
+              Vendor Onboarding Review Queue ({onboardingRequests.length})
+            </h3>
+            <p className="text-xs text-slate-400">
+              Approve <code className="font-mono text-amber-300">pending_review</code> requests to
+              provision an identical isolated 5-portal workspace with zero sibling data bleed.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-400">
+            master_schema.sql · vendor_onboarding_requests
+          </span>
+        </div>
+
+        {onboardingRequests.length === 0 ? (
+          <div className="px-5 py-6 text-xs text-slate-400">
+            No pending vendor registration requests yet. Applicants can submit requests via{' '}
+            <strong className="text-slate-200">Register/login</strong> on the home screen.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-800/80">
+            {onboardingRequests.map((req) => {
+              const statusStyle =
+                req.status === 'provisioned'
+                  ? 'text-emerald-300 border-emerald-800/70 bg-emerald-950/40'
+                  : req.status === 'pending_review'
+                    ? 'text-amber-300 border-amber-800/70 bg-amber-950/40'
+                    : 'text-red-300 border-red-800/70 bg-red-950/40';
+              return (
+                <div
+                  key={req.id}
+                  className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="text-sm font-semibold text-slate-100">{req.orgName}</span>
+                      <span className={`px-2 py-0.5 text-[11px] font-mono border rounded ${statusStyle}`}>
+                        {req.status}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-slate-400">
+                      <span className="text-sky-300">{req.slug}.{ROOT_DOMAIN}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>DB: {deriveTenantDbName(req.slug)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Tax/UNGM: {req.taxId}</span>
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      Admin: <span className="text-slate-200">{req.adminFullName}</span> (
+                      <span className="font-mono text-slate-300">{req.adminEmail}</span>) · Setup:{' '}
+                      <span className="font-mono text-slate-300">{req.invitePreference}</span> · Plan:{' '}
+                      <span className="capitalize text-slate-200">{req.planCode}</span> ({req.billingCycle})
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500">
+                      Nested party hosts: c-&lt;party&gt;.{req.slug}.{ROOT_DOMAIN} · s-&lt;party&gt;.{req.slug}.{ROOT_DOMAIN} · src-&lt;party&gt;.{req.slug}.{ROOT_DOMAIN} · b-&lt;party&gt;.{req.slug}.{ROOT_DOMAIN}
+                    </div>
+                    {req.rejectionReason && (
+                      <div className="text-[11px] text-red-300">Note: {req.rejectionReason}</div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {req.status === 'pending_review' && onReviewOnboardingRequest && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onReviewOnboardingRequest(req.id, 'approve')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-600 rounded-md transition-colors"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          Approve &amp; Provision
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onReviewOnboardingRequest(req.id, 'reject', 'Rejected during operator review.')
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-200 border border-red-800/70 hover:bg-red-950/60 rounded-md transition-colors"
+                        >
+                          <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                          Reject
+                        </button>
+                      </>
+                    )}
+                    {req.status === 'provisioned' && (
+                      <>
+                        {onOpenProvisionedTenant && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenProvisionedTenant(req.slug)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-sky-700 hover:bg-sky-600 rounded-md transition-colors"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                            Open {req.slug}.{ROOT_DOMAIN}
+                          </button>
+                        )}
+                        {onReviewOnboardingRequest && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onReviewOnboardingRequest(req.id, 'suspend', 'Suspended by platform operator.')
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-200 border border-amber-800/70 hover:bg-amber-950/60 rounded-md transition-colors"
+                          >
+                            <PauseCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            Suspend
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <form
           onSubmit={handleSubmit}
@@ -145,7 +283,7 @@ export function ProvisionerConsole({ tenants, onProvisionTenant }: ProvisionerCo
                 type="text"
                 value={slug}
                 onChange={(e) => setSlug(e.target.value)}
-                placeholder="e.g. wac-ye"
+                placeholder="e.g. wac"
                 className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
               />
             </div>
@@ -355,6 +493,21 @@ export function ProvisionerConsole({ tenants, onProvisionTenant }: ProvisionerCo
                     Admin: <span className="font-mono text-slate-300">{tenant.adminEmail}</span> · Plan:{' '}
                     <span className="capitalize text-slate-200">{tenant.planCode}</span> ({tenant.billingCycle})
                   </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    Partner subdomains: c-&lt;party&gt;.{tenant.slug}.{ROOT_DOMAIN} · s-&lt;party&gt;.{tenant.slug}.{ROOT_DOMAIN} · src-&lt;party&gt;.{tenant.slug}.{ROOT_DOMAIN} · b-&lt;party&gt;.{tenant.slug}.{ROOT_DOMAIN}
+                  </div>
+                  {onOpenProvisionedTenant && tenant.subscriptionStatus !== 'suspended' && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProvisionedTenant(tenant.slug)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300"
+                      >
+                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                        Open isolated workspace ({tenant.subdomain})
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

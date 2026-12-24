@@ -1,0 +1,2980 @@
+"""
+Phase 2: 5-Portal Zero-Knowledge DTO Firewalls, Compliance Gates & Workflow Engine.
+100% client-agnostic and vendor-agnostic.
+All SQL queries are strictly parameterized through DBAdapter.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Mapping, Optional
+
+from auth import (
+    CANONICAL_PORTAL_ROLES,
+    can_provision_role,
+    has_party_scope_access,
+    normalize_role,
+)
+from db_adapter import DBAdapter, ServiceError
+from tenant_provisioner import hash_password_scrypt
+
+# ---------------------------------------------------------------------------
+# Compliance Constants (SOP-01 & Water Quality Thresholds)
+# ---------------------------------------------------------------------------
+
+PH_MIN = 6.5
+PH_MAX = 8.5
+TURBIDITY_MAX_NTU = 5.0  # strictly < 5.0 NTU
+FRC_MIN_MG_L = 0.2
+FRC_MAX_MG_L = 0.5
+FECAL_COLIFORM_MAX_CFU = 0.0
+MIN_CONTACT_TIME_MINUTES = 30
+DEFAULT_CAPA_SLA_HOURS = 48
+SHORT_VOLUME_TOLERANCE_RATIO = 0.95
+
+VALID_SOURCE_STATUSES = {
+    "pending_test",
+    "pending_client_approval",
+    "approved",
+    "suspended",
+    "rejected",
+}
+VALID_TEST_TYPES = {"baseline", "periodic", "incident_retest"}
+VALID_CLIENT_REVIEW = {"approved", "rejected"}
+VALID_F01_STATUSES = {"pass", "fail", "expired"}
+VALID_PLAN_STATUSES = {"draft", "approved", "in_progress", "completed", "cancelled"}
+VALID_BENEFICIARY_DECISIONS = {"confirmed", "rejected"}
+VALID_CAPA_STATUSES = {"open", "in_progress", "closed"}
+VALID_BANK_OWNER_TYPES = {"vendor", "subcontractor"}
+VALID_SETTLEMENT_ACTIONS = {"mark_client_invoiced", "mark_client_paid", "mark_sub_paid"}
+
+# Active chlorine concentration or grams per unit for SOP-01 dosing
+CHLORINE_PRODUCTS: dict[str, dict[str, Any]] = {
+    "65pct_calcium_hypochlorite": {
+        "label": "65% Calcium Hypochlorite (Powder)",
+        "unit": "g",
+        "active_fraction": 0.65,
+        "mode": "powder",
+    },
+    "70pct_calcium_hypochlorite": {
+        "label": "70% Calcium Hypochlorite (HTH Powder)",
+        "unit": "g",
+        "active_fraction": 0.70,
+        "mode": "powder",
+    },
+    "55pct_nadcc_powder": {
+        "label": "55% Sodium Dichloroisocyanurate (NaDCC Powder)",
+        "unit": "g",
+        "active_fraction": 0.55,
+        "mode": "powder",
+    },
+    "33g_tablet": {
+        "label": "33g NaDCC Effervescent Tablet (~18.5g active Cl2)",
+        "unit": "tablets",
+        "active_grams_per_unit": 18.5,
+        "mode": "tablet",
+    },
+    "1_67g_tablet": {
+        "label": "1.67g Chlorine Tablet (~1.0g active Cl2)",
+        "unit": "tablets",
+        "active_grams_per_unit": 1.0,
+        "mode": "tablet",
+    },
+    "1pct_owm_solution": {
+        "label": "1% Chlorine Mother Solution (10g/L active Cl2)",
+        "unit": "mL",
+        "active_grams_per_liter": 10.0,
+        "mode": "solution",
+    },
+}
+
+CHLORINE_METHOD_ALIASES: dict[str, str] = {
+    "65%": "65pct_calcium_hypochlorite",
+    "65pct": "65pct_calcium_hypochlorite",
+    "70%": "70pct_calcium_hypochlorite",
+    "70pct": "70pct_calcium_hypochlorite",
+    "55%": "55pct_nadcc_powder",
+    "55pct": "55pct_nadcc_powder",
+    "33g": "33g_tablet",
+    "1.67g": "1_67g_tablet",
+    "1_67g": "1_67g_tablet",
+    "1%": "1pct_owm_solution",
+    "1pct_owm": "1pct_owm_solution",
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_iso() -> str:
+    return date.today().isoformat()
+
+
+def _round_2(val: Any) -> float:
+    return float(Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _round_3(val: Any) -> float:
+    return float(Decimal(str(val or 0)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+
+
+def _actor_role(actor: Mapping[str, Any]) -> str:
+    return normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in {"1", "true", "yes", "y", "ok"}
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 1. Access Audit Logging & Denial Helpers
+# ---------------------------------------------------------------------------
+
+def log_access_audit(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Optional[Mapping[str, Any]],
+    action: str,
+    resource_type: str,
+    resource_id: Optional[str] = None,
+    target_role: Optional[str] = None,
+    outcome: str = "allowed",
+    reason: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> str:
+    log_id = str(uuid.uuid4())
+    actor_user_id = str(actor["sub"]) if actor and actor.get("sub") else None
+    actor_role = _actor_role(actor) if actor else "anonymous"
+    safe_outcome = "denied" if outcome == "denied" else "allowed"
+    tenant_db.execute(
+        """
+        INSERT INTO access_audit_logs (
+            id, tenant_id, actor_user_id, actor_role, action, resource_type,
+            resource_id, target_role, outcome, reason, ip_address, metadata_json
+        )
+        VALUES (
+            :id, :tenant_id, :actor_user_id, :actor_role, :action, :resource_type,
+            :resource_id, :target_role, :outcome, :reason, :ip_address, :metadata_json
+        )
+        """,
+        {
+            "id": log_id,
+            "tenant_id": str(tenant_id),
+            "actor_user_id": actor_user_id,
+            "actor_role": actor_role or "unknown",
+            "action": action[:120],
+            "resource_type": resource_type[:64],
+            "resource_id": str(resource_id)[:120] if resource_id is not None else None,
+            "target_role": target_role[:32] if target_role else None,
+            "outcome": safe_outcome,
+            "reason": reason,
+            "ip_address": ip_address[:64] if ip_address else None,
+            "metadata_json": json.dumps(dict(metadata or {})),
+        },
+    )
+    tenant_db.commit()
+    return log_id
+
+
+def _deny(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    action: str,
+    resource_type: str,
+    resource_id: Optional[str] = None,
+    reason: str,
+    status_code: int = 403,
+    public_message: Optional[str] = None,
+) -> None:
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        outcome="denied",
+        reason=reason,
+    )
+    msg = public_message or ("Resource not found." if status_code == 404 else "Access denied.")
+    raise ServiceError(status_code, msg)
+
+
+def list_access_audit_logs(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    outcome: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="audit.read",
+            resource_type="access_audit_logs",
+            reason="Only vendor_admin may inspect security audit logs.",
+        )
+    if outcome in ("allowed", "denied"):
+        return tenant_db.fetch_all(
+            "SELECT * FROM access_audit_logs WHERE tenant_id = :tid AND outcome = :outcome ORDER BY created_at DESC",
+            {"tid": str(tenant_id), "outcome": outcome},
+        )
+    return tenant_db.fetch_all(
+        "SELECT * FROM access_audit_logs WHERE tenant_id = :tid ORDER BY created_at DESC",
+        {"tid": str(tenant_id)},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Zero-Knowledge Party Projection (DTO Firewalls)
+# ---------------------------------------------------------------------------
+
+def project_trip_for_vendor(trip: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(trip)
+    out["f04_ok"] = _as_bool(out.get("f04_ok"))
+    if out.get("seals_intact") is not None:
+        out["seals_intact"] = _as_bool(out.get("seals_intact"))
+    return out
+
+
+def project_trip_for_client(trip: Mapping[str, Any]) -> dict[str, Any]:
+    """Strips ALL subcontractor, tanker, driver, source-owner, and cost/margin fields."""
+    return {
+        "id": trip.get("id"),
+        "client_waybill_ref": trip.get("client_waybill_ref"),
+        "plan_id": trip.get("plan_id"),
+        "beneficiary_id": trip.get("beneficiary_id"),
+        "beneficiary_name": trip.get("beneficiary_name"),
+        "client_id": trip.get("client_id"),
+        "contract_id": trip.get("contract_id"),
+        "carrier_label": "Vendor Fleet",
+        "volume_loaded_l": trip.get("volume_loaded_l"),
+        "volume_received_l": trip.get("volume_received_l"),
+        "seals_intact": _as_bool(trip.get("seals_intact")) if trip.get("seals_intact") is not None else None,
+        "delivery_frc_mg_l": trip.get("delivery_frc_mg_l"),
+        "delivery_turbidity_ntu": trip.get("delivery_turbidity_ntu"),
+        "taste_ok": _as_bool(trip.get("taste_ok")) if trip.get("taste_ok") is not None else None,
+        "visual_ok": _as_bool(trip.get("visual_ok")) if trip.get("visual_ok") is not None else None,
+        "smell_ok": _as_bool(trip.get("smell_ok")) if trip.get("smell_ok") is not None else None,
+        "beneficiary_status": trip.get("beneficiary_status"),
+        "beneficiary_confirmed_at": trip.get("beneficiary_confirmed_at"),
+        "beneficiary_notes": trip.get("beneficiary_notes"),
+        "status": trip.get("status"),
+        "client_invoice_green_light": trip.get("client_invoice_green_light"),
+        "eta_at": trip.get("eta_at"),
+        "departed_at": trip.get("departed_at"),
+        "arrived_at": trip.get("arrived_at"),
+        "created_at": trip.get("created_at"),
+    }
+
+
+def project_trip_for_subcontractor(trip: Mapping[str, Any]) -> dict[str, Any]:
+    """Strips ALL client, contract, client_waybill_ref, LTA rate, invoice, and margin fields."""
+    ben_id = trip.get("beneficiary_id")
+    return {
+        "id": trip.get("id"),
+        "sub_job_ref": trip.get("sub_job_ref"),
+        "source_id": trip.get("source_id"),
+        "source_code": trip.get("source_code"),
+        "source_name": trip.get("source_name"),
+        "pickup_governorate": trip.get("source_governorate"),
+        "drop_point_code": f"SITE-{ben_id}" if ben_id is not None else None,
+        "drop_governorate": trip.get("beneficiary_governorate"),
+        "drop_district": trip.get("beneficiary_district"),
+        "subcontractor_id": trip.get("subcontractor_id"),
+        "tanker_id": trip.get("tanker_id"),
+        "plate_no": trip.get("plate_no"),
+        "driver_name": trip.get("driver_name"),
+        "driver_phone": trip.get("driver_phone"),
+        "f04_ok": _as_bool(trip.get("f04_ok")),
+        "f04_checked_at": trip.get("f04_checked_at"),
+        "volume_loaded_l": trip.get("volume_loaded_l"),
+        "chlorine_method": trip.get("chlorine_method"),
+        "chlorine_dosage_g": trip.get("chlorine_dosage_g"),
+        "contact_time_minutes": trip.get("contact_time_minutes"),
+        "source_frc_mg_l": trip.get("source_frc_mg_l"),
+        "source_turbidity_ntu": trip.get("source_turbidity_ntu"),
+        "top_hatch_seal_id": trip.get("top_hatch_seal_id"),
+        "discharge_valve_seal_id": trip.get("discharge_valve_seal_id"),
+        "departed_at": trip.get("departed_at"),
+        "arrived_at": trip.get("arrived_at"),
+        "seals_intact": _as_bool(trip.get("seals_intact")) if trip.get("seals_intact") is not None else None,
+        "volume_received_l": trip.get("volume_received_l"),
+        "status": trip.get("status"),
+        "subcontractor_payout_status": trip.get("subcontractor_payout_status"),
+        "eta_at": trip.get("eta_at"),
+        "created_at": trip.get("created_at"),
+    }
+
+
+def project_trip_for_source(trip: Mapping[str, Any]) -> dict[str, Any]:
+    """Strips ALL client identities, LTA pricing, subcontractor commercial terms, and beneficiary names."""
+    return {
+        "id": trip.get("id"),
+        "sub_job_ref": trip.get("sub_job_ref"),
+        "source_id": trip.get("source_id"),
+        "source_code": trip.get("source_code"),
+        "volume_loaded_l": trip.get("volume_loaded_l"),
+        "chlorine_method": trip.get("chlorine_method"),
+        "chlorine_dosage_g": trip.get("chlorine_dosage_g"),
+        "contact_time_minutes": trip.get("contact_time_minutes"),
+        "source_frc_mg_l": trip.get("source_frc_mg_l"),
+        "source_turbidity_ntu": trip.get("source_turbidity_ntu"),
+        "top_hatch_seal_id": trip.get("top_hatch_seal_id"),
+        "discharge_valve_seal_id": trip.get("discharge_valve_seal_id"),
+        "departed_at": trip.get("departed_at"),
+        "status": trip.get("status"),
+        "created_at": trip.get("created_at"),
+    }
+
+
+def project_trip_for_beneficiary(trip: Mapping[str, Any]) -> dict[str, Any]:
+    """Strips ALL subcontractor, source-owner, driver, and financial/rate fields."""
+    return {
+        "id": trip.get("id"),
+        "client_waybill_ref": trip.get("client_waybill_ref"),
+        "beneficiary_id": trip.get("beneficiary_id"),
+        "beneficiary_name": trip.get("beneficiary_name"),
+        "carrier_label": "Vendor Fleet",
+        "top_hatch_seal_id": trip.get("top_hatch_seal_id"),
+        "discharge_valve_seal_id": trip.get("discharge_valve_seal_id"),
+        "seals_intact": _as_bool(trip.get("seals_intact")) if trip.get("seals_intact") is not None else None,
+        "delivery_frc_mg_l": trip.get("delivery_frc_mg_l"),
+        "delivery_turbidity_ntu": trip.get("delivery_turbidity_ntu"),
+        "taste_ok": _as_bool(trip.get("taste_ok")) if trip.get("taste_ok") is not None else None,
+        "visual_ok": _as_bool(trip.get("visual_ok")) if trip.get("visual_ok") is not None else None,
+        "smell_ok": _as_bool(trip.get("smell_ok")) if trip.get("smell_ok") is not None else None,
+        "volume_received_l": trip.get("volume_received_l"),
+        "beneficiary_status": trip.get("beneficiary_status"),
+        "beneficiary_confirmed_at": trip.get("beneficiary_confirmed_at"),
+        "beneficiary_notes": trip.get("beneficiary_notes"),
+        "status": trip.get("status"),
+        "eta_at": trip.get("eta_at"),
+        "arrived_at": trip.get("arrived_at"),
+        "created_at": trip.get("created_at"),
+    }
+
+
+def project_trip_for_role(trip: Mapping[str, Any], role: str) -> dict[str, Any]:
+    canonical = normalize_role(role)
+    if canonical == "vendor_admin":
+        return project_trip_for_vendor(trip)
+    if canonical == "client_portal":
+        return project_trip_for_client(trip)
+    if canonical == "subcontractor_portal":
+        return project_trip_for_subcontractor(trip)
+    if canonical == "water_source_portal":
+        return project_trip_for_source(trip)
+    if canonical == "beneficiary_portal":
+        return project_trip_for_beneficiary(trip)
+    raise ServiceError(403, "Access denied.")
+
+
+def project_water_source_for_role(source: Mapping[str, Any], role: str) -> dict[str, Any]:
+    canonical = normalize_role(role)
+    if canonical == "vendor_admin":
+        return dict(source)
+    if canonical == "water_source_portal":
+        return {
+            "id": source.get("id"),
+            "name": source.get("name"),
+            "code": source.get("code"),
+            "governorate": source.get("governorate"),
+            "district": source.get("district"),
+            "gps_lat": source.get("gps_lat"),
+            "gps_lng": source.get("gps_lng"),
+            "authority_approval_no": source.get("authority_approval_no"),
+            "daily_capacity_m3": source.get("daily_capacity_m3"),
+            "cost_per_m3_usd": source.get("cost_per_m3_usd"),
+            "approval_status": source.get("approval_status"),
+            "is_backup": _as_bool(source.get("is_backup")),
+            "created_at": source.get("created_at"),
+        }
+    if canonical == "client_portal":
+        return {
+            "id": source.get("id"),
+            "code": source.get("code"),
+            "governorate": source.get("governorate"),
+            "district": source.get("district"),
+            "daily_capacity_m3": source.get("daily_capacity_m3"),
+            "approval_status": source.get("approval_status"),
+            "is_backup": _as_bool(source.get("is_backup")),
+        }
+    if canonical == "subcontractor_portal":
+        return {
+            "id": source.get("id"),
+            "code": source.get("code"),
+            "name": source.get("name"),
+            "governorate": source.get("governorate"),
+            "district": source.get("district"),
+            "gps_lat": source.get("gps_lat"),
+            "gps_lng": source.get("gps_lng"),
+            "approval_status": source.get("approval_status"),
+        }
+    raise ServiceError(403, "Access denied.")
+
+
+def project_quality_test_for_role(test: Mapping[str, Any], role: str) -> dict[str, Any]:
+    canonical = normalize_role(role)
+    if canonical == "vendor_admin":
+        return dict(test)
+    if canonical == "client_portal":
+        return {
+            "id": test.get("id"),
+            "source_id": test.get("source_id"),
+            "client_id": test.get("client_id"),
+            "contract_id": test.get("contract_id"),
+            "test_type": test.get("test_type"),
+            "ph": test.get("ph"),
+            "turbidity_ntu": test.get("turbidity_ntu"),
+            "frc_mg_l": test.get("frc_mg_l"),
+            "tds": test.get("tds"),
+            "fecal_coliform_cfu": test.get("fecal_coliform_cfu"),
+            "lab_name": test.get("lab_name"),
+            "certificate_ref": test.get("certificate_ref"),
+            "client_approval_status": test.get("client_approval_status"),
+            "client_approved_at": test.get("client_approved_at"),
+            "expires_at": test.get("expires_at"),
+            "created_at": test.get("created_at"),
+        }
+    if canonical == "water_source_portal":
+        return {
+            "id": test.get("id"),
+            "source_id": test.get("source_id"),
+            "test_type": test.get("test_type"),
+            "ph": test.get("ph"),
+            "turbidity_ntu": test.get("turbidity_ntu"),
+            "frc_mg_l": test.get("frc_mg_l"),
+            "tds": test.get("tds"),
+            "fecal_coliform_cfu": test.get("fecal_coliform_cfu"),
+            "lab_name": test.get("lab_name"),
+            "certificate_ref": test.get("certificate_ref"),
+            "client_approval_status": test.get("client_approval_status"),
+            "expires_at": test.get("expires_at"),
+            "created_at": test.get("created_at"),
+        }
+    raise ServiceError(403, "Access denied.")
+
+
+def project_settlement_for_role(entry: Mapping[str, Any], role: str) -> dict[str, Any]:
+    canonical = normalize_role(role)
+    if canonical == "vendor_admin":
+        return dict(entry)
+    if canonical == "client_portal":
+        return {
+            "id": entry.get("id"),
+            "trip_id": entry.get("trip_id"),
+            "client_invoice_id": entry.get("client_invoice_id"),
+            "client_id": entry.get("client_id"),
+            "vendor_bank_account_id": entry.get("vendor_bank_account_id"),
+            "client_amount_usd": entry.get("client_amount_usd"),
+            "client_invoice_green_light": entry.get("client_invoice_green_light"),
+            "reference_no": entry.get("reference_no"),
+            "updated_at": entry.get("updated_at"),
+        }
+    if canonical == "subcontractor_portal":
+        return {
+            "id": entry.get("id"),
+            "trip_id": entry.get("trip_id"),
+            "subcontractor_invoice_id": entry.get("subcontractor_invoice_id"),
+            "subcontractor_id": entry.get("subcontractor_id"),
+            "subcontractor_bank_account_id": entry.get("subcontractor_bank_account_id"),
+            "subcontractor_amount_usd": entry.get("subcontractor_amount_usd"),
+            "subcontractor_payout_status": entry.get("subcontractor_payout_status"),
+            "reference_no": entry.get("reference_no"),
+            "updated_at": entry.get("updated_at"),
+        }
+    raise ServiceError(403, "Access denied.")
+
+
+def project_user_safe(user: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(user["id"]),
+        "email": user.get("email"),
+        "full_name": user.get("full_name"),
+        "role": user.get("role"),
+        "canonical_role": normalize_role(str(user.get("role") or "")),
+        "org_name": user.get("org_name"),
+        "vendor_id": user.get("vendor_id"),
+        "client_id": user.get("client_id"),
+        "subcontractor_id": user.get("subcontractor_id"),
+        "source_id": user.get("source_id"),
+        "beneficiary_id": user.get("beneficiary_id"),
+        "created_by_user_id": user.get("created_by_user_id"),
+        "is_active": _as_bool(user.get("is_active", True)),
+        "created_at": user.get("created_at"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. SOP-01 Chlorination Dosage Calculator
+# ---------------------------------------------------------------------------
+
+def calculate_chlorination_dosage(
+    *,
+    volume_m3: float,
+    product: str = "65pct_calcium_hypochlorite",
+    target_dose_mg_l: float = 1.0,
+) -> dict[str, Any]:
+    vol = float(volume_m3)
+    dose = float(target_dose_mg_l)
+    if vol <= 0:
+        raise ServiceError(400, "volume_m3 must be greater than 0.")
+    if dose < 0.2 or dose > 10.0:
+        raise ServiceError(400, "target_dose_mg_l must be between 0.2 and 10.0 mg/L.")
+
+    key = product.strip().lower()
+    key = CHLORINE_METHOD_ALIASES.get(key, key)
+    spec = CHLORINE_PRODUCTS.get(key)
+    if spec is None:
+        raise ServiceError(
+            400,
+            f"Unsupported chlorine product '{product}'. Supported: {sorted(CHLORINE_PRODUCTS.keys())}",
+        )
+
+    def _compute_for_m3(m3: float) -> dict[str, Any]:
+        liters = m3 * 1000.0
+        active_cl2_g = (liters * dose) / 1000.0
+        if spec["mode"] == "powder":
+            amount = _round_2(active_cl2_g / spec["active_fraction"])
+        elif spec["mode"] == "tablet":
+            amount = _round_2(active_cl2_g / spec["active_grams_per_unit"])
+        else:
+            amount = _round_2((active_cl2_g / spec["active_grams_per_liter"]) * 1000.0)
+        return {
+            "volume_m3": _round_2(m3),
+            "volume_liters": int(round(liters)),
+            "active_chlorine_g": _round_2(active_cl2_g),
+            "required_amount": amount,
+            "unit": spec["unit"],
+        }
+
+    return {
+        "product": key,
+        "label": spec["label"],
+        "target_dose_mg_l": dose,
+        "target_post_contact_frc_range_mg_l": {"min": FRC_MIN_MG_L, "max": FRC_MAX_MG_L},
+        "minimum_contact_time_minutes": MIN_CONTACT_TIME_MINUTES,
+        "calculation": _compute_for_m3(vol),
+        "reference_table": [_compute_for_m3(ref) for ref in (10.0, 15.0, 20.0)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Hierarchical User Provisioning
+# ---------------------------------------------------------------------------
+
+def create_portal_user(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    target_role = str(payload.get("role", "")).strip()
+    canonical_target = normalize_role(target_role)
+    email = str(payload.get("email", "")).strip().lower()
+    full_name = str(payload.get("full_name", "")).strip()
+    org_name = str(payload.get("org_name", "")).strip()
+    password = str(payload.get("password", ""))
+    target_client_id = payload.get("client_id")
+    target_sub_id = payload.get("subcontractor_id")
+    target_source_id = payload.get("source_id")
+    target_ben_id = payload.get("beneficiary_id")
+    target_vendor_id = payload.get("vendor_id")
+
+    if canonical_target not in CANONICAL_PORTAL_ROLES:
+        raise ServiceError(400, f"Invalid role '{target_role}'.")
+
+    # Resolve client_id from beneficiary facility when creating beneficiary_portal users
+    if target_ben_id is not None:
+        fac = tenant_db.fetch_one(
+            "SELECT id, client_id FROM health_facilities WHERE id = :id",
+            {"id": int(target_ben_id)},
+        )
+        if not fac:
+            raise ServiceError(404, "Beneficiary facility not found.")
+        if target_client_id and fac.get("client_id") and str(target_client_id) != str(fac["client_id"]):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="user.create",
+                resource_type="user",
+                resource_id=str(target_ben_id),
+                reason="beneficiary_id does not belong to specified client_id.",
+            )
+        target_client_id = target_client_id or fac.get("client_id")
+
+    if not can_provision_role(actor, canonical_target, target_client_id=str(target_client_id) if target_client_id else None):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="user.create",
+            resource_type="user",
+            resource_id=str(target_client_id or target_ben_id or ""),
+            reason=f"Role '{_actor_role(actor)}' is not allowed to provision '{canonical_target}' for this scope.",
+        )
+
+    if not email or "@" not in email or not full_name or not org_name:
+        raise ServiceError(400, "Valid email, full_name, and org_name are required.")
+    try:
+        pw_hash = hash_password_scrypt(password)
+    except ValueError as exc:
+        raise ServiceError(400, str(exc))
+
+    existing = tenant_db.fetch_one("SELECT id FROM users WHERE lower(email) = :email", {"email": email})
+    if existing:
+        raise ServiceError(409, "A user with this email already exists.")
+
+    uid = str(uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO users (
+            id, email, password_hash, full_name, role, org_name,
+            vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
+            created_by_user_id, is_active
+        )
+        VALUES (
+            :id, :email, :password_hash, :full_name, :role, :org_name,
+            :vendor_id, :client_id, :subcontractor_id, :source_id, :beneficiary_id,
+            :created_by_user_id, TRUE
+        )
+        """,
+        {
+            "id": uid,
+            "email": email,
+            "password_hash": pw_hash,
+            "full_name": full_name,
+            "role": canonical_target,
+            "org_name": org_name,
+            "vendor_id": str(target_vendor_id) if target_vendor_id else None,
+            "client_id": str(target_client_id) if target_client_id else None,
+            "subcontractor_id": str(target_sub_id) if target_sub_id else None,
+            "source_id": str(target_source_id) if target_source_id else None,
+            "beneficiary_id": int(target_ben_id) if target_ben_id is not None else None,
+            "created_by_user_id": str(actor.get("sub")) if actor.get("sub") else None,
+        },
+    )
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.create",
+        resource_type="user",
+        resource_id=uid,
+        target_role=canonical_target,
+        outcome="allowed",
+        metadata={"client_id": target_client_id, "beneficiary_id": target_ben_id},
+    )
+    created = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": uid}) or {}
+    return project_user_safe(created)
+
+
+def list_portal_users(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        rows = tenant_db.fetch_all("SELECT * FROM users ORDER BY created_at DESC")
+        return [project_user_safe(r) for r in rows]
+    if role == "client_portal":
+        client_id = str(actor.get("client_id") or "").strip()
+        if not client_id:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT * FROM users
+            WHERE client_id = :cid AND role IN ('client_portal', 'client', 'client_who', 'beneficiary_portal')
+            ORDER BY created_at DESC
+            """,
+            {"cid": client_id},
+        )
+        return [project_user_safe(r) for r in rows]
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.list",
+        resource_type="user",
+        reason=f"Role '{role}' cannot list tenant users.",
+    )
+    return []
+
+
+# ---------------------------------------------------------------------------
+# 5. Water Sources & Water Quality Lab Tests (Client Approval Gate)
+# ---------------------------------------------------------------------------
+
+def create_water_source(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_source.create",
+            resource_type="water_source",
+            reason="Only vendor_admin can register water sources.",
+        )
+    name = str(payload.get("name", "")).strip()
+    code = str(payload.get("code", "")).strip().upper()
+    gov = str(payload.get("governorate", "")).strip()
+    vendor_id = str(payload.get("vendor_id") or actor.get("vendor_id") or tenant_id)
+    if not name or not code or not gov:
+        raise ServiceError(400, "name, code, and governorate are required.")
+    src_id = str(payload.get("id") or uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO water_sources (
+            id, tenant_id, vendor_id, name, code, governorate, district,
+            gps_lat, gps_lng, owner_name, owner_phone, authority_approval_no,
+            daily_capacity_m3, cost_per_m3_usd, approval_status, is_backup
+        )
+        VALUES (
+            :id, :tenant_id, :vendor_id, :name, :code, :governorate, :district,
+            :gps_lat, :gps_lng, :owner_name, :owner_phone, :authority_approval_no,
+            :daily_capacity_m3, :cost_per_m3_usd, 'pending_test', :is_backup
+        )
+        """,
+        {
+            "id": src_id,
+            "tenant_id": str(tenant_id),
+            "vendor_id": vendor_id,
+            "name": name,
+            "code": code,
+            "governorate": gov,
+            "district": payload.get("district"),
+            "gps_lat": payload.get("gps_lat"),
+            "gps_lng": payload.get("gps_lng"),
+            "owner_name": payload.get("owner_name"),
+            "owner_phone": payload.get("owner_phone"),
+            "authority_approval_no": payload.get("authority_approval_no"),
+            "daily_capacity_m3": float(payload.get("daily_capacity_m3") or 0),
+            "cost_per_m3_usd": float(payload.get("cost_per_m3_usd") or 0),
+            "is_backup": bool(payload.get("is_backup", False)),
+        },
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM water_sources WHERE id = :id", {"id": src_id}) or {}
+    return project_water_source_for_role(row, "vendor_admin")
+
+
+def list_water_sources(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "beneficiary_portal":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_source.list",
+            resource_type="water_source",
+            reason="Beneficiaries cannot list water sources.",
+        )
+    if role == "water_source_portal":
+        src_id = str(actor.get("source_id") or "").strip()
+        if not src_id:
+            return []
+        rows = tenant_db.fetch_all("SELECT * FROM water_sources WHERE id = :id", {"id": src_id})
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        if not cid:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT DISTINCT ws.* FROM water_sources ws
+            JOIN water_quality_tests wt ON wt.source_id = ws.id
+            WHERE wt.client_id = :cid
+            ORDER BY ws.created_at DESC
+            """,
+            {"cid": cid},
+        )
+    elif role == "subcontractor_portal":
+        sub_id = str(actor.get("subcontractor_id") or "").strip()
+        if not sub_id:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT DISTINCT ws.* FROM water_sources ws
+            JOIN dispatch_trips dt ON dt.source_id = ws.id
+            WHERE dt.subcontractor_id = :sid
+            ORDER BY ws.created_at DESC
+            """,
+            {"sid": sub_id},
+        )
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM water_sources ORDER BY created_at DESC")
+    return [project_water_source_for_role(r, role) for r in rows]
+
+
+def _check_lab_bounds(ph: Optional[float], turbidity: Optional[float], cfu: Optional[float]) -> list[str]:
+    issues: list[str] = []
+    if ph is None or float(ph) < PH_MIN or float(ph) > PH_MAX:
+        issues.append(f"pH must be between {PH_MIN} and {PH_MAX}")
+    if turbidity is None or float(turbidity) >= TURBIDITY_MAX_NTU:
+        issues.append(f"turbidity_ntu must be < {TURBIDITY_MAX_NTU} NTU")
+    if cfu is None or float(cfu) > FECAL_COLIFORM_MAX_CFU:
+        issues.append("fecal_coliform_cfu must be 0")
+    return issues
+
+
+def submit_water_quality_test(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    source_id = str(payload.get("source_id", "")).strip()
+    client_id = str(payload.get("client_id", "")).strip()
+    if role == "water_source_portal":
+        if not has_party_scope_access(actor, resource_source_id=source_id):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="water_quality_test.submit",
+                resource_type="water_quality_test",
+                resource_id=source_id,
+                reason="Source portal user cannot submit test for another water source.",
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_quality_test.submit",
+            resource_type="water_quality_test",
+            reason=f"Role '{role}' cannot submit lab quality tests.",
+        )
+
+    test_type = str(payload.get("test_type", "baseline")).strip().lower()
+    if test_type not in VALID_TEST_TYPES:
+        raise ServiceError(400, f"Invalid test_type '{test_type}'.")
+    lab_name = str(payload.get("lab_name", "")).strip()
+    cert_ref = str(payload.get("certificate_ref", "")).strip()
+    if not source_id or not client_id or not lab_name or not cert_ref:
+        raise ServiceError(400, "source_id, client_id, lab_name, and certificate_ref are required.")
+
+    src = tenant_db.fetch_one("SELECT id FROM water_sources WHERE id = :id", {"id": source_id})
+    if not src:
+        raise ServiceError(404, "Water source not found.")
+
+    test_id = str(uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO water_quality_tests (
+            id, source_id, client_id, contract_id, test_type,
+            ph, turbidity_ntu, frc_mg_l, tds, fecal_coliform_cfu,
+            lab_name, certificate_ref, submitted_by_vendor_id,
+            client_approval_status, expires_at
+        )
+        VALUES (
+            :id, :source_id, :client_id, :contract_id, :test_type,
+            :ph, :turbidity_ntu, :frc_mg_l, :tds, :fecal_coliform_cfu,
+            :lab_name, :certificate_ref, :submitted_by_vendor_id,
+            'pending', :expires_at
+        )
+        """,
+        {
+            "id": test_id,
+            "source_id": source_id,
+            "client_id": client_id,
+            "contract_id": payload.get("contract_id"),
+            "test_type": test_type,
+            "ph": payload.get("ph"),
+            "turbidity_ntu": payload.get("turbidity_ntu"),
+            "frc_mg_l": payload.get("frc_mg_l"),
+            "tds": payload.get("tds"),
+            "fecal_coliform_cfu": payload.get("fecal_coliform_cfu"),
+            "lab_name": lab_name,
+            "certificate_ref": cert_ref,
+            "submitted_by_vendor_id": str(actor.get("vendor_id") or tenant_id),
+            "expires_at": payload.get("expires_at"),
+        },
+    )
+    tenant_db.execute(
+        "UPDATE water_sources SET approval_status = 'pending_client_approval' WHERE id = :id",
+        {"id": source_id},
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM water_quality_tests WHERE id = :id", {"id": test_id}) or {}
+    return project_quality_test_for_role(row, role)
+
+
+def list_water_quality_tests(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        rows = tenant_db.fetch_all("SELECT * FROM water_quality_tests ORDER BY created_at DESC")
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM water_quality_tests WHERE client_id = :cid ORDER BY created_at DESC",
+            {"cid": cid},
+        ) if cid else []
+    elif role == "water_source_portal":
+        sid = str(actor.get("source_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM water_quality_tests WHERE source_id = :sid ORDER BY created_at DESC",
+            {"sid": sid},
+        ) if sid else []
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_quality_test.list",
+            resource_type="water_quality_test",
+            reason=f"Role '{role}' cannot access lab quality tests.",
+        )
+        return []
+    return [project_quality_test_for_role(r, role) for r in rows]
+
+
+def review_water_quality_test(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    test_id: str,
+    decision: str,
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    clean_decision = decision.strip().lower()
+    if clean_decision not in VALID_CLIENT_REVIEW:
+        raise ServiceError(400, "decision must be 'approved' or 'rejected'.")
+
+    test = tenant_db.fetch_one("SELECT * FROM water_quality_tests WHERE id = :id", {"id": test_id})
+    if not test:
+        raise ServiceError(404, "Water quality test not found.")
+
+    if role == "client_portal":
+        if not has_party_scope_access(actor, resource_client_id=str(test["client_id"])):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="water_quality_test.review",
+                resource_type="water_quality_test",
+                resource_id=test_id,
+                reason="Client cannot review water quality tests belonging to another client.",
+                status_code=404,
+            )
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_quality_test.review",
+            resource_type="water_quality_test",
+            resource_id=test_id,
+            reason=f"Role '{role}' cannot approve/reject water quality tests (client_portal required).",
+        )
+
+    if clean_decision == "approved":
+        issues = _check_lab_bounds(
+            test.get("ph"),
+            test.get("turbidity_ntu"),
+            test.get("fecal_coliform_cfu"),
+        )
+        if issues:
+            raise ServiceError(
+                409,
+                f"Cannot approve water quality test outside compliance bounds: {'; '.join(issues)}.",
+            )
+
+    tenant_db.execute(
+        """
+        UPDATE water_quality_tests
+        SET client_approval_status = :status,
+            client_approved_by = :by_user,
+            client_approved_at = :approved_at
+        WHERE id = :id
+        """,
+        {
+            "status": clean_decision,
+            "by_user": str(actor.get("sub")) if actor.get("sub") else None,
+            "approved_at": _now_iso(),
+            "id": test_id,
+        },
+    )
+    tenant_db.execute(
+        "UPDATE water_sources SET approval_status = :status WHERE id = :sid",
+        {"status": clean_decision, "sid": str(test["source_id"])},
+    )
+    if clean_decision == "rejected":
+        _create_capa_internal(
+            tenant_db,
+            source_id=str(test["source_id"]),
+            incident_type="water_quality",
+            severity="high",
+            root_cause=f"Client rejected water quality test {test['certificate_ref']}.",
+        )
+    tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM water_quality_tests WHERE id = :id", {"id": test_id}) or {}
+    return project_quality_test_for_role(updated, role)
+
+
+def assert_source_approved_for_client(tenant_db: DBAdapter, source_id: str, client_id: str) -> None:
+    src = tenant_db.fetch_one("SELECT id, approval_status FROM water_sources WHERE id = :id", {"id": source_id})
+    if not src or src["approval_status"] != "approved":
+        raise ServiceError(
+            409,
+            "Source Approval Gate blocked dispatch: water source is not approved.",
+        )
+    today = _today_iso()
+    test = tenant_db.fetch_one(
+        """
+        SELECT * FROM water_quality_tests
+        WHERE source_id = :sid
+          AND client_id = :cid
+          AND client_approval_status = 'approved'
+          AND (expires_at IS NULL OR expires_at >= :today)
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        {"sid": source_id, "cid": client_id, "today": today},
+    )
+    if not test:
+        raise ServiceError(
+            409,
+            "Source Approval Gate blocked dispatch: no active client-approved water quality test found.",
+        )
+    issues = _check_lab_bounds(
+        test.get("ph"),
+        test.get("turbidity_ntu"),
+        test.get("fecal_coliform_cfu"),
+    )
+    if issues:
+        raise ServiceError(
+            409,
+            f"Source Approval Gate blocked dispatch: approved lab test fails bounds ({'; '.join(issues)}).",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6. Fleet Tankers & Readiness Gate
+# ---------------------------------------------------------------------------
+
+def register_fleet_tanker(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    sub_id = str(payload.get("subcontractor_id") or actor.get("subcontractor_id") or "").strip()
+    if role == "subcontractor_portal":
+        if not has_party_scope_access(actor, resource_subcontractor_id=sub_id):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="fleet_tanker.create",
+                resource_type="fleet_tanker",
+                resource_id=sub_id,
+                reason="Subcontractor cannot register tankers under another subcontractor.",
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="fleet_tanker.create",
+            resource_type="fleet_tanker",
+            reason=f"Role '{role}' cannot register fleet tankers.",
+        )
+
+    plate_no = str(payload.get("plate_no", "")).strip().upper()
+    cap = float(payload.get("capacity_m3") or 0)
+    f01_status = str(payload.get("quarterly_f01_status", "pass")).strip().lower()
+    if not sub_id or not plate_no or cap <= 0:
+        raise ServiceError(400, "subcontractor_id, plate_no, and positive capacity_m3 are required.")
+    if f01_status not in VALID_F01_STATUSES:
+        raise ServiceError(400, f"Invalid quarterly_f01_status '{f01_status}'.")
+
+    tk_id = str(payload.get("id") or uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO fleet_tankers (
+            id, subcontractor_id, plate_no, internal_code, capacity_m3,
+            tank_material, is_backup_fleet, last_sterilization_date,
+            next_sterilization_due, quarterly_f01_status, quarterly_f01_due, active
+        )
+        VALUES (
+            :id, :subcontractor_id, :plate_no, :internal_code, :capacity_m3,
+            :tank_material, :is_backup_fleet, :last_sterilization_date,
+            :next_sterilization_due, :quarterly_f01_status, :quarterly_f01_due, :active
+        )
+        """,
+        {
+            "id": tk_id,
+            "subcontractor_id": sub_id,
+            "plate_no": plate_no,
+            "internal_code": payload.get("internal_code"),
+            "capacity_m3": cap,
+            "tank_material": payload.get("tank_material"),
+            "is_backup_fleet": bool(payload.get("is_backup_fleet", False)),
+            "last_sterilization_date": payload.get("last_sterilization_date"),
+            "next_sterilization_due": payload.get("next_sterilization_due"),
+            "quarterly_f01_status": f01_status,
+            "quarterly_f01_due": payload.get("quarterly_f01_due"),
+            "active": bool(payload.get("active", True)),
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM fleet_tankers WHERE id = :id", {"id": tk_id}) or {}
+
+
+def list_fleet_tankers(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        return tenant_db.fetch_all("SELECT * FROM fleet_tankers ORDER BY created_at DESC")
+    if role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or "").strip()
+        if not sid:
+            return []
+        return tenant_db.fetch_all(
+            "SELECT * FROM fleet_tankers WHERE subcontractor_id = :sid ORDER BY created_at DESC",
+            {"sid": sid},
+        )
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="fleet_tanker.list",
+        resource_type="fleet_tanker",
+        reason=f"Role '{role}' cannot view subcontractor fleet tankers.",
+    )
+    return []
+
+
+def update_fleet_tanker(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    tanker_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    tk = tenant_db.fetch_one("SELECT * FROM fleet_tankers WHERE id = :id", {"id": tanker_id})
+    if not tk:
+        raise ServiceError(404, "Fleet tanker not found.")
+    role = _actor_role(actor)
+    if role == "subcontractor_portal":
+        if not has_party_scope_access(actor, resource_subcontractor_id=str(tk["subcontractor_id"])):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="fleet_tanker.update",
+                resource_type="fleet_tanker",
+                resource_id=tanker_id,
+                reason="Subcontractor cannot modify another subcontractor's tanker.",
+                status_code=404,
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="fleet_tanker.update",
+            resource_type="fleet_tanker",
+            resource_id=tanker_id,
+            reason=f"Role '{role}' cannot update fleet tankers.",
+        )
+
+    new_f01 = str(payload.get("quarterly_f01_status", tk["quarterly_f01_status"])).strip().lower()
+    if new_f01 not in VALID_F01_STATUSES:
+        raise ServiceError(400, f"Invalid quarterly_f01_status '{new_f01}'.")
+    tenant_db.execute(
+        """
+        UPDATE fleet_tankers
+        SET quarterly_f01_status = :f01,
+            quarterly_f01_due = :f01_due,
+            last_sterilization_date = :last_ster,
+            next_sterilization_due = :next_ster,
+            active = :active
+        WHERE id = :id
+        """,
+        {
+            "f01": new_f01,
+            "f01_due": payload.get("quarterly_f01_due", tk.get("quarterly_f01_due")),
+            "last_ster": payload.get("last_sterilization_date", tk.get("last_sterilization_date")),
+            "next_ster": payload.get("next_sterilization_due", tk.get("next_sterilization_due")),
+            "active": bool(payload.get("active", tk.get("active", True))),
+            "id": tanker_id,
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM fleet_tankers WHERE id = :id", {"id": tanker_id}) or {}
+
+
+def assert_tanker_ready_for_dispatch(tenant_db: DBAdapter, tanker_id: str) -> None:
+    tk = tenant_db.fetch_one("SELECT * FROM fleet_tankers WHERE id = :id", {"id": tanker_id})
+    if not tk or not _as_bool(tk.get("active", True)):
+        raise ServiceError(409, "Fleet Readiness Gate blocked dispatch: tanker is inactive or missing.")
+    if tk.get("quarterly_f01_status") != "pass":
+        raise ServiceError(
+            409,
+            f"Fleet Readiness Gate blocked dispatch: tanker F-01 status is '{tk.get('quarterly_f01_status')}'.",
+        )
+    today = _today_iso()
+    f01_due = tk.get("quarterly_f01_due")
+    if f01_due and str(f01_due)[:10] < today:
+        raise ServiceError(409, "Fleet Readiness Gate blocked dispatch: quarterly F-01 inspection is expired.")
+    ster_due = tk.get("next_sterilization_due")
+    if ster_due and str(ster_due)[:10] < today:
+        raise ServiceError(409, "Fleet Readiness Gate blocked dispatch: tanker sterilization is expired.")
+
+
+# ---------------------------------------------------------------------------
+# 7. Monthly Plans & CAPA Helper
+# ---------------------------------------------------------------------------
+
+def _create_capa_internal(
+    tenant_db: DBAdapter,
+    *,
+    trip_id: Optional[str] = None,
+    source_id: Optional[str] = None,
+    tanker_id: Optional[str] = None,
+    incident_type: str,
+    severity: str = "high",
+    sla_hours: int = DEFAULT_CAPA_SLA_HOURS,
+    root_cause: Optional[str] = None,
+) -> dict[str, Any]:
+    capa_id = str(uuid.uuid4())
+    due_at = (datetime.now(timezone.utc) + timedelta(hours=int(sla_hours))).isoformat()
+    tenant_db.execute(
+        """
+        INSERT INTO capa_incidents (
+            id, trip_id, source_id, tanker_id, incident_type,
+            severity, sla_hours, root_cause, status, due_at
+        )
+        VALUES (
+            :id, :trip_id, :source_id, :tanker_id, :incident_type,
+            :severity, :sla_hours, :root_cause, 'open', :due_at
+        )
+        """,
+        {
+            "id": capa_id,
+            "trip_id": trip_id,
+            "source_id": source_id,
+            "tanker_id": tanker_id,
+            "incident_type": incident_type,
+            "severity": severity,
+            "sla_hours": int(sla_hours),
+            "root_cause": root_cause,
+            "due_at": due_at,
+        },
+    )
+    return tenant_db.fetch_one("SELECT * FROM capa_incidents WHERE id = :id", {"id": capa_id}) or {}
+
+
+def create_monthly_plan(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    client_id = str(payload.get("client_id") or actor.get("client_id") or "").strip()
+    if role == "client_portal":
+        if not has_party_scope_access(actor, resource_client_id=client_id):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="monthly_plan.create",
+                resource_type="monthly_plan",
+                resource_id=client_id,
+                reason="Client cannot create plans for another client.",
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="monthly_plan.create",
+            resource_type="monthly_plan",
+            reason=f"Role '{role}' cannot create monthly plans.",
+        )
+
+    plan_id = str(payload.get("id") or uuid.uuid4())
+    status = str(payload.get("status", "approved")).strip().lower()
+    if status not in VALID_PLAN_STATUSES:
+        raise ServiceError(400, f"Invalid plan status '{status}'.")
+    tenant_db.execute(
+        """
+        INSERT INTO monthly_plans (
+            id, client_id, contract_id, beneficiary_id, month_yyyy_mm,
+            target_liters, approved_source_id, assigned_subcontractor_id, status
+        )
+        VALUES (
+            :id, :client_id, :contract_id, :beneficiary_id, :month_yyyy_mm,
+            :target_liters, :approved_source_id, :assigned_subcontractor_id, :status
+        )
+        """,
+        {
+            "id": plan_id,
+            "client_id": client_id,
+            "contract_id": str(payload["contract_id"]),
+            "beneficiary_id": int(payload["beneficiary_id"]),
+            "month_yyyy_mm": str(payload["month_yyyy_mm"]),
+            "target_liters": int(payload["target_liters"]),
+            "approved_source_id": payload.get("approved_source_id"),
+            "assigned_subcontractor_id": payload.get("assigned_subcontractor_id") if role == "vendor_admin" else None,
+            "status": status,
+        },
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM monthly_plans WHERE id = :id", {"id": plan_id}) or {}
+    if role == "client_portal":
+        row.pop("assigned_subcontractor_id", None)
+    return row
+
+
+def list_monthly_plans(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        return tenant_db.fetch_all("SELECT * FROM monthly_plans ORDER BY created_at DESC")
+    if role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM monthly_plans WHERE client_id = :cid ORDER BY created_at DESC",
+            {"cid": cid},
+        ) if cid else []
+        for r in rows:
+            r.pop("assigned_subcontractor_id", None)
+        return rows
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="monthly_plan.list",
+        resource_type="monthly_plan",
+        reason=f"Role '{role}' cannot access monthly plans.",
+    )
+    return []
+
+
+# ---------------------------------------------------------------------------
+# 8. Dispatch Trips (F-04 -> F-05 -> F-06 -> Dual Settlement Gates)
+# ---------------------------------------------------------------------------
+
+_TRIP_SELECT_SQL = """
+    SELECT
+        dt.*,
+        ws.name AS source_name,
+        ws.code AS source_code,
+        ws.governorate AS source_governorate,
+        hf.name AS beneficiary_name,
+        hf.governorate AS beneficiary_governorate,
+        hf.district AS beneficiary_district,
+        ft.plate_no AS plate_no
+    FROM dispatch_trips dt
+    JOIN water_sources ws ON ws.id = dt.source_id
+    JOIN health_facilities hf ON hf.id = dt.beneficiary_id
+    JOIN fleet_tankers ft ON ft.id = dt.tanker_id
+"""
+
+
+def _fetch_trip_enriched(tenant_db: DBAdapter, trip_id: str) -> Optional[dict[str, Any]]:
+    return tenant_db.fetch_one(f"{_TRIP_SELECT_SQL} WHERE dt.id = :id", {"id": trip_id})
+
+
+def create_dispatch_trip(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.create",
+            resource_type="dispatch_trip",
+            reason="Only vendor_admin can dispatch trips.",
+        )
+
+    source_id = str(payload.get("source_id", "")).strip()
+    sub_id = str(payload.get("subcontractor_id", "")).strip()
+    tanker_id = str(payload.get("tanker_id", "")).strip()
+    client_id = str(payload.get("client_id", "")).strip()
+    ben_id = int(payload.get("beneficiary_id") or 0)
+    driver_name = str(payload.get("driver_name", "")).strip()
+    if not all([source_id, sub_id, tanker_id, client_id, ben_id > 0, driver_name]):
+        raise ServiceError(
+            400,
+            "source_id, subcontractor_id, tanker_id, client_id, beneficiary_id, and driver_name are required.",
+        )
+
+    # Hard Compliance Gates before dispatch creation
+    assert_source_approved_for_client(tenant_db, source_id, client_id)
+    assert_tanker_ready_for_dispatch(tenant_db, tanker_id)
+
+    trip_id = str(uuid.uuid4())
+    short_id = uuid.uuid4().hex[:8].upper()
+    waybill_no = str(payload.get("waybill_no") or f"WB-{short_id}")
+    client_ref = str(payload.get("client_waybill_ref") or f"CL-WB-{short_id}")
+    sub_ref = str(payload.get("sub_job_ref") or f"JOB-{short_id}")
+
+    tenant_db.execute(
+        """
+        INSERT INTO dispatch_trips (
+            id, waybill_no, client_waybill_ref, sub_job_ref, plan_id,
+            source_id, subcontractor_id, tanker_id, beneficiary_id, client_id, contract_id,
+            driver_name, driver_phone, status,
+            client_invoice_green_light, subcontractor_payout_status, eta_at
+        )
+        VALUES (
+            :id, :waybill_no, :client_waybill_ref, :sub_job_ref, :plan_id,
+            :source_id, :subcontractor_id, :tanker_id, :beneficiary_id, :client_id, :contract_id,
+            :driver_name, :driver_phone, 'scheduled',
+            'locked', 'pending_proof', :eta_at
+        )
+        """,
+        {
+            "id": trip_id,
+            "waybill_no": waybill_no,
+            "client_waybill_ref": client_ref,
+            "sub_job_ref": sub_ref,
+            "plan_id": payload.get("plan_id"),
+            "source_id": source_id,
+            "subcontractor_id": sub_id,
+            "tanker_id": tanker_id,
+            "beneficiary_id": ben_id,
+            "client_id": client_id,
+            "contract_id": payload.get("contract_id"),
+            "driver_name": driver_name,
+            "driver_phone": payload.get("driver_phone"),
+            "eta_at": payload.get("eta_at"),
+        },
+    )
+    tenant_db.commit()
+    return project_trip_for_vendor(_fetch_trip_enriched(tenant_db, trip_id) or {})
+
+
+def list_dispatch_trips(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        rows = tenant_db.fetch_all(f"{_TRIP_SELECT_SQL} ORDER BY dt.created_at DESC")
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            f"{_TRIP_SELECT_SQL} WHERE dt.client_id = :cid ORDER BY dt.created_at DESC",
+            {"cid": cid},
+        ) if cid else []
+    elif role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            f"{_TRIP_SELECT_SQL} WHERE dt.subcontractor_id = :sid ORDER BY dt.created_at DESC",
+            {"sid": sid},
+        ) if sid else []
+    elif role == "water_source_portal":
+        src_id = str(actor.get("source_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            f"{_TRIP_SELECT_SQL} WHERE dt.source_id = :src ORDER BY dt.created_at DESC",
+            {"src": src_id},
+        ) if src_id else []
+    elif role == "beneficiary_portal":
+        ben_id = actor.get("beneficiary_id")
+        cid = str(actor.get("client_id") or "").strip()
+        if ben_id is None:
+            rows = []
+        elif cid:
+            rows = tenant_db.fetch_all(
+                f"{_TRIP_SELECT_SQL} WHERE dt.beneficiary_id = :bid AND dt.client_id = :cid ORDER BY dt.created_at DESC",
+                {"bid": int(ben_id), "cid": cid},
+            )
+        else:
+            rows = tenant_db.fetch_all(
+                f"{_TRIP_SELECT_SQL} WHERE dt.beneficiary_id = :bid ORDER BY dt.created_at DESC",
+                {"bid": int(ben_id)},
+            )
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.list",
+            resource_type="dispatch_trip",
+            reason="Unknown role.",
+        )
+        return []
+    return [project_trip_for_role(r, role) for r in rows]
+
+
+def get_dispatch_trip(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+) -> dict[str, Any]:
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Resource not found.")
+    if not has_party_scope_access(
+        actor,
+        resource_client_id=str(trip["client_id"]),
+        resource_subcontractor_id=str(trip["subcontractor_id"]),
+        resource_source_id=str(trip["source_id"]),
+        resource_beneficiary_id=trip["beneficiary_id"],
+    ):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.read",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason="Cross-party read attempt blocked by zero-knowledge firewall.",
+            status_code=404,
+        )
+    return project_trip_for_role(trip, _actor_role(actor))
+
+
+def submit_trip_f04_f05(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Resource not found.")
+    role = _actor_role(actor)
+    if role == "subcontractor_portal":
+        if not has_party_scope_access(actor, resource_subcontractor_id=str(trip["subcontractor_id"])):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="dispatch_trip.f04_f05",
+                resource_type="dispatch_trip",
+                resource_id=trip_id,
+                reason="Subcontractor cannot update another subcontractor's trip.",
+                status_code=404,
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.f04_f05",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason=f"Role '{role}' cannot submit F-04/F-05 logs.",
+        )
+
+    assert_source_approved_for_client(tenant_db, str(trip["source_id"]), str(trip["client_id"]))
+    assert_tanker_ready_for_dispatch(tenant_db, str(trip["tanker_id"]))
+
+    f04_ok = bool(payload.get("f04_ok"))
+    volume_l = int(payload.get("volume_loaded_l") or 0)
+    chl_method = str(payload.get("chlorine_method", "")).strip()
+    chl_dosage = payload.get("chlorine_dosage_g")
+    contact_min = int(payload.get("contact_time_minutes") or 0)
+    src_frc = float(payload.get("source_frc_mg_l")) if payload.get("source_frc_mg_l") is not None else None
+    src_turb = float(payload.get("source_turbidity_ntu")) if payload.get("source_turbidity_ntu") is not None else None
+    top_seal = str(payload.get("top_hatch_seal_id", "")).strip()
+    valve_seal = str(payload.get("discharge_valve_seal_id", "")).strip()
+
+    if not f04_ok:
+        raise ServiceError(409, "F-04 Readiness Gate blocked loading: f04_ok must be true.")
+    if volume_l <= 0 or not chl_method or chl_dosage is None:
+        raise ServiceError(400, "volume_loaded_l, chlorine_method, and chlorine_dosage_g are required.")
+    if contact_min < MIN_CONTACT_TIME_MINUTES:
+        raise ServiceError(
+            409,
+            f"SOP-01 Gate blocked departure: contact_time_minutes must be >= {MIN_CONTACT_TIME_MINUTES} minutes.",
+        )
+    if not top_seal or not valve_seal:
+        raise ServiceError(
+            409,
+            "Seal Chain Gate blocked departure: top_hatch_seal_id and discharge_valve_seal_id are required.",
+        )
+
+    # Auto-CAPA & source isolation on out-of-range source FRC or turbidity
+    wq_issues: list[str] = []
+    if src_frc is not None and (src_frc < FRC_MIN_MG_L or src_frc > FRC_MAX_MG_L):
+        wq_issues.append(f"source FRC {src_frc} mg/L outside {FRC_MIN_MG_L}-{FRC_MAX_MG_L}")
+    if src_turb is not None and src_turb >= TURBIDITY_MAX_NTU:
+        wq_issues.append(f"source turbidity {src_turb} NTU >= {TURBIDITY_MAX_NTU}")
+
+    now = _now_iso()
+    if wq_issues:
+        tenant_db.execute(
+            """
+            UPDATE dispatch_trips
+            SET f04_ok = TRUE, f04_checked_at = :now, volume_loaded_l = :vol,
+                chlorine_method = :method, chlorine_dosage_g = :dosage,
+                contact_time_minutes = :contact, source_frc_mg_l = :frc,
+                source_turbidity_ntu = :turb, top_hatch_seal_id = :top,
+                discharge_valve_seal_id = :valve, status = 'rejected'
+            WHERE id = :id
+            """,
+            {
+                "now": now,
+                "vol": volume_l,
+                "method": chl_method,
+                "dosage": float(chl_dosage),
+                "contact": contact_min,
+                "frc": src_frc,
+                "turb": src_turb,
+                "top": top_seal,
+                "valve": valve_seal,
+                "id": trip_id,
+            },
+        )
+        tenant_db.execute(
+            "UPDATE water_sources SET approval_status = 'suspended' WHERE id = :sid",
+            {"sid": str(trip["source_id"])},
+        )
+        _create_capa_internal(
+            tenant_db,
+            trip_id=trip_id,
+            source_id=str(trip["source_id"]),
+            tanker_id=str(trip["tanker_id"]),
+            incident_type="water_quality",
+            severity="high",
+            root_cause=f"F-05 water quality failure: {'; '.join(wq_issues)}.",
+        )
+        tenant_db.commit()
+        raise ServiceError(
+            409,
+            f"Water quality failure at F-05 ({'; '.join(wq_issues)}). Source suspended and CAPA opened.",
+        )
+
+    tenant_db.execute(
+        """
+        UPDATE dispatch_trips
+        SET f04_ok = TRUE, f04_checked_at = :now, volume_loaded_l = :vol,
+            chlorine_method = :method, chlorine_dosage_g = :dosage,
+            contact_time_minutes = :contact, source_frc_mg_l = :frc,
+            source_turbidity_ntu = :turb, top_hatch_seal_id = :top,
+            discharge_valve_seal_id = :valve, departed_at = :now,
+            status = 'in_transit'
+        WHERE id = :id
+        """,
+        {
+            "now": now,
+            "vol": volume_l,
+            "method": chl_method,
+            "dosage": float(chl_dosage),
+            "contact": contact_min,
+            "frc": src_frc,
+            "turb": src_turb,
+            "top": top_seal,
+            "valve": valve_seal,
+            "id": trip_id,
+        },
+    )
+    tenant_db.commit()
+    return project_trip_for_role(_fetch_trip_enriched(tenant_db, trip_id) or {}, role)
+
+
+def submit_subcontractor_delivery_proof(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Resource not found.")
+    role = _actor_role(actor)
+    if role == "subcontractor_portal":
+        if not has_party_scope_access(actor, resource_subcontractor_id=str(trip["subcontractor_id"])):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="dispatch_trip.sub_proof",
+                resource_type="dispatch_trip",
+                resource_id=trip_id,
+                reason="Subcontractor cannot submit proof for another subcontractor's trip.",
+                status_code=404,
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.sub_proof",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason=f"Role '{role}' cannot submit subcontractor delivery proof.",
+        )
+
+    if trip["status"] not in ("in_transit", "delivered_pending_sub_proof"):
+        raise ServiceError(409, f"Cannot submit delivery proof from status '{trip['status']}'.")
+    if not trip.get("top_hatch_seal_id") or not trip.get("discharge_valve_seal_id"):
+        raise ServiceError(409, "Delivery proof requires F-05 seal IDs recorded before arrival.")
+
+    arrived_at = str(payload.get("arrived_at") or _now_iso())
+    vol_delivered = int(payload.get("volume_received_l") or trip.get("volume_loaded_l") or 0)
+    tenant_db.execute(
+        """
+        UPDATE dispatch_trips
+        SET arrived_at = :arrived_at,
+            volume_received_l = :vol,
+            status = 'delivered_pending_beneficiary'
+        WHERE id = :id
+        """,
+        {"arrived_at": arrived_at, "vol": vol_delivered, "id": trip_id},
+    )
+    tenant_db.commit()
+    return project_trip_for_role(_fetch_trip_enriched(tenant_db, trip_id) or {}, role)
+
+
+def submit_beneficiary_verification(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Resource not found.")
+    role = _actor_role(actor)
+    if role == "beneficiary_portal":
+        if not has_party_scope_access(
+            actor,
+            resource_client_id=str(trip["client_id"]),
+            resource_beneficiary_id=trip["beneficiary_id"],
+        ):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="dispatch_trip.beneficiary_verify",
+                resource_type="dispatch_trip",
+                resource_id=trip_id,
+                reason="Beneficiary cannot confirm deliveries for another facility.",
+                status_code=404,
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="dispatch_trip.beneficiary_verify",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason=f"Role '{role}' cannot perform beneficiary receipt verification.",
+        )
+
+    decision = str(payload.get("beneficiary_status", "")).strip().lower()
+    if decision not in VALID_BENEFICIARY_DECISIONS:
+        raise ServiceError(400, "beneficiary_status must be 'confirmed' or 'rejected'.")
+
+    seals_intact = bool(payload.get("seals_intact"))
+    del_frc = float(payload["delivery_frc_mg_l"]) if payload.get("delivery_frc_mg_l") is not None else None
+    del_turb = float(payload["delivery_turbidity_ntu"]) if payload.get("delivery_turbidity_ntu") is not None else None
+    taste_ok = bool(payload.get("taste_ok", True))
+    visual_ok = bool(payload.get("visual_ok", True))
+    smell_ok = bool(payload.get("smell_ok", True))
+    vol_rec = int(payload.get("volume_received_l") if payload.get("volume_received_l") is not None else (trip.get("volume_loaded_l") or 0))
+    notes = payload.get("beneficiary_notes")
+
+    failure_reasons: list[tuple[str, str]] = []
+    if not seals_intact:
+        failure_reasons.append(("seal_broken", "Delivery seals reported broken or tampered."))
+    if del_frc is None or del_frc < FRC_MIN_MG_L or del_frc > FRC_MAX_MG_L:
+        failure_reasons.append(("water_quality", f"Delivery FRC {del_frc} mg/L outside {FRC_MIN_MG_L}-{FRC_MAX_MG_L}."))
+    if del_turb is None or del_turb >= TURBIDITY_MAX_NTU:
+        failure_reasons.append(("water_quality", f"Delivery turbidity {del_turb} NTU >= {TURBIDITY_MAX_NTU}."))
+    if not (taste_ok and visual_ok and smell_ok):
+        failure_reasons.append(("water_quality", "Sensory check failed (taste/visual/smell)."))
+
+    loaded_l = int(trip.get("volume_loaded_l") or 0)
+    short_volume = loaded_l > 0 and vol_rec < int(loaded_l * SHORT_VOLUME_TOLERANCE_RATIO)
+    auto_rejected = decision == "rejected" or bool(failure_reasons)
+    final_status = "rejected" if auto_rejected else "confirmed"
+    final_ben_status = "rejected" if auto_rejected else "confirmed"
+
+    now = _now_iso()
+    tenant_db.execute(
+        """
+        UPDATE dispatch_trips
+        SET seals_intact = :seals,
+            delivery_frc_mg_l = :frc,
+            delivery_turbidity_ntu = :turb,
+            taste_ok = :taste,
+            visual_ok = :visual,
+            smell_ok = :smell,
+            volume_received_l = :vol,
+            beneficiary_status = :bstatus,
+            beneficiary_confirmed_at = :now,
+            beneficiary_notes = :notes,
+            status = :status
+        WHERE id = :id
+        """,
+        {
+            "seals": seals_intact,
+            "frc": del_frc,
+            "turb": del_turb,
+            "taste": taste_ok,
+            "visual": visual_ok,
+            "smell": smell_ok,
+            "vol": vol_rec,
+            "bstatus": final_ben_status,
+            "now": now,
+            "notes": notes,
+            "status": final_status,
+            "id": trip_id,
+        },
+    )
+
+    capas_created: list[dict[str, Any]] = []
+    if auto_rejected:
+        if not failure_reasons:
+            failure_reasons.append(("water_quality", str(notes or "Beneficiary rejected water delivery.")))
+        primary_type, primary_reason = failure_reasons[0]
+        capas_created.append(
+            _create_capa_internal(
+                tenant_db,
+                trip_id=trip_id,
+                source_id=str(trip["source_id"]),
+                tanker_id=str(trip["tanker_id"]),
+                incident_type=primary_type,
+                severity="high",
+                root_cause="; ".join(r for _, r in failure_reasons),
+            )
+        )
+        # Isolate affected tanker / source pending re-test
+        if primary_type == "seal_broken":
+            tenant_db.execute(
+                "UPDATE fleet_tankers SET quarterly_f01_status = 'fail' WHERE id = :tid",
+                {"tid": str(trip["tanker_id"])},
+            )
+        else:
+            tenant_db.execute(
+                "UPDATE water_sources SET approval_status = 'suspended' WHERE id = :sid",
+                {"sid": str(trip["source_id"])},
+            )
+    elif short_volume:
+        capas_created.append(
+            _create_capa_internal(
+                tenant_db,
+                trip_id=trip_id,
+                source_id=str(trip["source_id"]),
+                tanker_id=str(trip["tanker_id"]),
+                incident_type="short_volume",
+                severity="medium",
+                root_cause=f"Short volume delivered: {vol_rec}L received vs {loaded_l}L loaded.",
+            )
+        )
+
+    tenant_db.commit()
+    result = project_trip_for_role(_fetch_trip_enriched(tenant_db, trip_id) or {}, role)
+    if role == "vendor_admin":
+        result["capa_incidents_created"] = capas_created
+    elif auto_rejected:
+        result["capa_opened"] = True
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 9. Bank Accounts, Dual Settlement Gates & CAPA Management
+# ---------------------------------------------------------------------------
+
+def create_bank_account(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    owner_type = str(payload.get("owner_type", "")).strip().lower()
+    if owner_type not in VALID_BANK_OWNER_TYPES:
+        raise ServiceError(400, "owner_type must be 'vendor' or 'subcontractor'.")
+    owner_id = str(payload.get("owner_id") or "").strip()
+
+    if role == "subcontractor_portal":
+        if owner_type != "subcontractor" or not has_party_scope_access(actor, resource_subcontractor_id=owner_id):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="bank_account.create",
+                resource_type="bank_account",
+                resource_id=owner_id,
+                reason="Subcontractor can only register its own bank account.",
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="bank_account.create",
+            resource_type="bank_account",
+            reason=f"Role '{role}' cannot register bank accounts.",
+        )
+
+    if not owner_id:
+        owner_id = str(actor.get("vendor_id") or tenant_id) if owner_type == "vendor" else ""
+    bank_name = str(payload.get("bank_name", "")).strip()
+    account_name = str(payload.get("account_name", "")).strip()
+    account_number = str(payload.get("account_number", "")).strip()
+    if not all([owner_id, bank_name, account_name, account_number]):
+        raise ServiceError(400, "owner_id, bank_name, account_name, and account_number are required.")
+
+    ba_id = str(uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO bank_accounts (
+            id, tenant_id, owner_type, owner_id, bank_name, account_name,
+            account_number, iban_or_swift, currency, is_primary, is_active
+        )
+        VALUES (
+            :id, :tenant_id, :owner_type, :owner_id, :bank_name, :account_name,
+            :account_number, :iban_or_swift, :currency, :is_primary, TRUE
+        )
+        """,
+        {
+            "id": ba_id,
+            "tenant_id": str(tenant_id),
+            "owner_type": owner_type,
+            "owner_id": owner_id,
+            "bank_name": bank_name,
+            "account_name": account_name,
+            "account_number": account_number,
+            "iban_or_swift": payload.get("iban_or_swift"),
+            "currency": str(payload.get("currency", "USD")).upper(),
+            "is_primary": bool(payload.get("is_primary", True)),
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM bank_accounts WHERE id = :id", {"id": ba_id}) or {}
+
+
+def list_bank_accounts(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        return tenant_db.fetch_all(
+            "SELECT * FROM bank_accounts WHERE tenant_id = :tid ORDER BY created_at DESC",
+            {"tid": str(tenant_id)},
+        )
+    if role == "client_portal":
+        return tenant_db.fetch_all(
+            "SELECT * FROM bank_accounts WHERE tenant_id = :tid AND owner_type = 'vendor' AND is_active = TRUE",
+            {"tid": str(tenant_id)},
+        )
+    if role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or "").strip()
+        return tenant_db.fetch_all(
+            "SELECT * FROM bank_accounts WHERE tenant_id = :tid AND owner_type = 'subcontractor' AND owner_id = :sid",
+            {"tid": str(tenant_id), "sid": sid},
+        ) if sid else []
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="bank_account.list",
+        resource_type="bank_account",
+        reason=f"Role '{role}' cannot access bank accounts.",
+    )
+    return []
+
+
+def _upsert_settlement_for_trip(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    trip: Mapping[str, Any],
+    client_amount_usd: Optional[float] = None,
+    sub_amount_usd: Optional[float] = None,
+    vendor_bank_id: Optional[str] = None,
+    sub_bank_id: Optional[str] = None,
+    green_light: Optional[str] = None,
+    sub_payout: Optional[str] = None,
+    reference_no: Optional[str] = None,
+    notes: Optional[str] = None,
+) -> dict[str, Any]:
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM settlement_ledger WHERE trip_id = :tid",
+        {"tid": str(trip["id"])},
+    )
+    now = _now_iso()
+    if existing:
+        c_amt = _round_2(client_amount_usd if client_amount_usd is not None else existing["client_amount_usd"])
+        s_amt = _round_2(sub_amount_usd if sub_amount_usd is not None else existing["subcontractor_amount_usd"])
+        margin = _round_2(c_amt - s_amt)
+        tenant_db.execute(
+            """
+            UPDATE settlement_ledger
+            SET vendor_bank_account_id = :vba,
+                subcontractor_bank_account_id = :sba,
+                client_amount_usd = :camt,
+                subcontractor_amount_usd = :samt,
+                gross_margin_usd = :margin,
+                client_invoice_green_light = :gl,
+                subcontractor_payout_status = :sp,
+                reference_no = :ref,
+                notes = :notes,
+                updated_at = :now
+            WHERE id = :id
+            """,
+            {
+                "vba": vendor_bank_id or existing.get("vendor_bank_account_id"),
+                "sba": sub_bank_id or existing.get("subcontractor_bank_account_id"),
+                "camt": c_amt,
+                "samt": s_amt,
+                "margin": margin,
+                "gl": green_light or existing["client_invoice_green_light"],
+                "sp": sub_payout or existing["subcontractor_payout_status"],
+                "ref": reference_no or existing.get("reference_no"),
+                "notes": notes if notes is not None else existing.get("notes"),
+                "now": now,
+                "id": str(existing["id"]),
+            },
+        )
+        return tenant_db.fetch_one("SELECT * FROM settlement_ledger WHERE id = :id", {"id": str(existing["id"])}) or {}
+
+    c_amt = _round_2(client_amount_usd or 0)
+    s_amt = _round_2(sub_amount_usd or 0)
+    margin = _round_2(c_amt - s_amt)
+    sl_id = str(uuid.uuid4())
+    tenant_db.execute(
+        """
+        INSERT INTO settlement_ledger (
+            id, tenant_id, trip_id, client_id, subcontractor_id,
+            vendor_bank_account_id, subcontractor_bank_account_id,
+            client_amount_usd, subcontractor_amount_usd, gross_margin_usd,
+            client_invoice_green_light, subcontractor_payout_status,
+            reference_no, notes, updated_at
+        )
+        VALUES (
+            :id, :tenant_id, :trip_id, :client_id, :subcontractor_id,
+            :vba, :sba, :camt, :samt, :margin,
+            :gl, :sp, :ref, :notes, :now
+        )
+        """,
+        {
+            "id": sl_id,
+            "tenant_id": str(tenant_id),
+            "trip_id": str(trip["id"]),
+            "client_id": str(trip["client_id"]),
+            "subcontractor_id": str(trip["subcontractor_id"]),
+            "vba": vendor_bank_id,
+            "sba": sub_bank_id,
+            "camt": c_amt,
+            "samt": s_amt,
+            "margin": margin,
+            "gl": green_light or str(trip.get("client_invoice_green_light") or "locked"),
+            "sp": sub_payout or str(trip.get("subcontractor_payout_status") or "pending_proof"),
+            "ref": reference_no,
+            "notes": notes,
+            "now": now,
+        },
+    )
+    return tenant_db.fetch_one("SELECT * FROM settlement_ledger WHERE id = :id", {"id": sl_id}) or {}
+
+
+def verify_subcontractor_payout(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="settlement.verify_sub_payout",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason="Only vendor_admin can verify subcontractor payout eligibility.",
+        )
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Dispatch trip not found.")
+    if trip["status"] not in ("delivered_pending_beneficiary", "confirmed") or not trip.get("top_hatch_seal_id"):
+        raise ServiceError(
+            409,
+            "Subcontractor Payout Gate blocked: verified delivery proof (F-05/F-06) is required.",
+        )
+    sub_bank = tenant_db.fetch_one(
+        """
+        SELECT id FROM bank_accounts
+        WHERE tenant_id = :tid AND owner_type = 'subcontractor' AND owner_id = :sid AND is_active = TRUE
+        ORDER BY is_primary DESC, created_at DESC LIMIT 1
+        """,
+        {"tid": str(tenant_id), "sid": str(trip["subcontractor_id"])},
+    )
+    if not sub_bank:
+        raise ServiceError(
+            409,
+            "Subcontractor Payout Gate blocked: active subcontractor bank account is required.",
+        )
+
+    tenant_db.execute(
+        "UPDATE dispatch_trips SET subcontractor_payout_status = 'verified' WHERE id = :id",
+        {"id": trip_id},
+    )
+    entry = _upsert_settlement_for_trip(
+        tenant_db,
+        tenant_id=tenant_id,
+        trip=trip,
+        sub_amount_usd=payload.get("subcontractor_amount_usd"),
+        sub_bank_id=str(sub_bank["id"]),
+        sub_payout="verified",
+        notes=payload.get("notes"),
+    )
+    tenant_db.commit()
+    return entry
+
+
+def grant_client_invoice_green_light(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Resource not found.")
+    role = _actor_role(actor)
+    if role == "client_portal":
+        if not has_party_scope_access(actor, resource_client_id=str(trip["client_id"])):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="settlement.green_light",
+                resource_type="dispatch_trip",
+                resource_id=trip_id,
+                reason="Client cannot green-light another client's trip.",
+                status_code=404,
+            )
+    elif role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="settlement.green_light",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason=f"Role '{role}' cannot grant client invoice green light.",
+        )
+
+    waiver_reason = str(payload.get("waiver_reason") or "").strip()
+    ben_confirmed = trip.get("beneficiary_status") == "confirmed"
+    if not ben_confirmed and not (role == "vendor_admin" and waiver_reason):
+        raise ServiceError(
+            409,
+            "Client Green-Light Gate blocked: beneficiary confirmation (or documented waiver) is required.",
+        )
+
+    tenant_db.execute(
+        "UPDATE dispatch_trips SET client_invoice_green_light = 'green_lit' WHERE id = :id",
+        {"id": trip_id},
+    )
+    entry = _upsert_settlement_for_trip(
+        tenant_db,
+        tenant_id=tenant_id,
+        trip=trip,
+        client_amount_usd=payload.get("client_amount_usd"),
+        green_light="green_lit",
+        notes=waiver_reason or payload.get("notes"),
+    )
+    tenant_db.commit()
+    return project_settlement_for_role(entry, role)
+
+
+def settle_trip_ar_ap(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trip_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="settlement.execute",
+            resource_type="dispatch_trip",
+            resource_id=trip_id,
+            reason="Only vendor_admin can execute AR/AP settlements.",
+        )
+    action = str(payload.get("action", "")).strip().lower()
+    if action not in VALID_SETTLEMENT_ACTIONS:
+        raise ServiceError(400, f"Invalid settlement action '{action}'.")
+
+    trip = _fetch_trip_enriched(tenant_db, trip_id)
+    if not trip:
+        raise ServiceError(404, "Dispatch trip not found.")
+
+    ref = str(payload.get("reference_no") or "").strip() or None
+    if action == "mark_client_invoiced":
+        if trip.get("client_invoice_green_light") != "green_lit":
+            raise ServiceError(
+                409,
+                "Client Invoice Gate blocked: trip must be 'green_lit' before invoicing.",
+            )
+        tenant_db.execute(
+            "UPDATE dispatch_trips SET client_invoice_green_light = 'invoiced' WHERE id = :id",
+            {"id": trip_id},
+        )
+        entry = _upsert_settlement_for_trip(
+            tenant_db,
+            tenant_id=tenant_id,
+            trip=trip,
+            client_amount_usd=payload.get("client_amount_usd"),
+            green_light="invoiced",
+            reference_no=ref,
+        )
+    elif action == "mark_client_paid":
+        if trip.get("client_invoice_green_light") != "invoiced":
+            raise ServiceError(409, "Client payment requires trip status 'invoiced'.")
+        vba = tenant_db.fetch_one(
+            "SELECT id FROM bank_accounts WHERE tenant_id = :tid AND owner_type = 'vendor' AND is_active = TRUE ORDER BY is_primary DESC LIMIT 1",
+            {"tid": str(tenant_id)},
+        )
+        if not vba:
+            raise ServiceError(409, "Active vendor bank account is required to record client AR payment.")
+        tenant_db.execute(
+            "UPDATE dispatch_trips SET client_invoice_green_light = 'paid' WHERE id = :id",
+            {"id": trip_id},
+        )
+        entry = _upsert_settlement_for_trip(
+            tenant_db,
+            tenant_id=tenant_id,
+            trip=trip,
+            vendor_bank_id=str(vba["id"]),
+            green_light="paid",
+            reference_no=ref,
+        )
+    else:  # mark_sub_paid
+        if trip.get("subcontractor_payout_status") != "verified":
+            raise ServiceError(409, "Subcontractor payout requires 'verified' status first.")
+        sba = tenant_db.fetch_one(
+            "SELECT id FROM bank_accounts WHERE tenant_id = :tid AND owner_type = 'subcontractor' AND owner_id = :sid AND is_active = TRUE ORDER BY is_primary DESC LIMIT 1",
+            {"tid": str(tenant_id), "sid": str(trip["subcontractor_id"])},
+        )
+        if not sba:
+            raise ServiceError(409, "Active subcontractor bank account is required for payout.")
+        tenant_db.execute(
+            "UPDATE dispatch_trips SET subcontractor_payout_status = 'paid' WHERE id = :id",
+            {"id": trip_id},
+        )
+        entry = _upsert_settlement_for_trip(
+            tenant_db,
+            tenant_id=tenant_id,
+            trip=trip,
+            sub_bank_id=str(sba["id"]),
+            sub_payout="paid",
+            reference_no=ref,
+        )
+
+    tenant_db.commit()
+    return entry
+
+
+def list_settlement_ledger(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM settlement_ledger WHERE tenant_id = :tid ORDER BY updated_at DESC",
+            {"tid": str(tenant_id)},
+        )
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM settlement_ledger WHERE tenant_id = :tid AND client_id = :cid ORDER BY updated_at DESC",
+            {"tid": str(tenant_id), "cid": cid},
+        ) if cid else []
+    elif role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or "").strip()
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM settlement_ledger WHERE tenant_id = :tid AND subcontractor_id = :sid ORDER BY updated_at DESC",
+            {"tid": str(tenant_id), "sid": sid},
+        ) if sid else []
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="settlement.list",
+            resource_type="settlement_ledger",
+            reason=f"Role '{role}' cannot access settlement ledgers.",
+        )
+        return []
+    return [project_settlement_for_role(r, role) for r in rows]
+
+
+def list_capa_incidents(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    role = _actor_role(actor)
+    if role == "vendor_admin":
+        return tenant_db.fetch_all("SELECT * FROM capa_incidents ORDER BY created_at DESC")
+    if role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        if not cid:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT ci.id, ci.trip_id, ci.incident_type, ci.severity, ci.sla_hours,
+                   ci.root_cause, ci.corrective_action, ci.status, ci.due_at, ci.closed_at, ci.created_at
+            FROM capa_incidents ci
+            JOIN dispatch_trips dt ON dt.id = ci.trip_id
+            WHERE dt.client_id = :cid
+            ORDER BY ci.created_at DESC
+            """,
+            {"cid": cid},
+        )
+        return rows
+    if role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or "").strip()
+        if not sid:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT ci.id, ci.trip_id, ci.tanker_id, ci.incident_type, ci.severity, ci.sla_hours,
+                   ci.root_cause, ci.corrective_action, ci.status, ci.due_at, ci.closed_at, ci.created_at
+            FROM capa_incidents ci
+            JOIN dispatch_trips dt ON dt.id = ci.trip_id
+            WHERE dt.subcontractor_id = :sid
+            ORDER BY ci.created_at DESC
+            """,
+            {"sid": sid},
+        )
+        return rows
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="capa.list",
+        resource_type="capa_incidents",
+        reason=f"Role '{role}' cannot access CAPA incidents.",
+    )
+    return []
+
+
+def update_capa_incident(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    capa_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="capa.update",
+            resource_type="capa_incidents",
+            resource_id=capa_id,
+            reason="Only vendor_admin can update/close CAPA incidents.",
+        )
+    capa = tenant_db.fetch_one("SELECT * FROM capa_incidents WHERE id = :id", {"id": capa_id})
+    if not capa:
+        raise ServiceError(404, "CAPA incident not found.")
+    new_status = str(payload.get("status", capa["status"])).strip().lower()
+    if new_status not in VALID_CAPA_STATUSES:
+        raise ServiceError(400, f"Invalid CAPA status '{new_status}'.")
+    closed_at = _now_iso() if new_status == "closed" else capa.get("closed_at")
+    tenant_db.execute(
+        """
+        UPDATE capa_incidents
+        SET status = :status,
+            root_cause = :root_cause,
+            corrective_action = :corrective_action,
+            closed_at = :closed_at
+        WHERE id = :id
+        """,
+        {
+            "status": new_status,
+            "root_cause": payload.get("root_cause", capa.get("root_cause")),
+            "corrective_action": payload.get("corrective_action", capa.get("corrective_action")),
+            "closed_at": closed_at,
+            "id": capa_id,
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM capa_incidents WHERE id = :id", {"id": capa_id}) or {}
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Vendor-Issued Hidden / Isolated Portal Invite Links
+# ---------------------------------------------------------------------------
+
+def _project_invite_safe(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Never expose raw token hashes or internal DB credentials in invite projections."""
+    out = dict(row)
+    out.pop("token_hash", None)
+    out["single_use"] = _as_bool(out.get("single_use"))
+    return out
+
+
+def create_portal_invite_link(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    from auth import (
+        INVITE_PORTAL_ROLES,
+        build_portal_host,
+        create_portal_invite_token,
+        hash_invite_token,
+    )
+
+    actor_role = _actor_role(actor)
+    portal_role = normalize_role(str(payload.get("portal_role") or ""))
+    if portal_role not in INVITE_PORTAL_ROLES:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason=f"Unsupported invite portal_role '{portal_role}'.",
+            status_code=400,
+            public_message=f"Invites may only target client, subcontractor, water source, or beneficiary portals.",
+        )
+
+    client_id = str(payload.get("client_id") or "").strip() or None
+    subcontractor_id = str(payload.get("subcontractor_id") or "").strip() or None
+    source_id = str(payload.get("source_id") or "").strip() or None
+    beneficiary_raw = payload.get("beneficiary_id")
+    beneficiary_id = int(beneficiary_raw) if beneficiary_raw not in (None, "") else None
+
+    if actor_role == "vendor_admin":
+        pass
+    elif actor_role == "client_portal":
+        actor_client = str(actor.get("client_id") or "").strip()
+        if portal_role != "beneficiary_portal" or not actor_client or client_id != actor_client:
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                reason="client_portal may only issue beneficiary_portal invites for its own client_id.",
+            )
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason=f"Role '{actor_role}' cannot issue portal invites.",
+        )
+
+    # Validate required scope identifiers per target portal
+    if portal_role == "client_portal" and not client_id:
+        raise ServiceError(400, "client_id is required for client_portal invites.")
+    if portal_role == "subcontractor_portal" and not subcontractor_id:
+        raise ServiceError(400, "subcontractor_id is required for subcontractor_portal invites.")
+    if portal_role == "water_source_portal" and not source_id:
+        raise ServiceError(400, "source_id is required for water_source_portal invites.")
+    if portal_role == "beneficiary_portal" and (not client_id or beneficiary_id is None):
+        raise ServiceError(400, "client_id and beneficiary_id are required for beneficiary_portal invites.")
+
+    ttl_hours = int(payload.get("ttl_hours") or 72)
+    ttl_hours = max(1, min(ttl_hours, 24 * 30))
+    single_use = bool(payload.get("single_use", True))
+    max_uses = 1 if single_use else max(1, min(int(payload.get("max_uses") or 5), 50))
+    expires_dt = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
+    expires_iso = expires_dt.isoformat()
+    target_host = build_portal_host(tenant_slug, portal_role)
+
+    invite_id = str(uuid.uuid4())
+    raw_token = create_portal_invite_token(
+        invite_id=invite_id,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        portal_role=portal_role,
+        target_host=target_host,
+        expires_at_epoch=int(expires_dt.timestamp()),
+        client_id=client_id,
+        subcontractor_id=subcontractor_id,
+        source_id=source_id,
+        beneficiary_id=beneficiary_id,
+    )
+    token_hash = hash_invite_token(raw_token)
+    label = str(payload.get("label") or "").strip()[:200] or None
+    invite_email = str(payload.get("invite_email") or "").strip().lower()[:255] or None
+
+    tenant_db.execute(
+        """
+        INSERT INTO portal_invite_links (
+            id, tenant_id, portal_role, token_hash, label, target_host, invite_email,
+            client_id, subcontractor_id, source_id, beneficiary_id,
+            single_use, max_uses, use_count, status, expires_at,
+            created_by_user_id, created_by_role, created_at
+        )
+        VALUES (
+            :id, :tenant_id, :portal_role, :token_hash, :label, :target_host, :invite_email,
+            :client_id, :subcontractor_id, :source_id, :beneficiary_id,
+            :single_use, :max_uses, 0, 'active', :expires_at,
+            :created_by_user_id, :created_by_role, :created_at
+        )
+        """,
+        {
+            "id": invite_id,
+            "tenant_id": str(tenant_id),
+            "portal_role": portal_role,
+            "token_hash": token_hash,
+            "label": label,
+            "target_host": target_host,
+            "invite_email": invite_email,
+            "client_id": client_id,
+            "subcontractor_id": subcontractor_id,
+            "source_id": source_id,
+            "beneficiary_id": beneficiary_id,
+            "single_use": 1 if single_use else 0,
+            "max_uses": max_uses,
+            "expires_at": expires_iso,
+            "created_by_user_id": str(actor["sub"]) if actor.get("sub") else None,
+            "created_by_role": actor_role,
+            "created_at": _now_iso(),
+        },
+    )
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="invite.created",
+        resource_type="portal_invite_links",
+        resource_id=invite_id,
+        target_role=portal_role,
+        outcome="allowed",
+        reason=f"Issued hidden invite link for {portal_role} on {target_host}",
+        metadata={"target_host": target_host, "single_use": single_use, "expires_at": expires_iso},
+    )
+
+    row = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": invite_id}) or {}
+    projected = _project_invite_safe(row)
+    # Return raw token & URL ONCE at issuance time only
+    projected["invite_token"] = raw_token
+    projected["invite_path"] = f"/invite/{portal_role}/{raw_token}"
+    projected["invite_url"] = f"https://{target_host}/invite/{portal_role}/{raw_token}"
+    return projected
+
+
+def list_portal_invite_links(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    actor_role = _actor_role(actor)
+    if actor_role == "vendor_admin":
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM portal_invite_links WHERE tenant_id = :tid ORDER BY created_at DESC",
+            {"tid": str(tenant_id)},
+        )
+    elif actor_role == "client_portal":
+        actor_client = str(actor.get("client_id") or "").strip()
+        if not actor_client:
+            return []
+        rows = tenant_db.fetch_all(
+            """
+            SELECT * FROM portal_invite_links
+            WHERE tenant_id = :tid
+              AND portal_role = 'beneficiary_portal'
+              AND client_id = :cid
+            ORDER BY created_at DESC
+            """,
+            {"tid": str(tenant_id), "cid": actor_client},
+        )
+    else:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.list",
+            resource_type="portal_invite_links",
+            reason=f"Role '{actor_role}' is not permitted to view portal invite links.",
+        )
+    return [_project_invite_safe(r) for r in rows]
+
+
+def revoke_portal_invite_link(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    invite_id: str,
+) -> dict[str, Any]:
+    actor_role = _actor_role(actor)
+    row = tenant_db.fetch_one(
+        "SELECT * FROM portal_invite_links WHERE id = :id AND tenant_id = :tid",
+        {"id": invite_id, "tid": str(tenant_id)},
+    )
+    if not row:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=invite_id,
+            reason="Invite not found or belongs to another tenant.",
+            status_code=404,
+        )
+    if actor_role == "client_portal":
+        actor_client = str(actor.get("client_id") or "").strip()
+        if row.get("portal_role") != "beneficiary_portal" or str(row.get("client_id") or "") != actor_client:
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=invite_id,
+                reason="client_portal may only revoke beneficiary invites scoped to its own client_id.",
+            )
+    elif actor_role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=invite_id,
+            reason=f"Role '{actor_role}' cannot revoke portal invites.",
+        )
+
+    tenant_db.execute(
+        """
+        UPDATE portal_invite_links
+        SET status = 'revoked', revoked_at = :now, revoked_by_user_id = :uid
+        WHERE id = :id AND tenant_id = :tid
+        """,
+        {
+            "now": _now_iso(),
+            "uid": str(actor["sub"]) if actor.get("sub") else None,
+            "id": invite_id,
+            "tid": str(tenant_id),
+        },
+    )
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="invite.revoked",
+        resource_type="portal_invite_links",
+        resource_id=invite_id,
+        target_role=str(row.get("portal_role")),
+        outcome="allowed",
+        reason="Portal invite link revoked.",
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": invite_id}) or {}
+    return _project_invite_safe(updated)
+
+
+def redeem_portal_invite_link(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    incoming_host: str,
+    portal_role: str,
+    raw_token: str,
+) -> dict[str, Any]:
+    from auth import (
+        classify_host,
+        create_host_bound_token,
+        decode_portal_invite_token,
+        hash_invite_token,
+        infer_portal_role_from_host,
+        normalize_host,
+    )
+
+    anon_actor = {"sub": None, "role": "anonymous", "canonical_role": "anonymous"}
+    requested_role = normalize_role(portal_role)
+    clean_host = normalize_host(incoming_host)
+
+    host_policy = classify_host(clean_host)
+    if host_policy == "rejected":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason=f"Unapproved host '{clean_host}' blocked during invite redemption.",
+            status_code=403,
+        )
+
+    try:
+        claims = decode_portal_invite_token(raw_token)
+    except ServiceError as exc:
+        log_access_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            target_role=requested_role or None,
+            outcome="denied",
+            reason=exc.detail,
+        )
+        raise
+
+    if str(claims.get("tenant_id")) != str(tenant_id):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason="Cross-tenant invite token replay blocked.",
+            status_code=403,
+        )
+
+    if str(claims.get("portal_role")) != requested_role:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason=f"Invite portal mismatch: expected '{claims.get('portal_role')}', got '{requested_role}'.",
+            status_code=403,
+        )
+
+    host_role = infer_portal_role_from_host(clean_host)
+    if host_role is not None and host_role != requested_role:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason=f"Host '{clean_host}' is restricted to '{host_role}', rejecting '{requested_role}' invite.",
+            status_code=403,
+        )
+
+    token_hash = hash_invite_token(raw_token)
+    row = tenant_db.fetch_one(
+        "SELECT * FROM portal_invite_links WHERE token_hash = :th AND tenant_id = :tid",
+        {"th": token_hash, "tid": str(tenant_id)},
+    )
+    if not row:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason="Invite token record not found for tenant.",
+            status_code=404,
+        )
+
+    if str(row.get("status")) == "revoked":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link has been revoked.",
+            status_code=403,
+        )
+
+    exp_str = str(row.get("expires_at") or "")
+    try:
+        exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if exp_dt < datetime.now(timezone.utc):
+            tenant_db.execute(
+                "UPDATE portal_invite_links SET status = 'expired' WHERE id = :id",
+                {"id": str(row["id"])},
+            )
+            tenant_db.commit()
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=anon_actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=str(row["id"]),
+                reason="Portal invite link has expired.",
+                status_code=401,
+            )
+    except ValueError:
+        pass
+
+    use_count = int(row.get("use_count") or 0)
+    max_uses = int(row.get("max_uses") or 1)
+    single_use = _as_bool(row.get("single_use"))
+    if (single_use and use_count >= 1) or use_count >= max_uses or str(row.get("status")) == "redeemed":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link has already been redeemed.",
+            status_code=403,
+        )
+
+    new_count = use_count + 1
+    new_status = "redeemed" if (single_use or new_count >= max_uses) else "active"
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        UPDATE portal_invite_links
+        SET use_count = :use_count, status = :status, redeemed_at = :redeemed_at
+        WHERE id = :id AND tenant_id = :tid
+        """,
+        {
+            "use_count": new_count,
+            "status": new_status,
+            "redeemed_at": now_iso,
+            "id": str(row["id"]),
+            "tid": str(tenant_id),
+        },
+    )
+    tenant_db.commit()
+
+    session_email = str(row.get("invite_email") or f"invite+{str(row['id'])[:8]}@{row['target_host']}")
+    access_token = create_host_bound_token(
+        user_id=f"invite:{row['id']}",
+        email=session_email,
+        full_name=str(row.get("label") or f"Invited {requested_role}"),
+        role=requested_role,
+        tenant_id=str(tenant_id),
+        tenant_slug=tenant_slug,
+        host=clean_host,
+        client_id=str(row["client_id"]) if row.get("client_id") else None,
+        subcontractor_id=str(row["subcontractor_id"]) if row.get("subcontractor_id") else None,
+        source_id=str(row["source_id"]) if row.get("source_id") else None,
+        beneficiary_id=str(row["beneficiary_id"]) if row.get("beneficiary_id") is not None else None,
+    )
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor={"sub": f"invite:{row['id']}", "role": requested_role, "canonical_role": requested_role},
+        action="invite.redeemed",
+        resource_type="portal_invite_links",
+        resource_id=str(row["id"]),
+        target_role=requested_role,
+        outcome="allowed",
+        reason=f"Redeemed invite on {clean_host} (use {new_count}/{max_uses}).",
+        metadata={"host": clean_host, "use_count": new_count},
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "portal_role": requested_role,
+        "target_host": str(row["target_host"]),
+        "bound_host": clean_host,
+        "scope": {
+            "client_id": row.get("client_id"),
+            "subcontractor_id": row.get("subcontractor_id"),
+            "source_id": row.get("source_id"),
+            "beneficiary_id": row.get("beneficiary_id"),
+        },
+        "invite_id": str(row["id"]),
+    }

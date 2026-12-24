@@ -9,7 +9,7 @@ PG_PORT = os.getenv("POSTGRES_PORT", "5432")
 PG_USER = os.getenv("POSTGRES_USER", "wac_admin")
 PG_PASS = os.getenv("POSTGRES_PASSWORD", "change_me_in_prod")
 MASTER_DB = os.getenv("MASTER_DB", "wac_platform_master")
-ROOT_DOMAIN = os.getenv("ROOT_DOMAIN", "water-erp.online")
+ROOT_DOMAIN = os.getenv("ROOT_DOMAIN", "wts-ye.online")
 
 MASTER_URL = f"postgresql+psycopg2://{PG_USER}:{PG_PASS}@{PG_HOST}:{PG_PORT}/{MASTER_DB}"
 master_engine = create_engine(MASTER_URL, pool_pre_ping=True)

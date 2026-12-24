@@ -1,17 +1,61 @@
 import { ChangeEvent, useState } from 'react';
-import { Check, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
-import { DailyDelivery, PortalRole, TenantWorkspaceData } from '../types/erp';
+import { AlertTriangle, Check, Download, FileSpreadsheet, ShieldCheck, Upload, X } from 'lucide-react';
 import {
+  DailyDelivery,
+  MonthlyPlan,
+  PortalRole,
+  TenantWorkspaceData,
+  WaterQualityTest,
+  WtsPortalRole,
+} from '../types/erp';
+import {
+  ParsedBeneficiaryReceipt,
+  WorkbookAdapterProfile,
+  buildBeneficiaryReceiptWorkbookXlsx,
+  buildClientBudgetV92WorkbookXlsx,
+  buildSubcontractorV12WorkbookXlsx,
+  getAllowedAdapterProfilesForRole,
+  parseAdapterDeliveriesXlsx,
+  parseBeneficiaryReceiptWorkbookXlsx,
+} from '../utils/excelAdapters';
+import {
+  FivePortalExcelDataset,
+  buildFivePortalDatasetXlsx,
+  getAllowedDatasetsForRole,
+  parseFivePortalDatasetXlsx,
+} from '../utils/excelFivePortal';
+import {
+  WorkbookValidationRowError,
+  buildClientBudgetWorkbookXlsx,
   buildSubcontractorWorkbookXlsx,
-  buildWhoClientWorkbookXlsx,
   parseDeliveriesFromXlsxBytes,
 } from '../utils/excelWorkbook';
+import { normalizeWtsRole } from '../utils/wtsFivePortal';
+import { useI18n } from '../i18n/I18nContext';
+
+type TemplateProfile = 'Client_Budget_v9' | 'Subcontractor_Template_v1';
+type SyncDataset = 'deliveries' | FivePortalExcelDataset;
 
 interface ExcelRoundTripModalProps {
   workspace: TenantWorkspaceData;
   role: PortalRole;
+  portalRole?: WtsPortalRole;
+  initialProfile?: WorkbookAdapterProfile;
+  selectedClientId?: string;
+  selectedSubcontractorId?: string;
+  selectedSourceId?: string;
+  selectedBeneficiaryId?: number;
   isWriteBlocked: boolean;
   onImportDeliveries: (deliveries: Omit<DailyDelivery, 'id'>[]) => void;
+  onImportMonthlyPlans?: (plans: MonthlyPlan[]) => void;
+  onImportWaterQualityTests?: (tests: WaterQualityTest[]) => void;
+  onImportBeneficiaryReceipts?: (receipts: ParsedBeneficiaryReceipt[]) => void;
+  onAuditEvent?: (event: {
+    action: string;
+    dataset: string;
+    outcome: 'allowed' | 'denied';
+    reason: string;
+  }) => void;
   onClose: () => void;
 }
 
@@ -32,32 +76,354 @@ function triggerBrowserDownload(filename: string, bytes: Uint8Array): void {
 export function ExcelRoundTripModal({
   workspace,
   role,
+  portalRole,
+  initialProfile = 'generic_wts',
+  selectedClientId = 'all',
+  selectedSubcontractorId = 'all',
+  selectedSourceId,
+  selectedBeneficiaryId,
   isWriteBlocked,
   onImportDeliveries,
+  onImportMonthlyPlans,
+  onImportWaterQualityTests,
+  onImportBeneficiaryReceipts,
+  onAuditEvent,
   onClose,
 }: ExcelRoundTripModalProps) {
+  const { t, dir } = useI18n();
+  const effectivePortalRole: WtsPortalRole = portalRole ?? normalizeWtsRole(role) ?? 'vendor_admin';
+  const allowedAdapters = getAllowedAdapterProfilesForRole(effectivePortalRole);
+  const resolvedInitialProfile: WorkbookAdapterProfile = allowedAdapters.some(
+    (a) => a.id === initialProfile,
+  )
+    ? initialProfile
+    : allowedAdapters[0]?.id ?? 'generic_wts';
+
+  const allowedFivePortalDatasets = getAllowedDatasetsForRole(effectivePortalRole);
+  const canUseMatrix =
+    effectivePortalRole === 'vendor_admin' ||
+    effectivePortalRole === 'client_portal' ||
+    effectivePortalRole === 'subcontractor_portal';
+
+  const [adapterProfile, setAdapterProfile] = useState<WorkbookAdapterProfile>(resolvedInitialProfile);
+  const [dataset, setDataset] = useState<SyncDataset>(
+    canUseMatrix ? 'deliveries' : allowedFivePortalDatasets[0] ?? 'monthly_plans',
+  );
+  const [clientId, setClientId] = useState<string>(selectedClientId);
+  const [subcontractorId, setSubcontractorId] = useState<string>(selectedSubcontractorId);
+  const [templateProfile, setTemplateProfile] = useState<TemplateProfile>(
+    role === 'subcontractor' ? 'Subcontractor_Template_v1' : 'Client_Budget_v9',
+  );
+
   const [selectedFile, setSelectedFile] = useState<string>('');
   const [previewRows, setPreviewRows] = useState<Omit<DailyDelivery, 'id'>[] | null>(null);
+  const [previewReceipts, setPreviewReceipts] = useState<ParsedBeneficiaryReceipt[] | null>(null);
+  const [quarantinedRows, setQuarantinedRows] = useState<WorkbookValidationRowError[]>([]);
+  const [headerMapping, setHeaderMapping] = useState<Record<string, number>>({});
   const [previewSheet, setPreviewSheet] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const canImport = role === 'wac_admin' || role === 'subcontractor';
+  const showSubSelector = effectivePortalRole === 'vendor_admin' || effectivePortalRole === 'subcontractor_portal';
+  const showClientSelector = effectivePortalRole === 'vendor_admin' || effectivePortalRole === 'client_portal';
 
-  function handleExport(template: 'who_client' | 'subcontractor') {
+  const matchedClient = workspace.clients.find((c) => c.clientId === clientId);
+  const matchedSub = workspace.subcontractors.find((s) => s.subcontractorId === subcontractorId);
+  const activeAdapterMeta = allowedAdapters.find((a) => a.id === adapterProfile) ?? allowedAdapters[0];
+
+  function switchAdapter(next: WorkbookAdapterProfile) {
+    setAdapterProfile(next);
+    setError(null);
+    setStatusMsg(null);
+    setPreviewRows(null);
+    setPreviewReceipts(null);
+    setQuarantinedRows([]);
+    setHeaderMapping({});
+    setSelectedFile('');
+    onAuditEvent?.({
+      action: 'excel.adapter_select',
+      dataset: next,
+      outcome: 'allowed',
+      reason: `Selected workbook profile '${next}' (${effectivePortalRole}).`,
+    });
+  }
+
+  function handleAdapterExport(target: Exclude<WorkbookAdapterProfile, 'generic_wts'>) {
     setError(null);
     setStatusMsg(null);
     try {
+      const scope = {
+        role: effectivePortalRole,
+        year: 2026,
+        clientId: clientId !== 'all' ? clientId : workspace.clients[0]?.clientId,
+        subcontractorId:
+          subcontractorId !== 'all'
+            ? subcontractorId
+            : workspace.subcontractors[1]?.subcontractorId ??
+              workspace.subcontractors[0]?.subcontractorId,
+        beneficiaryId: selectedBeneficiaryId ?? workspace.facilities[0]?.id,
+      };
       const result =
-        template === 'who_client'
-          ? buildWhoClientWorkbookXlsx(workspace, role, 2026)
-          : buildSubcontractorWorkbookXlsx(workspace, role, 2026);
+        target === 'client_budget_v9_2'
+          ? buildClientBudgetV92WorkbookXlsx(workspace, {
+              ...scope,
+              clientId: clientId !== 'all' ? clientId : undefined,
+            })
+          : target === 'subcontractor_template_v1_2'
+            ? buildSubcontractorV12WorkbookXlsx(workspace, {
+                ...scope,
+                subcontractorId: subcontractorId !== 'all' ? subcontractorId : undefined,
+              })
+            : buildBeneficiaryReceiptWorkbookXlsx(workspace, scope);
+
       triggerBrowserDownload(result.filename, result.bytes);
       setStatusMsg(
         `Exported ${result.filename} (${result.sheetNames.length} sheets: ${result.sheetNames.join(', ')}).`,
       );
+      onAuditEvent?.({
+        action: 'excel.adapter_export',
+        dataset: target,
+        outcome: 'allowed',
+        reason: `Exported ${result.rowCount} rows via ${target} (${effectivePortalRole}).`,
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to export Excel workbook.');
+      const msg = err instanceof Error ? err.message : 'Unable to export adapter workbook.';
+      setError(msg);
+      onAuditEvent?.({
+        action: 'excel.adapter_export',
+        dataset: target,
+        outcome: 'denied',
+        reason: msg,
+      });
+    }
+  }
+
+  async function handleAdapterImportFile(
+    e: ChangeEvent<HTMLInputElement>,
+    target: Exclude<WorkbookAdapterProfile, 'generic_wts'>,
+  ) {
+    setError(null);
+    setStatusMsg(null);
+    setPreviewRows(null);
+    setPreviewReceipts(null);
+    setQuarantinedRows([]);
+    setHeaderMapping({});
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSelectedFile(file.name);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const scope = {
+        role: effectivePortalRole,
+        clientId: clientId !== 'all' ? clientId : undefined,
+        subcontractorId: subcontractorId !== 'all' ? subcontractorId : undefined,
+        beneficiaryId: selectedBeneficiaryId ?? workspace.facilities[0]?.id,
+      };
+      if (target === 'beneficiary_portal') {
+        const res = await parseBeneficiaryReceiptWorkbookXlsx({ bytes, workspace, scope });
+        setPreviewReceipts(res.accepted);
+        setQuarantinedRows(res.quarantined);
+        setHeaderMapping(res.headerMapping);
+        setPreviewSheet('Beneficiary Receipt Log');
+        setStatusMsg(
+          `Beneficiary Receipt Log validated: ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
+        );
+        onAuditEvent?.({
+          action: 'excel.adapter_import',
+          dataset: target,
+          outcome: 'allowed',
+          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}`,
+        });
+      } else {
+        const res = await parseAdapterDeliveriesXlsx({
+          profile: target,
+          bytes,
+          filename: file.name,
+          workspace,
+          scope,
+        });
+        setPreviewRows(res.accepted);
+        setQuarantinedRows(res.quarantined);
+        setHeaderMapping(res.headerMapping);
+        setPreviewSheet(res.sourceSheet);
+        setStatusMsg(
+          `Validated ${target} (${res.sourceSheet}): ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
+        );
+        onAuditEvent?.({
+          action: 'excel.adapter_import',
+          dataset: target,
+          outcome: 'allowed',
+          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}`,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to parse adapter workbook.';
+      setError(msg);
+      onAuditEvent?.({
+        action: 'excel.adapter_import',
+        dataset: target,
+        outcome: 'denied',
+        reason: msg,
+      });
+    }
+  }
+
+  function handleCommitBeneficiaryReceipts() {
+    if (!previewReceipts || previewReceipts.length === 0) return;
+    setError(null);
+    try {
+      onImportBeneficiaryReceipts?.(previewReceipts);
+      setStatusMsg(`Applied ${previewReceipts.length} scoped beneficiary receipt updates.`);
+      onAuditEvent?.({
+        action: 'excel.adapter_commit',
+        dataset: 'beneficiary_portal',
+        outcome: 'allowed',
+        reason: `Committed ${previewReceipts.length} beneficiary receipts.`,
+      });
+      setPreviewReceipts(null);
+      setQuarantinedRows([]);
+      setHeaderMapping({});
+      setSelectedFile('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Beneficiary receipt import blocked.');
+    }
+  }
+
+  function handleDatasetExport(target: FivePortalExcelDataset) {
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const result = buildFivePortalDatasetXlsx(workspace, target, {
+        role: effectivePortalRole,
+        clientId: clientId !== 'all' ? clientId : workspace.clients[0]?.clientId,
+        subcontractorId:
+          subcontractorId !== 'all'
+            ? subcontractorId
+            : workspace.subcontractors[1]?.subcontractorId ??
+              workspace.subcontractors[0]?.subcontractorId,
+        sourceId: selectedSourceId ?? workspace.waterSources?.[0]?.id,
+        beneficiaryId: selectedBeneficiaryId ?? workspace.facilities[0]?.id,
+      });
+      triggerBrowserDownload(result.filename, result.bytes);
+      setStatusMsg(
+        `Exported role-redacted ${result.filename} (${result.rowCount} rows, ${result.headers.length} columns).`,
+      );
+      onAuditEvent?.({
+        action: 'excel.export',
+        dataset: target,
+        outcome: 'allowed',
+        reason: `Exported ${result.rowCount} rows (${effectivePortalRole}).`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to export dataset.';
+      setError(msg);
+      onAuditEvent?.({ action: 'excel.export', dataset: target, outcome: 'denied', reason: msg });
+    }
+  }
+
+  async function handleDatasetImportFile(
+    e: ChangeEvent<HTMLInputElement>,
+    target: 'monthly_plans' | 'water_quality_tests',
+  ) {
+    setError(null);
+    setStatusMsg(null);
+    setQuarantinedRows([]);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const scope = {
+        role: effectivePortalRole,
+        clientId: clientId !== 'all' ? clientId : workspace.clients[0]?.clientId,
+        sourceId: selectedSourceId ?? workspace.waterSources?.[0]?.id,
+      };
+      if (target === 'monthly_plans') {
+        const res = await parseFivePortalDatasetXlsx<MonthlyPlan>({
+          bytes: buf,
+          dataset: target,
+          workspace,
+          scope,
+        });
+        setQuarantinedRows(res.quarantined);
+        if (res.accepted.length > 0 && !isWriteBlocked) {
+          onImportMonthlyPlans?.(res.accepted);
+        }
+        setStatusMsg(
+          `Monthly Plans validated: ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
+        );
+        onAuditEvent?.({
+          action: 'excel.import',
+          dataset: target,
+          outcome: 'allowed',
+          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}`,
+        });
+      } else {
+        const res = await parseFivePortalDatasetXlsx<WaterQualityTest>({
+          bytes: buf,
+          dataset: target,
+          workspace,
+          scope,
+        });
+        setQuarantinedRows(res.quarantined);
+        if (res.accepted.length > 0 && !isWriteBlocked) {
+          onImportWaterQualityTests?.(res.accepted);
+        }
+        setStatusMsg(
+          `Water Quality Tests validated: ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
+        );
+        onAuditEvent?.({
+          action: 'excel.import',
+          dataset: target,
+          outcome: 'allowed',
+          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}`,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to parse dataset workbook.';
+      setError(msg);
+      onAuditEvent?.({ action: 'excel.import', dataset: target, outcome: 'denied', reason: msg });
+    }
+  }
+
+  function handleExport(profile: TemplateProfile = templateProfile) {
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const targetClientId = clientId !== 'all' ? clientId : undefined;
+      const targetSubId = subcontractorId !== 'all' ? subcontractorId : undefined;
+      const matchedContract = targetClientId
+        ? workspace.contracts.find((c) => c.clientId === targetClientId)
+        : undefined;
+
+      const result =
+        profile === 'Client_Budget_v9'
+          ? buildClientBudgetWorkbookXlsx(workspace, role, {
+              year: 2026,
+              clientId: targetClientId,
+              contractId: matchedContract?.contractId,
+              clientCode: matchedClient?.clientCode,
+            })
+          : buildSubcontractorWorkbookXlsx(workspace, role, {
+              year: 2026,
+              subcontractorId: targetSubId,
+              vendorCode: matchedSub?.vendorCode,
+              clientId: targetClientId,
+            });
+      triggerBrowserDownload(result.filename, result.bytes);
+      setStatusMsg(
+        `Exported ${result.filename} (${result.sheetNames.length} sheets: ${result.sheetNames.join(', ')}).`,
+      );
+      onAuditEvent?.({
+        action: 'excel.export',
+        dataset: profile,
+        outcome: 'allowed',
+        reason: `Exported ${result.filename}`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to export Excel workbook.';
+      setError(msg);
+      onAuditEvent?.({ action: 'excel.export', dataset: profile, outcome: 'denied', reason: msg });
     }
   }
 
@@ -65,20 +431,30 @@ export function ExcelRoundTripModal({
     setError(null);
     setStatusMsg(null);
     setPreviewRows(null);
+    setQuarantinedRows([]);
+    setHeaderMapping({});
     const file = e.target.files?.[0];
     if (!file) return;
     setSelectedFile(file.name);
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
+      const targetClientId = clientId !== 'all' ? clientId : undefined;
+      const targetSubId = subcontractorId !== 'all' ? subcontractorId : undefined;
       const parsed = await parseDeliveriesFromXlsxBytes({
         bytes: buf,
         filename: file.name,
         workspace,
+        clientId: targetClientId,
+        subcontractorId: targetSubId,
+        vendorCode: matchedSub?.vendorCode,
+        quarantineInvalidRows: true,
       });
       setPreviewSheet(parsed.sourceSheet);
-      setPreviewRows(parsed.deliveries);
+      setPreviewRows(parsed.accepted);
+      setQuarantinedRows(parsed.quarantined);
+      setHeaderMapping(parsed.headerMapping);
       setStatusMsg(
-        `Validated ${parsed.deliveries.length} delivery rows from "${parsed.sourceSheet}". Review and click Commit Import.`,
+        `Validated "${parsed.sourceSheet}": ${parsed.accepted.length} accepted, ${parsed.quarantined.length} quarantined.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to parse .xlsx file.');
@@ -91,23 +467,34 @@ export function ExcelRoundTripModal({
     try {
       onImportDeliveries(previewRows);
       setStatusMsg(
-        `Imported ${previewRows.length} validated delivery records into isolated tenant_${workspace.info.slug?.replace('-', '_')}.`,
+        `Imported ${previewRows.length} validated delivery records into tenant_${workspace.info.slug?.replace('-', '_')}.`,
       );
+      onAuditEvent?.({
+        action: 'excel.import',
+        dataset: adapterProfile === 'generic_wts' ? 'deliveries' : adapterProfile,
+        outcome: 'allowed',
+        reason: `Committed ${previewRows.length} rows.`,
+      });
       setPreviewRows(null);
+      setQuarantinedRows([]);
+      setHeaderMapping({});
       setSelectedFile('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import blocked.');
     }
   }
 
+  const mappingEntries = Object.entries(headerMapping);
+
   return (
     <div
+      dir={dir}
       role="dialog"
       aria-modal="true"
       aria-labelledby="excel-rt-title"
       className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-2xl border border-slate-700 rounded-lg bg-[#0F172A] p-6 space-y-6 my-auto">
+      <div className="w-full max-w-3xl border border-slate-700 rounded-lg bg-[#0F172A] p-6 space-y-5 my-auto max-h-[92vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
           <div className="flex items-center gap-3">
             <div
@@ -116,22 +503,18 @@ export function ExcelRoundTripModal({
             >
               <FileSpreadsheet className="w-5 h-5" aria-hidden="true" />
             </div>
-            <div>
+            <div className="text-start">
               <h3 id="excel-rt-title" className="text-base font-semibold text-slate-50">
-                Excel Round-Trip (.xlsx) — Export &amp; Validated Import
+                {t('excel.title')}
               </h3>
               <p className="text-xs text-slate-400">
-                {role === 'wac_admin'
-                  ? 'Role-scoped workbooks matching WHO Yemen Budget Breakdown v9 & Subcontractor Template v1.'
-                  : role === 'client_who'
-                    ? 'Client-scoped workbook matching WHO Yemen Budget Breakdown v9 (LTA & verified deliveries).'
-                    : 'Subcontractor-scoped workbook matching Subcontractor Template v1 (rate card & compliance).'}
+                {t('excel.quarantineNotice')}
               </p>
             </div>
           </div>
           <button
             type="button"
-            aria-label="Close Excel round-trip modal"
+            aria-label={t('common.close')}
             onClick={onClose}
             className="text-slate-400 hover:text-white p-1"
           >
@@ -139,126 +522,556 @@ export function ExcelRoundTripModal({
           </button>
         </div>
 
-        {/* Export Section */}
-        <div className="space-y-3">
-          <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
-            1. Export Role-Scoped Workbook (.xlsx)
-          </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {role !== 'subcontractor' && (
-              <button
-                type="button"
-                onClick={() => handleExport('who_client')}
-                className="text-left border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] p-4 space-y-2 transition-colors"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-100">
-                    WHO Yemen Budget Breakdown v9
-                  </span>
-                  <Download className="w-4 h-4 text-[#1E8FBC] shrink-0" aria-hidden="true" />
-                </div>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  6 sheets: Executive Summary{role === 'wac_admin' ? ' (with Gross Margin)' : ' (Client-scoped)'}, Facilities, 28 Locked LTA Rates, 365-Day Matrix, Waybill/FRC Log, and Client Invoices.
-                </p>
-              </button>
-            )}
-
-            {role !== 'client_who' && (
-              <button
-                type="button"
-                onClick={() => handleExport('subcontractor')}
-                className="text-left border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] p-4 space-y-2 transition-colors"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-100">
-                    Subcontractor Template v1
-                  </span>
-                  <Download className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-                </div>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  4 sheets: Subcontractor Rate Card, 365-Day Matrix, Waybill &amp; FRC Compliance, and Subcontractor Invoices (zero LTA rates or margins).
-                </p>
-              </button>
-            )}
+        {/* Workbook Adapter Profile Selector (Side-by-Side, Role-Gated) */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+            Workbook Adapter Profile ({effectivePortalRole})
+          </div>
+          <div
+            role="tablist"
+            aria-label="Workbook adapter profile"
+            className="flex flex-wrap gap-1.5"
+          >
+            {allowedAdapters.map((meta) => {
+              const isSelected = adapterProfile === meta.id;
+              return (
+                <button
+                  key={meta.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => switchAdapter(meta.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    isSelected
+                      ? 'text-white'
+                      : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                  }`}
+                  style={isSelected ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                >
+                  {meta.shortLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Import Section (Admin & Subcontractor only) */}
-        {canImport && (
-          <div className="space-y-3 border-t border-slate-800 pt-5">
-            <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
-              2. Import Updated Deliveries Workbook (.xlsx)
-            </h4>
-            <p className="text-xs text-slate-400">
-              Upload a modified <code className="font-mono text-slate-200">.xlsx</code> exported from this workspace. Macros (<code className="font-mono text-slate-300">.xlsm</code>), formula payloads, and foreign-tenant facilities are automatically rejected.
-            </p>
-
-            <label
-              htmlFor="xlsx-import-input"
-              className="flex items-center justify-between gap-3 px-4 py-3 border border-dashed border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] cursor-pointer text-xs text-slate-300"
-            >
-              <span className="font-mono truncate">
-                {selectedFile || 'Choose .xlsx workbook (max 10 MB)...'}
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium shrink-0">
-                <Upload className="w-4 h-4" aria-hidden="true" />
-                Browse .xlsx
-              </span>
-              <input
-                id="xlsx-import-input"
-                type="file"
-                accept=".xlsx"
-                onChange={handleFileChange}
-                className="sr-only"
-              />
-            </label>
-
-            {isWriteBlocked && (
-              <p role="alert" className="text-xs text-red-400">
-                HTTP 402 Billing Gate Active: Read-only Excel exports remain available, but importing deliveries is blocked until your subscription is settled.
-              </p>
-            )}
-
-            {previewRows && previewRows.length > 0 && (
-              <div className="border border-slate-800 rounded-md bg-[#0B1120] p-4 space-y-3">
-                <div className="flex items-center justify-between gap-3 text-xs">
-                  <span className="font-medium text-slate-200">
-                    Ready to import {previewRows.length} rows from {previewSheet}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCommitImport}
-                    className="px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
-                    style={{ backgroundColor: 'var(--brand-primary)' }}
-                  >
-                    Commit Import
-                  </button>
+        {/* Restored Side-by-Side Adapter View (client_budget_v9_2 | subcontractor_template_v1_2 | beneficiary_portal) */}
+        {adapterProfile !== 'generic_wts' && activeAdapterMeta && (
+          <div className="space-y-4">
+            <div className="rounded-lg border border-slate-800 bg-[#0B1120] p-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-mono text-slate-400">
+                    Reference: {activeAdapterMeta.referenceTemplate}
+                  </div>
+                  <h4 className="text-sm font-semibold text-slate-100">
+                    {activeAdapterMeta.label}
+                  </h4>
+                  <p className="text-xs text-slate-400 flex items-start gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{activeAdapterMeta.redactionSummary}</span>
+                  </p>
                 </div>
-                <div className="max-h-36 overflow-y-auto text-[11px] font-mono text-slate-400 divide-y divide-slate-800/70">
-                  {previewRows.slice(0, 6).map((row, idx) => (
-                    <div key={`${row.facilityId}-${row.deliveryDate}-${idx}`} className="py-1 flex justify-between gap-4">
-                      <span>{row.deliveryDate} · Fac #{row.facilityId} · {row.waybillNo}</span>
-                      <span className="text-emerald-400 tabular-nums">{row.qtyLiters.toLocaleString()} L</span>
-                    </div>
-                  ))}
-                  {previewRows.length > 6 && (
-                    <div className="pt-1 text-slate-500">
-                      + {previewRows.length - 6} additional rows validated...
-                    </div>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => handleAdapterExport(adapterProfile)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Export {activeAdapterMeta.shortLabel} .xlsx
+                </button>
               </div>
-            )}
+              <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800/80">
+                {activeAdapterMeta.sheets.map((sheet) => (
+                  <span
+                    key={sheet}
+                    className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300"
+                  >
+                    {sheet}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Adapter Import Uploader */}
+            <div className="space-y-3 border-t border-slate-800 pt-4">
+              <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                Import {activeAdapterMeta.label} (.xlsx)
+              </h4>
+              {adapterProfile === 'client_budget_v9_2' &&
+              effectivePortalRole === 'client_portal' ? (
+                <p className="text-xs text-slate-400 rounded-md border border-slate-800 bg-[#0B1120] px-3.5 py-2.5">
+                  Export-only for <code className="font-mono text-slate-200">client_portal</code>. Delivery imports via <code className="font-mono text-slate-200">client_budget_v9_2</code> require <code className="font-mono text-slate-200">vendor_admin</code> privileges.
+                </p>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-400">
+                    {adapterProfile === 'beneficiary_portal'
+                      ? 'Upload your completed Beneficiary Receipt Log (.xlsx). Accepts client_waybill_ref, delivery date, scheduled/received liters, seal match (YES/NO), FRC (mg/L), turbidity (NTU), taste/visual/smell, beneficiary_status (confirmed|rejected), and notes. Out-of-scope or malformed rows are quarantined.'
+                      : 'Upload any matching workbook (.xlsx). Tolerant header aliases and Excel serial/DMY dates are normalized; invalid or unauthorized rows are quarantined and recorded in access_audit_logs.'}
+                  </p>
+
+                  <label
+                    htmlFor="xlsx-adapter-import-input"
+                    className="flex items-center justify-between gap-3 px-4 py-3 border border-dashed border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] cursor-pointer text-xs text-slate-300"
+                  >
+                    <span className="font-mono truncate">
+                      {selectedFile || `Choose ${activeAdapterMeta.shortLabel} .xlsx (max 10 MB)...`}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium shrink-0">
+                      <Upload className="w-4 h-4" aria-hidden="true" />
+                      Browse .xlsx
+                    </span>
+                    <input
+                      id="xlsx-adapter-import-input"
+                      type="file"
+                      accept=".xlsx"
+                      disabled={isWriteBlocked}
+                      onChange={(e) => handleAdapterImportFile(e, adapterProfile)}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  {isWriteBlocked && (
+                    <p role="alert" className="text-xs text-red-400">
+                      HTTP 402 Billing Gate Active: Exports remain available, but imports are paused until your subscription is settled.
+                    </p>
+                  )}
+                </>
+              )}
+
+              {/* Beneficiary Receipt Preview */}
+              {previewReceipts && previewReceipts.length > 0 && (
+                <div className="border border-slate-800 rounded-md bg-[#0B1120] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <span className="font-medium text-slate-200">
+                      Ready to apply {previewReceipts.length} scoped beneficiary receipts
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCommitBeneficiaryReceipts}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      Apply Accepted Receipts
+                    </button>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto text-[11px] font-mono text-slate-400 divide-y divide-slate-800/70">
+                    {previewReceipts.slice(0, 6).map((rc, idx) => (
+                      <div key={`${rc.clientWaybillRef}-${idx}`} className="py-1 flex justify-between gap-3">
+                        <span>
+                          {rc.deliveryDate} · {rc.clientWaybillRef} · Seals:{' '}
+                          {rc.sealsIntact ? 'YES' : 'NO'} · FRC {rc.deliveryFrcMgL}
+                        </span>
+                        <span className="text-emerald-400 uppercase">{rc.beneficiaryStatus}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Delivery Adapter Preview */}
+              {previewRows && previewRows.length > 0 && (
+                <div className="border border-slate-800 rounded-md bg-[#0B1120] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <span className="font-medium text-slate-200">
+                      Ready to import {previewRows.length} rows from {previewSheet}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCommitImport}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      Commit Accepted Rows
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {quarantinedRows.length > 0 && (
+                <div className="border border-amber-800/70 rounded-md bg-amber-950/20 p-4 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    Quarantined Rows ({quarantinedRows.length} excluded)
+                  </div>
+                  <div className="max-h-32 overflow-y-auto text-[11px] divide-y divide-amber-900/40">
+                    {quarantinedRows.map((q, idx) => (
+                      <div key={`${q.row}-${q.errorCode}-${idx}`} className="py-1.5 flex gap-2">
+                        <span className="font-mono text-amber-300 shrink-0">Row {q.row}:</span>
+                        <span className="font-mono text-red-300 shrink-0">[{q.errorCode}]</span>
+                        <span className="text-slate-300">{q.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
+        {/* Generic WTS 5-Portal Standard View */}
+        {adapterProfile === 'generic_wts' && (
+          <>
+            <div
+              role="tablist"
+              aria-label="Excel sync dataset"
+              className="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3"
+            >
+              {canUseMatrix && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dataset === 'deliveries'}
+                  onClick={() => {
+                    setDataset('deliveries');
+                    setError(null);
+                    setStatusMsg(null);
+                    setQuarantinedRows([]);
+                  }}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    dataset === 'deliveries'
+                      ? 'text-white'
+                      : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                  }`}
+                  style={dataset === 'deliveries' ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                >
+                  365-Day Deliveries
+                </button>
+              )}
+              {allowedFivePortalDatasets.map((ds) => {
+                const label =
+                  ds === 'monthly_plans'
+                    ? 'Monthly Plans'
+                    : ds === 'water_quality_tests'
+                      ? 'Water Quality Tests'
+                      : 'Settlement Ledger';
+                const isActive = dataset === ds;
+                return (
+                  <button
+                    key={ds}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => {
+                      setDataset(ds);
+                      setError(null);
+                      setStatusMsg(null);
+                      setQuarantinedRows([]);
+                    }}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'text-white'
+                        : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                    style={isActive ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {dataset !== 'deliveries' && (
+              <div className="space-y-4">
+                <div className="rounded-lg border border-slate-800 bg-[#0B1120] p-4 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-slate-100">
+                        {dataset === 'monthly_plans'
+                          ? 'Monthly Targets & Achievement Plans (.xlsx)'
+                          : dataset === 'water_quality_tests'
+                            ? 'Water Quality Lab Certificates (.xlsx)'
+                            : 'Settlement Ledger Summary (.xlsx · Export-Only)'}
+                      </h4>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Role firewall active for{' '}
+                        <span className="font-mono text-slate-200">{effectivePortalRole}</span>. Counterparty IDs, margins, and bank details outside your scope are stripped before serialization.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDatasetExport(dataset)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      Export Redacted .xlsx
+                    </button>
+                  </div>
+                </div>
+
+                {((dataset === 'monthly_plans' &&
+                  (effectivePortalRole === 'vendor_admin' ||
+                    effectivePortalRole === 'client_portal')) ||
+                  (dataset === 'water_quality_tests' &&
+                    (effectivePortalRole === 'vendor_admin' ||
+                      effectivePortalRole === 'water_source_portal'))) && (
+                  <div className="space-y-3 border-t border-slate-800 pt-4">
+                    <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                      Import Validated {dataset === 'monthly_plans' ? 'Monthly Plans' : 'Lab Certificates'} (.xlsx)
+                    </h4>
+                    <label
+                      htmlFor="xlsx-dataset-import-input"
+                      className="flex items-center justify-between gap-3 px-4 py-3 border border-dashed border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] cursor-pointer text-xs text-slate-300"
+                    >
+                      <span className="font-mono truncate">
+                        Upload .xlsx for {dataset.replace(/_/g, ' ')} (max 10 MB)...
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium shrink-0">
+                        <Upload className="w-4 h-4" aria-hidden="true" />
+                        Browse .xlsx
+                      </span>
+                      <input
+                        id="xlsx-dataset-import-input"
+                        type="file"
+                        accept=".xlsx"
+                        disabled={isWriteBlocked}
+                        onChange={(e) => handleDatasetImportFile(e, dataset)}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {quarantinedRows.length > 0 && (
+                  <div className="border border-amber-800/70 rounded-md bg-amber-950/20 p-4 space-y-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      Quarantined Rows ({quarantinedRows.length} excluded)
+                    </div>
+                    <div className="max-h-36 overflow-y-auto text-[11px] divide-y divide-amber-900/40">
+                      {quarantinedRows.map((q, idx) => (
+                        <div key={`${q.row}-${q.errorCode}-${idx}`} className="py-1.5 flex gap-2">
+                          <span className="font-mono text-amber-300 shrink-0">Row {q.row}:</span>
+                          <span className="font-mono text-red-300 shrink-0">[{q.errorCode}]</span>
+                          <span className="text-slate-300">{q.reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {dataset === 'deliveries' && canUseMatrix && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[#0B1120] border border-slate-800 rounded-lg p-4">
+                  {showClientSelector && (
+                    <div className="space-y-1">
+                      <label htmlFor="xl-client" className="block text-[11px] font-medium text-slate-400">
+                        Client Scope
+                      </label>
+                      <select
+                        id="xl-client"
+                        value={clientId}
+                        onChange={(e) => setClientId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100"
+                      >
+                        <option value="all">All Clients</option>
+                        {workspace.clients.map((c) => (
+                          <option key={c.clientId} value={c.clientId}>
+                            {c.clientCode} — {c.clientName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {showSubSelector && (
+                    <div className="space-y-1">
+                      <label htmlFor="xl-sub" className="block text-[11px] font-medium text-slate-400">
+                        Subcontractor / Company
+                      </label>
+                      <select
+                        id="xl-sub"
+                        value={subcontractorId}
+                        onChange={(e) => setSubcontractorId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100"
+                      >
+                        <option value="all">All Vendors</option>
+                        {workspace.subcontractors.map((s) => (
+                          <option key={s.subcontractorId} value={s.subcontractorId}>
+                            {s.vendorCode} — {s.vendorName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <label htmlFor="xl-profile" className="block text-[11px] font-medium text-slate-400">
+                      Template Profile
+                    </label>
+                    <select
+                      id="xl-profile"
+                      value={templateProfile}
+                      onChange={(e) => setTemplateProfile(e.target.value as TemplateProfile)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100"
+                    >
+                      {role !== 'subcontractor' && (
+                        <option value="Client_Budget_v9">Client_Budget_v9</option>
+                      )}
+                      {role !== 'client_who' && (
+                        <option value="Subcontractor_Template_v1">Subcontractor_Template_v1</option>
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                      1. Export Scoped Workbook (.xlsx)
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => handleExport(templateProfile)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      Export {templateProfile}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {role !== 'subcontractor' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTemplateProfile('Client_Budget_v9');
+                          handleExport('Client_Budget_v9');
+                        }}
+                        className="text-left border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] p-4 space-y-2 transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-100">
+                            Client Budget ({matchedClient?.clientCode ?? 'All Clients'})
+                          </span>
+                          <Download className="w-4 h-4 text-[#1E8FBC] shrink-0" aria-hidden="true" />
+                        </div>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          Client_Budget_v9 profile · 6 sheets: Summary{role === 'wac_admin' ? ' (with Margins)' : ' (Client-scoped)'}, Facilities, Contract Rates, 365-Day Matrix, Waybill/FRC Log, and Client Invoices.
+                        </p>
+                      </button>
+                    )}
+
+                    {role !== 'client_who' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTemplateProfile('Subcontractor_Template_v1');
+                          handleExport('Subcontractor_Template_v1');
+                        }}
+                        className="text-left border border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] p-4 space-y-2 transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-100">
+                            Vendor Workbook ({matchedSub?.vendorCode ?? 'All Vendors'})
+                          </span>
+                          <Download className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                        </div>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          Subcontractor_Template_v1 profile · 4 sheets: Rate Card, 365-Day Matrix, Waybill/FRC Compliance, and Payment Certificates.
+                        </p>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {canImport && (
+                  <div className="space-y-3 border-t border-slate-800 pt-4">
+                    <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                      2. Import Deliveries Workbook (.xlsx)
+                    </h4>
+                    <label
+                      htmlFor="xlsx-import-input"
+                      className="flex items-center justify-between gap-3 px-4 py-3 border border-dashed border-slate-700 hover:border-slate-500 rounded-lg bg-[#0B1120] cursor-pointer text-xs text-slate-300"
+                    >
+                      <span className="font-mono truncate">
+                        {selectedFile || 'Choose .xlsx workbook (max 10 MB)...'}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium shrink-0">
+                        <Upload className="w-4 h-4" aria-hidden="true" />
+                        Browse .xlsx
+                      </span>
+                      <input
+                        id="xlsx-import-input"
+                        type="file"
+                        accept=".xlsx"
+                        onChange={handleFileChange}
+                        className="sr-only"
+                      />
+                    </label>
+
+                    {mappingEntries.length > 0 && (
+                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-slate-300">Matched headers:</span>
+                        {mappingEntries.map(([field, colIdx]) => (
+                          <span
+                            key={field}
+                            className="font-mono px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200"
+                          >
+                            {field}: col {colIdx + 1}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {previewRows && previewRows.length > 0 && (
+                      <div className="border border-slate-800 rounded-md bg-[#0B1120] p-4 flex items-center justify-between gap-3 text-xs">
+                        <span className="font-medium text-slate-200">
+                          Ready to import {previewRows.length} accepted rows from {previewSheet}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCommitImport}
+                          className="px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                          style={{ backgroundColor: 'var(--brand-primary)' }}
+                        >
+                          Commit Accepted Rows
+                        </button>
+                      </div>
+                    )}
+
+                    {quarantinedRows.length > 0 && (
+                      <div className="border border-amber-800/70 rounded-md bg-amber-950/20 p-4 space-y-2">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          Quarantined Rows ({quarantinedRows.length} excluded)
+                        </div>
+                        <div className="max-h-36 overflow-y-auto text-[11px] divide-y divide-amber-900/40">
+                          {quarantinedRows.map((q, idx) => (
+                            <div key={`${q.row}-${q.errorCode}-${idx}`} className="py-1.5 flex gap-2">
+                              <span className="font-mono text-amber-300 shrink-0">Row {q.row}:</span>
+                              <span className="font-mono text-red-300 shrink-0">[{q.errorCode}]</span>
+                              <span className="text-slate-300">{q.reason}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </>
+        )}
+
         {error && (
-          <p role="alert" className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2">
+          <p
+            role="alert"
+            className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2"
+          >
             {error}
           </p>
         )}
         {statusMsg && (
-          <p role="status" className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2 inline-flex items-center gap-2 w-full">
+          <p
+            role="status"
+            className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2 inline-flex items-center gap-2 w-full"
+          >
             <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>{statusMsg}</span>
           </p>

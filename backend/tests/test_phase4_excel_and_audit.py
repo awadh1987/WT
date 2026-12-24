@@ -12,7 +12,7 @@ Verifies:
 3. Security hardening:
    - Formula injection neutralization on export (=, +, -, @).
    - Rejection of .xlsm, embedded xl/vbaProject.bin, XXE <!DOCTYPE/<!ENTITY, bad ZIP, >10MB upload.
-4. Zero cross-tenant leakage audit between tenant_wac_ye and tenant_demo across exports,
+4. Zero cross-tenant leakage audit between tenant_wac and tenant_demo across exports,
    imports, invoices, and payments.
 5. Deployment configuration audit (deploy/nginx.conf wildcard routing + docker-compose.yml).
 """
@@ -41,16 +41,16 @@ from test_phase2_backend import IsolatedERPTestHarness
 class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
     def setUp(self):
         self.h = IsolatedERPTestHarness()
-        _, self.wac_tenant = self.h.manager.resolve_request_tenant("wac-ye.water-erp.online")
-        _, self.demo_tenant = self.h.manager.resolve_request_tenant("demo.water-erp.online")
-        self.wac_db = self.h.tenant_dbs["tenant_wac_ye"]
+        _, self.wac_tenant = self.h.manager.resolve_request_tenant("wac.wts-ye.online")
+        _, self.demo_tenant = self.h.manager.resolve_request_tenant("demo.wts-ye.online")
+        self.wac_db = self.h.tenant_dbs["tenant_wac"]
         self.demo_db = self.h.tenant_dbs["tenant_demo"]
 
         self.admin_actor = {"sub": "10000000-0000-4000-8000-000000000001", "role": "wac_admin"}
         self.client_actor = {"sub": "10000000-0000-4000-8000-000000000002", "role": "client_who"}
         self.sub_actor = {"sub": "10000000-0000-4000-8000-000000000003", "role": "subcontractor"}
 
-        # Seed two facilities in wac-ye (only fac1 assigned to subcontractor)
+        # Seed two facilities in wac (only fac1 assigned to subcontractor)
         self.fac1 = svc.create_facility(
             self.wac_db,
             {
@@ -89,7 +89,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
             },
         )
 
-        # Seed verified delivery & client invoice in wac-ye
+        # Seed verified delivery & client invoice in wac
         d1 = svc.create_delivery(
             self.wac_db,
             actor=self.sub_actor,
@@ -102,6 +102,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
                 "driver_name": "Saleh Naji",
                 "frc_mg_l": 0.48,
                 "tanker_clean": True,
+                "pod_signed": True,
                 "remarks": "=CMD|' /C calc'!A0",  # Formula-injection test string
             },
         )
@@ -121,7 +122,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
             payload={
                 "period_start": "2026-02-01",
                 "period_end": "2026-02-28",
-                "waybill_bundle_url": "https://cdn.wac-ye.water-erp.online/feb-waybills.pdf",
+                "waybill_bundle_url": "https://cdn.wac.wts-ye.online/feb-waybills.pdf",
             },
         )
 
@@ -260,7 +261,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 403)
 
     def test_cross_tenant_zero_leakage_and_billing_gate_402(self):
-        # Export wac-ye workbook and verify zero demo data present
+        # Export wac workbook and verify zero demo data present
         _, wac_bytes = excel_svc.export_who_client_workbook(
             self.wac_db, self.wac_tenant, include_margins=True, year=2026
         )
@@ -279,7 +280,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
         self.assertNotIn("Al-Sadaqa Teaching Hospital", demo_xml)
         self.assertNotIn(self.wac_inv["invoice_no"], demo_xml)
 
-        # Attempting to import wac-ye's workbook into tenant_demo fails cleanly (facility does not exist in demo DB)
+        # Attempting to import wac's workbook into tenant_demo fails cleanly (facility does not exist in demo DB)
         with self.assertRaises(ServiceError) as ctx:
             excel_svc.import_deliveries_workbook(
                 self.demo_db, actor=self.admin_actor, content=wac_bytes, filename="wac_export.xlsx"
@@ -329,7 +330,15 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
 
     def test_deployment_and_route_security_audit(self):
         nginx_conf = (REPO_ROOT / "deploy" / "nginx.conf").read_text(encoding="utf-8")
-        self.assertIn("server_name water-erp.online *.water-erp.online", nginx_conf)
+        self.assertIn("server_name wts-ye.online www.wts-ye.online;", nginx_conf)
+        self.assertIn(
+            "server_name vendor.wts-ye.online *.vendor.wts-ye.online *.wts-ye.online localhost *.localhost;",
+            nginx_conf,
+        )
+        self.assertNotIn("admin.wts-ye.online", nginx_conf)
+        self.assertNotIn("ops.wts-ye.online", nginx_conf)
+        self.assertNotIn("wac.wts-ye.online", nginx_conf)
+        self.assertNotIn("X-WTS-Host-Class", nginx_conf)
         self.assertIn("proxy_set_header Host $host;", nginx_conf)
         self.assertIn("proxy_set_header X-Forwarded-Host $host;", nginx_conf)
         self.assertIn("server_tokens off;", nginx_conf)
@@ -338,7 +347,7 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
 
         compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env", compose_text)
-        self.assertIn("deploy/nginx.conf:/etc/nginx/conf.d/water-erp.conf:ro", compose_text)
+        self.assertIn("deploy/nginx.conf:/etc/nginx/conf.d/wts-ye.conf:ro", compose_text)
         self.assertNotIn("admin123", compose_text)
         self.assertNotIn("secret_key", compose_text)
 
@@ -357,8 +366,229 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
             "/api/client/excel/export",
             "/api/subcontractor/excel/export",
             "/api/subcontractor/excel/import",
+            "/api/admin/clients",
+            "/api/admin/contracts",
+            "/api/admin/subcontractors",
+            "/api/admin/margin-reconciliation",
         ):
             self.assertIn(expected, routes)
+
+    def test_phase2_agnostic_excel_headers_dates_and_quarantine(self):
+        # 1. Tolerant header mapping maps legacy WHO/UNICEF/WAC labels to canonical fields
+        self.assertEqual(excel_svc.normalize_header_key("  WHO Rate ($/m3) "), "who_rate_usd_m3")
+        mapping = excel_svc.map_workbook_headers([
+            "Date",
+            "Facility Code",
+            "Delivered m3",
+            "WHO Rate ($/m3)",
+            "WAC Rate",
+            "Waybill No",
+            "FRC (ppm)",
+            "PoD Signed",
+        ])
+        self.assertEqual(mapping["delivery_date"], 0)
+        self.assertEqual(mapping["facility_code"], 1)
+        self.assertEqual(mapping["delivered_m3"], 2)
+        self.assertEqual(mapping["client_unit_rate_usd"], 3)
+        self.assertEqual(mapping["cost_rate_usd"], 4)
+        self.assertEqual(mapping["waybill_no"], 5)
+        self.assertEqual(mapping["frc_chlorine_ppm"], 6)
+        self.assertEqual(mapping["pod_signed"], 7)
+
+        unicef_map = excel_svc.map_workbook_headers(["UNICEF Rate", "Vendor Rate"])
+        self.assertEqual(unicef_map["client_unit_rate_usd"], 0)
+        self.assertEqual(unicef_map["cost_rate_usd"], 1)
+
+        # 2. Excel date normalization
+        self.assertEqual(excel_svc.normalize_excel_date(46054), "2026-02-01")
+        self.assertEqual(excel_svc.normalize_excel_date("05/02/2026"), "2026-02-05")
+        self.assertEqual(excel_svc.normalize_excel_date("02/25/2026"), "2026-02-25")
+        self.assertEqual(excel_svc.normalize_excel_date("2026/02/05"), "2026-02-05")
+        self.assertEqual(excel_svc.normalize_excel_date("2026-02-05T09:15:00Z"), "2026-02-05")
+        self.assertIsNone(excel_svc.normalize_excel_date("invalid-date"))
+
+        # 3. Quarantine report separates valid rows from invalid rows with explicit error reasons
+        mixed_xlsx = excel_svc._serialize_sheets(
+            [
+                excel_svc._SheetSpec(
+                    "Waybill & FRC Log",
+                    [
+                        ["Delivery Date", "Facility ID", "Facility Name", "Delivered m3", "Waybill No", "FRC (ppm)", "PoD Signed"],
+                        ["05/03/2026", self.fac1["id"], self.fac1["name"], 25, "WB-MIX-VALID", 0.42, "Yes"],
+                        ["bad-date", self.fac1["id"], self.fac1["name"], 15, "WB-MIX-BAD-DATE", 0.4, "Yes"],
+                        ["2026-03-06", 999999, "Unknown Facility", 10, "WB-MIX-BAD-FAC", 0.4, "Yes"],
+                    ],
+                )
+            ],
+            "#1B54B2",
+        )
+        report = excel_svc.import_deliveries_workbook(
+            self.wac_db,
+            actor=self.admin_actor,
+            content=mixed_xlsx,
+            filename="mixed_legacy.xlsx",
+            quarantine_invalid_rows=True,
+        )
+        self.assertEqual(report["accepted_count"], 1)
+        self.assertEqual(report["quarantined_count"], 2)
+        self.assertEqual(len(report["accepted_rows"]), 1)
+        self.assertEqual(len(report["quarantined_rows"]), 2)
+        self.assertTrue(all(r.get("reason") for r in report["quarantined_rows"]))
+
+    def test_phase2_multi_client_multi_vendor_pod_gate_margin_and_budget_caps(self):
+        # Create a non-WHO client (UNICEF) with custom FRC bounds and tight budget cap
+        unicef = svc.create_client(
+            self.wac_db,
+            tenant_id=self.wac_tenant["id"],
+            payload={
+                "client_code": "UNICEF",
+                "client_name": "UNICEF Yemen",
+                "currency": "USD",
+                "default_frc_min_ppm": 0.30,
+                "default_frc_max_ppm": 0.60,
+            },
+        )
+        contract = svc.create_contract(
+            self.wac_db,
+            tenant_id=self.wac_tenant["id"],
+            payload={
+                "client_id": unicef["client_id"],
+                "contract_ref": "UNICEF-LT-2026-01",
+                "contract_name": "UNICEF Yemen Emergency Water Trucking LTA",
+                "annual_budget_cap_usd": 1000.0,
+                "currency": "USD",
+            },
+        )
+        vendor = svc.create_subcontractor(
+            self.wac_db,
+            tenant_id=self.wac_tenant["id"],
+            payload={
+                "vendor_code": "SAHAR",
+                "vendor_name": "Sahar Water Fleet",
+            },
+        )
+        fac = svc.create_facility(
+            self.wac_db,
+            {
+                "name": "UNICEF Al-Hudaydah Clinic",
+                "hub_fo": "Aden FO",
+                "destination": "Aden",
+                "client_id": unicef["client_id"],
+                "contract_id": contract["contract_id"],
+                "monthly_liters": 100000,
+                "duration_months": 6,
+                "km_asphalt": 5,
+                "km_non_asphalt": 0,
+                "km_pumpy": 0,
+            },
+        )
+        # Set intentionally higher subcontractor cost_rate_usd to trigger negative margin detection
+        svc.upsert_subcontractor_rate(
+            self.wac_db,
+            {
+                "subcontractor_id": vendor["subcontractor_id"],
+                "facility_id": fac["id"],
+                "client_id": unicef["client_id"],
+                "contract_id": contract["contract_id"],
+                "vendor_code": "SAHAR",
+                "vendor_name": "Sahar Water Fleet",
+                "rate_type": "per_m3",
+                "cost_rate_usd": 20.0,
+            },
+        )
+        # One signed delivery and one unsigned delivery (PoD Gate must quarantine unsigned)
+        d_signed = svc.create_delivery(
+            self.wac_db,
+            actor=self.admin_actor,
+            payload={
+                "facility_id": fac["id"],
+                "client_id": unicef["client_id"],
+                "contract_id": contract["contract_id"],
+                "subcontractor_id": vendor["subcontractor_id"],
+                "vendor_code": "SAHAR",
+                "delivery_date": "2026-04-02",
+                "qty_liters": 50000,
+                "waybill_no": "WB-UNI-01",
+                "frc_chlorine_ppm": 0.45,
+                "pod_signed": True,
+            },
+        )
+        svc.create_delivery(
+            self.wac_db,
+            actor=self.admin_actor,
+            payload={
+                "facility_id": fac["id"],
+                "client_id": unicef["client_id"],
+                "contract_id": contract["contract_id"],
+                "subcontractor_id": vendor["subcontractor_id"],
+                "vendor_code": "SAHAR",
+                "delivery_date": "2026-04-03",
+                "qty_liters": 20000,
+                "waybill_no": "WB-UNI-UNSIGNED",
+                "frc_chlorine_ppm": 0.45,
+                "pod_signed": False,
+            },
+        )
+        svc.verify_delivery(self.wac_db, actor=self.admin_actor, delivery_id=d_signed["id"], status="Verified")
+
+        # Subcontractor payment certificate applies PoD Gate and Net Payable deductions
+        cert = svc.submit_subcontractor_invoice(
+            self.wac_db,
+            subcontractor_id=vendor["subcontractor_id"],
+            payload={
+                "client_id": unicef["client_id"],
+                "contract_id": contract["contract_id"],
+                "period_start": "2026-04-01",
+                "period_end": "2026-04-30",
+                "retention_usd": 100.0,
+                "penalties_usd": 25.0,
+                "advances_usd": 75.0,
+            },
+        )
+        self.assertEqual(cert["gross_amount_usd"], 1000.0)  # 50 m3 * $20/m3 (unsigned 20 m3 blocked)
+        self.assertEqual(cert["net_payable_usd"], 800.0)   # 1000 - 100 - 25 - 75
+        self.assertEqual(cert["total_usd"], 800.0)
+        self.assertEqual(len(cert["quarantined_deliveries"]), 1)
+
+        # Negative margin alert triggered for this client/vendor scope
+        reconc = svc.get_gross_margin_analytics(
+            self.wac_db,
+            client_id=unicef["client_id"],
+            contract_id=contract["contract_id"],
+            subcontractor_id=vendor["subcontractor_id"],
+        )
+        self.assertEqual(reconc["negative_margin_count"], 1)
+        self.assertEqual(len(reconc["negative_margin_alerts"]), 1)
+        self.assertEqual(reconc["negative_margin_alerts"][0]["facility_id"], fac["id"])
+        self.assertEqual(reconc["negative_margin_alerts"][0]["vendor_code"], "SAHAR")
+        self.assertLess(reconc["negative_margin_alerts"][0]["spread_per_m3"], 0)
+
+        # Budget cap alert thresholds (85% warning, 100% blocked)
+        self.assertEqual(svc.evaluate_budget_cap(utilized_usd=800.0, budget_cap_usd=1000.0)["status"], "ok")
+        self.assertEqual(svc.evaluate_budget_cap(utilized_usd=850.0, budget_cap_usd=1000.0)["status"], "warning")
+        self.assertEqual(svc.evaluate_budget_cap(utilized_usd=1000.0, budget_cap_usd=1000.0)["status"], "blocked")
+
+        # Client- & vendor-scoped Excel exports
+        uni_name, uni_bytes = excel_svc.export_client_budget_workbook(
+            self.wac_db,
+            self.wac_tenant,
+            include_margins=True,
+            client_code="UNICEF",
+            contract_id=contract["contract_id"],
+            year=2026,
+        )
+        self.assertIn("unicef", uni_name.lower())
+        self.assertTrue(uni_bytes.startswith(b"PK\x03\x04"))
+
+        sahar_name, sahar_bytes = excel_svc.export_subcontractor_workbook(
+            self.wac_db,
+            self.wac_tenant,
+            vendor_code="SAHAR",
+            client_id=unicef["client_id"],
+            year=2026,
+        )
+        self.assertIn("sahar", sahar_name.lower())
+        self.assertTrue(sahar_bytes.startswith(b"PK\x03\x04"))
 
 
 if __name__ == "__main__":

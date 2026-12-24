@@ -4,7 +4,18 @@
   --brand-primary: #1B54B2;
   --brand-secondary: #1E8FBC;
   --brand-accent: #B88B00;
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --surface-bg: #0B1120;
+  --surface-card: #0F172A;
+  --surface-card-glass: rgba(15, 23, 42, 0.88);
+  --surface-text: #F1F5F9;
+  --surface-muted: #94A3B8;
+  --glass-blur: 10px;
+  --glass-opacity: 0.88;
+  --glass-border-alpha: 0.14;
+  --glass-border-color: rgba(226, 232, 240, 0.14);
+  --glass-shadow: 0 10px 28px -10px rgba(0, 0, 0, 0.42);
+  --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  --font-arabic: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -12,8 +23,14 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #0B1120;
-    color: #F1F5F9;
+    background-color: var(--surface-bg);
+    color: var(--surface-text);
+    overflow-x: clip;
+  }
+
+  html[lang="ar"],
+  html[lang="ar"] body {
+    font-family: var(--font-arabic);
   }
 
   code,
@@ -27,6 +44,59 @@
   font-variant-numeric: tabular-nums;
 }
 
+.dir-ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.glass-panel {
+  background-color: var(--surface-card-glass);
+  border: 1px solid var(--glass-border-color);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+}
+
+@supports not (backdrop-filter: blur(4px)) {
+  .glass-panel {
+    background-color: var(--surface-card);
+  }
+}
+
+@keyframes wts-ken-burns {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.08) translate3d(-1.5%, -1%, 0);
+  }
+}
+
+@keyframes wts-pan-scroll {
+  0% {
+    transform: scale(1.06) translate3d(2%, 0, 0);
+  }
+  100% {
+    transform: scale(1.06) translate3d(-2%, 0, 0);
+  }
+}
+
+.wts-motion-ken-burns {
+  animation: wts-ken-burns 12s ease-out infinite alternate;
+}
+
+.wts-motion-pan-scroll {
+  animation: wts-pan-scroll 14s ease-in-out infinite alternate;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wts-motion-ken-burns,
+  .wts-motion-pan-scroll {
+    animation: none !important;
+    transform: none !important;
+  }
+}
+
 @media print {
   html,
   body {
@@ -34,4 +104,3 @@
     color: #0f172a !important;
   }
 }
-

@@ -1,16 +1,17 @@
 """
-Phase 4: Excel Round-Trip Engine (openpyxl + stdlib OOXML fallback).
+Phase 4: Client- & Vendor-Agnostic Excel Round-Trip Engine (openpyxl + stdlib OOXML fallback).
 
-Supports full multi-sheet export and validated re-import matching:
-1. WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx (Admin & Client portals)
-2. WAC_Subcontractor_Water_Trucking_Template-v1.xlsx (Admin & Subcontractor portals)
+Supports full multi-sheet export and validated re-import for ANY client contract
+and ANY executing subcontractor/company:
+1. Client Budget & Delivery Workbook (Admin & Client portals)
+2. Subcontractor Rate Card, 365-Day Log & Compliance Workbook (Admin & Subcontractor portals)
 
 Security controls enforced:
 - Spreadsheet formula injection neutralization on all untrusted string cells.
 - Upload cap (10 MB), `.xlsx` extension & PKZIP validation, macro (`vbaProject.bin`)
   rejection, ZIP-bomb entry/size limits, and XXE (`<!DOCTYPE`/`<!ENTITY`) blocking.
 - Strict RBAC isolation: Client exports never include margins or subcontractor rates;
-  Subcontractor exports never include LTA rates, client invoices, or margins;
+  Subcontractor exports never include client contract rates, client invoices, or margins;
   Subcontractor imports reject unassigned facilities with HTTP 403.
 """
 
@@ -18,8 +19,9 @@ from __future__ import annotations
 
 import io
 import re
+import uuid
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Optional
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -42,7 +44,160 @@ MAX_ZIP_ENTRIES = 200
 MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB ZIP-bomb ceiling
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DMY_DATE_RE = re.compile(r"^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})$")
+YMD_SLASH_RE = re.compile(r"^(\d{4})[/.\-](\d{1,2})[/.\-](\d{1,2})$")
+HEADER_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
+
+HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "delivery_date": ("delivery_date", "date", "dispatch_date", "trip_date", "log_date"),
+    "facility_id": ("facility_id", "site_id", "id"),
+    "facility_code": ("facility_code", "site_code", "hf_code"),
+    "facility_name": ("facility_name", "health_facility", "facility", "site_name", "hf_name"),
+    "qty_liters": ("qty_liters", "quantity_liters", "liters", "delivered_liters", "volume_liters"),
+    "delivered_m3": ("delivered_m3", "actual_m3", "qty_m3", "volume_m3", "actual_delivered_m3"),
+    "planned_m3": ("planned_m3", "target_m3", "daily_target_m3"),
+    "trip_count": ("trip_count", "trips", "loads", "no_of_trips"),
+    "waybill_no": ("waybill_no", "waybill", "wb_no", "delivery_note", "delivery_note_ref"),
+    "truck_plate": ("truck_plate", "plate_no", "vehicle_plate", "tanker_plate", "truck_no"),
+    "driver_name": ("driver_name", "driver"),
+    "frc_chlorine_ppm": (
+        "frc_chlorine_ppm",
+        "frc_mg_l",
+        "frc",
+        "chlorine_ppm",
+        "free_residual_chlorine",
+        "frc_ppm",
+    ),
+    "tanker_clean": ("tanker_clean", "clean_tanker", "hygiene_ok", "tanker_hygiene"),
+    "pod_signed": ("pod_signed", "pod", "signed_pod", "proof_of_delivery"),
+    "status": ("status", "verification_status", "who_status", "client_status"),
+    "remarks": ("remarks", "notes", "comments"),
+    "client_unit_rate_usd": (
+        "client_unit_rate_usd",
+        "client_rate",
+        "client_rate_usd",
+        "client_unit_rate",
+        "lta_rate",
+        "lta_unit_rate_m3",
+        "lta_unit_rate_usd_m3",
+        "rate_usd_m3",
+        "who_rate",
+        "unicef_rate",
+        "wfp_rate",
+        "iom_rate",
+    ),
+    "cost_rate_usd": (
+        "cost_rate_usd",
+        "subcontractor_rate",
+        "vendor_rate",
+        "agreed_fleet_rate_m3",
+        "agreed_fleet_rate_usd_m3",
+        "fleet_rate",
+        "wac_rate",
+        "cost_rate",
+    ),
+    "rate_type": ("rate_type", "billing_basis", "unit_basis"),
+    "rate_code": ("rate_code", "assigned_rate_code", "lta_code"),
+    "vendor_code": ("vendor_code", "subcontractor_code"),
+    "vendor_name": ("vendor_name", "subcontractor", "subcontractor_name", "company_name"),
+    "client_code": ("client_code", "donor_code"),
+    "client_name": ("client_name", "donor_name", "client"),
+}
+
+_HEADER_LOOKUP: dict[str, str] = {
+    alias: canonical
+    for canonical, aliases in HEADER_ALIASES.items()
+    for alias in aliases
+}
+
+
+def normalize_header_key(raw_header: Any) -> str:
+    if raw_header is None:
+        return ""
+    cleaned = str(raw_header).strip().lower()
+    cleaned = cleaned.replace("$/m3", " usd m3 ").replace("($/m3)", " usd m3 ")
+    cleaned = cleaned.replace("(mg/l)", " ").replace("(ppm)", " ")
+    return HEADER_NON_ALNUM_RE.sub("_", cleaned).strip("_")
+
+
+def map_workbook_headers(header_row: list[Any]) -> dict[str, int]:
+    """Maps canonical field names -> 0-based column index using tolerant case/alias matching."""
+    mapping: dict[str, int] = {}
+    for idx, raw in enumerate(header_row):
+        norm = normalize_header_key(raw)
+        if not norm:
+            continue
+        canonical = _HEADER_LOOKUP.get(norm)
+        if canonical and canonical not in mapping:
+            mapping[canonical] = idx
+            continue
+        # Tolerant suffix matching for legacy "<Client> Rate" / "<Vendor> Rate" headers
+        if norm.endswith("_rate") or norm.endswith("_rate_usd_m3"):
+            if any(tok in norm for tok in ("subcontractor", "vendor", "fleet", "cost", "wac")):
+                mapping.setdefault("cost_rate_usd", idx)
+            elif any(tok in norm for tok in ("client", "lta", "who", "unicef", "wfp", "iom", "donor")):
+                mapping.setdefault("client_unit_rate_usd", idx)
+    return mapping
+
+
+def normalize_excel_date(value: Any) -> Optional[str]:
+    """Normalizes Excel serial numbers, date/datetime, ISO, YYYY/MM/DD, and DD/MM/YYYY to YYYY-MM-DD."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+
+    # Numeric Excel serial date (days since 1899-12-30)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if 1 <= float(value) <= 100000:
+            try:
+                return (date(1899, 12, 30) + timedelta(days=int(float(value)))).isoformat()
+            except ValueError:
+                return None
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    # Numeric string Excel serial date
+    if re.fullmatch(r"\d{5}(\.\d+)?", text):
+        serial = int(float(text))
+        if 1 <= serial <= 100000:
+            try:
+                return (date(1899, 12, 30) + timedelta(days=serial)).isoformat()
+            except ValueError:
+                return None
+
+    head = text[:10]
+    if ISO_DATE_RE.match(head):
+        try:
+            date.fromisoformat(head)
+            return head
+        except ValueError:
+            return None
+
+    m_ymd = YMD_SLASH_RE.match(text)
+    if m_ymd:
+        yr, mo, dy = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        try:
+            return date(yr, mo, dy).isoformat()
+        except ValueError:
+            return None
+
+    m_dmy = DMY_DATE_RE.match(text)
+    if m_dmy:
+        first, second, yr = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        dy, mo = (second, first) if second > 12 and first <= 12 else (first, second)
+        try:
+            return date(yr, mo, dy).isoformat()
+        except ValueError:
+            return None
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -427,27 +582,57 @@ def parse_xlsx_sheets(content: bytes, filename: str = "upload.xlsx") -> dict[str
 
 
 # ---------------------------------------------------------------------------
-# 1. Export: WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx
+# 1. Export: Client Budget & Delivery Workbook (Client-Agnostic)
 # ---------------------------------------------------------------------------
 
-def export_who_client_workbook(
+def export_client_budget_workbook(
     tenant_db: DBAdapter,
     tenant: Mapping[str, Any],
     *,
     include_margins: bool,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+    client_code: Optional[str] = None,
     year: int = 2026,
 ) -> tuple[str, bytes]:
     """
-    Exports a multi-sheet .xlsx workbook matching WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx.
+    Exports a multi-sheet .xlsx workbook scoped by tenant_id and optional client_id / contract_id.
     When include_margins=False (Client Portal), strictly omits subcontractor costs and margins.
     """
     info = svc.get_public_tenant_info(tenant, tenant_db)
     brand_hex = info["colors"]["primary"]
-    facilities = svc.list_facilities(tenant_db, include_lta_rates=True)
-    lta_rates = svc.list_lta_rates(tenant_db)
-    deliveries = svc.list_deliveries(tenant_db)
-    client_invoices = svc.list_client_invoices(tenant_db)
-    margins = svc.get_gross_margin_analytics(tenant_db) if include_margins else None
+
+    resolved_client_code = client_code
+    resolved_client_name = None
+    if client_id:
+        c_row = tenant_db.fetch_one(
+            "SELECT client_code, client_name FROM clients WHERE client_id = :id",
+            {"id": client_id},
+        )
+        if c_row:
+            resolved_client_code = resolved_client_code or c_row["client_code"]
+            resolved_client_name = c_row["client_name"]
+    elif client_code:
+        c_row = tenant_db.fetch_one(
+            "SELECT client_id, client_code, client_name FROM clients WHERE upper(client_code) = upper(:code)",
+            {"code": client_code},
+        )
+        if c_row:
+            client_id = c_row["client_id"]
+            resolved_client_code = c_row["client_code"]
+            resolved_client_name = c_row["client_name"]
+
+    facilities = svc.list_facilities(
+        tenant_db, include_lta_rates=True, client_id=client_id, contract_id=contract_id
+    )
+    lta_rates = svc.list_lta_rates(tenant_db, client_id=client_id, contract_id=contract_id)
+    deliveries = svc.list_deliveries(tenant_db, client_id=client_id, contract_id=contract_id)
+    client_invoices = svc.list_client_invoices(tenant_db, client_id=client_id, contract_id=contract_id)
+    margins = (
+        svc.get_gross_margin_analytics(tenant_db, client_id=client_id, contract_id=contract_id)
+        if include_margins
+        else None
+    )
 
     contracted_budget = 0.0
     for f in facilities:
@@ -473,7 +658,7 @@ def export_who_client_workbook(
         ["LTA Contract Reference", "LRPS-9176019", "Valid until 2028-06-20 (Locked)"],
         ["Active Health Facilities", len(facilities), f"Isolated DB: {tenant['db_name']}"],
         ["Contracted Budget (USD)", round(contracted_budget, 2), "Annual / contract duration budget"],
-        ["Verified Delivered Volume (m3)", verified_m3, f"{verified_liters} liters WHO-Verified"],
+        ["Verified Delivered Volume (m3)", verified_m3, f"{verified_liters} liters Client-Verified"],
         ["Verified Delivered Value (USD)", delivered_usd, "Calculated from locked LTA unit rates"],
         ["Client Invoiced (USD)", invoiced_usd, f"{len(active_invs)} active client invoices"],
         ["Confirmed Paid (USD)", paid_usd, "Confirmed receipts"],
@@ -591,7 +776,7 @@ def export_who_client_workbook(
             "Driver Name",
             "FRC (mg/L)",
             "Tanker Clean",
-            "WHO Status",
+            "Verification Status",
             "Remarks",
         ]
     ]
@@ -661,12 +846,35 @@ def export_who_client_workbook(
         _SheetSpec("Waybill & FRC Log", waybill_rows, freeze_cell="A2"),
         _SheetSpec("Client Invoices", inv_rows, freeze_cell="A2"),
     ]
-    filename = f"WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_{tenant['slug']}_{year}.xlsx"
+    slug_tag = resolved_client_code.lower() if resolved_client_code else "all-clients"
+    filename = f"client_budget_workbook_{slug_tag}_{tenant['slug']}_{year}.xlsx"
     return filename, _serialize_sheets(sheets, brand_hex)
 
 
+def export_who_client_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    include_margins: bool,
+    year: int = 2026,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+    client_code: Optional[str] = None,
+) -> tuple[str, bytes]:
+    """Backward-compatible wrapper around export_client_budget_workbook."""
+    return export_client_budget_workbook(
+        tenant_db,
+        tenant,
+        include_margins=include_margins,
+        client_id=client_id,
+        contract_id=contract_id,
+        client_code=client_code,
+        year=year,
+    )
+
+
 # ---------------------------------------------------------------------------
-# 2. Export: WAC_Subcontractor_Water_Trucking_Template-v1.xlsx
+# 2. Export: Subcontractor Rate Card & Compliance Workbook (Vendor-Agnostic)
 # ---------------------------------------------------------------------------
 
 def export_subcontractor_workbook(
@@ -674,22 +882,53 @@ def export_subcontractor_workbook(
     tenant: Mapping[str, Any],
     *,
     subcontractor_id: Optional[str] = None,
+    vendor_code: Optional[str] = None,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
     year: int = 2026,
 ) -> tuple[str, bytes]:
     """
-    Exports a multi-sheet .xlsx workbook matching WAC_Subcontractor_Water_Trucking_Template-v1.xlsx.
-    Strictly contains ZERO LTA rates, ZERO Client Invoices, and ZERO Gross Margins.
+    Exports a multi-sheet .xlsx workbook scoped by tenant_id, subcontractor_id/vendor_code, and client/contract.
+    Strictly contains ZERO client contract rates, ZERO Client Invoices, and ZERO Gross Margins.
     """
     info = svc.get_public_tenant_info(tenant, tenant_db)
     brand_hex = info["colors"]["primary"]
-    sub_rates = svc.list_subcontractor_rates(tenant_db, subcontractor_id=subcontractor_id)
+    resolved_vendor_code = vendor_code
+    if subcontractor_id is None and vendor_code:
+        v_row = tenant_db.fetch_one(
+            "SELECT subcontractor_id, vendor_code FROM subcontractors WHERE upper(vendor_code) = upper(:code)",
+            {"code": vendor_code},
+        )
+        if v_row:
+            subcontractor_id = v_row["subcontractor_id"]
+            resolved_vendor_code = v_row["vendor_code"]
+
+    sub_rates = svc.list_subcontractor_rates(
+        tenant_db,
+        subcontractor_id=subcontractor_id,
+        client_id=client_id,
+        contract_id=contract_id,
+    )
     facilities = svc.list_facilities(
         tenant_db,
         include_lta_rates=False,
         subcontractor_id=subcontractor_id,
+        client_id=client_id,
+        contract_id=contract_id,
     )
-    deliveries = svc.list_deliveries(tenant_db, subcontractor_id=subcontractor_id)
-    sub_invoices = svc.list_subcontractor_invoices(tenant_db, subcontractor_id=subcontractor_id)
+    deliveries = svc.list_deliveries(
+        tenant_db,
+        subcontractor_id=subcontractor_id,
+        vendor_code=resolved_vendor_code,
+        client_id=client_id,
+        contract_id=contract_id,
+    )
+    sub_invoices = svc.list_subcontractor_invoices(
+        tenant_db,
+        subcontractor_id=subcontractor_id,
+        client_id=client_id,
+        contract_id=contract_id,
+    )
 
     fac_by_id = {f["id"]: f for f in facilities}
 
@@ -777,7 +1016,7 @@ def export_subcontractor_workbook(
             "Driver Name",
             "FRC (mg/L)",
             "Tanker Clean",
-            "WHO Status",
+            "Verification Status",
             "Remarks",
         ]
     ]
@@ -841,7 +1080,8 @@ def export_subcontractor_workbook(
         _SheetSpec("Waybill & FRC Compliance", waybill_rows, freeze_cell="A2"),
         _SheetSpec("Subcontractor Invoices", sub_inv_rows, freeze_cell="A2"),
     ]
-    filename = f"WAC_Subcontractor_Water_Trucking_Template-v1_{tenant['slug']}_{year}.xlsx"
+    vendor_tag = resolved_vendor_code.lower() if resolved_vendor_code else "all-vendors"
+    filename = f"subcontractor_workbook_{vendor_tag}_{tenant['slug']}_{year}.xlsx"
     return filename, _serialize_sheets(sheets, brand_hex)
 
 
@@ -879,17 +1119,30 @@ def import_deliveries_workbook(
     actor: Mapping[str, Any],
     content: bytes,
     filename: str = "upload.xlsx",
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    vendor_code: Optional[str] = None,
+    quarantine_invalid_rows: bool = False,
 ) -> dict[str, Any]:
     """
-    Imports deliveries from an uploaded .xlsx workbook (either 'Waybill & FRC Log' /
-    'Waybill & FRC Compliance' or '365-Day Delivery Matrix') into the active tenant DB.
+    Imports deliveries from an uploaded .xlsx workbook ('Waybill & FRC Log',
+    'Waybill & FRC Compliance', or '365-Day Delivery Matrix') into the active tenant DB.
+    Supports tolerant header matching (case-insensitive, legacy client/vendor rate aliases),
+    Excel serial/DMY/ISO date normalization, and row-level accepted vs quarantined reports.
     Enforces strict tenant facility scoping and subcontractor assignment checks (HTTP 403).
     """
     sheets = parse_xlsx_sheets(content, filename)
 
-    facilities = tenant_db.fetch_all("SELECT id, name FROM health_facilities")
+    facilities = tenant_db.fetch_all("SELECT id, name, facility_code, client_id, contract_id FROM health_facilities")
     id_to_name = {int(f["id"]): str(f["name"]).strip().lower() for f in facilities}
     name_to_id = {str(f["name"]).strip().lower(): int(f["id"]) for f in facilities}
+    code_to_id = {
+        str(f["facility_code"]).strip().lower(): int(f["id"])
+        for f in facilities
+        if f.get("facility_code")
+    }
+    fac_meta = {int(f["id"]): f for f in facilities}
 
     assigned_ids: Optional[set[int]] = None
     if actor["role"] == "subcontractor":
@@ -900,9 +1153,18 @@ def import_deliveries_workbook(
         assigned_ids = {int(r["facility_id"]) for r in assigned_rows}
 
     records_to_upsert: list[dict[str, Any]] = []
+    accepted_rows: list[dict[str, Any]] = []
+    quarantined_rows: list[dict[str, Any]] = []
+    header_mapping: dict[str, int] = {}
     source_sheet = ""
 
-    # Priority 1: Waybill & FRC sheet (preserves full Waybill/Truck/Driver/FRC metadata)
+    def _get_cell(row: list[Any], col_key: str, fallback_idx: Optional[int] = None) -> Any:
+        idx = header_mapping.get(col_key, fallback_idx)
+        if idx is None or idx >= len(row):
+            return None
+        return row[idx]
+
+    # Priority 1: Waybill & FRC sheet (preserves full Waybill/Truck/Driver/FRC/PoD metadata)
     waybill_sheet_name = next(
         (s for s in ("Waybill & FRC Log", "Waybill & FRC Compliance") if s in sheets),
         None,
@@ -910,56 +1172,182 @@ def import_deliveries_workbook(
     if waybill_sheet_name:
         source_sheet = waybill_sheet_name
         rows = sheets[waybill_sheet_name]
+        if rows:
+            header_mapping = map_workbook_headers(rows[0])
+
         for row_idx, row in enumerate(rows[1:], start=2):
             if not row or all(v is None or str(v).strip() == "" for v in row):
                 continue
-            padded = list(row) + [None] * max(0, 11 - len(row))
-            raw_date = str(padded[0] or "").strip()[:10]
-            if not ISO_DATE_RE.match(raw_date):
-                raise ServiceError(400, f"Row {row_idx}: invalid ISO delivery date '{raw_date}'.")
-            fid = _resolve_facility_id(padded[1], padded[2], id_to_name, name_to_id)
-            if fid is None:
-                raise ServiceError(
-                    400,
-                    f"Row {row_idx}: health facility '{padded[2] or padded[1]}' does not exist in this tenant database.",
+
+            raw_date_val = _get_cell(row, "delivery_date", 0)
+            iso_date = normalize_excel_date(raw_date_val)
+            if not iso_date:
+                quarantined_rows.append(
+                    {
+                        "row": row_idx,
+                        "reason": f"Invalid delivery date '{raw_date_val}'.",
+                        "error_code": "INVALID_DATE",
+                    }
                 )
+                continue
+
+            raw_fid = _get_cell(row, "facility_id", 1)
+            raw_fname = _get_cell(row, "facility_name", 2)
+            raw_fcode = _get_cell(row, "facility_code", None)
+            fid = _resolve_facility_id(raw_fid, raw_fname, id_to_name, name_to_id)
+            if fid is None and raw_fcode:
+                fid = code_to_id.get(str(raw_fcode).strip().lower())
+            if fid is None:
+                quarantined_rows.append(
+                    {
+                        "row": row_idx,
+                        "reason": f"Health facility '{raw_fname or raw_fcode or raw_fid}' does not exist in this tenant database.",
+                        "error_code": "FACILITY_NOT_FOUND",
+                    }
+                )
+                continue
+
             if assigned_ids is not None and fid not in assigned_ids:
                 raise ServiceError(
                     403,
                     f"Row {row_idx}: subcontractor is not assigned to facility ID {fid}.",
                 )
-            try:
-                qty_liters = int(float(padded[3]))
-            except (TypeError, ValueError):
-                raise ServiceError(400, f"Row {row_idx}: invalid qty_liters '{padded[3]}'.")
-            if qty_liters < 0:
-                raise ServiceError(400, f"Row {row_idx}: qty_liters must be >= 0.")
 
-            frc_val: Optional[float] = None
-            if padded[7] is not None and str(padded[7]).strip() != "":
+            raw_qty_liters = _get_cell(row, "qty_liters", 3)
+            raw_delivered_m3 = _get_cell(row, "delivered_m3", None)
+            qty_liters: Optional[int] = None
+            if raw_qty_liters is not None and str(raw_qty_liters).strip() != "":
                 try:
-                    frc_val = float(padded[7])
+                    qty_liters = int(float(raw_qty_liters))
                 except (TypeError, ValueError):
-                    raise ServiceError(400, f"Row {row_idx}: invalid FRC value '{padded[7]}'.")
-                if frc_val < 0 or frc_val > 5.0:
-                    raise ServiceError(400, f"Row {row_idx}: FRC chlorine reading must be between 0.0 and 5.0 mg/L.")
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"Invalid qty_liters '{raw_qty_liters}'.",
+                            "error_code": "INVALID_QUANTITY",
+                        }
+                    )
+                    continue
+            elif raw_delivered_m3 is not None and str(raw_delivered_m3).strip() != "":
+                try:
+                    qty_liters = int(round(float(raw_delivered_m3) * 1000))
+                except (TypeError, ValueError):
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"Invalid delivered_m3 '{raw_delivered_m3}'.",
+                            "error_code": "INVALID_QUANTITY",
+                        }
+                    )
+                    continue
+            else:
+                quarantined_rows.append(
+                    {
+                        "row": row_idx,
+                        "reason": "Missing qty_liters / delivered_m3 value.",
+                        "error_code": "MISSING_QUANTITY",
+                    }
+                )
+                continue
 
-            clean_flag_raw = str(padded[8] if padded[8] is not None else "Yes").strip().lower()
+            if qty_liters < 0:
+                quarantined_rows.append(
+                    {
+                        "row": row_idx,
+                        "reason": f"qty_liters must be >= 0 (got {qty_liters}).",
+                        "error_code": "NEGATIVE_QUANTITY",
+                    }
+                )
+                continue
+
+            raw_frc = _get_cell(row, "frc_chlorine_ppm", 7)
+            frc_val: Optional[float] = None
+            if raw_frc is not None and str(raw_frc).strip() != "":
+                try:
+                    frc_val = float(raw_frc)
+                except (TypeError, ValueError):
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"Invalid FRC chlorine value '{raw_frc}'.",
+                            "error_code": "INVALID_FRC",
+                        }
+                    )
+                    continue
+                if frc_val < 0 or frc_val > 5.0:
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"FRC chlorine reading must be between 0.0 and 5.0 ppm (got {frc_val}).",
+                            "error_code": "FRC_OUT_OF_RANGE",
+                        }
+                    )
+                    continue
+
+            clean_flag_raw = str(_get_cell(row, "tanker_clean", 8) if _get_cell(row, "tanker_clean", 8) is not None else "Yes").strip().lower()
             tanker_clean = clean_flag_raw not in ("no", "false", "0", "flagged")
 
-            records_to_upsert.append(
+            raw_pod = _get_cell(row, "pod_signed", None)
+            pod_signed = (
+                str(raw_pod).strip().lower() in ("yes", "true", "1", "signed")
+                if raw_pod is not None and str(raw_pod).strip() != ""
+                else False
+            )
+
+            raw_trips = _get_cell(row, "trip_count", None)
+            trip_count = 1
+            if raw_trips is not None and str(raw_trips).strip() != "":
+                try:
+                    trip_count = max(0, int(float(raw_trips)))
+                except (TypeError, ValueError):
+                    trip_count = 1
+
+            raw_planned = _get_cell(row, "planned_m3", None)
+            planned_m3 = 0.0
+            if raw_planned is not None and str(raw_planned).strip() != "":
+                try:
+                    planned_m3 = max(0.0, float(raw_planned))
+                except (TypeError, ValueError):
+                    planned_m3 = 0.0
+
+            rec = {
+                "client_id": client_id or fac_meta[fid].get("client_id"),
+                "contract_id": contract_id or fac_meta[fid].get("contract_id"),
+                "facility_id": fid,
+                "subcontractor_id": subcontractor_id or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+                "vendor_code": vendor_code or clean_imported_text(_get_cell(row, "vendor_code", None), 32),
+                "vendor_name": clean_imported_text(_get_cell(row, "vendor_name", None), 255),
+                "delivery_date": iso_date,
+                "planned_m3": planned_m3,
+                "delivered_m3": round(qty_liters / 1000.0, 3),
+                "qty_liters": qty_liters,
+                "trip_count": trip_count,
+                "waybill_no": clean_imported_text(_get_cell(row, "waybill_no", 4), 100),
+                "truck_plate": clean_imported_text(_get_cell(row, "truck_plate", 5), 50),
+                "driver_name": clean_imported_text(_get_cell(row, "driver_name", 6), 150),
+                "frc_chlorine_ppm": frc_val,
+                "frc_mg_l": frc_val,
+                "tanker_clean": tanker_clean,
+                "pod_signed": pod_signed,
+                "remarks": clean_imported_text(_get_cell(row, "remarks", 10), 500),
+            }
+            records_to_upsert.append(rec)
+            accepted_rows.append(
                 {
+                    "row": row_idx,
                     "facility_id": fid,
-                    "delivery_date": raw_date,
+                    "delivery_date": iso_date,
                     "qty_liters": qty_liters,
-                    "waybill_no": clean_imported_text(padded[4], 100),
-                    "truck_plate": clean_imported_text(padded[5], 50),
-                    "driver_name": clean_imported_text(padded[6], 150),
-                    "frc_mg_l": frc_val,
-                    "tanker_clean": tanker_clean,
-                    "remarks": clean_imported_text(padded[10], 500),
+                    "waybill_no": rec["waybill_no"],
                 }
             )
+
+        # Preserve hard HTTP 400 rejection when zero rows succeed and quarantine mode wasn't explicitly requested
+        # (protects cross-tenant workbook uploads from silently returning 200 OK with 0 inserts).
+        if not quarantine_invalid_rows and not accepted_rows and quarantined_rows:
+            first = quarantined_rows[0]
+            raise ServiceError(400, f"Row {first['row']}: {first['reason']}")
+
     elif "365-Day Delivery Matrix" in sheets:
         source_sheet = "365-Day Delivery Matrix"
         rows = sheets["365-Day Delivery Matrix"]
@@ -968,37 +1356,77 @@ def import_deliveries_workbook(
         header_dates = rows[0]
         date_cols: list[tuple[int, str]] = []
         for col_idx, cell in enumerate(header_dates):
-            ds = str(cell or "").strip()[:10]
-            if ISO_DATE_RE.match(ds):
+            ds = normalize_excel_date(cell)
+            if ds:
                 date_cols.append((col_idx, ds))
         if not date_cols:
-            raise ServiceError(400, "No valid YYYY-MM-DD date columns found in 365-Day Delivery Matrix.")
+            raise ServiceError(400, "No valid date columns found in 365-Day Delivery Matrix.")
 
         for row_idx, row in enumerate(rows[4:], start=5):
             if not row or all(v is None or str(v).strip() == "" for v in row):
                 continue
-            fid = _resolve_facility_id(row[0] if len(row) > 0 else None, row[1] if len(row) > 1 else None, id_to_name, name_to_id)
+            fid = _resolve_facility_id(
+                row[0] if len(row) > 0 else None,
+                row[1] if len(row) > 1 else None,
+                id_to_name,
+                name_to_id,
+            )
             if fid is None:
+                quarantined_rows.append(
+                    {
+                        "row": row_idx,
+                        "reason": f"Facility '{row[1] if len(row) > 1 else row[0]}' not found in tenant DB.",
+                        "error_code": "FACILITY_NOT_FOUND",
+                    }
+                )
                 continue
             if assigned_ids is not None and fid not in assigned_ids:
                 raise ServiceError(403, f"Row {row_idx}: subcontractor is not assigned to facility ID {fid}.")
             for col_idx, iso_date in date_cols:
                 if col_idx >= len(row) or row[col_idx] is None or str(row[col_idx]).strip() == "":
                     continue
-                qty = int(float(row[col_idx]))
+                try:
+                    qty = int(float(row[col_idx]))
+                except (TypeError, ValueError):
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"Invalid matrix volume '{row[col_idx]}' on {iso_date}.",
+                            "error_code": "INVALID_QUANTITY",
+                        }
+                    )
+                    continue
                 if qty <= 0:
                     continue
-                records_to_upsert.append(
+                rec = {
+                    "client_id": client_id or fac_meta[fid].get("client_id"),
+                    "contract_id": contract_id or fac_meta[fid].get("contract_id"),
+                    "facility_id": fid,
+                    "subcontractor_id": subcontractor_id or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+                    "vendor_code": vendor_code,
+                    "vendor_name": None,
+                    "delivery_date": iso_date,
+                    "planned_m3": 0.0,
+                    "delivered_m3": round(qty / 1000.0, 3),
+                    "qty_liters": qty,
+                    "trip_count": 1,
+                    "waybill_no": f"XLSX-{iso_date.replace('-', '')}-{fid}",
+                    "truck_plate": None,
+                    "driver_name": None,
+                    "frc_chlorine_ppm": None,
+                    "frc_mg_l": None,
+                    "tanker_clean": True,
+                    "pod_signed": False,
+                    "remarks": "Imported from 365-Day Delivery Matrix",
+                }
+                records_to_upsert.append(rec)
+                accepted_rows.append(
                     {
+                        "row": row_idx,
                         "facility_id": fid,
                         "delivery_date": iso_date,
                         "qty_liters": qty,
-                        "waybill_no": f"XLSX-{iso_date.replace('-', '')}-{fid}",
-                        "truck_plate": None,
-                        "driver_name": None,
-                        "frc_mg_l": None,
-                        "tanker_clean": True,
-                        "remarks": "Imported from 365-Day Delivery Matrix",
+                        "waybill_no": rec["waybill_no"],
                     }
                 )
     else:
@@ -1022,10 +1450,19 @@ def import_deliveries_workbook(
             tenant_db.execute(
                 """
                 UPDATE daily_deliveries
-                SET qty_liters = :qty_liters,
+                SET client_id = COALESCE(:client_id, client_id),
+                    contract_id = COALESCE(:contract_id, contract_id),
+                    subcontractor_id = COALESCE(:subcontractor_id, subcontractor_id),
+                    vendor_code = COALESCE(:vendor_code, vendor_code),
+                    vendor_name = COALESCE(:vendor_name, vendor_name),
+                    planned_m3 = COALESCE(:planned_m3, planned_m3),
+                    delivered_m3 = :delivered_m3,
+                    qty_liters = :qty_liters,
+                    trip_count = :trip_count,
                     waybill_no = COALESCE(:waybill_no, waybill_no),
                     truck_plate = COALESCE(:truck_plate, truck_plate),
                     driver_name = COALESCE(:driver_name, driver_name),
+                    frc_chlorine_ppm = COALESCE(:frc_chlorine_ppm, frc_chlorine_ppm),
                     frc_mg_l = COALESCE(:frc_mg_l, frc_mg_l),
                     tanker_clean = :tanker_clean,
                     remarks = COALESCE(:remarks, remarks)
@@ -1038,13 +1475,19 @@ def import_deliveries_workbook(
             tenant_db.execute(
                 """
                 INSERT INTO daily_deliveries (
-                    facility_id, delivery_date, qty_liters,
+                    client_id, contract_id, facility_id,
+                    subcontractor_id, vendor_code, vendor_name,
+                    delivery_date, planned_m3, delivered_m3, qty_liters, trip_count,
                     waybill_no, truck_plate, driver_name,
-                    frc_mg_l, tanker_clean, status, entered_by, remarks
+                    frc_chlorine_ppm, frc_mg_l, tanker_clean, pod_signed,
+                    status, entered_by, remarks
                 ) VALUES (
-                    :facility_id, :delivery_date, :qty_liters,
+                    :client_id, :contract_id, :facility_id,
+                    :subcontractor_id, :vendor_code, :vendor_name,
+                    :delivery_date, :planned_m3, :delivered_m3, :qty_liters, :trip_count,
                     :waybill_no, :truck_plate, :driver_name,
-                    :frc_mg_l, :tanker_clean, 'Pending', :entered_by, :remarks
+                    :frc_chlorine_ppm, :frc_mg_l, :tanker_clean, :pod_signed,
+                    'Pending', :entered_by, :remarks
                 )
                 """,
                 {"entered_by": str(actor["sub"]), **rec},
@@ -1055,7 +1498,934 @@ def import_deliveries_workbook(
     return {
         "source_sheet": source_sheet,
         "processed_rows": len(records_to_upsert),
+        "accepted_rows": accepted_rows,
+        "quarantined_rows": quarantined_rows,
+        "accepted_count": len(accepted_rows),
+        "quarantined_count": len(quarantined_rows),
+        "header_mapping": header_mapping,
         "inserted": inserted,
         "updated": updated,
         "engine": "openpyxl" if HAS_OPENPYXL else "ooxml-stdlib",
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Firewall-Safe 5-Portal Dataset Excel Sync & Audit Logging
+# ---------------------------------------------------------------------------
+
+def _record_excel_audit(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    action: str,
+    dataset: str,
+    outcome: str = "allowed",
+    reason: Optional[str] = None,
+) -> None:
+    try:
+        from auth import normalize_role
+
+        role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or "unknown"))
+        raw_uid = str(actor.get("sub")) if actor.get("sub") else None
+        resolved_uid: Optional[str] = None
+        if raw_uid:
+            found_user = tenant_db.fetch_one("SELECT id FROM users WHERE id = :id", {"id": raw_uid})
+            resolved_uid = raw_uid if found_user else None
+        tenant_db.execute(
+            """
+            INSERT INTO access_audit_logs (
+                id, tenant_id, actor_user_id, actor_role, action,
+                resource_type, resource_id, outcome, reason, metadata_json
+            )
+            VALUES (
+                :id, :tenant_id, :actor_user_id, :actor_role, :action,
+                :resource_type, :resource_id, :outcome, :reason, :metadata_json
+            )
+            """,
+            {
+                "id": str(uuid.uuid4()),
+                "tenant_id": str(tenant_id),
+                "actor_user_id": resolved_uid,
+                "actor_role": role or "unknown",
+                "action": action,
+                "resource_type": "excel_dataset",
+                "resource_id": dataset,
+                "outcome": "denied" if outcome == "denied" else "allowed",
+                "reason": reason,
+                "metadata_json": "{}",
+            },
+        )
+        tenant_db.commit()
+    except Exception:
+        # Never crash Excel operations if a legacy unit-test DB omits access_audit_logs
+        pass
+
+
+_ALLOWED_EXCEL_DATASETS: dict[str, set[str]] = {
+    "vendor_admin": {"monthly_plans", "water_quality_tests", "settlement_ledger"},
+    "client_portal": {"monthly_plans", "water_quality_tests", "settlement_ledger"},
+    "subcontractor_portal": {"settlement_ledger"},
+    "water_source_portal": {"water_quality_tests"},
+    "beneficiary_portal": {"monthly_plans"},
+}
+
+
+def export_five_portal_dataset_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    dataset: str,
+) -> tuple[str, bytes]:
+    from auth import normalize_role
+
+    tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    brand_hex = str(tenant.get("primary_color") or "1B54B2").lstrip("#")
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    if dataset not in _ALLOWED_EXCEL_DATASETS.get(role, set()):
+        _record_excel_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="excel.export",
+            dataset=dataset,
+            outcome="denied",
+            reason=f"Role '{role}' cannot export '{dataset}'.",
+        )
+        raise ServiceError(403, f"Role '{role}' cannot export dataset '{dataset}'.")
+
+    headers: list[str] = []
+    rows: list[list[Any]] = []
+    title = dataset
+
+    if dataset == "monthly_plans":
+        title = "Monthly Plans"
+        if role == "vendor_admin":
+            raw = tenant_db.fetch_all("SELECT * FROM monthly_plans ORDER BY month_yyyy_mm DESC")
+            headers = [
+                "plan_id", "month_yyyy_mm", "client_id", "contract_id",
+                "beneficiary_id", "target_liters", "approved_source_id",
+                "assigned_subcontractor_id", "status",
+            ]
+            rows = [[r.get("id", "") if h == "plan_id" else r.get(h, "") for h in headers] for r in raw]
+        elif role == "client_portal":
+            cid = str(actor.get("client_id") or "")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM monthly_plans WHERE client_id = :cid ORDER BY month_yyyy_mm DESC",
+                {"cid": cid},
+            )
+            headers = [
+                "plan_id", "month_yyyy_mm", "contract_id",
+                "beneficiary_id", "target_liters", "status",
+            ]
+            rows = [[r.get("id", "") if h == "plan_id" else r.get(h, "") for h in headers] for r in raw]
+        else:
+            bid = actor.get("beneficiary_id")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM monthly_plans WHERE beneficiary_id = :bid ORDER BY month_yyyy_mm DESC",
+                {"bid": int(bid) if bid is not None else -1},
+            )
+            headers = ["month_yyyy_mm", "beneficiary_id", "target_liters", "status"]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+
+    elif dataset == "water_quality_tests":
+        title = "Water Quality Tests"
+        if role == "vendor_admin":
+            raw = tenant_db.fetch_all("SELECT * FROM water_quality_tests ORDER BY created_at DESC")
+            headers = [
+                "id", "source_id", "client_id", "contract_id", "test_type",
+                "ph", "turbidity_ntu", "frc_mg_l", "tds", "fecal_coliform_cfu",
+                "lab_name", "certificate_ref", "client_approval_status", "expires_at",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+        elif role == "client_portal":
+            cid = str(actor.get("client_id") or "")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM water_quality_tests WHERE client_id = :cid ORDER BY created_at DESC",
+                {"cid": cid},
+            )
+            headers = [
+                "id", "source_id", "contract_id", "test_type",
+                "ph", "turbidity_ntu", "frc_mg_l", "tds", "fecal_coliform_cfu",
+                "lab_name", "certificate_ref", "client_approval_status", "expires_at",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+        else:
+            sid = str(actor.get("source_id") or "")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM water_quality_tests WHERE source_id = :sid ORDER BY created_at DESC",
+                {"sid": sid},
+            )
+            headers = [
+                "id", "source_id", "test_type", "ph", "turbidity_ntu",
+                "frc_mg_l", "tds", "fecal_coliform_cfu", "lab_name",
+                "certificate_ref", "client_approval_status", "expires_at",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+
+    else:  # settlement_ledger
+        title = "Settlement Ledger"
+        if role == "vendor_admin":
+            raw = tenant_db.fetch_all("SELECT * FROM settlement_ledger ORDER BY created_at DESC")
+            headers = [
+                "reference_no", "client_id", "subcontractor_id",
+                "client_amount_usd", "subcontractor_amount_usd", "gross_margin_usd",
+                "client_invoice_green_light", "subcontractor_payout_status",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+        elif role == "client_portal":
+            cid = str(actor.get("client_id") or "")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM settlement_ledger WHERE client_id = :cid ORDER BY created_at DESC",
+                {"cid": cid},
+            )
+            headers = [
+                "reference_no", "client_invoice_id",
+                "client_amount_usd", "client_invoice_green_light",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+        else:
+            sub_id = str(actor.get("subcontractor_id") or actor.get("sub") or "")
+            raw = tenant_db.fetch_all(
+                "SELECT * FROM settlement_ledger WHERE subcontractor_id = :sid ORDER BY created_at DESC",
+                {"sid": sub_id},
+            )
+            headers = [
+                "reference_no", "subcontractor_invoice_id",
+                "subcontractor_amount_usd", "subcontractor_payout_status",
+            ]
+            rows = [[r.get(h, "") for h in headers] for r in raw]
+
+    spec = _SheetSpec(title=title, rows=[headers, *rows])
+    payload = _serialize_sheets([spec], brand_hex=brand_hex)
+    _record_excel_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="excel.export",
+        dataset=dataset,
+        outcome="allowed",
+        reason=f"Exported {len(rows)} role-redacted rows.",
+    )
+    return f"{slug}_{dataset}_{role}.xlsx", payload
+
+
+def import_five_portal_dataset_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    dataset: str,
+    content: bytes,
+    filename: str = "upload.xlsx",
+) -> dict[str, Any]:
+    from auth import normalize_role
+
+    tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    if dataset == "monthly_plans" and role not in ("vendor_admin", "client_portal"):
+        _record_excel_audit(
+            tenant_db, tenant_id=tenant_id, actor=actor,
+            action="excel.import", dataset=dataset, outcome="denied",
+            reason=f"Role '{role}' cannot import monthly_plans.",
+        )
+        raise ServiceError(403, f"Role '{role}' cannot import monthly_plans.")
+
+    if dataset == "water_quality_tests" and role not in ("vendor_admin", "water_source_portal"):
+        _record_excel_audit(
+            tenant_db, tenant_id=tenant_id, actor=actor,
+            action="excel.import", dataset=dataset, outcome="denied",
+            reason=f"Role '{role}' cannot import water_quality_tests.",
+        )
+        raise ServiceError(403, f"Role '{role}' cannot import water_quality_tests.")
+
+    if dataset not in ("monthly_plans", "water_quality_tests"):
+        raise ServiceError(400, f"Dataset '{dataset}' does not support workbook import.")
+
+    sheets = parse_xlsx_sheets(content, filename=filename)
+    first_sheet_name = next(iter(sheets.keys()), "")
+    raw_rows = sheets.get(first_sheet_name, [])
+    if not raw_rows:
+        return {"dataset": dataset, "accepted_count": 0, "quarantined_count": 0, "quarantined_rows": []}
+
+    header_idx = {normalize_header_key(h): idx for idx, h in enumerate(raw_rows[0]) if normalize_header_key(h)}
+
+    def _cell(row: list[Any], *keys: str) -> str:
+        for k in keys:
+            i = header_idx.get(normalize_header_key(k))
+            if i is not None and i < len(row) and row[i] is not None:
+                return str(row[i]).strip()
+        return ""
+
+    accepted = 0
+    quarantined: list[dict[str, Any]] = []
+
+    for r_idx, row in enumerate(raw_rows[1:], start=2):
+        if all(str(v or "").strip() == "" for v in row):
+            continue
+
+        if dataset == "monthly_plans":
+            month = _cell(row, "month_yyyy_mm", "month")
+            ben_raw = _cell(row, "beneficiary_id", "facility_id")
+            target_raw = _cell(row, "target_liters")
+            if not re.match(r"^\d{4}-\d{2}$", month):
+                quarantined.append({"row": r_idx, "error_code": "INVALID_MONTH", "reason": f"Invalid month '{month}'."})
+                continue
+            try:
+                ben_id = int(float(ben_raw))
+                target_l = int(round(float(target_raw)))
+            except (TypeError, ValueError):
+                quarantined.append({"row": r_idx, "error_code": "INVALID_NUMBER", "reason": "beneficiary_id and target_liters must be numeric."})
+                continue
+            if target_l <= 0:
+                quarantined.append({"row": r_idx, "error_code": "NEGATIVE_TARGET", "reason": "target_liters must be > 0."})
+                continue
+
+            fac = tenant_db.fetch_one("SELECT id, client_id, contract_id FROM health_facilities WHERE id = :id", {"id": ben_id})
+            if not fac:
+                quarantined.append({"row": r_idx, "error_code": "UNKNOWN_FACILITY", "reason": f"Facility #{ben_id} not found."})
+                continue
+            if role == "client_portal" and str(fac.get("client_id")) != str(actor.get("client_id") or ""):
+                quarantined.append({"row": r_idx, "error_code": "UNAUTHORIZED_SCOPE", "reason": f"Facility #{ben_id} belongs to another client."})
+                continue
+
+            cid = str(actor.get("client_id")) if role == "client_portal" else (_cell(row, "client_id") or str(fac.get("client_id") or ""))
+            ctr_id = _cell(row, "contract_id") or str(fac.get("contract_id") or "")
+            plan_id = _cell(row, "plan_id") or str(uuid.uuid4())
+            status = _cell(row, "status") or "approved"
+            if status not in ("draft", "approved", "in_progress", "completed", "cancelled"):
+                status = "approved"
+
+            tenant_db.execute(
+                """
+                INSERT INTO monthly_plans (
+                    id, client_id, contract_id, beneficiary_id, month_yyyy_mm,
+                    target_liters, approved_source_id, assigned_subcontractor_id, status
+                ) VALUES (
+                    :id, :client_id, :contract_id, :beneficiary_id, :month_yyyy_mm,
+                    :target_liters, :approved_source_id, :assigned_subcontractor_id, :status
+                )
+                """,
+                {
+                    "id": plan_id,
+                    "client_id": cid,
+                    "contract_id": ctr_id,
+                    "beneficiary_id": ben_id,
+                    "month_yyyy_mm": month,
+                    "target_liters": target_l,
+                    "approved_source_id": _cell(row, "approved_source_id") or None,
+                    "assigned_subcontractor_id": (_cell(row, "assigned_subcontractor_id") or None) if role == "vendor_admin" else None,
+                    "status": status,
+                },
+            )
+            accepted += 1
+        else:
+            src_id = _cell(row, "source_id")
+            if role == "water_source_portal":
+                bound_src = str(actor.get("source_id") or "")
+                if src_id and src_id != bound_src:
+                    quarantined.append({"row": r_idx, "error_code": "UNAUTHORIZED_SCOPE", "reason": f"Source '{src_id}' outside session scope."})
+                    continue
+                src_id = bound_src
+            lab_name = clean_imported_text(_cell(row, "lab_name"), 120) or ""
+            cert_ref = clean_imported_text(_cell(row, "certificate_ref"), 120) or ""
+            if not src_id or not lab_name or not cert_ref:
+                quarantined.append({"row": r_idx, "error_code": "MISSING_REQUIRED", "reason": "source_id, lab_name, and certificate_ref required."})
+                continue
+            try:
+                ph = float(_cell(row, "ph"))
+                turb = float(_cell(row, "turbidity_ntu"))
+                frc = float(_cell(row, "frc_mg_l"))
+                coli = float(_cell(row, "fecal_coliform_cfu") or "0")
+            except (TypeError, ValueError):
+                quarantined.append({"row": r_idx, "error_code": "INVALID_LAB_VALUE", "reason": "pH, turbidity, FRC, and coliform must be numeric."})
+                continue
+            if not (6.5 <= ph <= 8.5) or turb >= 5.0 or not (0.2 <= frc <= 0.5) or coli > 0:
+                quarantined.append({"row": r_idx, "error_code": "LAB_OUT_OF_SPEC", "reason": f"Out-of-spec lab readings (pH={ph}, turb={turb}, FRC={frc}, coli={coli})."})
+                continue
+            test_type = _cell(row, "test_type") or "periodic"
+            if test_type not in ("baseline", "periodic", "incident_retest"):
+                test_type = "periodic"
+            resolved_client_id = _cell(row, "client_id") or None
+            if not resolved_client_id:
+                existing_link = tenant_db.fetch_one(
+                    "SELECT client_id FROM water_quality_tests WHERE source_id = :sid LIMIT 1",
+                    {"sid": src_id},
+                )
+                if existing_link and existing_link.get("client_id"):
+                    resolved_client_id = str(existing_link["client_id"])
+                else:
+                    first_client = tenant_db.fetch_one("SELECT client_id FROM clients LIMIT 1")
+                    resolved_client_id = str(first_client["client_id"]) if first_client else None
+            if not resolved_client_id:
+                quarantined.append({"row": r_idx, "error_code": "MISSING_CLIENT", "reason": "No client available to bind lab certificate."})
+                continue
+            tenant_db.execute(
+                """
+                INSERT INTO water_quality_tests (
+                    id, source_id, client_id, contract_id, test_type,
+                    ph, turbidity_ntu, frc_mg_l, tds, fecal_coliform_cfu,
+                    lab_name, certificate_ref, client_approval_status, expires_at
+                ) VALUES (
+                    :id, :source_id, :client_id, :contract_id, :test_type,
+                    :ph, :turbidity_ntu, :frc_mg_l, :tds, :fecal_coliform_cfu,
+                    :lab_name, :certificate_ref, 'pending', :expires_at
+                )
+                """,
+                {
+                    "id": _cell(row, "id") or str(uuid.uuid4()),
+                    "source_id": src_id,
+                    "client_id": resolved_client_id,
+                    "contract_id": _cell(row, "contract_id") or None,
+                    "test_type": test_type,
+                    "ph": ph,
+                    "turbidity_ntu": turb,
+                    "frc_mg_l": frc,
+                    "tds": float(_cell(row, "tds") or "400"),
+                    "fecal_coliform_cfu": coli,
+                    "lab_name": lab_name,
+                    "certificate_ref": cert_ref,
+                    "expires_at": _cell(row, "expires_at") or None,
+                },
+            )
+            accepted += 1
+
+    tenant_db.commit()
+    _record_excel_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="excel.import",
+        dataset=dataset,
+        outcome="allowed",
+        reason=f"Accepted={accepted}, quarantined={len(quarantined)}",
+    )
+    return {
+        "dataset": dataset,
+        "source_sheet": first_sheet_name,
+        "accepted_count": accepted,
+        "quarantined_count": len(quarantined),
+        "quarantined_rows": quarantined,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 (Restoration): Side-by-Side Workbook Adapters
+#   - client_budget_v9_2
+#   - subcontractor_template_v1_2
+#   - beneficiary_portal (Beneficiary Receipt Log)
+# ---------------------------------------------------------------------------
+
+ALLOWED_WORKBOOK_ADAPTERS: dict[str, set[str]] = {
+    "vendor_admin": {
+        "client_budget_v9_2",
+        "subcontractor_template_v1_2",
+        "beneficiary_portal",
+    },
+    "client_portal": {"client_budget_v9_2"},
+    "subcontractor_portal": {"subcontractor_template_v1_2"},
+    "beneficiary_portal": {"beneficiary_portal"},
+    "water_source_portal": set(),
+}
+
+
+def _record_adapter_audit(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    action: str,
+    profile: str,
+    outcome: str = "allowed",
+    reason: Optional[str] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> None:
+    try:
+        import json as _json
+        from auth import normalize_role
+
+        role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or "unknown"))
+        raw_uid = str(actor.get("sub")) if actor.get("sub") else None
+        resolved_uid: Optional[str] = None
+        if raw_uid:
+            found = tenant_db.fetch_one("SELECT id FROM users WHERE id = :id", {"id": raw_uid})
+            resolved_uid = raw_uid if found else None
+        payload_meta = {"profile": profile, **(metadata or {})}
+        tenant_db.execute(
+            """
+            INSERT INTO access_audit_logs (
+                id, tenant_id, actor_user_id, actor_role, action,
+                resource_type, resource_id, outcome, reason, metadata_json
+            )
+            VALUES (
+                :id, :tenant_id, :actor_user_id, :actor_role, :action,
+                :resource_type, :resource_id, :outcome, :reason, :metadata_json
+            )
+            """,
+            {
+                "id": str(uuid.uuid4()),
+                "tenant_id": str(tenant_id),
+                "actor_user_id": resolved_uid,
+                "actor_role": role or "unknown",
+                "action": action,
+                "resource_type": "workbook_adapter",
+                "resource_id": profile,
+                "outcome": "denied" if outcome == "denied" else "allowed",
+                "reason": reason,
+                "metadata_json": _json.dumps(payload_meta),
+            },
+        )
+        tenant_db.commit()
+    except Exception:
+        pass
+
+
+def _parse_yes_no_flag(val: Any, default: bool = True) -> bool:
+    text = str(val or "").strip().lower()
+    if not text:
+        return default
+    if text in ("yes", "y", "true", "1", "pass", "ok", "intact"):
+        return True
+    if text in ("no", "n", "false", "0", "fail", "broken", "bad"):
+        return False
+    return default
+
+
+def _build_year_calendar_spec(year: int) -> _SheetSpec:
+    start = date(year, 1, 1)
+    end = date(year, 12, 31)
+    cur = start
+    rows: list[list[Any]] = [["date", "month", "week_code", "day_name", "is_weekend"]]
+    while cur <= end:
+        iso_week = cur.isocalendar()[1]
+        is_wknd = cur.weekday() in (4, 5)  # Fri-Sat weekend
+        rows.append([cur.isoformat(), cur.strftime("%b"), f"W{iso_week:02d}", cur.strftime("%a"), "YES" if is_wknd else "NO"])
+        cur += timedelta(days=1)
+    return _SheetSpec(title="Year Calendar", rows=rows)
+
+
+def export_adapter_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    profile: str,
+    year: int = 2026,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    beneficiary_id: Optional[int] = None,
+) -> tuple[str, bytes]:
+    from auth import normalize_role
+
+    tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    brand_hex = str(tenant.get("primary_color") or "1B54B2").lstrip("#")
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    if profile not in ALLOWED_WORKBOOK_ADAPTERS.get(role, set()):
+        _record_adapter_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="excel.adapter_export",
+            profile=profile,
+            outcome="denied",
+            reason=f"Role '{role}' cannot export adapter profile '{profile}'.",
+        )
+        raise ServiceError(403, f"Role '{role}' cannot export workbook profile '{profile}'.")
+
+    sheets: list[_SheetSpec] = []
+    if profile == "client_budget_v9_2":
+        is_admin = role == "vendor_admin"
+        bound_cid = str(actor.get("client_id")) if role == "client_portal" else client_id
+        if bound_cid:
+            facs = tenant_db.fetch_all("SELECT * FROM health_facilities WHERE client_id = :cid ORDER BY id", {"cid": bound_cid})
+        else:
+            facs = tenant_db.fetch_all("SELECT * FROM health_facilities ORDER BY id")
+        fac_ids = {int(f["id"]) for f in facs}
+        dels = tenant_db.fetch_all("SELECT * FROM daily_deliveries ORDER BY delivery_date DESC")
+        scoped_dels = [d for d in dels if int(d.get("facility_id") or -1) in fac_ids]
+        lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+
+        exec_rows: list[list[Any]] = [
+            ["metric", "value"],
+            ["adapter_profile", "client_budget_v9_2"],
+            ["year", year],
+            ["facility_count", len(facs)],
+            ["delivery_rows", len(scoped_dels)],
+        ]
+        if is_admin:
+            exec_rows.append(["visibility", "prime_vendor_full"])
+        else:
+            exec_rows.append(["visibility", "client_redacted"])
+        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows))
+
+        b_headers = ["facility_id", "facility_name", "hub_fo", "destination", "monthly_liters", "duration_months", "client_unit_rate_usd"]
+        if is_admin:
+            b_headers.extend(["subcontractor_cost_rate_usd", "gross_margin_usd"])
+        b_rows: list[list[Any]] = [b_headers]
+        for f in facs:
+            line: list[Any] = [
+                f.get("id"),
+                f.get("name", ""),
+                f.get("hub_fo", ""),
+                f.get("destination", ""),
+                f.get("monthly_liters", 0),
+                f.get("duration_months", 0),
+                float(f.get("unit_rate_usd") or f.get("lta_unit_rate_usd") or 0),
+            ]
+            if is_admin:
+                line.extend([0, 0])
+            b_rows.append(line)
+        sheets.append(_SheetSpec(title="Budget Breakdown", rows=b_rows))
+
+        m_rows: list[list[Any]] = [["delivery_date", "facility_id", "qty_liters", "waybill_no", "frc_chlorine_ppm", "pod_signed", "status"]]
+        for d in scoped_dels:
+            m_rows.append([
+                d.get("delivery_date", ""),
+                d.get("facility_id", ""),
+                d.get("qty_liters", 0),
+                d.get("waybill_no", ""),
+                d.get("frc_chlorine_ppm", ""),
+                "YES" if d.get("pod_signed") else "NO",
+                d.get("status", "pending"),
+            ])
+        sheets.append(_SheetSpec(title="Daily Delivery Log", rows=m_rows))
+        sheets.append(_build_year_calendar_spec(year))
+
+        buckets: dict[str, int] = {}
+        for d in scoped_dels:
+            mk = str(d.get("delivery_date") or "")[:7]
+            if mk:
+                buckets[mk] = buckets.get(mk, 0) + int(d.get("qty_liters") or 0)
+        p_rows: list[list[Any]] = [["period_month", "delivered_liters", "delivered_m3"]]
+        for mk in sorted(buckets.keys()):
+            p_rows.append([mk, buckets[mk], round(buckets[mk] / 1000.0, 3)])
+        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows))
+
+        l_rows: list[list[Any]] = [["rate_code", "destination", "lta_unit_rate_usd_m3", "category"]]
+        for r in lta_rows:
+            l_rows.append([r.get("rate_code", ""), r.get("destination", ""), float(r.get("total_rate_usd_m3") or r.get("unit_rate_usd") or 0), r.get("category", "Standard")])
+        sheets.append(_SheetSpec(title="Reference LTA Rates", rows=l_rows))
+
+    elif profile == "subcontractor_template_v1_2":
+        is_admin = role == "vendor_admin"
+        bound_sub = str(actor.get("subcontractor_id") or actor.get("sub") or "") if role == "subcontractor_portal" else subcontractor_id
+        if bound_sub:
+            rates = tenant_db.fetch_all("SELECT * FROM subcontractor_rates WHERE subcontractor_id = :sid ORDER BY id", {"sid": bound_sub})
+        else:
+            rates = tenant_db.fetch_all("SELECT * FROM subcontractor_rates ORDER BY id")
+        assigned_fids = {int(r["facility_id"]) for r in rates if r.get("facility_id") is not None}
+        dels = tenant_db.fetch_all("SELECT * FROM daily_deliveries ORDER BY delivery_date DESC")
+        scoped_dels = [
+            d for d in dels
+            if (not bound_sub)
+            or str(d.get("subcontractor_id") or "") == bound_sub
+            or int(d.get("facility_id") or -1) in assigned_fids
+        ]
+
+        exec_rows = [
+            ["metric", "value"],
+            ["adapter_profile", "subcontractor_template_v1_2"],
+            ["year", year],
+            ["assigned_sites", len(assigned_fids) if bound_sub else len(rates)],
+            ["delivery_rows", len(scoped_dels)],
+        ]
+        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows))
+
+        r_headers = ["facility_id", "site_code", "rate_type", "cost_rate_usd", "water_cost_m3", "asphalt_km_rate", "non_asphalt_km_rate", "pumpy_km_rate"]
+        if is_admin:
+            r_headers.append("client_unit_rate_usd")
+        r_rows: list[list[Any]] = [r_headers]
+        for r in rates:
+            fid = int(r.get("facility_id") or 0)
+            row_vals: list[Any] = [
+                fid,
+                f"SITE-{fid:03d}",
+                r.get("rate_type", "per_m3"),
+                float(r.get("cost_rate_usd") or 0),
+                float(r.get("water_cost_m3") or 0),
+                float(r.get("asphalt_km_rate") or 0),
+                float(r.get("non_asphalt_km_rate") or 0),
+                float(r.get("pumpy_km_rate") or 0),
+            ]
+            if is_admin:
+                row_vals.append(0)
+            r_rows.append(row_vals)
+        sheets.append(_SheetSpec(title="Subcontractor Rate Card", rows=r_rows))
+
+        d_rows: list[list[Any]] = [["delivery_date", "facility_id", "site_code", "qty_liters", "pod_signed"]]
+        for d in scoped_dels:
+            fid = int(d.get("facility_id") or 0)
+            d_rows.append([d.get("delivery_date", ""), fid, f"SITE-{fid:03d}", d.get("qty_liters", 0), "YES" if d.get("pod_signed") else "NO"])
+        sheets.append(_SheetSpec(title="Daily Delivery Log", rows=d_rows))
+
+        buckets = {}
+        for d in scoped_dels:
+            mk = str(d.get("delivery_date") or "")[:7]
+            if mk:
+                buckets[mk] = buckets.get(mk, 0) + int(d.get("qty_liters") or 0)
+        p_rows = [["period_month", "delivered_liters", "delivered_m3"]]
+        for mk in sorted(buckets.keys()):
+            p_rows.append([mk, buckets[mk], round(buckets[mk] / 1000.0, 3)])
+        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows))
+
+        w_headers = ["delivery_date", "facility_id", "site_code", "job_ref", "qty_liters", "truck_plate", "driver_name", "frc_mg_l", "pod_signed", "remarks"]
+        if is_admin:
+            w_headers.extend(["client_id", "client_waybill_ref"])
+        w_rows: list[list[Any]] = [w_headers]
+        for d in scoped_dels:
+            fid = int(d.get("facility_id") or 0)
+            w_line: list[Any] = [
+                d.get("delivery_date", ""),
+                fid,
+                f"SITE-{fid:03d}",
+                d.get("waybill_no", ""),
+                d.get("qty_liters", 0),
+                d.get("truck_plate", ""),
+                d.get("driver_name", ""),
+                d.get("frc_chlorine_ppm", ""),
+                "YES" if d.get("pod_signed") else "NO",
+                d.get("remarks", ""),
+            ]
+            if is_admin:
+                w_line.extend([d.get("client_id", ""), d.get("waybill_no", "")])
+            w_rows.append(w_line)
+        sheets.append(_SheetSpec(title="Waybill & Trip Log", rows=w_rows))
+        sheets.append(_build_year_calendar_spec(year))
+
+    else:  # beneficiary_portal
+        bound_bid = int(actor.get("beneficiary_id")) if role == "beneficiary_portal" and actor.get("beneficiary_id") is not None else beneficiary_id
+        if role == "beneficiary_portal":
+            trips = tenant_db.fetch_all(
+                "SELECT * FROM dispatch_trips WHERE beneficiary_id = :bid ORDER BY created_at DESC",
+                {"bid": bound_bid if bound_bid is not None else -1},
+            )
+        elif bound_bid is not None:
+            trips = tenant_db.fetch_all(
+                "SELECT * FROM dispatch_trips WHERE beneficiary_id = :bid ORDER BY created_at DESC",
+                {"bid": bound_bid},
+            )
+        else:
+            trips = tenant_db.fetch_all("SELECT * FROM dispatch_trips ORDER BY created_at DESC")
+
+        # Strict allow-list: zero subcontractor, fleet, driver, source owner, or financial columns
+        b_headers = [
+            "client_waybill_ref",
+            "delivery_date",
+            "scheduled_liters",
+            "received_liters",
+            "seal_match",
+            "frc_mg_l",
+            "turbidity_ntu",
+            "taste_ok",
+            "visual_ok",
+            "smell_ok",
+            "beneficiary_status",
+            "notes",
+        ]
+        b_rows = [b_headers]
+        for t in trips:
+            dt_str = str(t.get("arrived_at") or t.get("departed_at") or t.get("created_at") or "")[:10]
+            b_rows.append([
+                t.get("client_waybill_ref") or t.get("waybill_no") or "",
+                dt_str,
+                int(t.get("volume_loaded_l") or 0),
+                int(t.get("volume_received_l") or t.get("volume_loaded_l") or 0),
+                "NO" if t.get("seals_intact") in (0, False) else "YES",
+                t.get("delivery_frc_mg_l") if t.get("delivery_frc_mg_l") is not None else "",
+                t.get("delivery_turbidity_ntu") if t.get("delivery_turbidity_ntu") is not None else "",
+                "NO" if t.get("taste_ok") in (0, False) else "YES",
+                "NO" if t.get("visual_ok") in (0, False) else "YES",
+                "NO" if t.get("smell_ok") in (0, False) else "YES",
+                str(t.get("beneficiary_status") or "pending"),
+                clean_imported_text(t.get("beneficiary_notes") or "", 250) or "",
+            ])
+        sheets.append(_SheetSpec(title="Beneficiary Receipt Log", rows=b_rows))
+
+    payload = _serialize_sheets(sheets, brand_hex=brand_hex)
+    _record_adapter_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="excel.adapter_export",
+        profile=profile,
+        outcome="allowed",
+        reason=f"Exported {profile} ({len(sheets)} sheets).",
+        metadata={"sheet_count": len(sheets)},
+    )
+    return f"{slug}_{profile}_{role}.xlsx", payload
+
+
+def import_adapter_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    profile: str,
+    content: bytes,
+    filename: str = "upload.xlsx",
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    beneficiary_id: Optional[int] = None,
+) -> dict[str, Any]:
+    from auth import normalize_role
+
+    tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    if profile not in ALLOWED_WORKBOOK_ADAPTERS.get(role, set()):
+        _record_adapter_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="excel.adapter_import",
+            profile=profile,
+            outcome="denied",
+            reason=f"Role '{role}' cannot import adapter profile '{profile}'.",
+        )
+        raise ServiceError(403, f"Role '{role}' cannot import workbook profile '{profile}'.")
+
+    if profile in ("client_budget_v9_2", "subcontractor_template_v1_2"):
+        result = import_deliveries_workbook(
+            tenant_db,
+            actor=actor,
+            content=content,
+            filename=filename,
+            client_id=client_id,
+            subcontractor_id=subcontractor_id or (str(actor.get("subcontractor_id") or actor.get("sub")) if role == "subcontractor_portal" else None),
+            quarantine_invalid_rows=True,
+        )
+        _record_adapter_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="excel.adapter_import",
+            profile=profile,
+            outcome="allowed",
+            reason=f"Accepted={result.get('accepted_count', 0)}, quarantined={result.get('quarantined_count', 0)}",
+            metadata={
+                "accepted_count": result.get("accepted_count", 0),
+                "quarantined_count": result.get("quarantined_count", 0),
+            },
+        )
+        return {"profile": profile, **result}
+
+    # beneficiary_portal: parse strictly scoped Beneficiary Receipt Log
+    sheets = parse_xlsx_sheets(content, filename=filename)
+    sheet_name = next(
+        (name for name in sheets.keys() if "beneficiary" in name.lower() or "receipt" in name.lower()),
+        next(iter(sheets.keys()), ""),
+    )
+    raw_rows = sheets.get(sheet_name, [])
+    if not raw_rows:
+        return {"profile": profile, "source_sheet": sheet_name, "accepted_count": 0, "quarantined_count": 0, "quarantined_rows": []}
+
+    header_idx = {normalize_header_key(h): idx for idx, h in enumerate(raw_rows[0]) if normalize_header_key(h)}
+
+    def _cell(row: list[Any], *aliases: str) -> str:
+        for a in aliases:
+            i = header_idx.get(normalize_header_key(a))
+            if i is not None and i < len(row) and row[i] is not None:
+                return str(row[i]).strip()
+        return ""
+
+    bound_bid = int(actor.get("beneficiary_id")) if role == "beneficiary_portal" and actor.get("beneficiary_id") is not None else beneficiary_id
+    accepted = 0
+    quarantined: list[dict[str, Any]] = []
+
+    for r_idx, row in enumerate(raw_rows[1:], start=2):
+        if all(str(v or "").strip() == "" for v in row):
+            continue
+        waybill_ref = _cell(row, "client_waybill_ref", "waybill_ref", "waybill_no")
+        if not waybill_ref:
+            quarantined.append({"row": r_idx, "error_code": "MISSING_WAYBILL", "reason": "client_waybill_ref is required."})
+            continue
+        trip = tenant_db.fetch_one(
+            "SELECT id, beneficiary_id FROM dispatch_trips WHERE LOWER(client_waybill_ref) = LOWER(:w) OR LOWER(waybill_no) = LOWER(:w) LIMIT 1",
+            {"w": waybill_ref},
+        )
+        if not trip:
+            quarantined.append({"row": r_idx, "error_code": "UNKNOWN_WAYBILL", "reason": f"Waybill '{waybill_ref}' not found."})
+            continue
+        if role == "beneficiary_portal" and bound_bid is not None and int(trip["beneficiary_id"]) != bound_bid:
+            quarantined.append({"row": r_idx, "error_code": "UNAUTHORIZED_SCOPE", "reason": f"Waybill '{waybill_ref}' belongs to another beneficiary site."})
+            continue
+        norm_date = normalize_excel_date(_cell(row, "delivery_date", "date"))
+        if not norm_date:
+            quarantined.append({"row": r_idx, "error_code": "INVALID_DATE", "reason": "Invalid delivery_date."})
+            continue
+        try:
+            recv_l = int(round(float(_cell(row, "received_liters", "delivered_liters"))))
+            frc = float(_cell(row, "frc_mg_l", "frc", "frc_chlorine_ppm"))
+            turb = float(_cell(row, "turbidity_ntu", "turbidity"))
+        except (TypeError, ValueError):
+            quarantined.append({"row": r_idx, "error_code": "INVALID_NUMBER", "reason": "received_liters, frc_mg_l, and turbidity_ntu must be numeric."})
+            continue
+        if recv_l < 0 or frc < 0 or turb < 0:
+            quarantined.append({"row": r_idx, "error_code": "NEGATIVE_VALUE", "reason": "Volume and QA readings must be non-negative."})
+            continue
+        status = _cell(row, "beneficiary_status", "status").lower()
+        if status not in ("confirmed", "rejected"):
+            quarantined.append({"row": r_idx, "error_code": "INVALID_STATUS", "reason": f"beneficiary_status '{status}' must be 'confirmed' or 'rejected'."})
+            continue
+
+        seals_ok = _parse_yes_no_flag(_cell(row, "seal_match", "hatch_valve_seal_match", "seals_intact"), True)
+        taste_ok = _parse_yes_no_flag(_cell(row, "taste_ok", "taste"), True)
+        visual_ok = _parse_yes_no_flag(_cell(row, "visual_ok", "visual"), True)
+        smell_ok = _parse_yes_no_flag(_cell(row, "smell_ok", "smell"), True)
+        notes = clean_imported_text(_cell(row, "notes", "remarks"), 500) or ""
+
+        tenant_db.execute(
+            """
+            UPDATE dispatch_trips
+            SET volume_received_l = :recv_l,
+                seals_intact = :seals_intact,
+                delivery_frc_mg_l = :frc,
+                delivery_turbidity_ntu = :turb,
+                taste_ok = :taste_ok,
+                visual_ok = :visual_ok,
+                smell_ok = :smell_ok,
+                beneficiary_status = :status,
+                beneficiary_notes = :notes
+            WHERE id = :id
+            """,
+            {
+                "recv_l": recv_l,
+                "seals_intact": 1 if seals_ok else 0,
+                "frc": frc,
+                "turb": turb,
+                "taste_ok": 1 if taste_ok else 0,
+                "visual_ok": 1 if visual_ok else 0,
+                "smell_ok": 1 if smell_ok else 0,
+                "status": status,
+                "notes": notes,
+                "id": trip["id"],
+            },
+        )
+        accepted += 1
+
+    tenant_db.commit()
+    _record_adapter_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="excel.adapter_import",
+        profile=profile,
+        outcome="allowed",
+        reason=f"Accepted={accepted}, quarantined={len(quarantined)}",
+        metadata={"accepted_count": accepted, "quarantined_count": len(quarantined)},
+    )
+    return {
+        "profile": profile,
+        "source_sheet": sheet_name,
+        "accepted_count": accepted,
+        "quarantined_count": len(quarantined),
+        "quarantined_rows": quarantined,
+    }
+
+

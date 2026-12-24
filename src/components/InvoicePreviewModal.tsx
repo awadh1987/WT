@@ -1,11 +1,21 @@
-import { Printer, X } from 'lucide-react';
-import { ClientInvoice, SubcontractorInvoice, TenantBranding } from '../types/erp';
+import { CheckCircle2, Printer, X } from 'lucide-react';
+import {
+  Client,
+  ClientInvoice,
+  Contract,
+  Subcontractor,
+  SubcontractorInvoice,
+  TenantBranding,
+} from '../types/erp';
 import { formatUsd } from '../utils/erpLogic';
 
 interface InvoicePreviewModalProps {
   branding: TenantBranding;
   invoiceType: 'client' | 'subcontractor';
   invoice: ClientInvoice | SubcontractorInvoice;
+  client?: Client;
+  contract?: Contract;
+  subcontractor?: Subcontractor;
   onClose: () => void;
 }
 
@@ -13,15 +23,40 @@ export function InvoicePreviewModal({
   branding,
   invoiceType,
   invoice,
+  client,
+  contract,
+  subcontractor,
   onClose,
 }: InvoicePreviewModalProps) {
   const isClient = invoiceType === 'client';
+  const clientInv = isClient ? (invoice as ClientInvoice) : null;
+  const subInv = !isClient ? (invoice as SubcontractorInvoice) : null;
+
   const counterparty = isClient
-    ? (invoice as ClientInvoice).clientName
-    : (invoice as SubcontractorInvoice).subcontractorName;
-  const subtotal = isClient ? (invoice as ClientInvoice).subtotalUsd : invoice.totalUsd;
-  const tax = isClient ? (invoice as ClientInvoice).taxUsd : 0;
-  const balanceDue = Math.max(0, invoice.totalUsd - invoice.paidUsd);
+    ? clientInv?.clientName || client?.clientName || 'Client'
+    : subInv?.vendorName || subInv?.subcontractorName || subcontractor?.vendorName || 'Subcontractor';
+  const counterpartyCode = isClient ? client?.clientCode : subInv?.vendorCode ?? subcontractor?.vendorCode;
+
+  const currency = isClient ? clientInv?.currency || client?.currency || 'USD' : 'USD';
+  const subtotal = isClient ? clientInv!.subtotalUsd : subInv!.grossAmountUsd ?? subInv!.totalUsd;
+  const tax = isClient ? clientInv!.taxUsd : 0;
+  const retention = subInv?.retentionUsd ?? 0;
+  const penalties = subInv?.penaltiesUsd ?? 0;
+  const advances = subInv?.advancesUsd ?? 0;
+  const effectiveTotal = isClient ? clientInv!.totalUsd : subInv!.netPayableUsd ?? subInv!.totalUsd;
+  const balanceDue = Math.max(0, effectiveTotal - invoice.paidUsd);
+
+  const bankDetails = !isClient && subcontractor?.bankDetails
+    ? subcontractor.bankDetails
+    : branding.bankDetails;
+
+  const contractReferenceText = isClient
+    ? contract
+      ? `Contract: ${contract.contractRef} · ${contract.contractName}`
+      : client
+        ? `Client Profile: ${client.clientName} (${client.clientCode})`
+        : 'Client Service Contract'
+    : `Payment Certificate${subInv?.waybillBundleRef ? ` · Waybill Bundle: ${subInv.waybillBundleRef}` : ''}`;
 
   return (
     <div
@@ -34,7 +69,7 @@ export function InvoicePreviewModal({
         {/* Modal Toolbar (hidden in print) */}
         <div className="px-6 py-3 bg-slate-900 text-slate-100 flex items-center justify-between gap-4 print:hidden">
           <span id="invoice-pdf-title" className="text-xs font-mono">
-            White-Label Invoice Preview · {invoice.invoiceNo}
+            {isClient ? 'Client Invoice' : 'Subcontractor Payment Certificate'} · {invoice.invoiceNo}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -86,7 +121,7 @@ export function InvoicePreviewModal({
                 className="text-xl font-bold tracking-tight whitespace-nowrap"
                 style={{ color: branding.primaryColor }}
               >
-                {isClient ? 'CLIENT TAX INVOICE' : 'SUBCONTRACTOR PAYABLE'}
+                {isClient ? 'CLIENT TAX INVOICE' : 'PAYMENT CERTIFICATE'}
               </div>
               <div className="text-sm font-mono font-semibold text-slate-900">
                 {invoice.invoiceNo}
@@ -97,6 +132,7 @@ export function InvoicePreviewModal({
                   {invoice.status.replace('_', ' ')}
                 </strong>
               </div>
+              <div className="text-[11px] font-mono text-slate-500">Currency: {currency}</div>
             </div>
           </div>
 
@@ -104,12 +140,20 @@ export function InvoicePreviewModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 text-xs">
             <div className="space-y-1">
               <div className="font-semibold text-slate-500">
-                {isClient ? 'Bill To (Client)' : 'Payable To (Subcontractor)'}
+                {isClient ? 'Bill To (Client)' : 'Payable To (Subcontractor / Vendor)'}
               </div>
-              <div className="text-sm font-semibold text-slate-900">{counterparty}</div>
-              <div className="text-slate-600">
-                {isClient ? 'Contract Reference: UNICEF / WHO LTA LRPS-9176019' : 'Fleet Haulage Subcontract'}
+              <div className="text-sm font-semibold text-slate-900">
+                {counterparty}
+                {counterpartyCode ? (
+                  <span className="ml-2 text-xs font-mono text-slate-500">({counterpartyCode})</span>
+                ) : null}
               </div>
+              <div className="text-slate-600">{contractReferenceText}</div>
+              {!isClient && subcontractor?.contactPerson && (
+                <div className="text-slate-500">
+                  Attn: {subcontractor.contactPerson} · {subcontractor.phone}
+                </div>
+              )}
             </div>
 
             <dl className="space-y-1 sm:text-right font-mono tabular-nums">
@@ -135,25 +179,54 @@ export function InvoicePreviewModal({
           {/* Line Items */}
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr
-                className="text-white"
-                style={{ backgroundColor: branding.primaryColor }}
-              >
+              <tr className="text-white" style={{ backgroundColor: branding.primaryColor }}>
                 <th className="py-2.5 px-3 font-medium">Facility &amp; Service Description</th>
+                {!isClient && <th className="py-2.5 px-3 font-medium text-center">PoD</th>}
                 <th className="py-2.5 px-3 text-right font-medium">Qty (m³)</th>
-                <th className="py-2.5 px-3 text-right font-medium">Unit Rate ($/m³)</th>
+                <th className="py-2.5 px-3 text-right font-medium">
+                  Unit Rate ({isClient ? '$/m³' : 'Cost'})
+                </th>
                 <th className="py-2.5 px-3 text-right font-medium">Line Total (USD)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
               {invoice.lines.map((line, idx) => (
                 <tr key={`${line.facilityId}-${idx}`}>
-                  <td className="py-3 px-3 text-slate-800">{line.description}</td>
+                  <td className="py-3 px-3 text-slate-800">
+                    <div>{line.description}</div>
+                    {(line.rateCode || line.truckPlate) && (
+                      <div className="text-[10px] font-mono text-slate-500">
+                        {line.rateCode ? `Rate: ${line.rateCode}` : ''}
+                        {line.rateCode && line.truckPlate ? ' · ' : ''}
+                        {line.truckPlate ? `Truck: ${line.truckPlate}` : ''}
+                      </div>
+                    )}
+                  </td>
+                  {!isClient && (
+                    <td className="py-3 px-3 text-center whitespace-nowrap">
+                      {line.podSigned === false ? (
+                        <span className="text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                          Unsigned
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700">
+                          <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                          Signed
+                        </span>
+                      )}
+                    </td>
+                  )}
                   <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-800">
                     {line.qtyM3.toFixed(2)}
+                    {line.rateType === 'per_trip' && line.tripCount ? (
+                      <span className="block text-[10px] text-slate-500">
+                        {line.tripCount} trip{line.tripCount === 1 ? '' : 's'}
+                      </span>
+                    ) : null}
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-800">
                     ${line.unitRateM3.toFixed(4)}
+                    {line.rateType === 'per_trip' ? '/trip' : ''}
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
                     {formatUsd(line.lineTotalUsd)}
@@ -166,31 +239,48 @@ export function InvoicePreviewModal({
           {/* Totals & Bank Remittance */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-8 pt-2">
             <div className="bg-slate-50 border border-slate-200 rounded-md p-4 text-xs space-y-1">
-              <div className="font-semibold text-slate-900">Remittance / Bank Details</div>
-              <div className="text-slate-700">Bank: {branding.bankDetails.bankName}</div>
-              <div className="text-slate-700">Account Name: {branding.bankDetails.accountName}</div>
+              <div className="font-semibold text-slate-900">
+                {isClient ? 'Remittance / Bank Details' : 'Vendor Payout Bank Details'}
+              </div>
+              <div className="text-slate-700">Bank: {bankDetails.bankName}</div>
+              <div className="text-slate-700">Account Name: {bankDetails.accountName}</div>
               <div className="text-slate-700 font-mono">
-                Account No: {branding.bankDetails.accountNumber}
+                Account No: {bankDetails.accountNumber}
               </div>
               <div className="text-slate-700 font-mono">
-                SWIFT / IBAN: {branding.bankDetails.ibanOrSwift} ({branding.bankDetails.currency})
+                SWIFT / IBAN: {bankDetails.ibanOrSwift} ({bankDetails.currency})
               </div>
             </div>
 
             <dl className="space-y-2 text-xs font-mono tabular-nums">
               <div className="flex justify-between text-slate-600">
-                <dt className="font-sans">Subtotal</dt>
+                <dt className="font-sans">{isClient ? 'Subtotal' : 'Gross Cost'}</dt>
                 <dd>{formatUsd(subtotal)}</dd>
               </div>
-              {isClient && (
+              {isClient ? (
                 <div className="flex justify-between text-slate-600">
                   <dt className="font-sans">Tax</dt>
                   <dd>{formatUsd(tax)}</dd>
                 </div>
+              ) : (
+                <>
+                  <div className="flex justify-between text-amber-800">
+                    <dt className="font-sans">Less: Retention</dt>
+                    <dd>- {formatUsd(retention)}</dd>
+                  </div>
+                  <div className="flex justify-between text-amber-800">
+                    <dt className="font-sans">Less: Penalties</dt>
+                    <dd>- {formatUsd(penalties)}</dd>
+                  </div>
+                  <div className="flex justify-between text-amber-800">
+                    <dt className="font-sans">Less: Advances</dt>
+                    <dd>- {formatUsd(advances)}</dd>
+                  </div>
+                </>
               )}
               <div className="flex justify-between text-sm font-bold text-slate-900 border-t border-slate-300 pt-2">
-                <dt className="font-sans">Invoice Total</dt>
-                <dd>{formatUsd(invoice.totalUsd)}</dd>
+                <dt className="font-sans">{isClient ? 'Invoice Total' : 'Net Payable'}</dt>
+                <dd>{formatUsd(effectiveTotal)}</dd>
               </div>
               <div className="flex justify-between text-emerald-700">
                 <dt className="font-sans">Confirmed Paid</dt>

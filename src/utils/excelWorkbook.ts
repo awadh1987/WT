@@ -11,6 +11,160 @@ import {
 const MAX_XLSX_BYTES = 10 * 1024 * 1024; // 10 MB
 const FORMULA_PREFIXES = new Set(['=', '+', '-', '@', '\t', '\r']);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const YMD_SLASH_RE = /^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/;
+const DMY_DATE_RE = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/;
+
+const HEADER_ALIASES: Record<string, string[]> = {
+  delivery_date: ['delivery_date', 'date', 'dispatch_date', 'trip_date', 'log_date'],
+  facility_id: ['facility_id', 'site_id', 'id'],
+  facility_code: ['facility_code', 'site_code', 'hf_code'],
+  facility_name: ['facility_name', 'health_facility', 'facility', 'site_name', 'hf_name'],
+  qty_liters: ['qty_liters', 'quantity_liters', 'liters', 'delivered_liters', 'volume_liters'],
+  delivered_m3: ['delivered_m3', 'actual_m3', 'qty_m3', 'volume_m3', 'actual_delivered_m3'],
+  planned_m3: ['planned_m3', 'target_m3', 'daily_target_m3'],
+  trip_count: ['trip_count', 'trips', 'loads', 'no_of_trips'],
+  waybill_no: ['waybill_no', 'waybill', 'wb_no', 'delivery_note', 'delivery_note_ref'],
+  truck_plate: ['truck_plate', 'plate_no', 'vehicle_plate', 'tanker_plate', 'truck_no'],
+  driver_name: ['driver_name', 'driver'],
+  frc_chlorine_ppm: [
+    'frc_chlorine_ppm',
+    'frc_mg_l',
+    'frc',
+    'chlorine_ppm',
+    'free_residual_chlorine',
+    'frc_ppm',
+  ],
+  tanker_clean: ['tanker_clean', 'clean_tanker', 'hygiene_ok', 'tanker_hygiene'],
+  pod_signed: ['pod_signed', 'pod', 'signed_pod', 'proof_of_delivery'],
+  status: ['status', 'verification_status', 'who_status', 'client_status'],
+  remarks: ['remarks', 'notes', 'comments'],
+  client_unit_rate_usd: [
+    'client_unit_rate_usd',
+    'client_rate',
+    'client_rate_usd',
+    'client_unit_rate',
+    'lta_rate',
+    'lta_unit_rate_m3',
+    'lta_unit_rate_usd_m3',
+    'rate_usd_m3',
+    'who_rate',
+    'unicef_rate',
+    'wfp_rate',
+    'iom_rate',
+  ],
+  cost_rate_usd: [
+    'cost_rate_usd',
+    'subcontractor_rate',
+    'vendor_rate',
+    'agreed_fleet_rate_m3',
+    'agreed_fleet_rate_usd_m3',
+    'fleet_rate',
+    'wac_rate',
+    'cost_rate',
+  ],
+  rate_type: ['rate_type', 'billing_basis', 'unit_basis'],
+  rate_code: ['rate_code', 'assigned_rate_code', 'lta_code'],
+  vendor_code: ['vendor_code', 'subcontractor_code'],
+  vendor_name: ['vendor_name', 'subcontractor', 'subcontractor_name', 'company_name'],
+  client_code: ['client_code', 'donor_code'],
+  client_name: ['client_name', 'donor_name', 'client'],
+};
+
+const HEADER_LOOKUP = new Map<string, string>();
+for (const [canonical, aliases] of Object.entries(HEADER_ALIASES)) {
+  for (const alias of aliases) {
+    HEADER_LOOKUP.set(alias, canonical);
+  }
+}
+
+export function normalizeHeaderKey(rawHeader: unknown): string {
+  if (rawHeader === null || rawHeader === undefined) return '';
+  return String(rawHeader)
+    .trim()
+    .toLowerCase()
+    .replace(/\$\/m3/g, ' usd m3 ')
+    .replace(/\(\$\/m3\)/g, ' usd m3 ')
+    .replace(/\(mg\/l\)/g, ' ')
+    .replace(/\(ppm\)/g, ' ')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function mapWorkbookHeaders(headerRow: unknown[]): Record<string, number> {
+  const mapping: Record<string, number> = {};
+  for (let i = 0; i < headerRow.length; i++) {
+    const norm = normalizeHeaderKey(headerRow[i]);
+    if (!norm) continue;
+    const direct = HEADER_LOOKUP.get(norm);
+    if (direct && mapping[direct] === undefined) {
+      mapping[direct] = i;
+      continue;
+    }
+    if (norm.endsWith('_rate') || norm.endsWith('_rate_usd_m3')) {
+      if (/subcontractor|vendor|fleet|cost|wac/.test(norm)) {
+        if (mapping.cost_rate_usd === undefined) mapping.cost_rate_usd = i;
+      } else if (/client|lta|who|unicef|wfp|iom|donor/.test(norm)) {
+        if (mapping.client_unit_rate_usd === undefined) mapping.client_unit_rate_usd = i;
+      }
+    }
+  }
+  return mapping;
+}
+
+function isValidYmd(yr: number, mo: number, dy: number): string | null {
+  if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || yr < 1970 || yr > 2100) return null;
+  const dt = new Date(Date.UTC(yr, mo - 1, dy));
+  if (dt.getUTCFullYear() !== yr || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== dy) {
+    return null;
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+export function normalizeExcelDate(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 && raw <= 100000) {
+    const dt = new Date(Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString().slice(0, 10);
+  }
+  const text = String(raw).trim();
+  if (!text) return null;
+
+  if (/^\d{5}(\.\d+)?$/.test(text)) {
+    const serial = Math.floor(Number(text));
+    if (serial >= 1 && serial <= 100000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + serial * 86400000);
+      return Number.isNaN(dt.getTime()) ? null : dt.toISOString().slice(0, 10);
+    }
+  }
+
+  const head = text.slice(0, 10);
+  if (ISO_DATE_RE.test(head)) {
+    const [y, m, d] = head.split('-').map(Number);
+    return isValidYmd(y, m, d);
+  }
+
+  const ymd = YMD_SLASH_RE.exec(text);
+  if (ymd) {
+    return isValidYmd(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+  }
+
+  const dmy = DMY_DATE_RE.exec(text);
+  if (dmy) {
+    const a = Number(dmy[1]);
+    const b = Number(dmy[2]);
+    const yr = Number(dmy[3]);
+    const [dy, mo] = b > 12 && a <= 12 ? [b, a] : [a, b];
+    return isValidYmd(yr, mo, dy);
+  }
+
+  return null;
+}
+
+export interface WorkbookValidationRowError {
+  row: number;
+  reason: string;
+  errorCode: string;
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
@@ -79,7 +233,7 @@ function colLetterToIndex(letters: string): number {
   return idx;
 }
 
-interface SheetPayload {
+export interface SheetPayload {
   title: string;
   rows: (string | number | boolean | null | undefined)[][];
   formulaCells?: Set<string>; // "r:c" 1-based
@@ -165,7 +319,7 @@ function buildZipStore(entries: { name: string; data: Uint8Array }[]): Uint8Arra
   return output;
 }
 
-function serializeWorkbookToXlsxBytes(sheets: SheetPayload[]): Uint8Array {
+export function serializeWorkbookToXlsxBytes(sheets: SheetPayload[]): Uint8Array {
   const entries: { name: string; data: Uint8Array }[] = [];
 
   const overrides = sheets
@@ -288,34 +442,71 @@ function serializeWorkbookToXlsxBytes(sheets: SheetPayload[]): Uint8Array {
 }
 
 // ---------------------------------------------------------------------------
-// Export Builders: WHO Client v9 & Subcontractor v1
+// Export Builders: Client Budget Workbook & Subcontractor Workbook (Generic)
 // ---------------------------------------------------------------------------
 
-export function buildWhoClientWorkbookXlsx(
+export interface ClientBudgetExportOptions {
+  year?: number;
+  clientId?: string;
+  contractId?: string;
+  clientCode?: string;
+}
+
+export function buildClientBudgetWorkbookXlsx(
   workspace: TenantWorkspaceData,
   role: PortalRole,
-  year = 2026,
+  options: ClientBudgetExportOptions = {},
 ): { filename: string; bytes: Uint8Array; sheetNames: string[] } {
   if (role === 'subcontractor') {
-    throw new Error('HTTP 403 Forbidden: Subcontractor role cannot export WHO Client LTA workbooks.');
+    throw new Error('HTTP 403 Forbidden: Subcontractor role cannot export Client Budget workbooks.');
   }
+  const year = options.year ?? 2026;
   const includeMargins = role === 'wac_admin';
+
+  const matchedClient = workspace.clients.find(
+    (c) =>
+      (options.clientId && c.clientId === options.clientId) ||
+      (options.clientCode && c.clientCode.toLowerCase() === options.clientCode.toLowerCase()),
+  );
+  const clientId = options.clientId ?? matchedClient?.clientId;
+  const contractId = options.contractId;
+
+  const facilities = workspace.facilities.filter(
+    (f) =>
+      (!clientId || f.clientId === clientId) &&
+      (!contractId || f.contractId === contractId),
+  );
+  const deliveries = workspace.deliveries.filter(
+    (d) =>
+      (!clientId || d.clientId === clientId) &&
+      (!contractId || d.contractId === contractId),
+  );
+  const clientInvoices = workspace.clientInvoices.filter(
+    (inv) =>
+      (!clientId || inv.clientId === clientId) &&
+      (!contractId || inv.contractId === contractId),
+  );
   const kpis = calculateExecutiveKpis({
-    facilities: workspace.facilities,
-    deliveries: workspace.deliveries,
+    facilities,
+    deliveries,
     subcontractorRates: workspace.subcontractorRates,
-    clientInvoices: workspace.clientInvoices,
+    clientInvoices,
+    contracts: workspace.contracts,
+    clientId,
+    contractId,
   });
 
+  const clientLabel = matchedClient?.clientName ?? 'All Clients';
   const summaryRows: (string | number)[][] = [
     ['Metric', 'Value', 'Notes'],
     ['Organization', workspace.branding.displayName, workspace.info.subdomain ?? ''],
+    ['Client Scope', clientLabel, matchedClient?.clientCode ?? 'MULTI-CLIENT'],
     ['LTA Reference', 'LRPS-9176019', 'Valid until 2028-06-20 (Locked)'],
-    ['Active Facilities', workspace.facilities.length, `Isolated tenant_${workspace.info.slug?.replace('-', '_')}`],
+    ['Active Facilities', facilities.length, `Isolated tenant_${workspace.info.slug?.replace('-', '_')}`],
     ['Contracted Budget (USD)', kpis.contractedBudgetUsd, 'Total contracted budget'],
-    ['Verified Volume (m3)', kpis.verifiedM3, 'WHO-Verified deliveries'],
-    ['Delivered Value (USD)', kpis.deliveredUsd, 'Locked LTA pricing'],
-    ['Client Invoiced (USD)', kpis.invoicedUsd, `${workspace.clientInvoices.length} invoices`],
+    ['Verified Volume (m3)', kpis.verifiedM3, 'Client-verified deliveries'],
+    ['Delivered Value (USD)', kpis.deliveredUsd, 'Locked contract pricing'],
+    ['Client Invoiced (USD)', kpis.invoicedUsd, `${clientInvoices.length} invoices`],
     ['Confirmed Paid (USD)', kpis.paidUsd, 'Confirmed receipts'],
     ['Outstanding Balance (USD)', kpis.outstandingUsd, 'Client receivables'],
   ];
@@ -338,7 +529,7 @@ export function buildWhoClientWorkbookXlsx(
       'LTA Rate ($/m3)',
       'Contract Budget (USD)',
     ],
-    ...workspace.facilities.map((f) => [
+    ...facilities.map((f) => [
       f.id,
       f.name,
       f.hubFo === 'Other' && f.hubFoOther ? f.hubFoOther : f.hubFo,
@@ -384,7 +575,7 @@ export function buildWhoClientWorkbookXlsx(
 
   const cal = build365DayCalendar(year);
   const delLookup = new Map<string, number>();
-  for (const d of workspace.deliveries) {
+  for (const d of deliveries) {
     const key = `${d.facilityId}|${d.deliveryDate}`;
     delLookup.set(key, (delLookup.get(key) ?? 0) + d.qtyLiters);
   }
@@ -400,7 +591,7 @@ export function buildWhoClientWorkbookXlsx(
       '',
       ...cal.days.map((d) => `${d.weekdayShort} ${d.dayOfMonth}${d.isYemenWeekend ? '*' : ''}`),
     ],
-    ...workspace.facilities.map((f, idx) => {
+    ...facilities.map((f, idx) => {
       const rNum = 5 + idx;
       matrixFormulas.add(`${rNum}:3`);
       return [
@@ -412,7 +603,7 @@ export function buildWhoClientWorkbookXlsx(
     }),
   ];
 
-  const facNameMap = new Map(workspace.facilities.map((f) => [f.id, f.name]));
+  const facNameMap = new Map(facilities.map((f) => [f.id, f.name]));
   const waybillRows: (string | number)[][] = [
     [
       'Delivery Date',
@@ -424,10 +615,10 @@ export function buildWhoClientWorkbookXlsx(
       'Driver Name',
       'FRC (mg/L)',
       'Tanker Clean',
-      'WHO Status',
+      'Verification Status',
       'Remarks',
     ],
-    ...workspace.deliveries.map((d) => [
+    ...deliveries.map((d) => [
       d.deliveryDate,
       d.facilityId,
       facNameMap.get(d.facilityId) ?? '',
@@ -435,7 +626,7 @@ export function buildWhoClientWorkbookXlsx(
       d.waybillNo,
       d.truckPlate,
       d.driverName,
-      d.frcMgL ?? '',
+      d.frcChlorinePpm ?? d.frcMgL ?? '',
       d.tankerClean ? 'Yes' : 'No',
       d.status,
       d.remarks ?? '',
@@ -456,7 +647,7 @@ export function buildWhoClientWorkbookXlsx(
       'Balance Due (USD)',
       'Status',
     ],
-    ...workspace.clientInvoices.map((inv) => [
+    ...clientInvoices.map((inv) => [
       inv.invoiceNo,
       inv.clientName,
       inv.periodStart,
@@ -480,23 +671,78 @@ export function buildWhoClientWorkbookXlsx(
     { title: 'Client Invoices', rows: invoiceRows },
   ];
 
+  const slugTag = matchedClient ? matchedClient.clientCode.toLowerCase() : 'all-clients';
   return {
-    filename: `WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_${workspace.info.slug ?? 'tenant'}_${year}.xlsx`,
+    filename: `client_budget_workbook_${slugTag}_${workspace.info.slug ?? 'tenant'}_${year}.xlsx`,
     bytes: serializeWorkbookToXlsxBytes(sheets),
     sheetNames: sheets.map((s) => s.title),
   };
 }
 
-export function buildSubcontractorWorkbookXlsx(
+/** Backward-compatible alias for buildClientBudgetWorkbookXlsx. */
+export function buildWhoClientWorkbookXlsx(
   workspace: TenantWorkspaceData,
   role: PortalRole,
   year = 2026,
+): { filename: string; bytes: Uint8Array; sheetNames: string[] } {
+  return buildClientBudgetWorkbookXlsx(workspace, role, { year });
+}
+
+export interface SubcontractorExportOptions {
+  year?: number;
+  subcontractorId?: string;
+  vendorCode?: string;
+  clientId?: string;
+  contractId?: string;
+}
+
+export function buildSubcontractorWorkbookXlsx(
+  workspace: TenantWorkspaceData,
+  role: PortalRole,
+  yearOrOptions: number | SubcontractorExportOptions = 2026,
 ): { filename: string; bytes: Uint8Array; sheetNames: string[] } {
   if (role === 'client_who') {
     throw new Error('HTTP 403 Forbidden: Client role cannot export Subcontractor rate workbooks.');
   }
 
-  const facById = new Map(workspace.facilities.map((f) => [f.id, f]));
+  const opts: SubcontractorExportOptions =
+    typeof yearOrOptions === 'number' ? { year: yearOrOptions } : yearOrOptions;
+  const year = opts.year ?? 2026;
+  const matchedVendor = workspace.subcontractors.find(
+    (s) =>
+      (opts.subcontractorId && s.subcontractorId === opts.subcontractorId) ||
+      (opts.vendorCode && s.vendorCode.toLowerCase() === opts.vendorCode.toLowerCase()),
+  );
+  const subId = opts.subcontractorId ?? matchedVendor?.subcontractorId;
+
+  const subRates = workspace.subcontractorRates.filter(
+    (r) =>
+      (!subId || r.subcontractorId === subId) &&
+      (!opts.clientId || r.clientId === opts.clientId) &&
+      (!opts.contractId || r.contractId === opts.contractId),
+  );
+  const allowedFacIds = subId ? new Set(subRates.map((r) => r.facilityId)) : null;
+  const facilities = workspace.facilities.filter(
+    (f) =>
+      (!allowedFacIds || allowedFacIds.has(f.id)) &&
+      (!opts.clientId || f.clientId === opts.clientId) &&
+      (!opts.contractId || f.contractId === opts.contractId),
+  );
+  const deliveries = workspace.deliveries.filter(
+    (d) =>
+      (!subId || !d.subcontractorId || d.subcontractorId === subId) &&
+      (!allowedFacIds || allowedFacIds.has(d.facilityId)) &&
+      (!opts.clientId || !d.clientId || d.clientId === opts.clientId) &&
+      (!opts.contractId || !d.contractId || d.contractId === opts.contractId),
+  );
+  const subInvoices = workspace.subcontractorInvoices.filter(
+    (inv) =>
+      (!subId || inv.subcontractorId === subId) &&
+      (!opts.clientId || inv.clientId === opts.clientId) &&
+      (!opts.contractId || inv.contractId === opts.contractId),
+  );
+
+  const facById = new Map(facilities.map((f) => [f.id, f]));
   const rateRows: (string | number)[][] = [
     [
       'Subcontractor',
@@ -513,10 +759,10 @@ export function buildSubcontractorWorkbookXlsx(
       'Pumpy ($/km)',
       'Agreed Fleet Rate ($/m3)',
     ],
-    ...workspace.subcontractorRates.map((sr) => {
+    ...subRates.map((sr) => {
       const fac = facById.get(sr.facilityId);
       return [
-        sr.subcontractorName,
+        sr.vendorName ?? sr.subcontractorName,
         sr.facilityId,
         fac?.name ?? '',
         fac?.hubFo ?? '',
@@ -528,14 +774,14 @@ export function buildSubcontractorWorkbookXlsx(
         sr.asphaltKmRate,
         sr.nonAsphaltKmRate,
         sr.pumpyKmRate,
-        fac ? getFacilitySubUnitRate(fac, workspace.subcontractorRates) : 0,
+        fac ? getFacilitySubUnitRate(fac, subRates, sr.subcontractorId) : (sr.costRateUsd ?? 0),
       ];
     }),
   ];
 
   const cal = build365DayCalendar(year);
   const delLookup = new Map<string, number>();
-  for (const d of workspace.deliveries) {
+  for (const d of deliveries) {
     const key = `${d.facilityId}|${d.deliveryDate}`;
     delLookup.set(key, (delLookup.get(key) ?? 0) + d.qtyLiters);
   }
@@ -546,7 +792,7 @@ export function buildSubcontractorWorkbookXlsx(
     ['', 'Month', '', ...cal.days.map((d) => `${d.monthShort} ${year}`)],
     ['', 'ISO Week', '', ...cal.days.map((d) => d.isoWeek)],
     ['', 'Day (Fri-Sat Weekend)', '', ...cal.days.map((d) => `${d.weekdayShort} ${d.dayOfMonth}`)],
-    ...workspace.facilities.map((f, idx) => {
+    ...facilities.map((f, idx) => {
       const rNum = 5 + idx;
       matrixFormulas.add(`${rNum}:3`);
       return [
@@ -569,10 +815,10 @@ export function buildSubcontractorWorkbookXlsx(
       'Driver Name',
       'FRC (mg/L)',
       'Tanker Clean',
-      'WHO Status',
+      'Verification Status',
       'Remarks',
     ],
-    ...workspace.deliveries.map((d) => [
+    ...deliveries.map((d) => [
       d.deliveryDate,
       d.facilityId,
       facById.get(d.facilityId)?.name ?? '',
@@ -580,7 +826,7 @@ export function buildSubcontractorWorkbookXlsx(
       d.waybillNo,
       d.truckPlate,
       d.driverName,
-      d.frcMgL ?? '',
+      d.frcChlorinePpm ?? d.frcMgL ?? '',
       d.tankerClean ? 'Yes' : 'No',
       d.status,
       d.remarks ?? '',
@@ -599,14 +845,14 @@ export function buildSubcontractorWorkbookXlsx(
       'Status',
       'Waybill Bundle',
     ],
-    ...workspace.subcontractorInvoices.map((inv) => [
+    ...subInvoices.map((inv) => [
       inv.invoiceNo,
       inv.periodStart,
       inv.periodEnd,
       inv.totalM3,
-      inv.totalUsd,
+      inv.netPayableUsd ?? inv.totalUsd,
       inv.paidUsd,
-      Math.max(0, Math.round((inv.totalUsd - inv.paidUsd) * 100) / 100),
+      Math.max(0, Math.round(((inv.netPayableUsd ?? inv.totalUsd) - inv.paidUsd) * 100) / 100),
       inv.status,
       inv.waybillBundleRef ?? '',
     ]),
@@ -619,8 +865,9 @@ export function buildSubcontractorWorkbookXlsx(
     { title: 'Subcontractor Invoices', rows: subInvRows },
   ];
 
+  const vendorTag = matchedVendor ? matchedVendor.vendorCode.toLowerCase() : 'all-vendors';
   return {
-    filename: `WAC_Subcontractor_Water_Trucking_Template-v1_${workspace.info.slug ?? 'tenant'}_${year}.xlsx`,
+    filename: `subcontractor_workbook_${vendorTag}_${workspace.info.slug ?? 'tenant'}_${year}.xlsx`,
     bytes: serializeWorkbookToXlsxBytes(sheets),
     sheetNames: sheets.map((s) => s.title),
   };
@@ -658,7 +905,7 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   return out;
 }
 
-async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+export async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
   if (bytes.length < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
     throw new Error('Invalid .xlsx archive signature.');
   }
@@ -732,7 +979,7 @@ async function readZipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array
   return files;
 }
 
-function parseWorksheetXmlRows(xmlText: string, sharedStrings: string[]): string[][] {
+export function parseWorksheetXmlRows(xmlText: string, sharedStrings: string[]): string[][] {
   const rows: string[][] = [];
   const rowRegex = /<row\b[^>]*r="(\d+)"[^>]*>([\s\S]*?)<\/row>/g;
   const cellRegex = /<c\b([^>]*)>([\s\S]*?)<\/c>/g;
@@ -776,7 +1023,18 @@ export async function parseDeliveriesFromXlsxBytes(params: {
   bytes: Uint8Array;
   filename: string;
   workspace: TenantWorkspaceData;
-}): Promise<{ sourceSheet: string; deliveries: Omit<DailyDelivery, 'id'>[] }> {
+  clientId?: string;
+  contractId?: string;
+  subcontractorId?: string;
+  vendorCode?: string;
+  quarantineInvalidRows?: boolean;
+}): Promise<{
+  sourceSheet: string;
+  deliveries: Omit<DailyDelivery, 'id'>[];
+  accepted: Omit<DailyDelivery, 'id'>[];
+  quarantined: WorkbookValidationRowError[];
+  headerMapping: Record<string, number>;
+}> {
   if (!params.filename.toLowerCase().endsWith('.xlsx')) {
     throw new Error('Only .xlsx Excel workbooks are permitted (macros/.xlsm rejected).');
   }
@@ -842,8 +1100,14 @@ export async function parseDeliveriesFromXlsxBytes(params: {
   const facNameMap = new Map(
     params.workspace.facilities.map((f) => [f.name.trim().toLowerCase(), f.id]),
   );
+  const facCodeMap = new Map(
+    params.workspace.facilities
+      .filter((f) => Boolean(f.facilityCode))
+      .map((f) => [f.facilityCode!.trim().toLowerCase(), f.id]),
+  );
+  const facMeta = new Map(params.workspace.facilities.map((f) => [f.id, f]));
 
-  const resolveFacility = (rawId: string, rawName: string): number | null => {
+  const resolveFacility = (rawId: string, rawName: string, rawCode?: string): number | null => {
     const cleanName = rawName.trim().toLowerCase();
     const n = Number(rawId);
     if (rawId.trim() !== '' && Number.isInteger(n) && facIdToName.has(n)) {
@@ -852,8 +1116,11 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       }
       return n;
     }
-    const byName = facNameMap.get(cleanName);
-    return byName ?? null;
+    if (cleanName && facNameMap.has(cleanName)) return facNameMap.get(cleanName)!;
+    if (rawCode && facCodeMap.has(rawCode.trim().toLowerCase())) {
+      return facCodeMap.get(rawCode.trim().toLowerCase())!;
+    }
+    return null;
   };
 
   const cleanText = (v: string): string => {
@@ -871,50 +1138,126 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     : null;
 
   const deliveries: Omit<DailyDelivery, 'id'>[] = [];
+  const quarantined: WorkbookValidationRowError[] = [];
+  let headerMapping: Record<string, number> = {};
 
   if (waybillSheetName) {
     const rows = sheets.get(waybillSheetName) ?? [];
+    if (rows.length > 0) {
+      headerMapping = mapWorkbookHeaders(rows[0]);
+    }
+
+    const getCell = (row: string[], key: string, fallbackIdx?: number): string => {
+      const idx = headerMapping[key] ?? fallbackIdx;
+      if (idx === undefined || idx >= row.length) return '';
+      return row[idx] ?? '';
+    };
+
     for (let i = 1; i < rows.length; i++) {
       const row = rows[i];
       if (!row || row.every((c) => !c || !c.trim())) continue;
-      const isoDate = (row[0] ?? '').trim().slice(0, 10);
-      if (!ISO_DATE_RE.test(isoDate)) {
-        throw new Error(`Row ${i + 1}: invalid ISO delivery date '${isoDate}'.`);
+
+      const rawDate = getCell(row, 'delivery_date', 0);
+      const isoDate = normalizeExcelDate(rawDate);
+      if (!isoDate) {
+        quarantined.push({
+          row: i + 1,
+          reason: `Invalid delivery date '${rawDate}'.`,
+          errorCode: 'INVALID_DATE',
+        });
+        continue;
       }
-      const facilityId = resolveFacility(row[1] ?? '', row[2] ?? '');
+
+      const rawId = getCell(row, 'facility_id', 1);
+      const rawName = getCell(row, 'facility_name', 2);
+      const rawCode = getCell(row, 'facility_code');
+      const facilityId = resolveFacility(rawId, rawName, rawCode);
       if (facilityId === null) {
-        throw new Error(`Row ${i + 1}: facility '${row[2] || row[1]}' not found in this tenant workspace.`);
+        quarantined.push({
+          row: i + 1,
+          reason: `facility '${rawName || rawCode || rawId}' not found in this tenant workspace.`,
+          errorCode: 'FACILITY_NOT_FOUND',
+        });
+        continue;
       }
-      const qtyLiters = Math.round(Number(row[3]));
+
+      const rawQtyLiters = getCell(row, 'qty_liters', 3).trim();
+      const rawDeliveredM3 = getCell(row, 'delivered_m3').trim();
+      let qtyLiters = Number.NaN;
+      if (rawQtyLiters !== '') {
+        qtyLiters = Math.round(Number(rawQtyLiters));
+      } else if (rawDeliveredM3 !== '') {
+        qtyLiters = Math.round(Number(rawDeliveredM3) * 1000);
+      }
       if (!Number.isFinite(qtyLiters) || qtyLiters < 0) {
-        throw new Error(`Row ${i + 1}: invalid Qty Liters '${row[3]}'.`);
+        quarantined.push({
+          row: i + 1,
+          reason: `Invalid Qty Liters '${rawQtyLiters || rawDeliveredM3}'.`,
+          errorCode: 'INVALID_QUANTITY',
+        });
+        continue;
       }
-      const rawFrc = (row[7] ?? '').trim();
+
+      const rawFrc = getCell(row, 'frc_chlorine_ppm', 7).trim();
       const frcMgL = rawFrc !== '' ? Number(rawFrc) : null;
       if (frcMgL !== null && (!Number.isFinite(frcMgL) || frcMgL < 0 || frcMgL > 5)) {
-        throw new Error(`Row ${i + 1}: FRC chlorine must be between 0.0 and 5.0 mg/L.`);
+        quarantined.push({
+          row: i + 1,
+          reason: `FRC chlorine must be between 0.0 and 5.0 ppm (got '${rawFrc}').`,
+          errorCode: 'FRC_OUT_OF_RANGE',
+        });
+        continue;
       }
-      const cleanStr = (row[8] ?? 'Yes').trim().toLowerCase();
-      const rawStatus = (row[9] ?? 'Pending').trim();
+
+      const cleanStr = (getCell(row, 'tanker_clean', 8) || 'Yes').trim().toLowerCase();
+      const rawStatus = (getCell(row, 'status', 9) || 'Pending').trim();
       const status =
         rawStatus === 'Verified' || rawStatus === 'Rejected' || rawStatus === 'Pending'
           ? rawStatus
           : 'Pending';
+      const rawPod = getCell(row, 'pod_signed').trim().toLowerCase();
+      const podSigned = rawPod ? ['yes', 'true', '1', 'signed'].includes(rawPod) : undefined;
+      const rawTrips = getCell(row, 'trip_count').trim();
+      const tripCount = rawTrips !== '' && Number.isFinite(Number(rawTrips)) ? Math.max(0, Math.round(Number(rawTrips))) : 1;
+      const rawPlanned = getCell(row, 'planned_m3').trim();
+      const plannedM3 = rawPlanned !== '' && Number.isFinite(Number(rawPlanned)) ? Math.max(0, Number(rawPlanned)) : undefined;
+      const fac = facMeta.get(facilityId);
 
       deliveries.push({
+        clientId: params.clientId ?? fac?.clientId,
+        contractId: params.contractId ?? fac?.contractId,
         facilityId,
+        subcontractorId: params.subcontractorId,
+        vendorCode: params.vendorCode ?? (cleanText(getCell(row, 'vendor_code')) || undefined),
+        vendorName: cleanText(getCell(row, 'vendor_name')) || undefined,
         deliveryDate: isoDate,
+        plannedM3,
+        deliveredM3: Math.round((qtyLiters / 1000) * 1000) / 1000,
         qtyLiters,
-        waybillNo: cleanText(row[4] ?? '') || `XLSX-${isoDate.replace(/-/g, '')}-${facilityId}`,
-        truckPlate: cleanText(row[5] ?? '') || 'IMPORTED',
-        driverName: cleanText(row[6] ?? '') || 'Imported Log',
+        tripCount,
+        waybillNo: cleanText(getCell(row, 'waybill_no', 4)) || `XLSX-${isoDate.replace(/-/g, '')}-${facilityId}`,
+        truckPlate: cleanText(getCell(row, 'truck_plate', 5)) || 'IMPORTED',
+        driverName: cleanText(getCell(row, 'driver_name', 6)) || 'Imported Log',
+        frcChlorinePpm: frcMgL,
         frcMgL,
         tankerClean: !['no', 'false', '0', 'flagged'].includes(cleanStr),
+        podSigned,
         status,
-        remarks: cleanText(row[10] ?? '') || undefined,
+        remarks: cleanText(getCell(row, 'remarks', 10)) || undefined,
       });
     }
-    return { sourceSheet: waybillSheetName, deliveries };
+
+    if (!params.quarantineInvalidRows && deliveries.length === 0 && quarantined.length > 0) {
+      throw new Error(`Row ${quarantined[0].row}: ${quarantined[0].reason}`);
+    }
+
+    return {
+      sourceSheet: waybillSheetName,
+      deliveries,
+      accepted: deliveries,
+      quarantined,
+      headerMapping,
+    };
   }
 
   if (sheets.has('365-Day Delivery Matrix')) {
@@ -924,8 +1267,8 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     }
     const dateCols: { colIdx: number; isoDate: string }[] = [];
     for (let c = 0; c < rows[0].length; c++) {
-      const ds = (rows[0][c] ?? '').trim().slice(0, 10);
-      if (ISO_DATE_RE.test(ds)) {
+      const ds = normalizeExcelDate(rows[0][c]);
+      if (ds) {
         dateCols.push({ colIdx: c, isoDate: ds });
       }
     }
@@ -933,17 +1276,32 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       const row = rows[r];
       if (!row || row.every((c) => !c)) continue;
       const facilityId = resolveFacility(row[0] ?? '', row[1] ?? '');
-      if (facilityId === null) continue;
+      if (facilityId === null) {
+        quarantined.push({
+          row: r + 1,
+          reason: `facility '${row[1] || row[0]}' not found in this tenant workspace.`,
+          errorCode: 'FACILITY_NOT_FOUND',
+        });
+        continue;
+      }
+      const fac = facMeta.get(facilityId);
       for (const { colIdx, isoDate } of dateCols) {
         const qty = Math.round(Number(row[colIdx] ?? '0'));
         if (qty > 0) {
           deliveries.push({
+            clientId: params.clientId ?? fac?.clientId,
+            contractId: params.contractId ?? fac?.contractId,
             facilityId,
+            subcontractorId: params.subcontractorId,
+            vendorCode: params.vendorCode,
             deliveryDate: isoDate,
+            deliveredM3: Math.round((qty / 1000) * 1000) / 1000,
             qtyLiters: qty,
+            tripCount: 1,
             waybillNo: `XLSX-${isoDate.replace(/-/g, '')}-${facilityId}`,
             truckPlate: 'IMPORTED',
             driverName: 'Matrix Import',
+            frcChlorinePpm: 0.45,
             frcMgL: 0.45,
             tankerClean: true,
             status: 'Pending',
@@ -951,7 +1309,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
         }
       }
     }
-    return { sourceSheet: '365-Day Delivery Matrix', deliveries };
+    return {
+      sourceSheet: '365-Day Delivery Matrix',
+      deliveries,
+      accepted: deliveries,
+      quarantined,
+      headerMapping,
+    };
   }
 
   throw new Error(
