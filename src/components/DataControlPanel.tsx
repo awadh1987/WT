@@ -68,10 +68,14 @@ interface DataControlPanelProps {
   onRefreshExternal?: () => void;
 }
 
+type DcFetchResult<T> =
+  | { ok: true; data: T; error?: never; status?: number }
+  | { ok: false; data?: never; error: string; status: number };
+
 async function dcFetch<T>(
   url: string,
   options: RequestInit & { idempotencyKey?: string } = {},
-): Promise<{ ok: true; data: T } | { ok: false; error: string; status: number }> {
+): Promise<DcFetchResult<T>> {
   try {
     const method = (options.method || 'GET').toUpperCase();
     const { idempotencyKey, ...rest } = options;
