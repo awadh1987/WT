@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS users (
             'tenant_admin', 'client', 'subcontractor', 'wac_admin', 'client_who'
         )),
     org_name VARCHAR(255) NOT NULL,
+    phone VARCHAR(64),
+    is_party_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
     vendor_id UUID,
     client_id UUID,
     subcontractor_id UUID,
@@ -75,8 +79,15 @@ CREATE TABLE IF NOT EXISTS clients (
         CHECK (default_frc_min_ppm >= 0 AND default_frc_min_ppm <= 5.0),
     default_frc_max_ppm NUMERIC(4,2) NOT NULL DEFAULT 0.50
         CHECK (default_frc_max_ppm >= default_frc_min_ppm AND default_frc_max_ppm <= 5.0),
+    governorate VARCHAR(128),
+    hub_fo VARCHAR(128),
+    contact_phone VARCHAR(64),
+    contact_email VARCHAR(255),
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
     status VARCHAR(24) NOT NULL DEFAULT 'active'
-        CHECK (status IN ('active', 'inactive', 'archived')),
+        CHECK (status IN ('active', 'inactive', 'archived', 'suspended')),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, client_code)
 );
@@ -107,10 +118,15 @@ CREATE TABLE IF NOT EXISTS subcontractors (
     vendor_name VARCHAR(255) NOT NULL,
     contact_person VARCHAR(150),
     phone VARCHAR(64),
+    governorate VARCHAR(128),
+    truck_count INT NOT NULL DEFAULT 0 CHECK (truck_count >= 0),
     bank_details JSONB NOT NULL DEFAULT '{}'::jsonb,
     tax_id VARCHAR(100),
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
     status VARCHAR(24) NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'inactive', 'suspended')),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, vendor_code)
 );
@@ -166,6 +182,10 @@ CREATE TABLE IF NOT EXISTS health_facilities (
     km_non_asphalt NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_non_asphalt >= 0),
     km_pumpy NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_pumpy >= 0),
     road_type_other VARCHAR(120),
+    focal_point_phone VARCHAR(64),
+    focal_point_email VARCHAR(255),
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     version INT NOT NULL DEFAULT 1,
     deleted_at TIMESTAMPTZ,
@@ -429,6 +449,9 @@ CREATE TABLE IF NOT EXISTS water_sources (
         CHECK (approval_status IN (
             'pending_test', 'pending_client_approval', 'approved', 'suspended', 'rejected'
         )),
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
+    location_notes VARCHAR(255),
     is_backup BOOLEAN NOT NULL DEFAULT FALSE,
     custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     deleted_at TIMESTAMPTZ,
@@ -453,6 +476,8 @@ CREATE TABLE IF NOT EXISTS beneficiaries_hf (
     target_monthly_liters INT NOT NULL DEFAULT 100000 CHECK (target_monthly_liters > 0),
     duration_months INT NOT NULL DEFAULT 3 CHECK (duration_months > 0),
     storage_tank_capacity_l INT DEFAULT 20000 CHECK (storage_tank_capacity_l IS NULL OR storage_tank_capacity_l >= 0),
+    onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'
+        CHECK (onboarding_status IN ('self_registered', 'approved', 'suspended', 'rejected')),
     status VARCHAR(24) NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'inactive', 'suspended')),
     custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -672,7 +697,7 @@ CREATE TABLE IF NOT EXISTS portal_invite_links (
     tenant_id UUID NOT NULL,
     portal_role VARCHAR(32) NOT NULL
         CHECK (portal_role IN (
-            'client_portal', 'subcontractor_portal',
+            'vendor_admin', 'client_portal', 'subcontractor_portal',
             'water_source_portal', 'beneficiary_portal'
         )),
     token_hash VARCHAR(64) NOT NULL UNIQUE,
@@ -730,6 +755,7 @@ CREATE TABLE IF NOT EXISTS tenant_erp_settings (
     weekend_days VARCHAR(32) NOT NULL DEFAULT 'Fri-Sat',
     default_tanker_capacity_l INT NOT NULL DEFAULT 20000 CHECK (default_tanker_capacity_l > 0),
     auto_lock_accounting_months BOOLEAN NOT NULL DEFAULT FALSE,
+    auto_approve_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
     focal_point_email VARCHAR(255),
     focal_point_phone VARCHAR(64),
     whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE,

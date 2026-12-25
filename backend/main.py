@@ -537,7 +537,7 @@ def _run_master_migrations_on_startup():
                     try:
                         tdb = tenant_manager.get_tenant_db(str(t["db_name"]))
                         try:
-                            portal_svc.ensure_auth_and_invite_schema_upgrades(tdb)
+                            wts.ensure_auth_and_invite_schema_upgrades(tdb)
                             dc_svc.ensure_tenant_schema_upgrades(tdb)
                             wb_svc.ensure_workbooks_schema(tdb)
                             wb_svc.repair_orphaned_workbook_entities(tdb, str(t["id"]))
@@ -670,6 +670,196 @@ def logout(request: Request, response: Response):
 @app.get("/api/auth/me")
 def me(actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES))):
     return {"user": actor}
+
+
+class PartnerSelfRegisterPayload(BaseModel):
+    portal_role: str = Field(..., min_length=3, max_length=40)
+    full_name: str = Field(..., min_length=2, max_length=150)
+    email: str = Field(..., min_length=5, max_length=255)
+    phone: Optional[str] = Field(default=None, max_length=64)
+    password: str = Field(..., min_length=1, max_length=200)
+    enable_mfa: bool = False
+    mfa_secret: Optional[str] = Field(default=None, max_length=128)
+    mfa_code: Optional[str] = Field(default=None, max_length=16)
+    # Portal-specific entity fields
+    organization_name: Optional[str] = Field(default=None, max_length=255)
+    company_name: Optional[str] = Field(default=None, max_length=255)
+    source_name: Optional[str] = Field(default=None, max_length=255)
+    facility_name: Optional[str] = Field(default=None, max_length=255)
+    governorate: Optional[str] = Field(default=None, max_length=128)
+    hub_fo: Optional[str] = Field(default=None, max_length=128)
+    district: Optional[str] = Field(default=None, max_length=128)
+    location: Optional[str] = Field(default=None, max_length=128)
+    truck_count: Optional[int] = Field(default=None, ge=0, le=5000)
+    daily_capacity_m3: Optional[float] = Field(default=None, ge=0)
+
+
+class RegisterMfaPreviewPayload(BaseModel):
+    email: Optional[str] = Field(default=None, max_length=255)
+
+
+class AuthOwnProfilePatchPayload(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=150)
+    phone: Optional[str] = Field(default=None, max_length=64)
+    org_name: Optional[str] = Field(default=None, max_length=255)
+    party: Optional[dict[str, Any]] = None
+
+
+class PartnerRegistrationReviewPayload(BaseModel):
+    action: str = Field(..., min_length=3, max_length=32)  # approve | suspend | reject
+    reason: Optional[str] = Field(default=None, max_length=400)
+    client_id: Optional[str] = None
+    contract_id: Optional[str] = None
+    lta_rate_id: Optional[int] = None
+    contract_ref: Optional[str] = Field(default=None, max_length=64)
+    contract_name: Optional[str] = Field(default=None, max_length=255)
+    authority_approval_no: Optional[str] = Field(default=None, max_length=120)
+
+
+@app.post("/api/auth/register/mfa-preview")
+def auth_register_mfa_preview(
+    payload: RegisterMfaPreviewPayload,
+    request: Request,
+):
+    require_tenant_context(request)
+    return wts.preview_registration_mfa(
+        email=payload.email or f"partner@{request.state.host}",
+        host=request.state.host,
+    )
+
+
+@app.post("/api/auth/register", status_code=201)
+def auth_partner_self_register(
+    payload: PartnerSelfRegisterPayload,
+    request: Request,
+    response: Response,
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    onboarding_svc.assert_vendor_can_signin(master_db, str(tenant.get("slug") or ""))
+    result = wts.register_partner_self_service(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        tenant_slug=str(tenant["slug"]),
+        incoming_host=request.state.host,
+        payload=payload.model_dump(),
+        ip_address=_extract_client_ip(request),
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=result["access_token"],
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
+    )
+    return result
+
+
+@app.get("/api/auth/profile")
+def auth_get_own_profile(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.get_own_auth_profile(tenant_db, tenant_id=str(tenant["id"]), actor=actor)
+
+
+@app.patch("/api/auth/profile")
+def auth_patch_own_profile(
+    payload: AuthOwnProfilePatchPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.update_own_auth_profile(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        payload=payload.model_dump(exclude_unset=True),
+    )
+
+
+@app.post("/api/auth/revoke-other-sessions")
+def auth_revoke_own_other_sessions(
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    res = wts.revoke_own_other_sessions(tenant_db, tenant_id=str(tenant["id"]), actor=actor)
+    new_token = _reissue_session_cookie_after_rotation(
+        response=response,
+        actor=actor,
+        tenant=tenant,
+        host=request.state.host,
+        session_version=int(res["session_version"]),
+    )
+    return {**res, "access_token": new_token, "token_type": "bearer"}
+
+
+@app.get("/api/auth/my-audit-logs")
+def auth_my_audit_logs(
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "logs": wts.list_own_audit_logs(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            limit=limit,
+        )
+    }
+
+
+@app.get("/api/portal/my-scope")
+def portal_my_scope(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.get_my_portal_scope(tenant_db, tenant_id=str(tenant["id"]), actor=actor)
+
+
+@app.get("/api/admin/partner-registrations")
+def admin_list_partner_registrations(
+    request: Request,
+    include_all: bool = Query(False),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "items": wts.list_partner_registrations(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            include_all=include_all,
+        )
+    }
+
+
+@app.post("/api/admin/partner-registrations/{party_type}/{party_id}/review")
+def admin_review_partner_registration(
+    party_type: str,
+    party_id: str,
+    payload: PartnerRegistrationReviewPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.review_partner_registration(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        party_type=party_type,
+        party_id=party_id,
+        action=payload.action,
+        payload=payload.model_dump(exclude_unset=True),
+    )
 
 
 class AuthChangePasswordPayload(BaseModel):
@@ -1878,6 +2068,8 @@ class PortalUserCreatePayload(BaseModel):
     full_name: str
     role: str
     org_name: str
+    phone: Optional[str] = Field(default=None, max_length=64)
+    is_party_admin: bool = False
     password: Optional[str] = Field(default=None, min_length=8)
     generate_temp_password: bool = False
     must_change_password: Optional[bool] = None
@@ -3056,7 +3248,7 @@ def portal_create_invite(
     payload: PortalInviteCreatePayload,
     request: Request,
     response: Response,
-    actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
@@ -3082,7 +3274,7 @@ def portal_create_invite(
 @app.get("/api/invites")
 def portal_list_invites(
     request: Request,
-    actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     return {
@@ -3098,7 +3290,7 @@ def portal_list_invites(
 def portal_revoke_invite(
     invite_id: str,
     request: Request,
-    actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     return wts.revoke_portal_invite_link(
@@ -3114,7 +3306,7 @@ def portal_resend_invite(
     invite_id: str,
     request: Request,
     payload: Optional[PortalInviteResendPayload] = None,
-    actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     return wts.resend_portal_invite_link(
@@ -5321,6 +5513,7 @@ class TenantErpSettingsUpdatePayload(BaseModel):
     weekend_days: Optional[str] = None
     default_tanker_capacity_l: Optional[int] = Field(default=None, ge=1000, le=200000)
     auto_lock_accounting_months: Optional[bool] = None
+    auto_approve_self_registration: Optional[bool] = None
     focal_point_email: Optional[str] = Field(default=None, max_length=255)
     focal_point_phone: Optional[str] = Field(default=None, max_length=64)
     whatsapp_alerts_enabled: Optional[bool] = None

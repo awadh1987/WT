@@ -6,12 +6,15 @@ export interface AuthenticatedSession {
   userId: string;
   email: string;
   fullName: string;
+  phone?: string;
   role: WtsPortalRole;
   rawRole: string;
   tenantId?: string;
   tenantSlug: string;
   host?: string;
   orgName?: string;
+  isPartyAdmin?: boolean;
+  onboardingStatus?: 'self_registered' | 'approved' | 'suspended' | 'rejected';
   status?: TenantUserStatus;
   mustChangePassword?: boolean;
   mfaEnabled?: boolean;
@@ -22,6 +25,72 @@ export interface AuthenticatedSession {
   subcontractorId?: string;
   sourceId?: string;
   beneficiaryId?: number;
+}
+
+export type PortalAuthTab = 'login' | 'register' | 'invite' | 'forgot';
+
+export interface PortalAuthCardMeta {
+  role: WtsPortalRole;
+  signInTitleKey: string;
+  helperKey: string;
+  allowSelfRegister: boolean;
+  allowedTabs: Array<'login' | 'register' | 'invite'>;
+}
+
+export function getPortalAuthCardMeta(portal: WtsPortalRole): PortalAuthCardMeta {
+  switch (portal) {
+    case 'water_source_portal':
+      return {
+        role: 'water_source_portal',
+        signInTitleKey: 'portalAuth.water_source.title',
+        helperKey: 'portalAuth.water_source.helper',
+        allowSelfRegister: true,
+        allowedTabs: ['login', 'register', 'invite'],
+      };
+    case 'subcontractor_portal':
+      return {
+        role: 'subcontractor_portal',
+        signInTitleKey: 'portalAuth.subcontractor.title',
+        helperKey: 'portalAuth.subcontractor.helper',
+        allowSelfRegister: true,
+        allowedTabs: ['login', 'register', 'invite'],
+      };
+    case 'client_portal':
+      return {
+        role: 'client_portal',
+        signInTitleKey: 'portalAuth.client.title',
+        helperKey: 'portalAuth.client.helper',
+        allowSelfRegister: true,
+        allowedTabs: ['login', 'register', 'invite'],
+      };
+    case 'beneficiary_portal':
+      return {
+        role: 'beneficiary_portal',
+        signInTitleKey: 'portalAuth.beneficiary.title',
+        helperKey: 'portalAuth.beneficiary.helper',
+        allowSelfRegister: true,
+        allowedTabs: ['login', 'register', 'invite'],
+      };
+    case 'vendor_admin':
+    default:
+      return {
+        role: 'vendor_admin',
+        signInTitleKey: 'portalAuth.vendor.title',
+        helperKey: 'portalAuth.vendor.helper',
+        allowSelfRegister: false,
+        allowedTabs: ['login', 'invite'],
+      };
+  }
+}
+
+export function resolveTabAfterPortalSwitch(
+  nextPortal: WtsPortalRole,
+  currentTab: PortalAuthTab,
+): PortalAuthTab {
+  if (nextPortal === 'vendor_admin' && currentTab === 'register') {
+    return 'login';
+  }
+  return currentTab;
 }
 
 export function localizeAuthError(
@@ -164,12 +233,17 @@ function parseUserPayload(rawUser: Record<string, unknown> | undefined): Authent
     userId,
     email,
     fullName: String(rawUser.full_name ?? email ?? normalizedRole).trim(),
+    phone: rawUser.phone ? String(rawUser.phone) : undefined,
     role: normalizedRole,
     rawRole: String(rawUser.role ?? normalizedRole),
     tenantId: rawUser.tenant_id ? String(rawUser.tenant_id) : undefined,
     tenantSlug,
     host: rawUser.host ? String(rawUser.host).toLowerCase() : undefined,
     orgName: rawUser.org_name ? String(rawUser.org_name) : undefined,
+    isPartyAdmin: Boolean(rawUser.is_party_admin ?? false),
+    onboardingStatus: rawUser.onboarding_status
+      ? (String(rawUser.onboarding_status) as AuthenticatedSession['onboardingStatus'])
+      : undefined,
     status: (rawUser.status ? String(rawUser.status) : 'active') as TenantUserStatus,
     mustChangePassword: Boolean(rawUser.must_change_password ?? false),
     mfaEnabled: Boolean(rawUser.mfa_enabled ?? false),
@@ -198,6 +272,11 @@ export function mapBackendUser(u: Record<string, unknown>, fallbackOrgName = '')
     fullName: String(u.full_name ?? u.email ?? ''),
     role: (normalizeWtsRole(String(u.canonical_role ?? u.role ?? 'vendor_admin')) ?? 'vendor_admin') as WtsPortalRole,
     orgName: String(u.org_name ?? fallbackOrgName),
+    phone: u.phone ? String(u.phone) : undefined,
+    isPartyAdmin: Boolean(u.is_party_admin ?? false),
+    onboardingStatus: u.onboarding_status
+      ? (String(u.onboarding_status) as TenantUser['onboardingStatus'])
+      : undefined,
     vendorId: u.vendor_id ? String(u.vendor_id) : undefined,
     clientId: u.client_id ? String(u.client_id) : undefined,
     subcontractorId: u.subcontractor_id ? String(u.subcontractor_id) : undefined,
@@ -747,6 +826,234 @@ export async function disableTotpMfaOnBackend(
     return { ok: true };
   } catch {
     return { ok: false, error: 'Unable to reach MFA service.' };
+  }
+}
+
+export interface PartnerSelfRegisterRequest {
+  portalRole: Exclude<WtsPortalRole, 'vendor_admin'>;
+  fullName: string;
+  email: string;
+  phone?: string;
+  password: string;
+  enableMfa?: boolean;
+  mfaSecret?: string;
+  mfaCode?: string;
+  organizationName?: string;
+  companyName?: string;
+  sourceName?: string;
+  facilityName?: string;
+  governorate?: string;
+  hubFo?: string;
+  district?: string;
+  location?: string;
+  truckCount?: number;
+  dailyCapacityM3?: number;
+  expectedSlug?: string;
+}
+
+export async function fetchRegisterMfaPreviewOnBackend(email: string): Promise<{
+  ok: boolean;
+  secret?: string;
+  otpauthUri?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/register/mfa-preview`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({ email: email.trim().toLowerCase() || undefined }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      secret?: string;
+      otpauth_uri?: string;
+    };
+    if (!res.ok) return { ok: false, error: data.detail || 'Could not generate MFA secret.' };
+    return { ok: true, secret: data.secret, otpauthUri: data.otpauth_uri };
+  } catch {
+    return { ok: false, error: 'Unable to reach MFA service.' };
+  }
+}
+
+export async function registerPartnerOnBackend(
+  params: PartnerSelfRegisterRequest,
+): Promise<LoginResult> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/register`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({
+        portal_role: params.portalRole,
+        full_name: params.fullName.trim(),
+        email: params.email.trim().toLowerCase(),
+        phone: params.phone?.trim() || undefined,
+        password: params.password,
+        enable_mfa: Boolean(params.enableMfa),
+        mfa_secret: params.mfaSecret?.trim() || undefined,
+        mfa_code: params.mfaCode?.trim() || undefined,
+        organization_name: params.organizationName?.trim() || undefined,
+        company_name: params.companyName?.trim() || undefined,
+        source_name: params.sourceName?.trim() || undefined,
+        facility_name: params.facilityName?.trim() || undefined,
+        governorate: params.governorate?.trim() || undefined,
+        hub_fo: params.hubFo?.trim() || undefined,
+        district: params.district?.trim() || undefined,
+        location: params.location?.trim() || undefined,
+        truck_count: params.truckCount,
+        daily_capacity_m3: params.dailyCapacityM3,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      user?: Record<string, unknown>;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.detail || 'Self-registration failed.',
+        status: res.status,
+      };
+    }
+    const session = parseUserPayload(data.user);
+    if (!session) {
+      const checked = await fetchCurrentSession(params.expectedSlug);
+      if (checked.authenticated && checked.session) {
+        return { ok: true, session: checked.session };
+      }
+      return { ok: false, error: 'Account created but session could not be verified.', status: 500 };
+    }
+    if (params.expectedSlug && session.tenantSlug !== params.expectedSlug.trim().toLowerCase()) {
+      await logoutSession();
+      return {
+        ok: false,
+        error: 'Cross-tenant session mismatch.',
+        status: 403,
+      };
+    }
+    return { ok: true, session };
+  } catch {
+    return { ok: false, error: 'Unable to reach registration server. Please try again.', status: 0 };
+  }
+}
+
+export async function fetchOwnAuthProfileOnBackend(): Promise<{
+  ok: boolean;
+  user?: Record<string, unknown>;
+  scope?: Record<string, unknown>;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/profile`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      user?: Record<string, unknown>;
+      scope?: Record<string, unknown>;
+    };
+    if (!res.ok) return { ok: false, error: data.detail || 'Could not load profile.' };
+    return { ok: true, user: data.user, scope: data.scope };
+  } catch {
+    return { ok: false, error: 'Unable to reach profile service.' };
+  }
+}
+
+export async function updateOwnAuthProfileOnBackend(payload: {
+  full_name?: string;
+  phone?: string;
+  org_name?: string;
+  party?: Record<string, unknown>;
+}): Promise<{
+  ok: boolean;
+  user?: Record<string, unknown>;
+  scope?: Record<string, unknown>;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/profile`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      user?: Record<string, unknown>;
+      scope?: Record<string, unknown>;
+    };
+    if (!res.ok) return { ok: false, error: data.detail || 'Could not update profile.' };
+    return { ok: true, user: data.user, scope: data.scope };
+  } catch {
+    return { ok: false, error: 'Unable to reach profile service.' };
+  }
+}
+
+export async function revokeOwnOtherSessionsOnBackend(): Promise<{
+  ok: boolean;
+  sessionVersion?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/revoke-other-sessions`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      session_version?: number;
+    };
+    if (!res.ok) return { ok: false, error: data.detail || 'Could not revoke sessions.' };
+    return { ok: true, sessionVersion: data.session_version };
+  } catch {
+    return { ok: false, error: 'Unable to reach session service.' };
+  }
+}
+
+export async function fetchMyAuditLogsOnBackend(): Promise<{
+  ok: boolean;
+  logs: AccessAuditLog[];
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/auth/my-audit-logs`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      logs?: Array<Record<string, unknown>>;
+    };
+    if (!res.ok) return { ok: false, logs: [], error: data.detail || 'Could not load audit activity.' };
+    return { ok: true, logs: (data.logs ?? []).map(mapBackendAuditLog) };
+  } catch {
+    return { ok: false, logs: [], error: 'Unable to reach audit service.' };
   }
 }
 

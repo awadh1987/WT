@@ -158,6 +158,7 @@ export interface TenantErpSettings {
   weekend_days?: 'Fri-Sat' | 'Sat-Sun' | 'Fri';
   default_tanker_capacity_l?: number;
   auto_lock_accounting_months?: boolean;
+  auto_approve_self_registration?: boolean;
   focal_point_email?: string;
   focal_point_phone?: string;
   whatsapp_alerts_enabled?: boolean;
@@ -192,7 +193,12 @@ export interface Client {
   currency: string;
   defaultFrcMinPpm: number;
   defaultFrcMaxPpm: number;
-  status: Extract<EntityStatus, 'active' | 'inactive' | 'archived'>;
+  governorate?: string;
+  hubFo?: string;
+  contactPhone?: string;
+  contactEmail?: string;
+  onboardingStatus?: 'self_registered' | 'approved' | 'suspended' | 'rejected';
+  status: Extract<EntityStatus, 'active' | 'inactive' | 'archived' | 'suspended'>;
 }
 
 export interface Contract {
@@ -225,8 +231,11 @@ export interface Subcontractor {
   vendorName: string;
   contactPerson: string;
   phone: string;
+  governorate?: string;
+  truckCount?: number;
   bankDetails: BankDetails;
   taxId: string;
+  onboardingStatus?: 'self_registered' | 'approved' | 'suspended' | 'rejected';
   status: Extract<EntityStatus, 'active' | 'inactive' | 'suspended'>;
 }
 
@@ -514,6 +523,9 @@ export interface TenantUser {
   role: AnyPortalRole;
   canonicalRole?: WtsPortalRole | null;
   orgName: string;
+  phone?: string;
+  isPartyAdmin?: boolean;
+  onboardingStatus?: 'self_registered' | 'approved' | 'suspended' | 'rejected';
   vendorId?: string;
   clientId?: string;
   subcontractorId?: string;

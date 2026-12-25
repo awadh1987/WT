@@ -51,7 +51,13 @@ import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FacilitiesAndRates } from './components/FacilitiesAndRates';
 import { InvoicingModule } from './components/InvoicingModule';
-import { AcceptInviteFormSubmission, HostPreviewKey, LandingPage } from './components/LandingPage';
+import {
+  AcceptInviteFormSubmission,
+  HostPreviewKey,
+  LandingPage,
+  PartnerSelfRegisterSubmission,
+} from './components/LandingPage';
+import { PortalAccountPanel } from './components/PortalAccountPanel';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { OperationalFormsHub } from './components/OperationalFormsHub';
 import { PeriodicReports } from './components/PeriodicReports';
@@ -121,6 +127,7 @@ import {
   changePasswordOnBackend,
   confirmResetPasswordOnBackend,
   fetchCurrentSession,
+  fetchRegisterMfaPreviewOnBackend,
   inspectInviteOnBackend,
   isStrictAuthRequired,
   localizeAuthError,
@@ -130,6 +137,7 @@ import {
   mapBackendInvite,
   mapBackendUser,
   redeemInviteOnBackend,
+  registerPartnerOnBackend,
   requestForgotPasswordOnBackend,
 } from './services/authService';
 import { applyUpdatedUserToList } from './utils/userGovernance';
@@ -235,7 +243,8 @@ type PortalTab =
   | 'billing'
   | 'forms'
   | 'chat'
-  | 'comms';
+  | 'comms'
+  | 'account';
 
 interface NavItem {
   id: PortalTab;
@@ -420,6 +429,13 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     label: 'Workspace Settings',
     group: 'governance',
     icon: Settings,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'account',
+    label: 'My Account & Security',
+    group: 'governance',
+    icon: UserCircle2,
     roles: WTS_PORTAL_ROLES,
   },
 ];
@@ -908,6 +924,8 @@ export default function App() {
         const isAdmin = session.role === 'vendor_admin';
         const isClient = session.role === 'client_portal';
         const isSub = session.role === 'subcontractor_portal';
+        const isSource = session.role === 'water_source_portal';
+        const canFetchUsersOrInvites = isAdmin || isClient || Boolean(session.isPartyAdmin);
 
         const facilitiesUrl = isAdmin
           ? '/api/admin/facilities'
@@ -960,17 +978,18 @@ export default function App() {
           clientInvRes,
           subInvRes,
           paymentsRes,
+          myScopeRes,
         ] = await Promise.all([
-          isAdmin || isClient ? fetch('/api/users', opts).catch(() => null) : Promise.resolve(null),
+          canFetchUsersOrInvites ? fetch('/api/users', opts).catch(() => null) : Promise.resolve(null),
           isAdmin ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
-          isAdmin || isClient ? fetch('/api/invites', opts).catch(() => null) : Promise.resolve(null),
+          canFetchUsersOrInvites ? fetch('/api/invites', opts).catch(() => null) : Promise.resolve(null),
           isAdmin ? fetch('/api/audit-logs', opts).catch(() => null) : Promise.resolve(null),
-          fetch('/api/water-sources', opts).catch(() => null),
-          fetch('/api/water-quality-tests', opts).catch(() => null),
-          fetch('/api/fleet-tankers', opts).catch(() => null),
+          isAdmin || isClient || isSub || isSource ? fetch('/api/water-sources', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin || isClient || isSource ? fetch('/api/water-quality-tests', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin || isSub ? fetch('/api/fleet-tankers', opts).catch(() => null) : Promise.resolve(null),
           fetch('/api/dispatch-trips', opts).catch(() => null),
-          fetch('/api/capa-incidents', opts).catch(() => null),
-          fetch('/api/settlement-ledger', opts).catch(() => null),
+          isAdmin || isClient || isSub ? fetch('/api/capa-incidents', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin || isClient || isSub ? fetch('/api/settlement-ledger', opts).catch(() => null) : Promise.resolve(null),
           facilitiesUrl ? fetch(facilitiesUrl, opts).catch(() => null) : Promise.resolve(null),
           deliveriesUrl ? fetch(deliveriesUrl, opts).catch(() => null) : Promise.resolve(null),
           ltaUrl ? fetch(ltaUrl, opts).catch(() => null) : Promise.resolve(null),
@@ -981,6 +1000,7 @@ export default function App() {
           clientInvUrl ? fetch(clientInvUrl, opts).catch(() => null) : Promise.resolve(null),
           subInvUrl ? fetch(subInvUrl, opts).catch(() => null) : Promise.resolve(null),
           paymentsUrl ? fetch(paymentsUrl, opts).catch(() => null) : Promise.resolve(null),
+          !isAdmin ? fetch('/api/portal/my-scope', opts).catch(() => null) : Promise.resolve(null),
         ]);
 
         if (cancelled) return;
@@ -1012,16 +1032,53 @@ export default function App() {
         const clientInvJson = await safeJson<Array<Record<string, unknown>> | { invoices?: Array<Record<string, unknown>> }>(clientInvRes);
         const subInvJson = await safeJson<Array<Record<string, unknown>> | { invoices?: Array<Record<string, unknown>> }>(subInvRes);
         const paymentsJson = await safeJson<Array<Record<string, unknown>> | { payments?: Array<Record<string, unknown>> }>(paymentsRes);
+        const myScopeJson = await safeJson<{
+          client?: Record<string, unknown> | null;
+          contracts?: Array<Record<string, unknown>>;
+          subcontractor?: Record<string, unknown> | null;
+          water_source?: Record<string, unknown> | null;
+          facility?: Record<string, unknown> | null;
+        }>(myScopeRes);
 
         if (cancelled) return;
 
-        const facRows = Array.isArray(facilitiesJson) ? facilitiesJson : facilitiesJson?.facilities;
+        const facRowsRaw = Array.isArray(facilitiesJson) ? facilitiesJson : facilitiesJson?.facilities;
+        const facRows =
+          Array.isArray(facRowsRaw) && facRowsRaw.length > 0
+            ? facRowsRaw
+            : myScopeJson?.facility
+              ? [myScopeJson.facility]
+              : facRowsRaw;
         const delRows = Array.isArray(deliveriesJson) ? deliveriesJson : deliveriesJson?.deliveries;
         void ltaJson;
         const subRateRows = Array.isArray(subRatesJson) ? subRatesJson : subRatesJson?.rates;
-        const clientRows = Array.isArray(clientsJson) ? clientsJson : clientsJson?.clients;
-        const contractRows = Array.isArray(contractsJson) ? contractsJson : contractsJson?.contracts;
-        const subRows = Array.isArray(subsJson) ? subsJson : subsJson?.subcontractors;
+        const clientRowsRaw = Array.isArray(clientsJson) ? clientsJson : clientsJson?.clients;
+        const clientRows =
+          Array.isArray(clientRowsRaw) && clientRowsRaw.length > 0
+            ? clientRowsRaw
+            : myScopeJson?.client
+              ? [myScopeJson.client]
+              : clientRowsRaw;
+        const contractRowsRaw = Array.isArray(contractsJson) ? contractsJson : contractsJson?.contracts;
+        const contractRows =
+          Array.isArray(contractRowsRaw) && contractRowsRaw.length > 0
+            ? contractRowsRaw
+            : Array.isArray(myScopeJson?.contracts) && myScopeJson.contracts.length > 0
+              ? myScopeJson.contracts
+              : contractRowsRaw;
+        const subRowsRaw = Array.isArray(subsJson) ? subsJson : subsJson?.subcontractors;
+        const subRows =
+          Array.isArray(subRowsRaw) && subRowsRaw.length > 0
+            ? subRowsRaw
+            : myScopeJson?.subcontractor
+              ? [myScopeJson.subcontractor]
+              : subRowsRaw;
+        const scopedSources =
+          sourcesJson?.water_sources && sourcesJson.water_sources.length > 0
+            ? sourcesJson.water_sources
+            : myScopeJson?.water_source
+              ? [myScopeJson.water_source]
+              : sourcesJson?.water_sources;
         const cInvRows = Array.isArray(clientInvJson) ? clientInvJson : clientInvJson?.invoices;
         const sInvRows = Array.isArray(subInvJson) ? subInvJson : subInvJson?.invoices;
         const payRows = Array.isArray(paymentsJson) ? paymentsJson : paymentsJson?.payments;
@@ -1260,8 +1317,8 @@ export default function App() {
           accessAuditLogs: auditJson?.logs
             ? auditJson.logs.map((l) => mapBackendAuditLog(l))
             : cur.accessAuditLogs,
-          waterSources: sourcesJson?.water_sources
-            ? sourcesJson.water_sources.map((ws) => ({
+          waterSources: scopedSources
+            ? scopedSources.map((ws) => ({
                 id: String(ws.id ?? ''),
                 tenantId: String(ws.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
                 vendorId: String(ws.vendor_id ?? ''),
@@ -1787,6 +1844,50 @@ export default function App() {
     return { ok: true };
   }
 
+  async function handlePreviewRegisterMfa(email: string) {
+    return fetchRegisterMfaPreviewOnBackend(email);
+  }
+
+  async function handlePartnerRegister(
+    payload: PartnerSelfRegisterSubmission,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (hostKey === 'root') {
+      return { ok: false, error: 'Please register from your assigned workspace subdomain.' };
+    }
+    const res = await runWithFeedback(
+      () =>
+        registerPartnerOnBackend({
+          ...payload,
+          expectedSlug: hostKey,
+        }),
+      {
+        label: t('portalAuth.registering'),
+        mode: 'blocking',
+        delayShowMs: 0,
+      },
+    );
+    if (!res.ok || !('session' in res)) {
+      return {
+        ok: false,
+        error: localizeAuthError(
+          'status' in res ? res.status : 400,
+          'error' in res ? res.error : undefined,
+          locale,
+        ),
+      };
+    }
+    applyAuthenticatedSession(res.session);
+    notifyWorkspaceMutated(
+      ['clients', 'subcontractors', 'water_sources', 'facilities', 'beneficiaries', 'users'],
+      'App.handlePartnerRegister',
+    );
+    return { ok: true };
+  }
+
+  function handleSessionPatched(patch: Partial<AuthenticatedSession>) {
+    setAuthSession((prev) => (prev ? { ...prev, ...patch } : prev));
+  }
+
   async function handleForgotPassword(
     email: string,
   ): Promise<{ ok: boolean; message?: string; error?: string }> {
@@ -1809,7 +1910,7 @@ export default function App() {
   }
 
   async function handleInspectInvite(params: {
-    portalRole?: InvitePortalRole;
+    portalRole?: WtsPortalRole;
     token: string;
   }) {
     if (!INITIAL_STRICT_AUTH) {
@@ -1817,7 +1918,7 @@ export default function App() {
       if (!candidate) return { ok: false, error: localizeAuthError(404, 'Invite link not found.', locale) };
       return {
         ok: true,
-        portalRole: candidate.portalRole,
+        portalRole: candidate.portalRole as WtsPortalRole,
         partyLabel: candidate.partyLabel,
         expiresAt: candidate.expiresAt,
         inviteEmail: candidate.inviteEmail,
@@ -1832,7 +1933,7 @@ export default function App() {
     }
     return {
       ok: true,
-      portalRole: (res.portalRole ?? res.invite.portal_role) as InvitePortalRole,
+      portalRole: (res.portalRole ?? res.invite.portal_role) as WtsPortalRole,
       partyLabel: res.partyLabel ?? res.invite.party_label,
       expiresAt: res.invite.expires_at,
       inviteEmail: res.invite.invite_email,
@@ -1882,7 +1983,9 @@ export default function App() {
       invites: activeTenant.portalInvites ?? [],
       tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
       incomingHost: typeof window === 'undefined' ? 'localhost' : window.location.hostname,
-      portalRole: payload.portalRole,
+      portalRole: (payload.portalRole && payload.portalRole !== 'vendor_admin'
+        ? payload.portalRole
+        : 'client_portal') as InvitePortalRole,
       rawToken: payload.token,
       fullName: payload.fullName,
       email: payload.email,
@@ -2134,6 +2237,8 @@ export default function App() {
           activeTenant={activeTenant}
           onEnterPortal={handleEnterPortal}
           onVendorLogin={handleVendorLogin}
+          onPartnerRegister={handlePartnerRegister}
+          onPreviewRegisterMfa={handlePreviewRegisterMfa}
           onAcceptInvite={handleAcceptInvite}
           onInspectInvite={handleInspectInvite}
           onForgotPassword={handleForgotPassword}
@@ -3125,6 +3230,7 @@ export default function App() {
             ...cur,
             users: applyUpdatedUserToList(cur.users ?? [], mapped),
           }));
+          notifyWorkspaceMutated(['users'], 'App.handleCreatePortalUser');
           return {
             ok: true,
             user: mapped,
@@ -3211,6 +3317,7 @@ export default function App() {
             ...cur,
             users: applyUpdatedUserToList(cur.users ?? [], mapped),
           }));
+          notifyWorkspaceMutated(['users'], 'App.handleUpdatePortalUserRoleScope');
           return { ok: true, user: mapped };
         }
       } catch (err) {
@@ -3255,6 +3362,7 @@ export default function App() {
             ...cur,
             users: applyUpdatedUserToList(cur.users ?? [], mapped),
           }));
+          notifyWorkspaceMutated(['users'], 'App.handleUpdatePortalUserStatus');
           return { ok: true, user: mapped };
         }
       } catch (err) {
@@ -4398,6 +4506,7 @@ export default function App() {
             ...cur,
             portalInvites: [mapped, ...(cur.portalInvites ?? [])],
           }));
+          notifyWorkspaceMutated(['users'], 'App.handleCreateInvite');
           return { ok: true, invite: mapped };
         }
       } catch (err) {
@@ -5152,6 +5261,8 @@ export default function App() {
                   reason,
                 })
               }
+              session={authSession}
+              onSessionPatched={handleSessionPatched}
             />
           )}
 
@@ -5162,6 +5273,8 @@ export default function App() {
               qualityTests={activeTenant.waterQualityTests ?? []}
               dispatchTrips={activeTenant.dispatchTrips ?? []}
               isWriteBlocked={isWriteBlocked}
+              session={authSession}
+              onSessionPatched={handleSessionPatched}
               onSubmitLabTest={handleSubmitLabTest}
             />
           )}
@@ -5179,6 +5292,8 @@ export default function App() {
               bankAccounts={activeTenant.bankAccounts ?? []}
               settlementLedger={activeTenant.settlementLedger ?? []}
               isWriteBlocked={isWriteBlocked}
+              session={authSession}
+              onSessionPatched={handleSessionPatched}
               onAddTanker={handleAddTanker}
               onSubmitF04F05Proof={handleSubmitF04F05Proof}
             />
@@ -5200,6 +5315,8 @@ export default function App() {
               settlementLedger={activeTenant.settlementLedger ?? []}
               portalInvites={activeTenant.portalInvites ?? []}
               isWriteBlocked={isWriteBlocked}
+              session={authSession}
+              onSessionPatched={handleSessionPatched}
               onReviewLabTest={handleReviewLabTest}
               onCreateBeneficiaryUser={(payload) =>
                 handleCreatePortalUser({
@@ -5230,6 +5347,8 @@ export default function App() {
               dispatchTrips={activeTenant.dispatchTrips ?? []}
               monthlyPlans={activeTenant.monthlyPlans ?? []}
               isWriteBlocked={isWriteBlocked}
+              session={authSession}
+              onSessionPatched={handleSessionPatched}
               onConfirmReceipt={handleBeneficiaryConfirmReceipt}
             />
           )}
@@ -5530,6 +5649,17 @@ export default function App() {
               role={activeRole}
               tenantSlug={activeTenant.info.slug || 'default'}
               orgName={activeTenant.branding.displayName}
+            />
+          )}
+
+          {activeTab === 'account' && (
+            <PortalAccountPanel
+              key={`acct-${activeTenant.info.slug}-${activeRole}`}
+              session={authSession}
+              activeRole={activeRole}
+              orgName={authSession?.orgName || activeTenant.branding.displayName}
+              isWriteBlocked={isWriteBlocked}
+              onSessionPatched={handleSessionPatched}
             />
           )}
 

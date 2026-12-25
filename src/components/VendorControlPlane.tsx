@@ -64,16 +64,40 @@ type ControlTab =
   | 'subcontractors'
   | 'beneficiaries'
   | 'sources'
+  | 'registrations'
   | 'users'
   | 'invites'
   | 'media'
   | 'dispatch'
   | 'capa'
   | 'settlements'
-  | 'audit';
+  | 'audit'
+  | 'account';
 
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { LTA_RATES_28 } from '../data/phase1Schema';
+import { AuthenticatedSession } from '../services/authService';
+import { PortalAccountPanel } from './PortalAccountPanel';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
+
+interface PartnerRegistrationItem {
+  party_type: 'client' | 'subcontractor' | 'water_source' | 'beneficiary';
+  portal_role: WtsPortalRole;
+  party_id: string;
+  code?: string;
+  name?: string;
+  governorate?: string;
+  detail?: string;
+  onboarding_status: 'self_registered' | 'approved' | 'suspended' | 'rejected';
+  entity_status?: string;
+  admin_name?: string;
+  admin_email?: string;
+  admin_phone?: string;
+  linked_client_id?: string | null;
+  linked_contract_id?: string | null;
+  linked_lta_rate_id?: number | null;
+  created_at?: string;
+}
 
 export interface ClientCrudPayload {
   clientCode: string;
@@ -219,6 +243,8 @@ interface VendorControlPlaneProps {
   mediaAssets?: MediaAsset[];
   onChangeMediaAssets?: (next: MediaAsset[]) => void;
   onMediaAudit?: (action: string, resourceId: string, outcome: 'allowed' | 'denied', reason: string) => void;
+  session?: AuthenticatedSession | null;
+  onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
 }
 
 export function VendorControlPlane({
@@ -256,8 +282,112 @@ export function VendorControlPlane({
   mediaAssets = [],
   onChangeMediaAssets,
   onMediaAudit,
+  session = null,
+  onSessionPatched,
 }: VendorControlPlaneProps) {
   const { t } = useI18n();
+  // Partner Registrations Queue state
+  const [partnerRegs, setPartnerRegs] = useState<PartnerRegistrationItem[]>([]);
+  const [regsLoading, setRegsLoading] = useState(false);
+  const [autoApproveSelfReg, setAutoApproveSelfReg] = useState(false);
+  const [autoApproveSaving, setAutoApproveSaving] = useState(false);
+  const [reviewTarget, setReviewTarget] = useState<PartnerRegistrationItem | null>(null);
+  const [linkClientId, setLinkClientId] = useState('');
+  const [linkContractId, setLinkContractId] = useState('');
+  const [linkLtaRateId, setLinkLtaRateId] = useState('');
+  const [linkContractRef, setLinkContractRef] = useState('');
+  const [linkPermitNo, setLinkPermitNo] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
+
+  async function loadPartnerRegistrations() {
+    setRegsLoading(true);
+    try {
+      const opts: RequestInit = { credentials: 'include', headers: { Accept: 'application/json' } };
+      const [regRes, setRes] = await Promise.all([
+        fetch('/api/admin/partner-registrations', opts).catch(() => null),
+        fetch('/api/admin/erp-settings', opts).catch(() => null),
+      ]);
+      if (regRes?.ok) {
+        const data = (await regRes.json().catch(() => ({}))) as { items?: PartnerRegistrationItem[] };
+        setPartnerRegs(data.items ?? []);
+      }
+      if (setRes?.ok) {
+        const sdata = (await setRes.json().catch(() => ({}))) as { auto_approve_self_registration?: boolean };
+        setAutoApproveSelfReg(Boolean(sdata.auto_approve_self_registration));
+      }
+    } finally {
+      setRegsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadPartnerRegistrations();
+  }, [workspace.info.slug]);
+
+  async function handleToggleAutoApprove(nextVal: boolean) {
+    if (isWriteBlocked) return;
+    setAutoApproveSaving(true);
+    try {
+      const res = await fetch('/api/admin/erp-settings', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ auto_approve_self_registration: nextVal }),
+      });
+      if (res.ok) {
+        setAutoApproveSelfReg(nextVal);
+        setFeedback({ kind: 'ok', text: t('regQueue.autoApproveLabel') });
+      }
+    } finally {
+      setAutoApproveSaving(false);
+    }
+  }
+
+  async function handleReviewRegistration(
+    item: PartnerRegistrationItem,
+    action: 'approve' | 'suspend' | 'reject',
+    links?: Record<string, unknown>,
+  ) {
+    if (isWriteBlocked) return;
+    setReviewBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/admin/partner-registrations/${item.party_type}/${encodeURIComponent(item.party_id)}/review`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ action, ...(links ?? {}) }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
+      if (!res.ok) {
+        setFeedback({ kind: 'err', text: data.detail ?? t('feedback.error') });
+        return;
+      }
+      setReviewTarget(null);
+      setFeedback({
+        kind: 'ok',
+        text: `${item.name ?? item.code ?? item.party_id} — ${t(`regQueue.status.${action === 'approve' ? 'approved' : action === 'suspend' ? 'suspended' : 'rejected'}`)}`,
+      });
+      notifyWorkspaceMutated(
+        ['clients', 'subcontractors', 'facilities', 'beneficiaries', 'water_sources', 'users'],
+        'VendorControlPlane.partnerRegistrationReview',
+      );
+      void loadPartnerRegistrations();
+    } finally {
+      setReviewBusy(false);
+    }
+  }
   const { isLocked, runLocked } = useAsyncLock();
   const [tab, setTab] = useState<ControlTab>('pipeline');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -858,6 +988,10 @@ export function VendorControlPlane({
     { id: 'subcontractors', label: `${t('vcp.tab.subcontractors')} (${workspace.subcontractors.length})` },
     { id: 'beneficiaries', label: `${t('vcp.tab.beneficiaries')} (${workspace.facilities.length})` },
     { id: 'sources', label: `${t('vcp.tab.sources')} (${sources.length})` },
+    {
+      id: 'registrations',
+      label: `${t('regQueue.tabLabel')} (${partnerRegs.filter((r) => r.onboarding_status === 'self_registered').length}/${partnerRegs.length})`,
+    },
     { id: 'users', label: `${t('vcp.tab.users')} (${users.length})` },
     { id: 'invites', label: `${t('vcp.tab.invites')} (${portalInvites.length})` },
     { id: 'dispatch', label: `${t('vcp.tab.dispatch')} (${trips.length})` },
@@ -865,6 +999,7 @@ export function VendorControlPlane({
     { id: 'settlements', label: `${t('vcp.tab.settlements')} (${settlements.length})` },
     { id: 'media', label: `${t('vcp.tab.media')} (${mediaAssets.length})` },
     { id: 'audit', label: `${t('vcp.tab.audit')} (${auditLogs.length})` },
+    { id: 'account', label: t('account.navLabel') },
   ];
 
   return (
@@ -2710,6 +2845,258 @@ export function VendorControlPlane({
           </div>
         </section>
       )}
+      {/* TAB: Partner Registrations Queue */}
+      {tab === 'registrations' && (
+        <div className="space-y-4">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-slate-100">{t('regQueue.title')}</h3>
+                <p className="text-xs text-slate-400">{t('regQueue.subtitle')}</p>
+              </div>
+              <label className="inline-flex items-start gap-2.5 rounded-lg border border-slate-700 bg-[#0B1120] px-3.5 py-2.5 text-xs cursor-pointer max-w-md">
+                <input
+                  type="checkbox"
+                  checked={autoApproveSelfReg}
+                  disabled={isWriteBlocked || autoApproveSaving}
+                  onChange={(e) => void handleToggleAutoApprove(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-900"
+                />
+                <span>
+                  <span className="font-medium text-slate-100 block">{t('regQueue.autoApproveLabel')}</span>
+                  <span className="text-[11px] text-slate-400">{t('regQueue.autoApproveDesc')}</span>
+                </span>
+              </label>
+            </div>
+
+            {regsLoading && partnerRegs.length === 0 ? (
+              <div className="py-6 text-xs text-slate-400">{t('feedback.loadingWindow')}</div>
+            ) : partnerRegs.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-700 p-6 text-xs text-slate-400">
+                {t('regQueue.empty')}
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-slate-800">
+                <table className="w-full text-start text-xs">
+                  <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4 text-start">{t('regQueue.col.partner')}</th>
+                      <th className="py-2.5 px-4 text-start">{t('regQueue.col.portal')}</th>
+                      <th className="py-2.5 px-4 text-start">{t('regQueue.col.details')}</th>
+                      <th className="py-2.5 px-4 text-start">{t('regQueue.col.status')}</th>
+                      <th className="py-2.5 px-4 text-end">{t('regQueue.col.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {partnerRegs.map((item) => (
+                      <tr key={`${item.party_type}-${item.party_id}`} className="hover:bg-slate-800/30">
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-100">
+                            {item.code ? <span className="font-mono text-sky-300 me-1.5 dir-ltr">{item.code}</span> : null}
+                            {item.name}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {item.admin_name ? `${item.admin_name} · ` : ''}
+                            <span className="font-mono dir-ltr">{item.admin_email ?? '—'}</span>
+                            {item.admin_phone ? <span className="ms-1.5 font-mono dir-ltr">{item.admin_phone}</span> : null}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-slate-200">
+                          {t(`role.${item.portal_role}`)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-300">
+                          <div>{item.governorate || '—'}</div>
+                          {item.detail ? <div className="text-[11px] text-slate-400">{item.detail}</div> : null}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] border ${
+                              item.onboarding_status === 'approved'
+                                ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+                                : item.onboarding_status === 'self_registered'
+                                  ? 'bg-amber-950/60 border-amber-800 text-amber-200'
+                                  : 'bg-red-950/60 border-red-800 text-red-300'
+                            }`}
+                          >
+                            {t(`regQueue.status.${item.onboarding_status}`)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-end whitespace-nowrap">
+                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked || reviewBusy}
+                              onClick={() => {
+                                setReviewTarget(item);
+                                setLinkClientId(item.linked_client_id ?? workspace.clients[0]?.clientId ?? '');
+                                setLinkContractId(item.linked_contract_id ?? workspace.contracts[0]?.contractId ?? '');
+                                setLinkLtaRateId(item.linked_lta_rate_id ? String(item.linked_lta_rate_id) : '');
+                                setLinkContractRef('');
+                                setLinkPermitNo('');
+                              }}
+                              className="px-2.5 py-1 rounded border border-emerald-700/80 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-900/60 text-[11px] font-medium"
+                            >
+                              {t('regQueue.btn.approveLink')}
+                            </button>
+                            {item.onboarding_status !== 'suspended' && (
+                              <button
+                                type="button"
+                                disabled={isWriteBlocked || reviewBusy}
+                                onClick={() => void handleReviewRegistration(item, 'suspend')}
+                                className="px-2 py-1 rounded border border-amber-700/80 text-amber-200 hover:bg-amber-950/50 text-[11px]"
+                              >
+                                {t('regQueue.btn.suspend')}
+                              </button>
+                            )}
+                            {item.onboarding_status !== 'rejected' && (
+                              <button
+                                type="button"
+                                disabled={isWriteBlocked || reviewBusy}
+                                onClick={() => void handleReviewRegistration(item, 'reject')}
+                                className="px-2 py-1 rounded border border-red-800/80 text-red-200 hover:bg-red-950/50 text-[11px]"
+                              >
+                                {t('regQueue.btn.reject')}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {reviewTarget && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+              <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] p-5 space-y-4 text-xs text-start">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-100">{t('regQueue.modal.title')}</h4>
+                    <p className="text-slate-400">
+                      {reviewTarget.name} · {t(`role.${reviewTarget.portal_role}`)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReviewTarget(null)}
+                    className="p-1 text-slate-400 hover:text-white"
+                    aria-label={t('common.close')}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {reviewTarget.party_type === 'beneficiary' && (
+                  <div className="space-y-3">
+                    <label className="block space-y-1">
+                      <span className="text-slate-300 font-medium">{t('regQueue.modal.clientLink')}</span>
+                      <select
+                        value={linkClientId}
+                        onChange={(e) => setLinkClientId(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      >
+                        <option value="">—</option>
+                        {workspace.clients.map((c) => (
+                          <option key={c.clientId} value={c.clientId}>
+                            {c.clientCode} — {c.clientName}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-slate-300 font-medium">{t('regQueue.modal.contractLink')}</span>
+                      <select
+                        value={linkContractId}
+                        onChange={(e) => setLinkContractId(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      >
+                        <option value="">—</option>
+                        {workspace.contracts
+                          .filter((c) => !linkClientId || c.clientId === linkClientId)
+                          .map((c) => (
+                            <option key={c.contractId} value={c.contractId}>
+                              {c.contractRef} — {c.contractName}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-slate-300 font-medium">{t('regQueue.modal.rateLink')}</span>
+                      <select
+                        value={linkLtaRateId}
+                        onChange={(e) => setLinkLtaRateId(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      >
+                        <option value="">—</option>
+                        {LTA_RATES_28.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.hubFo} — {r.destination}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+
+                {reviewTarget.party_type === 'client' && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-300 font-medium">{t('regQueue.modal.contractRef')}</span>
+                    <input
+                      dir="ltr"
+                      value={linkContractRef}
+                      onChange={(e) => setLinkContractRef(e.target.value)}
+                      placeholder="LTA-2026-001"
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono text-start"
+                    />
+                  </label>
+                )}
+
+                {reviewTarget.party_type === 'water_source' && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-300 font-medium">{t('regQueue.modal.permitNo')}</span>
+                    <input
+                      dir="ltr"
+                      value={linkPermitNo}
+                      onChange={(e) => setLinkPermitNo(e.target.value)}
+                      placeholder="NWRA-2026-001"
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono text-start"
+                    />
+                  </label>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setReviewTarget(null)}
+                    className="px-3.5 py-2 rounded border border-slate-700 text-slate-300 hover:text-white"
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewBusy}
+                    onClick={() =>
+                      void handleReviewRegistration(reviewTarget, 'approve', {
+                        ...(linkClientId ? { client_id: linkClientId } : {}),
+                        ...(linkContractId ? { contract_id: linkContractId } : {}),
+                        ...(linkLtaRateId ? { lta_rate_id: Number(linkLtaRateId) } : {}),
+                        ...(linkContractRef.trim() ? { contract_ref: linkContractRef.trim() } : {}),
+                        ...(linkPermitNo.trim() ? { authority_approval_no: linkPermitNo.trim() } : {}),
+                      })
+                    }
+                    className="px-4 py-2 rounded text-white font-medium disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    {t('regQueue.modal.confirm')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       {/* TAB: Isolated Hidden Portal Invite Links */}
       {tab === 'invites' && onCreateInvite && onRevokeInvite && (
         <PortalInvitesManager
@@ -2732,6 +3119,16 @@ export function VendorControlPlane({
           assets={mediaAssets}
           onChangeAssets={onChangeMediaAssets}
           onAudit={onMediaAudit}
+        />
+      )}
+      {/* TAB: Shared Self-Service Account Control */}
+      {tab === 'account' && (
+        <PortalAccountPanel
+          session={session}
+          activeRole="vendor_admin"
+          orgName={workspace.branding.displayName}
+          isWriteBlocked={isWriteBlocked}
+          onSessionPatched={onSessionPatched}
         />
       )}
     </div>

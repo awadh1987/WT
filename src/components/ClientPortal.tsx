@@ -37,6 +37,8 @@ import { CreateInviteFormPayload, PortalInvitesManager } from './PortalInvitesMa
 
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
+import { AuthenticatedSession } from '../services/authService';
+import { PortalAccountPanel } from './PortalAccountPanel';
 
 interface ClientPortalProps {
   workspace?: TenantWorkspaceData;
@@ -52,6 +54,8 @@ interface ClientPortalProps {
   settlementLedger: SettlementLedgerEntry[];
   portalInvites?: PortalInviteLink[];
   isWriteBlocked: boolean;
+  session?: AuthenticatedSession | null;
+  onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
   onOpenExcelAdapter?: (profile: WorkbookAdapterProfile) => void;
   onReviewLabTest: (payload: {
     testId: string;
@@ -102,6 +106,8 @@ export function ClientPortal({
   settlementLedger,
   portalInvites = [],
   isWriteBlocked,
+  session = null,
+  onSessionPatched,
   onOpenExcelAdapter,
   onReviewLabTest,
   onCreateBeneficiaryUser,
@@ -181,8 +187,19 @@ export function ClientPortal({
 
   if (!client) {
     return (
-      <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-8 text-center text-sm text-slate-400">
-        No client profile is bound to this session.
+      <div className="space-y-6">
+        <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-start space-y-2">
+          <h3 className="text-sm font-semibold text-slate-100">{t('portalEmpty.clientTitle')}</h3>
+          <p className="text-xs text-slate-400">{t('portalEmpty.clientBody')}</p>
+        </div>
+        <PortalAccountPanel
+          session={session}
+          activeRole="client_portal"
+          orgName={session?.orgName ?? t('role.client_portal')}
+          isWriteBlocked={isWriteBlocked}
+          onSessionPatched={onSessionPatched}
+          compact
+        />
       </div>
     );
   }
@@ -640,6 +657,13 @@ export function ClientPortal({
         </section>
       </div>
 
+      {myFacilities.length === 0 && myTrips.length === 0 && (
+        <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">
+          <div className="font-semibold text-sky-200">{t('portalEmpty.clientTitle')}</div>
+          <p className="text-slate-300">{t('portalEmpty.clientBody')}</p>
+        </div>
+      )}
+
       {/* Scoped Hidden Beneficiary Receipt Links (Client may only invite own beneficiaries) */}
       {workspace && client && onCreateInvite && onRevokeInvite && (
         <PortalInvitesManager
@@ -654,6 +678,15 @@ export function ClientPortal({
           onOpenPreviewInvite={onOpenPreviewInvite}
         />
       )}
+
+      <PortalAccountPanel
+        session={session}
+        activeRole="client_portal"
+        orgName={client.clientName}
+        isWriteBlocked={isWriteBlocked}
+        onSessionPatched={onSessionPatched}
+        compact
+      />
     </div>
   );
 }

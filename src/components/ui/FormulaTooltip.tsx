@@ -5,8 +5,8 @@ import { useI18n } from '../../i18n/I18nContext';
 export type WorkbookFieldBadgeKind = 'who_input' | 'wac_input' | 'auto_calculated' | 'lta_locked';
 
 export interface FormulaTooltipProps {
-  /** Workbook version badge: e.g. 'WHO v9' or 'WAC v1'. */
-  workbook: 'WHO v9' | 'WAC v1';
+  /** Workbook version badge: e.g. 'Client v9' or 'Subcontractor v1'. */
+  workbook: 'WHO v9' | 'WAC v1' | 'Client v9' | 'Subcontractor v1';
   /** Exact Excel formula string verified against the workbook. */
   formula: string;
   /** Human-readable resolved numeric inputs & result breakdown. */

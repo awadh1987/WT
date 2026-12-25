@@ -12,13 +12,17 @@ import { DispatchTrip, HealthFacility, MonthlyPlan } from '../types/erp';
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { projectTripForBeneficiary } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
+import { AuthenticatedSession } from '../services/authService';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { PortalAccountPanel } from './PortalAccountPanel';
 
 interface BeneficiaryPortalProps {
   facility: HealthFacility | undefined;
   dispatchTrips: DispatchTrip[];
   monthlyPlans: MonthlyPlan[];
   isWriteBlocked: boolean;
+  session?: AuthenticatedSession | null;
+  onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
   onOpenExcelAdapter?: (profile: WorkbookAdapterProfile) => void;
   onConfirmReceipt: (payload: {
     tripId: string;
@@ -39,6 +43,8 @@ export function BeneficiaryPortal({
   dispatchTrips,
   monthlyPlans,
   isWriteBlocked,
+  session = null,
+  onSessionPatched,
   onOpenExcelAdapter,
   onConfirmReceipt,
 }: BeneficiaryPortalProps) {
@@ -96,8 +102,19 @@ export function BeneficiaryPortal({
 
   if (!facility) {
     return (
-      <div className="max-w-3xl mx-auto rounded-lg border border-slate-800 bg-[#0F172A] p-8 text-center text-sm text-slate-400">
-        No beneficiary facility is bound to this session.
+      <div className="max-w-3xl mx-auto space-y-6">
+        <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-start space-y-2">
+          <h3 className="text-sm font-semibold text-slate-100">{t('portalEmpty.benTitle')}</h3>
+          <p className="text-xs text-slate-400">{t('portalEmpty.benBody')}</p>
+        </div>
+        <PortalAccountPanel
+          session={session}
+          activeRole="beneficiary_portal"
+          orgName={session?.orgName ?? t('role.beneficiary_portal')}
+          isWriteBlocked={isWriteBlocked}
+          onSessionPatched={onSessionPatched}
+          compact
+        />
       </div>
     );
   }
@@ -415,6 +432,22 @@ export function BeneficiaryPortal({
           )}
         </div>
       </section>
+
+      {myTrips.length === 0 && (
+        <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">
+          <div className="font-semibold text-sky-200">{t('portalEmpty.benTitle')}</div>
+          <p className="text-slate-300">{t('portalEmpty.benBody')}</p>
+        </div>
+      )}
+
+      <PortalAccountPanel
+        session={session}
+        activeRole="beneficiary_portal"
+        orgName={facility.name}
+        isWriteBlocked={isWriteBlocked}
+        onSessionPatched={onSessionPatched}
+        compact
+      />
     </div>
   );
 }

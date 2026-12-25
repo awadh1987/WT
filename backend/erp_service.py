@@ -545,6 +545,7 @@ def authenticate_tenant_user(
         user = tenant_db.fetch_one(
             """
             SELECT id, email, password_hash, full_name, role, org_name, is_active, status,
+                   phone, is_party_admin, onboarding_status,
                    vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
                    mfa_enabled, mfa_secret, require_mfa, must_change_password, session_version,
                    last_login_at
@@ -745,6 +746,9 @@ def authenticate_tenant_user(
             "role": user["role"],
             "canonical_role": canonical_role,
             "org_name": user["org_name"],
+            "phone": str(user["phone"]) if user.get("phone") else None,
+            "is_party_admin": bool(user.get("is_party_admin", False)),
+            "onboarding_status": str(user.get("onboarding_status") or "approved"),
             "tenant_id": str(tenant["id"]),
             "tenant_slug": tenant["slug"],
             "host": incoming_host,

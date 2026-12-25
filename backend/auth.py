@@ -362,8 +362,8 @@ def create_portal_invite_token(
     require_mfa: bool = False,
 ) -> str:
     canonical = normalize_role(portal_role)
-    if canonical not in INVITE_PORTAL_ROLES:
-        raise ServiceError(400, f"Portal invites are only allowed for external portals, not '{portal_role}'.")
+    if canonical not in INVITE_PORTAL_ROLES and canonical != "vendor_admin":
+        raise ServiceError(400, f"Unsupported portal role for invite: '{portal_role}'.")
     now = int(time.time())
     header = {"alg": "HS256", "typ": "WTS-INVITE"}
     payload: dict[str, Any] = {
@@ -731,6 +731,9 @@ def verify_session_against_user_store(
     enriched["email"] = db_email or token_email
     enriched["full_name"] = str(user.get("full_name") or claims.get("full_name") or "")
     enriched["org_name"] = str(user.get("org_name") or claims.get("org_name") or "")
+    enriched["phone"] = str(user.get("phone") or "") if user.get("phone") else None
+    enriched["is_party_admin"] = bool(user.get("is_party_admin", False))
+    enriched["onboarding_status"] = str(user.get("onboarding_status") or "approved")
     enriched["canonical_role"] = db_canonical
     enriched["status"] = user_status
     enriched["is_active"] = bool(user.get("is_active"))
@@ -792,13 +795,18 @@ def can_provision_role(
     target_role: str,
     *,
     target_client_id: Optional[str] = None,
+    target_subcontractor_id: Optional[str] = None,
+    target_source_id: Optional[str] = None,
+    target_beneficiary_id: Optional[str | int] = None,
 ) -> bool:
     """
     Hierarchical user provisioning firewall:
     - vendor_admin can create/manage users across all 5 portals in the same tenant.
     - client_portal can create/manage client_portal and beneficiary_portal users ONLY
       when target_client_id matches the actor's own client_id.
-    - All other portals cannot provision cross-portal user accounts.
+    - Party admins (is_party_admin=True) on subcontractor_portal, water_source_portal,
+      and beneficiary_portal can create/manage users strictly inside their OWN exact
+      portal role and party scope (cannot escalate role or cross party boundaries).
     """
     actor_canonical = normalize_role(
         str(actor_claims.get("canonical_role") or actor_claims.get("role") or "")
@@ -816,6 +824,25 @@ def can_provision_role(
         if not actor_client or not req_client or actor_client != req_client:
             return False
         return target_canonical in {"client_portal", "beneficiary_portal"}
+
+    is_party_admin = bool(actor_claims.get("is_party_admin", False))
+    if not is_party_admin:
+        return False
+
+    if actor_canonical == "subcontractor_portal" and target_canonical == "subcontractor_portal":
+        actor_sub = str(actor_claims.get("subcontractor_id") or "").strip()
+        req_sub = str(target_subcontractor_id or "").strip()
+        return bool(actor_sub and req_sub and actor_sub == req_sub)
+
+    if actor_canonical == "water_source_portal" and target_canonical == "water_source_portal":
+        actor_src = str(actor_claims.get("source_id") or "").strip()
+        req_src = str(target_source_id or "").strip()
+        return bool(actor_src and req_src and actor_src == req_src)
+
+    if actor_canonical == "beneficiary_portal" and target_canonical == "beneficiary_portal":
+        actor_ben = str(actor_claims.get("beneficiary_id") or "").strip()
+        req_ben = str(target_beneficiary_id or "").strip()
+        return bool(actor_ben and req_ben and actor_ben == req_ben)
 
     return False
 

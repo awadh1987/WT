@@ -456,7 +456,7 @@ export function PortalInvitesManager({
               dir="ltr"
               value={emailDomain}
               onChange={(e) => setEmailDomain(e.target.value)}
-              placeholder="who.int"
+              placeholder="partner.org"
               className="w-full px-3 py-2 rounded-md bg-[#0B1120] border border-slate-700 text-slate-100 placeholder:text-slate-500 font-mono text-start"
             />
           </div>

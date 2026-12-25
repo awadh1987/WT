@@ -98,6 +98,7 @@ const INITIAL_SETTINGS: TenantErpSettings = {
   weekend_days: 'Fri-Sat',
   default_tanker_capacity_l: 20000,
   auto_lock_accounting_months: false,
+  auto_approve_self_registration: false,
   focal_point_email: '',
   focal_point_phone: '',
   whatsapp_alerts_enabled: true,
@@ -172,6 +173,7 @@ export function SettingsControlPanel({
       'weekend_days',
       'default_tanker_capacity_l',
       'auto_lock_accounting_months',
+      'auto_approve_self_registration',
       'focal_point_email',
       'focal_point_phone',
       'whatsapp_alerts_enabled',
@@ -214,6 +216,7 @@ export function SettingsControlPanel({
                 weekend_days: draft.weekend_days,
                 default_tanker_capacity_l: Number(draft.default_tanker_capacity_l) || 20000,
                 auto_lock_accounting_months: Boolean(draft.auto_lock_accounting_months),
+                auto_approve_self_registration: Boolean(draft.auto_approve_self_registration),
                 focal_point_email: draft.focal_point_email || '',
                 focal_point_phone: draft.focal_point_phone || '',
                 whatsapp_alerts_enabled: Boolean(draft.whatsapp_alerts_enabled),
@@ -381,6 +384,24 @@ export function SettingsControlPanel({
                 {formatCurrencyAmount(12450.75, 'USD')} · {formatCurrencyAmount(6661150, 'YER')}
               </div>
             </div>
+          </div>
+
+          <div className="border-t border-slate-800 pt-4">
+            <label className="inline-flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canEditWorkspace}
+                checked={Boolean(draft.auto_approve_self_registration)}
+                onChange={(e) =>
+                  setDraft((prev) => ({ ...prev, auto_approve_self_registration: e.target.checked }))
+                }
+                className="mt-0.5 rounded border-slate-600 bg-[#0B1120]"
+              />
+              <span>
+                <span className="block font-medium text-slate-100">{t('regQueue.autoApproveLabel')}</span>
+                <span className="block text-[11px] text-slate-400">{t('regQueue.autoApproveDesc')}</span>
+              </span>
+            </label>
           </div>
         </div>
       )}

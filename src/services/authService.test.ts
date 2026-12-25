@@ -3,12 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  getPortalAuthCardMeta,
   isStrictAuthRequired,
   localizeAuthError,
   mapBackendAuditLog,
   mapBackendInvite,
   mapBackendUser,
+  resolveTabAfterPortalSwitch,
 } from './authService';
+import { TRANSLATIONS } from '../i18n/translations';
 
 describe('Strict Frontend Authentication Gate', () => {
   it('enforces strict auth in production builds and on wts-ye.online subdomains', () => {
@@ -144,5 +147,57 @@ describe('Strict Frontend Authentication Gate', () => {
     assert.match(drawerSrc, /\/api\/auth\/change-password/);
     assert.match(drawerSrc, /sign_out_other_devices/);
     assert.match(drawerSrc, /setupTotpMfaOnBackend/);
+  });
+
+  it('binds all 5 portal cards dynamically to distinct auth card titles/tabs and closes Vendor Admin to self-registration', () => {
+    const vendorMeta = getPortalAuthCardMeta('vendor_admin');
+    assert.equal(vendorMeta.allowSelfRegister, false);
+    assert.deepEqual(vendorMeta.allowedTabs, ['login', 'invite']);
+    assert.equal(resolveTabAfterPortalSwitch('vendor_admin', 'register'), 'login');
+    assert.equal(resolveTabAfterPortalSwitch('vendor_admin', 'invite'), 'invite');
+
+    const partnerRoles = [
+      'water_source_portal',
+      'subcontractor_portal',
+      'client_portal',
+      'beneficiary_portal',
+    ] as const;
+    const seenTitleKeys = new Set<string>([vendorMeta.signInTitleKey]);
+    for (const role of partnerRoles) {
+      const meta = getPortalAuthCardMeta(role);
+      assert.equal(meta.allowSelfRegister, true);
+      assert.deepEqual(meta.allowedTabs, ['login', 'register', 'invite']);
+      assert.equal(resolveTabAfterPortalSwitch(role, 'register'), 'register');
+      seenTitleKeys.add(meta.signInTitleKey);
+    }
+    assert.equal(seenTitleKeys.size, 5, 'All 5 portals must have distinct auth card title keys');
+
+    const landingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/LandingPage.tsx'), 'utf8');
+    assert.match(landingSrc, /getPortalAuthCardMeta\(selectedPortal\)/);
+    assert.match(landingSrc, /portalAuth\.howItWorksTitle/);
+    assert.match(landingSrc, /onPartnerRegister/);
+    assert.equal(landingSrc.includes("t('vendorHome.inviteTitle')"), false);
+  });
+
+  it('mounts PortalAccountPanel in all 5 portals and maintains 100% EN/AR translation parity for auth/account keys', () => {
+    const portalFiles = [
+      'src/components/VendorControlPlane.tsx',
+      'src/components/WaterSourcePortal.tsx',
+      'src/components/SubcontractorPortal.tsx',
+      'src/components/ClientPortal.tsx',
+      'src/components/BeneficiaryPortal.tsx',
+    ];
+    for (const rel of portalFiles) {
+      const content = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.match(content, /PortalAccountPanel/, `${rel} must mount PortalAccountPanel`);
+    }
+
+    const enKeys = Object.keys(TRANSLATIONS.en);
+    const arKeys = Object.keys(TRANSLATIONS.ar);
+    assert.equal(enKeys.length, arKeys.length, 'EN and AR translation tables must have identical key counts');
+    for (const key of enKeys) {
+      const arVal = (TRANSLATIONS.ar as Record<string, string>)[key];
+      assert.ok(arVal && arVal.trim().length > 0, `Missing Arabic translation for key: ${key}`);
+    }
   });
 });

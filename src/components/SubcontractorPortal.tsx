@@ -32,7 +32,9 @@ import {
 
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
+import { AuthenticatedSession } from '../services/authService';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { PortalAccountPanel } from './PortalAccountPanel';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 
 interface SubcontractorPortalProps {
@@ -44,6 +46,8 @@ interface SubcontractorPortalProps {
   bankAccounts: BankAccount[];
   settlementLedger: SettlementLedgerEntry[];
   isWriteBlocked: boolean;
+  session?: AuthenticatedSession | null;
+  onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
   onOpenExcelAdapter?: (profile: WorkbookAdapterProfile) => void;
   onAddTanker: (payload: {
     subcontractorId: string;
@@ -80,6 +84,8 @@ export function SubcontractorPortal({
   bankAccounts,
   settlementLedger,
   isWriteBlocked,
+  session = null,
+  onSessionPatched,
   onOpenExcelAdapter,
   onAddTanker,
   onSubmitF04F05Proof,
@@ -200,8 +206,19 @@ export function SubcontractorPortal({
 
   if (!subcontractor) {
     return (
-      <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-8 text-center text-sm text-slate-400">
-        No subcontractor profile is bound to this session.
+      <div className="space-y-6">
+        <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-start space-y-2">
+          <h3 className="text-sm font-semibold text-slate-100">{t('portalEmpty.subTitle')}</h3>
+          <p className="text-xs text-slate-400">{t('portalEmpty.subBody')}</p>
+        </div>
+        <PortalAccountPanel
+          session={session}
+          activeRole="subcontractor_portal"
+          orgName={session?.orgName ?? t('role.subcontractor_portal')}
+          isWriteBlocked={isWriteBlocked}
+          onSessionPatched={onSessionPatched}
+          compact
+        />
       </div>
     );
   }
@@ -322,7 +339,7 @@ export function SubcontractorPortal({
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <WorkbookFieldBadge kind="wac_input" extra="· Agreed Subcontractor Rates" />
-            <WorkbookFieldBadge kind="auto_calculated" extra="· WAC v1 External Copy" />
+            <WorkbookFieldBadge kind="auto_calculated" extra="· Subcontractor v1 External Copy" />
           </div>
           <div className="mt-2">
             <AttachmentChipBar
@@ -367,7 +384,7 @@ export function SubcontractorPortal({
         </div>
       )}
 
-      {/* Workbook-Exact WAC Subcontractor v1 Dual KPI Ribbons (Client Rates Excluded) */}
+      {/* Workbook-Exact Subcontractor v1 Dual KPI Ribbons (Client Rates Excluded) */}
       <section aria-label="Subcontractor workbook KPI ribbons" className="space-y-3">
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="rounded-lg border border-blue-800/60 bg-[#0F172A] overflow-hidden">
@@ -376,7 +393,7 @@ export function SubcontractorPortal({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WAC v1"
+                workbook="Subcontractor v1"
                 cellRef="Executive Dashboard!A5"
                 formula="=SUM('Subcontractor Rate Card'!Q7:Q25)"
                 inputsSummary={`Sum of ${myV1RateLines.length} assigned rate card lines = $${v1Summary.contractedPayable.toFixed(2)}`}
@@ -394,7 +411,7 @@ export function SubcontractorPortal({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WAC v1"
+                workbook="Subcontractor v1"
                 cellRef="Executive Dashboard!D5"
                 formula="=SUM('Daily Delivery Log'!G8:G26)"
                 inputsSummary={`Logged deliveries × agreed subcontractor rate = $${v1Summary.earnedV1.toFixed(2)}`}
@@ -412,7 +429,7 @@ export function SubcontractorPortal({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WAC v1"
+                workbook="Subcontractor v1"
                 cellRef="Executive Dashboard!G5"
                 formula="=A5-D5"
                 inputsSummary={`$${v1Summary.contractedPayable.toFixed(2)} − $${v1Summary.earnedV1.toFixed(2)} = $${v1Summary.remainingBalance.toFixed(2)}`}
@@ -430,7 +447,7 @@ export function SubcontractorPortal({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WAC v1"
+                workbook="Subcontractor v1"
                 cellRef="Executive Dashboard!J5"
                 formula="=IF(A5=0,0,D5/A5)"
                 inputsSummary={`$${v1Summary.earnedV1.toFixed(2)} ÷ $${v1Summary.contractedPayable.toFixed(2)} = ${v1Summary.utilPct.toFixed(1)}%`}
@@ -466,7 +483,7 @@ export function SubcontractorPortal({
             <div className="text-[10px] uppercase tracking-wider text-slate-400">{t('wb.kpi.deliveryCompletion')}</div>
             <div className="mt-1 text-lg font-semibold font-mono text-sky-300 tabular-nums" dir="ltr">
               <FormulaTooltip
-                workbook="WAC v1"
+                workbook="Subcontractor v1"
                 cellRef="Executive Dashboard!J9"
                 formula="=IF(A9=0,0,D9/A9)"
                 inputsSummary={`${v1Summary.deliveredLiters.toLocaleString('en-US')} L ÷ ${v1Summary.assignedLiters.toLocaleString('en-US')} L = ${v1Summary.completionPct.toFixed(1)}%`}
@@ -1003,6 +1020,22 @@ export function SubcontractorPortal({
           </div>
         </div>
       </section>
+
+      {myJobs.length === 0 && myTankers.length === 0 && (
+        <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">
+          <div className="font-semibold text-sky-200">{t('portalEmpty.subTitle')}</div>
+          <p className="text-slate-300">{t('portalEmpty.subBody')}</p>
+        </div>
+      )}
+
+      <PortalAccountPanel
+        session={session}
+        activeRole="subcontractor_portal"
+        orgName={subcontractor.vendorName}
+        isWriteBlocked={isWriteBlocked}
+        onSessionPatched={onSessionPatched}
+        compact
+      />
     </div>
   );
 }

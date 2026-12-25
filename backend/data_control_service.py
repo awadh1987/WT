@@ -289,6 +289,7 @@ def ensure_tenant_schema_upgrades(tenant_db: DBAdapter) -> None:
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS weekend_days VARCHAR(32) NOT NULL DEFAULT 'Fri-Sat'",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS default_tanker_capacity_l INT NOT NULL DEFAULT 20000",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS auto_lock_accounting_months BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS auto_approve_self_registration BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS focal_point_email VARCHAR(255)",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS focal_point_phone VARCHAR(64)",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE",
@@ -576,6 +577,7 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
             "weekend_days": "Fri-Sat",
             "default_tanker_capacity_l": 20000,
             "auto_lock_accounting_months": False,
+            "auto_approve_self_registration": False,
             "focal_point_email": "",
             "focal_point_phone": "",
             "whatsapp_alerts_enabled": True,
@@ -593,6 +595,7 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
         "weekend_days": str(row.get("weekend_days") or "Fri-Sat"),
         "default_tanker_capacity_l": int(row.get("default_tanker_capacity_l") or 20000),
         "auto_lock_accounting_months": bool(row.get("auto_lock_accounting_months", False)),
+        "auto_approve_self_registration": bool(row.get("auto_approve_self_registration", False)),
         "focal_point_email": str(row.get("focal_point_email") or ""),
         "focal_point_phone": str(row.get("focal_point_phone") or ""),
         "whatsapp_alerts_enabled": bool(row.get("whatsapp_alerts_enabled", True)),
@@ -626,6 +629,9 @@ def update_tenant_erp_settings(
     if tanker_cap < 1000 or tanker_cap > 200000:
         raise ServiceError(400, "default_tanker_capacity_l must be between 1,000 and 200,000 liters.")
     auto_lock = bool(payload.get("auto_lock_accounting_months", current["auto_lock_accounting_months"]))
+    auto_approve_self_reg = bool(
+        payload.get("auto_approve_self_registration", current.get("auto_approve_self_registration", False))
+    )
     focal_email = str(payload.get("focal_point_email", current["focal_point_email"]) or "").strip()[:255] or None
     focal_phone = str(payload.get("focal_point_phone", current["focal_point_phone"]) or "").strip()[:64] or None
     wa_alerts = bool(payload.get("whatsapp_alerts_enabled", current["whatsapp_alerts_enabled"]))
@@ -671,6 +677,7 @@ def update_tenant_erp_settings(
         "wknd": weekend_days,
         "tcap": tanker_cap,
         "alock": auto_lock,
+        "aapprove": auto_approve_self_reg,
         "femail": focal_email,
         "fphone": focal_phone,
         "wa": wa_alerts,
@@ -691,6 +698,7 @@ def update_tenant_erp_settings(
                 weekend_days = :wknd,
                 default_tanker_capacity_l = :tcap,
                 auto_lock_accounting_months = :alock,
+                auto_approve_self_registration = :aapprove,
                 focal_point_email = :femail,
                 focal_point_phone = :fphone,
                 whatsapp_alerts_enabled = :wa,
@@ -710,6 +718,7 @@ def update_tenant_erp_settings(
             INSERT INTO tenant_erp_settings (
                 id, default_language, default_currency, default_fx_regime,
                 weekend_days, default_tanker_capacity_l, auto_lock_accounting_months,
+                auto_approve_self_registration,
                 focal_point_email, focal_point_phone, whatsapp_alerts_enabled,
                 payment_wallets_json, fx_override_json,
                 reconciliation_tolerance_pct, reconciliation_tolerance_m3,
@@ -717,6 +726,7 @@ def update_tenant_erp_settings(
             ) VALUES (
                 1, :lang, :cur, :reg,
                 :wknd, :tcap, :alock,
+                :aapprove,
                 :femail, :fphone, :wa,
                 :wallets, :ovr,
                 :tpct, :tm3, :thresh, :now
@@ -731,8 +741,8 @@ def update_tenant_erp_settings(
 V9_PERMISSIONS_MATRIX: list[dict[str, Any]] = [
     {
         "role": "client",
-        "label": "Client (WHO / Donor)",
-        "label_ar": "العميل (منظمة الصحة العالمية / المانح)",
+        "label": "Client / Partner Organization",
+        "label_ar": "الجهة العميلة أو المانحة",
         "can_edit": [
             "Health Facility Name (Items Description)",
             "Hub / Destination (28 locked LTA destinations)",
@@ -741,8 +751,8 @@ V9_PERMISSIONS_MATRIX: list[dict[str, Any]] = [
             "Approve / Verify Daily Delivery Log & Lab Tests",
         ],
         "cannot_edit": [
-            "KM Asphalt, KM Non-Asphalt, KM Pumpy (WAC Input)",
-            "UNICEF LTA Rates (LRPS-9176019)",
+            "KM Asphalt, KM Non-Asphalt, KM Pumpy (Prime Vendor Input)",
+            "Locked Reference LTA Rates",
             "Auto-Calculated Unit Rates & Totals",
             "Subcontractor Rates & Vendor Margins (HTTP 403)",
         ],

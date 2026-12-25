@@ -20,13 +20,17 @@ import {
   projectWaterSourceForRole,
 } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
+import { AuthenticatedSession } from '../services/authService';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { PortalAccountPanel } from './PortalAccountPanel';
 
 interface WaterSourcePortalProps {
   source: WaterSource | undefined;
   qualityTests: WaterQualityTest[];
   dispatchTrips: DispatchTrip[];
   isWriteBlocked: boolean;
+  session?: AuthenticatedSession | null;
+  onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
   onSubmitLabTest: (payload: {
     sourceId: string;
     testType: WaterQualityTestType;
@@ -54,6 +58,8 @@ export function WaterSourcePortal({
   qualityTests,
   dispatchTrips,
   isWriteBlocked,
+  session = null,
+  onSessionPatched,
   onSubmitLabTest,
 }: WaterSourcePortalProps) {
   const { t } = useI18n();
@@ -95,8 +101,19 @@ export function WaterSourcePortal({
 
   if (!source || !projectedSource) {
     return (
-      <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-8 text-center text-sm text-slate-400">
-        No water source profile is bound to this session.
+      <div className="space-y-6">
+        <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-start space-y-2">
+          <h3 className="text-sm font-semibold text-slate-100">{t('portalEmpty.sourceTitle')}</h3>
+          <p className="text-xs text-slate-400">{t('portalEmpty.sourceBody')}</p>
+        </div>
+        <PortalAccountPanel
+          session={session}
+          activeRole="water_source_portal"
+          orgName={session?.orgName ?? t('role.water_source_portal')}
+          isWriteBlocked={isWriteBlocked}
+          onSessionPatched={onSessionPatched}
+          compact
+        />
       </div>
     );
   }
@@ -545,6 +562,22 @@ export function WaterSourcePortal({
           </form>
         </section>
       </div>
+
+      {extractionLogs.length === 0 && projectedTests.length === 0 && (
+        <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">
+          <div className="font-semibold text-sky-200">{t('portalEmpty.sourceTitle')}</div>
+          <p className="text-slate-300">{t('portalEmpty.sourceBody')}</p>
+        </div>
+      )}
+
+      <PortalAccountPanel
+        session={session}
+        activeRole="water_source_portal"
+        orgName={projectedSource.name ?? session?.orgName ?? t('role.water_source_portal')}
+        isWriteBlocked={isWriteBlocked}
+        onSessionPatched={onSessionPatched}
+        compact
+      />
     </div>
   );
 }

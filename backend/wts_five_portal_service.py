@@ -541,6 +541,9 @@ def project_user_safe(
         "role": user.get("role"),
         "canonical_role": normalize_role(str(user.get("role") or "")),
         "org_name": user.get("org_name"),
+        "phone": str(user["phone"]) if user.get("phone") else None,
+        "is_party_admin": _as_bool(user.get("is_party_admin", False)),
+        "onboarding_status": str(user.get("onboarding_status") or "approved"),
         "vendor_id": str(user["vendor_id"]) if user.get("vendor_id") else None,
         "client_id": str(user["client_id"]) if user.get("client_id") else None,
         "subcontractor_id": str(user["subcontractor_id"]) if user.get("subcontractor_id") else None,
@@ -689,6 +692,8 @@ def _sync_profile_session_version(
     session_version: int,
     password_hash: Optional[str] = None,
 ) -> None:
+    if not _table_exists_portable(tenant_db, "user_profiles"):
+        return
     try:
         prof = tenant_db.fetch_one(
             "SELECT user_id FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
@@ -706,10 +711,7 @@ def _sync_profile_session_version(
                     {"sv": int(session_version), "now": _now_iso(), "uid": str(user_id), "tid": str(tenant_id)},
                 )
     except Exception:
-        try:
-            tenant_db.rollback()
-        except Exception:
-            pass
+        pass
 
 
 def _assert_can_manage_target_user(
@@ -723,16 +725,32 @@ def _assert_can_manage_target_user(
     actor_role = _actor_role(actor)
     if actor_role == "vendor_admin":
         return
+    target_role = normalize_role(str(target_user.get("role") or ""))
     if actor_role == "client_portal":
         actor_client = str(actor.get("client_id") or "").strip()
         target_client = str(target_user.get("client_id") or "").strip()
-        target_role = normalize_role(str(target_user.get("role") or ""))
         if (
             actor_client
             and target_client == actor_client
             and target_role in {"client_portal", "beneficiary_portal"}
         ):
             return
+    elif _as_bool(actor.get("is_party_admin", False)):
+        if actor_role == "subcontractor_portal" and target_role == "subcontractor_portal":
+            actor_sub = str(actor.get("subcontractor_id") or "").strip()
+            target_sub = str(target_user.get("subcontractor_id") or "").strip()
+            if actor_sub and target_sub == actor_sub:
+                return
+        elif actor_role == "water_source_portal" and target_role == "water_source_portal":
+            actor_src = str(actor.get("source_id") or "").strip()
+            target_src = str(target_user.get("source_id") or "").strip()
+            if actor_src and target_src == actor_src:
+                return
+        elif actor_role == "beneficiary_portal" and target_role == "beneficiary_portal":
+            actor_ben = str(actor.get("beneficiary_id") or "").strip()
+            target_ben = str(target_user.get("beneficiary_id") or "").strip()
+            if actor_ben and target_ben == actor_ben:
+                return
     _deny(
         tenant_db,
         tenant_id=tenant_id,
@@ -800,16 +818,26 @@ def create_portal_user(
             )
         target_client_id = target_client_id or (str(fac["client_id"]) if fac.get("client_id") else None)
 
-    if not can_provision_role(actor, canonical_target, target_client_id=str(target_client_id) if target_client_id else None):
+    if not can_provision_role(
+        actor,
+        canonical_target,
+        target_client_id=str(target_client_id) if target_client_id else None,
+        target_subcontractor_id=str(target_sub_id) if target_sub_id else None,
+        target_source_id=str(target_source_id) if target_source_id else None,
+        target_beneficiary_id=target_ben_id,
+    ):
         _deny(
             tenant_db,
             tenant_id=tenant_id,
             actor=actor,
             action="user.create",
             resource_type="user",
-            resource_id=str(target_client_id or target_ben_id or ""),
+            resource_id=str(target_client_id or target_sub_id or target_source_id or target_ben_id or ""),
             reason=f"Role '{_actor_role(actor)}' is not allowed to provision '{canonical_target}' for this scope.",
         )
+
+    phone = str(payload.get("phone") or "").strip()[:64] or None
+    is_party_admin = bool(payload.get("is_party_admin", False)) if _actor_role(actor) == "vendor_admin" else False
 
     if not email or "@" not in email or not full_name or not org_name:
         raise ServiceError(400, "Valid email, full_name, and org_name are required.")
@@ -828,14 +856,14 @@ def create_portal_user(
     tenant_db.execute(
         """
         INSERT INTO users (
-            id, email, password_hash, full_name, role, org_name,
-            vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
+            id, email, password_hash, full_name, role, org_name, phone, is_party_admin,
+            onboarding_status, vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
             created_by_user_id, is_active, status, must_change_password,
             require_mfa, session_version, password_set_at, updated_at
         )
         VALUES (
-            :id, :email, :password_hash, :full_name, :role, :org_name,
-            :vendor_id, :client_id, :subcontractor_id, :source_id, :beneficiary_id,
+            :id, :email, :password_hash, :full_name, :role, :org_name, :phone, :is_party_admin,
+            'approved', :vendor_id, :client_id, :subcontractor_id, :source_id, :beneficiary_id,
             :created_by_user_id, TRUE, 'active', :must_change_password,
             :require_mfa, 1, :password_set_at, :updated_at
         )
@@ -847,6 +875,8 @@ def create_portal_user(
             "full_name": full_name,
             "role": canonical_target,
             "org_name": org_name,
+            "phone": phone,
+            "is_party_admin": bool(is_party_admin),
             "vendor_id": str(target_vendor_id) if target_vendor_id else None,
             "client_id": str(target_client_id) if target_client_id else None,
             "subcontractor_id": str(target_sub_id) if target_sub_id else None,
@@ -911,6 +941,34 @@ def list_portal_users(
             {"cid": client_id},
         )
         return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
+    if _as_bool(actor.get("is_party_admin", False)):
+        if role == "subcontractor_portal":
+            sid = str(actor.get("subcontractor_id") or "").strip()
+            if not sid:
+                return []
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM users WHERE subcontractor_id = :sid AND role IN ('subcontractor_portal', 'subcontractor') ORDER BY created_at DESC",
+                {"sid": sid},
+            )
+            return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
+        if role == "water_source_portal":
+            src_id = str(actor.get("source_id") or "").strip()
+            if not src_id:
+                return []
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM users WHERE source_id = :src AND role = 'water_source_portal' ORDER BY created_at DESC",
+                {"src": src_id},
+            )
+            return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
+        if role == "beneficiary_portal":
+            ben_id = actor.get("beneficiary_id")
+            if ben_id is None:
+                return []
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM users WHERE beneficiary_id = :bid AND role = 'beneficiary_portal' ORDER BY created_at DESC",
+                {"bid": int(ben_id)},
+            )
+            return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
     _deny(
         tenant_db,
         tenant_id=tenant_id,
@@ -990,7 +1048,14 @@ def update_portal_user_role_scope(
             if fac.get("client_id"):
                 next_client_id = str(fac["client_id"])
 
-    if not can_provision_role(actor, next_role, target_client_id=next_client_id):
+    if not can_provision_role(
+        actor,
+        next_role,
+        target_client_id=next_client_id,
+        target_subcontractor_id=next_sub_id,
+        target_source_id=next_source_id,
+        target_beneficiary_id=next_ben_id,
+    ):
         _deny(
             tenant_db,
             tenant_id=tenant_id,
@@ -3500,9 +3565,12 @@ def update_capa_incident(
 # ---------------------------------------------------------------------------
 
 def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
-    """Idempotently add MFA, governance, session_version, and portal invite columns on existing live DBs."""
+    """Idempotently add MFA, self-registration, party-admin, governance, session_version, and portal invite columns on existing live DBs."""
     if tenant_db.is_sqlalchemy:
         pg_statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(64)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_party_admin BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enrolled_at TIMESTAMPTZ",
@@ -3518,13 +3586,43 @@ def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS resend_count INT NOT NULL DEFAULT 0",
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS last_sent_at TIMESTAMPTZ",
+            "ALTER TABLE portal_invite_links DROP CONSTRAINT IF EXISTS portal_invite_links_portal_role_check",
+            "ALTER TABLE portal_invite_links ADD CONSTRAINT portal_invite_links_portal_role_check CHECK (portal_role IN ('vendor_admin', 'client_portal', 'subcontractor_portal', 'water_source_portal', 'beneficiary_portal'))",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS governorate VARCHAR(128)",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS hub_fo VARCHAR(128)",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(64)",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS contact_email VARCHAR(255)",
+            "ALTER TABLE clients ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            "ALTER TABLE clients DROP CONSTRAINT IF EXISTS clients_status_check",
+            "ALTER TABLE clients ADD CONSTRAINT clients_status_check CHECK (status IN ('active', 'inactive', 'archived', 'suspended'))",
+            "ALTER TABLE subcontractors ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE subcontractors ADD COLUMN IF NOT EXISTS governorate VARCHAR(128)",
+            "ALTER TABLE subcontractors ADD COLUMN IF NOT EXISTS truck_count INT NOT NULL DEFAULT 0",
+            "ALTER TABLE subcontractors ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS location_notes VARCHAR(255)",
+            "ALTER TABLE health_facilities ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE health_facilities ADD COLUMN IF NOT EXISTS focal_point_phone VARCHAR(64)",
+            "ALTER TABLE health_facilities ADD COLUMN IF NOT EXISTS focal_point_email VARCHAR(255)",
+            "ALTER TABLE beneficiaries_hf ADD COLUMN IF NOT EXISTS onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+            "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS auto_approve_self_registration BOOLEAN NOT NULL DEFAULT FALSE",
         ]
         for stmt in pg_statements:
-            tenant_db.execute(stmt)
-        tenant_db.commit()
+            try:
+                tenant_db.execute(stmt)
+                tenant_db.commit()
+            except Exception:
+                try:
+                    tenant_db.rollback()
+                except Exception:
+                    pass
         return
 
     sqlite_statements = [
+        "ALTER TABLE users ADD COLUMN phone VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN is_party_admin BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
         "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN mfa_secret TEXT",
         "ALTER TABLE users ADD COLUMN mfa_enrolled_at TIMESTAMPTZ",
@@ -3540,6 +3638,23 @@ def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
         "ALTER TABLE portal_invite_links ADD COLUMN require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE portal_invite_links ADD COLUMN resend_count INT NOT NULL DEFAULT 0",
         "ALTER TABLE portal_invite_links ADD COLUMN last_sent_at TIMESTAMPTZ",
+        "ALTER TABLE clients ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+        "ALTER TABLE clients ADD COLUMN governorate VARCHAR(128)",
+        "ALTER TABLE clients ADD COLUMN hub_fo VARCHAR(128)",
+        "ALTER TABLE clients ADD COLUMN contact_phone VARCHAR(64)",
+        "ALTER TABLE clients ADD COLUMN contact_email VARCHAR(255)",
+        "ALTER TABLE clients ADD COLUMN updated_at TIMESTAMPTZ",
+        "ALTER TABLE subcontractors ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+        "ALTER TABLE subcontractors ADD COLUMN governorate VARCHAR(128)",
+        "ALTER TABLE subcontractors ADD COLUMN truck_count INT NOT NULL DEFAULT 0",
+        "ALTER TABLE subcontractors ADD COLUMN updated_at TIMESTAMPTZ",
+        "ALTER TABLE water_sources ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+        "ALTER TABLE water_sources ADD COLUMN location_notes VARCHAR(255)",
+        "ALTER TABLE health_facilities ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+        "ALTER TABLE health_facilities ADD COLUMN focal_point_phone VARCHAR(64)",
+        "ALTER TABLE health_facilities ADD COLUMN focal_point_email VARCHAR(255)",
+        "ALTER TABLE beneficiaries_hf ADD COLUMN onboarding_status VARCHAR(32) NOT NULL DEFAULT 'approved'",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN auto_approve_self_registration BOOLEAN NOT NULL DEFAULT FALSE",
     ]
     for stmt in sqlite_statements:
         try:
@@ -3618,7 +3733,8 @@ def create_portal_invite_link(
     _ensure_invite_and_user_auth_columns(tenant_db)
     actor_role = _actor_role(actor)
     portal_role = normalize_role(str(payload.get("portal_role") or payload.get("role") or ""))
-    if portal_role not in INVITE_PORTAL_ROLES:
+    allowed_invite_targets = set(INVITE_PORTAL_ROLES) | ({"vendor_admin"} if actor_role == "vendor_admin" else set())
+    if portal_role not in allowed_invite_targets:
         _deny(
             tenant_db,
             tenant_id=tenant_id,
@@ -3627,7 +3743,7 @@ def create_portal_invite_link(
             resource_type="portal_invite_links",
             reason=f"Unsupported invite portal_role '{portal_role}'.",
             status_code=400,
-            public_message="Invites may only target client, subcontractor, water source, or beneficiary portals.",
+            public_message="Invites may only target authorized portals.",
         )
 
     party_scope = payload.get("party_scope") if isinstance(payload.get("party_scope"), Mapping) else {}
@@ -3647,14 +3763,61 @@ def create_portal_invite_link(
         pass
     elif actor_role == "client_portal":
         actor_client = str(actor.get("client_id") or "").strip()
-        if portal_role != "beneficiary_portal" or not actor_client or client_id != actor_client:
+        is_pa = _as_bool(actor.get("is_party_admin", False))
+        allowed_client_targets = {"beneficiary_portal", "client_portal"} if is_pa else {"beneficiary_portal"}
+        if portal_role not in allowed_client_targets or not actor_client or client_id != actor_client:
             _deny(
                 tenant_db,
                 tenant_id=tenant_id,
                 actor=actor,
                 action="invite.rejected",
                 resource_type="portal_invite_links",
-                reason="client_portal may only issue beneficiary_portal invites for its own client_id.",
+                reason="client_portal may only issue invites scoped to its own client_id.",
+            )
+    elif _as_bool(actor.get("is_party_admin", False)):
+        if actor_role == "subcontractor_portal" and portal_role == "subcontractor_portal":
+            actor_sub = str(actor.get("subcontractor_id") or "").strip()
+            if not actor_sub or subcontractor_id != actor_sub:
+                _deny(
+                    tenant_db,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    action="invite.rejected",
+                    resource_type="portal_invite_links",
+                    reason="Party admin may only invite users to their own subcontractor scope.",
+                )
+        elif actor_role == "water_source_portal" and portal_role == "water_source_portal":
+            actor_src = str(actor.get("source_id") or "").strip()
+            if not actor_src or source_id != actor_src:
+                _deny(
+                    tenant_db,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    action="invite.rejected",
+                    resource_type="portal_invite_links",
+                    reason="Party admin may only invite users to their own water source scope.",
+                )
+        elif actor_role == "beneficiary_portal" and portal_role == "beneficiary_portal":
+            actor_ben = actor.get("beneficiary_id")
+            if actor_ben is None or beneficiary_id is None or int(beneficiary_id) != int(actor_ben):
+                _deny(
+                    tenant_db,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    action="invite.rejected",
+                    resource_type="portal_invite_links",
+                    reason="Party admin may only invite users to their own beneficiary facility scope.",
+                )
+            if not client_id and actor.get("client_id"):
+                client_id = str(actor.get("client_id"))
+        else:
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                reason=f"Party admin for '{actor_role}' cannot issue invites for '{portal_role}'.",
             )
     else:
         _deny(
@@ -3673,8 +3836,14 @@ def create_portal_invite_link(
         raise ServiceError(400, "subcontractor_id is required for subcontractor_portal invites.")
     if portal_role == "water_source_portal" and not source_id:
         raise ServiceError(400, "source_id is required for water_source_portal invites.")
-    if portal_role == "beneficiary_portal" and (not client_id or beneficiary_id is None):
-        raise ServiceError(400, "client_id and beneficiary_id are required for beneficiary_portal invites.")
+    if portal_role == "beneficiary_portal" and beneficiary_id is None:
+        raise ServiceError(400, "beneficiary_id is required for beneficiary_portal invites.")
+    if portal_role == "beneficiary_portal" and not client_id and actor_role in ("vendor_admin", "client_portal"):
+        fac = tenant_db.fetch_one("SELECT client_id FROM health_facilities WHERE id = :id", {"id": int(beneficiary_id)})
+        if fac and fac.get("client_id"):
+            client_id = str(fac["client_id"])
+        elif actor_role == "client_portal":
+            raise ServiceError(400, "client_id and beneficiary_id are required for beneficiary_portal invites.")
 
     invite_email = str(payload.get("invite_email") or "").strip().lower()[:255] or None
     if invite_email and "@" not in invite_email:
@@ -3802,16 +3971,49 @@ def list_portal_invite_links(
         actor_client = str(actor.get("client_id") or "").strip()
         if not actor_client:
             return []
-        rows = tenant_db.fetch_all(
-            """
-            SELECT * FROM portal_invite_links
-            WHERE tenant_id = :tid
-              AND portal_role = 'beneficiary_portal'
-              AND client_id = :cid
-            ORDER BY created_at DESC
-            """,
-            {"tid": str(tenant_id), "cid": actor_client},
-        )
+        if _as_bool(actor.get("is_party_admin", False)):
+            rows = tenant_db.fetch_all(
+                """
+                SELECT * FROM portal_invite_links
+                WHERE tenant_id = :tid
+                  AND portal_role IN ('client_portal', 'beneficiary_portal')
+                  AND client_id = :cid
+                ORDER BY created_at DESC
+                """,
+                {"tid": str(tenant_id), "cid": actor_client},
+            )
+        else:
+            rows = tenant_db.fetch_all(
+                """
+                SELECT * FROM portal_invite_links
+                WHERE tenant_id = :tid
+                  AND portal_role = 'beneficiary_portal'
+                  AND client_id = :cid
+                ORDER BY created_at DESC
+                """,
+                {"tid": str(tenant_id), "cid": actor_client},
+            )
+    elif _as_bool(actor.get("is_party_admin", False)):
+        if actor_role == "subcontractor_portal":
+            sid = str(actor.get("subcontractor_id") or "").strip()
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM portal_invite_links WHERE tenant_id = :tid AND portal_role = 'subcontractor_portal' AND subcontractor_id = :sid ORDER BY created_at DESC",
+                {"tid": str(tenant_id), "sid": sid},
+            ) if sid else []
+        elif actor_role == "water_source_portal":
+            src = str(actor.get("source_id") or "").strip()
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM portal_invite_links WHERE tenant_id = :tid AND portal_role = 'water_source_portal' AND source_id = :src ORDER BY created_at DESC",
+                {"tid": str(tenant_id), "src": src},
+            ) if src else []
+        elif actor_role == "beneficiary_portal":
+            bid = actor.get("beneficiary_id")
+            rows = tenant_db.fetch_all(
+                "SELECT * FROM portal_invite_links WHERE tenant_id = :tid AND portal_role = 'beneficiary_portal' AND beneficiary_id = :bid ORDER BY created_at DESC",
+                {"tid": str(tenant_id), "bid": int(bid)},
+            ) if bid is not None else []
+        else:
+            rows = []
     else:
         _deny(
             tenant_db,
@@ -3854,7 +4056,8 @@ def revoke_portal_invite_link(
         )
     if actor_role == "client_portal":
         actor_client = str(actor.get("client_id") or "").strip()
-        if row.get("portal_role") != "beneficiary_portal" or str(row.get("client_id") or "") != actor_client:
+        allowed_roles = {"client_portal", "beneficiary_portal"} if _as_bool(actor.get("is_party_admin", False)) else {"beneficiary_portal"}
+        if row.get("portal_role") not in allowed_roles or str(row.get("client_id") or "") != actor_client:
             _deny(
                 tenant_db,
                 tenant_id=tenant_id,
@@ -3862,18 +4065,26 @@ def revoke_portal_invite_link(
                 action="invite.rejected",
                 resource_type="portal_invite_links",
                 resource_id=invite_id,
-                reason="client_portal may only revoke beneficiary invites scoped to its own client_id.",
+                reason="client_portal may only revoke invites scoped to its own client_id.",
             )
     elif actor_role != "vendor_admin":
-        _deny(
-            tenant_db,
-            tenant_id=tenant_id,
-            actor=actor,
-            action="invite.rejected",
-            resource_type="portal_invite_links",
-            resource_id=invite_id,
-            reason=f"Role '{actor_role}' cannot revoke portal invites.",
-        )
+        if not (
+            _as_bool(actor.get("is_party_admin", False))
+            and (
+                (actor_role == "subcontractor_portal" and row.get("portal_role") == "subcontractor_portal" and str(row.get("subcontractor_id") or "") == str(actor.get("subcontractor_id") or ""))
+                or (actor_role == "water_source_portal" and row.get("portal_role") == "water_source_portal" and str(row.get("source_id") or "") == str(actor.get("source_id") or ""))
+                or (actor_role == "beneficiary_portal" and row.get("portal_role") == "beneficiary_portal" and str(row.get("beneficiary_id") or "") == str(actor.get("beneficiary_id") or ""))
+            )
+        ):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=invite_id,
+                reason=f"Role '{actor_role}' cannot revoke portal invites.",
+            )
 
     tenant_db.execute(
         """
@@ -4162,7 +4373,8 @@ def resend_portal_invite_link(
         )
     if actor_role == "client_portal":
         actor_client = str(actor.get("client_id") or "").strip()
-        if row.get("portal_role") != "beneficiary_portal" or str(row.get("client_id") or "") != actor_client:
+        allowed_roles = {"client_portal", "beneficiary_portal"} if _as_bool(actor.get("is_party_admin", False)) else {"beneficiary_portal"}
+        if row.get("portal_role") not in allowed_roles or str(row.get("client_id") or "") != actor_client:
             _deny(
                 tenant_db,
                 tenant_id=tenant_id,
@@ -4170,18 +4382,26 @@ def resend_portal_invite_link(
                 action="invite.rejected",
                 resource_type="portal_invite_links",
                 resource_id=invite_id,
-                reason="client_portal may only resend beneficiary invites scoped to its own client_id.",
+                reason="client_portal may only resend invites scoped to its own client_id.",
             )
     elif actor_role != "vendor_admin":
-        _deny(
-            tenant_db,
-            tenant_id=tenant_id,
-            actor=actor,
-            action="invite.rejected",
-            resource_type="portal_invite_links",
-            resource_id=invite_id,
-            reason=f"Role '{actor_role}' cannot resend portal invites.",
-        )
+        if not (
+            _as_bool(actor.get("is_party_admin", False))
+            and (
+                (actor_role == "subcontractor_portal" and row.get("portal_role") == "subcontractor_portal" and str(row.get("subcontractor_id") or "") == str(actor.get("subcontractor_id") or ""))
+                or (actor_role == "water_source_portal" and row.get("portal_role") == "water_source_portal" and str(row.get("source_id") or "") == str(actor.get("source_id") or ""))
+                or (actor_role == "beneficiary_portal" and row.get("portal_role") == "beneficiary_portal" and str(row.get("beneficiary_id") or "") == str(actor.get("beneficiary_id") or ""))
+            )
+        ):
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=invite_id,
+                reason=f"Role '{actor_role}' cannot resend portal invites.",
+            )
 
     current_status = str(row.get("status") or "")
     if current_status in ("revoked", "redeemed"):
@@ -4672,4 +4892,1290 @@ def accept_portal_invite_and_register(
             "source_id": str(row["source_id"]) if row.get("source_id") else None,
             "beneficiary_id": row.get("beneficiary_id"),
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 14: Partner Self-Registration, Self-Service Account Control & Queue
+# ---------------------------------------------------------------------------
+
+SELF_REGISTER_PORTAL_ROLES: frozenset[str] = frozenset(
+    {
+        "client_portal",
+        "subcontractor_portal",
+        "water_source_portal",
+        "beneficiary_portal",
+    }
+)
+
+_REGISTER_RATE_BUCKETS: dict[str, list[float]] = {}
+_REGISTER_RATE_WINDOW_SEC = 900  # 15 minutes
+_REGISTER_RATE_MAX = 20
+
+
+def clear_self_register_rate_limits_for_tests() -> None:
+    _REGISTER_RATE_BUCKETS.clear()
+
+
+def _check_self_register_rate_limit(rate_key: str) -> None:
+    import time as _time
+
+    now = _time.time()
+    cutoff = now - _REGISTER_RATE_WINDOW_SEC
+    bucket = [ts for ts in _REGISTER_RATE_BUCKETS.get(rate_key, []) if ts >= cutoff]
+    if len(bucket) >= _REGISTER_RATE_MAX:
+        raise ServiceError(429, "Too many registration attempts. Please try again later.")
+    bucket.append(now)
+    _REGISTER_RATE_BUCKETS[rate_key] = bucket
+
+
+def _table_exists_portable(tenant_db: DBAdapter, table_name: str) -> bool:
+    try:
+        if tenant_db.is_sqlalchemy:
+            row = tenant_db.fetch_one(
+                "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = :t LIMIT 1",
+                {"t": table_name},
+            )
+            return bool(row)
+        row = tenant_db.fetch_one(
+            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = :t LIMIT 1",
+            {"t": table_name},
+        )
+        return bool(row)
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _get_auto_approve_setting(tenant_db: DBAdapter) -> bool:
+    if not _table_exists_portable(tenant_db, "tenant_erp_settings"):
+        return False
+    try:
+        row = tenant_db.fetch_one(
+            "SELECT auto_approve_self_registration FROM tenant_erp_settings WHERE id = 1"
+        )
+        return _as_bool((row or {}).get("auto_approve_self_registration", False))
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _valid_uuid_or_new(raw: Any) -> str:
+    try:
+        return str(uuid.UUID(str(raw)))
+    except Exception:
+        return str(uuid.uuid4())
+
+
+def preview_registration_mfa(*, email: str, host: str) -> dict[str, Any]:
+    from auth import build_totp_uri, generate_totp_secret
+
+    clean_email = str(email or "partner@workspace").strip().lower()[:255] or "partner@workspace"
+    secret = generate_totp_secret()
+    uri = build_totp_uri(secret=secret, email=clean_email, issuer=f"WTS ERP ({host})")
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+def register_partner_self_service(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    incoming_host: str,
+    payload: Mapping[str, Any],
+    ip_address: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Public host-bound partner self-registration for the 4 partner portals:
+    - Rejects vendor_admin / admin aliases with HTTP 403.
+    - Enforces strong password (12+ chars, upper/lower/digit/symbol) & case-insensitive unique email (409).
+    - Atomically creates the scoped party entity + user (`is_party_admin = TRUE`) with optional TOTP MFA.
+    - Writes immutable audit log `partner_self_registered` and returns a host-bound JWT session.
+    """
+    from auth import (
+        classify_host,
+        create_host_bound_token,
+        infer_portal_role_from_host,
+        normalize_host,
+        verify_totp_code,
+    )
+    from tenant_provisioner import hash_password_scrypt
+
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    clean_host = normalize_host(incoming_host)
+    if classify_host(clean_host) == "rejected":
+        raise ServiceError(403, f"Unapproved host '{clean_host}' cannot register accounts.")
+
+    raw_portal = str(payload.get("portal_role") or payload.get("selected_portal") or payload.get("role") or "").strip()
+    canonical_portal = normalize_role(raw_portal)
+    if canonical_portal in ("vendor_admin", "super_admin"):
+        log_access_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor={"sub": None, "role": "anonymous", "canonical_role": "anonymous"},
+            action="partner_self_registered",
+            resource_type="user",
+            target_role="vendor_admin",
+            outcome="denied",
+            reason="Public self-registration on Vendor Control Plane is strictly forbidden.",
+            ip_address=ip_address,
+        )
+        raise ServiceError(
+            403,
+            "Vendor Control Plane is closed to public self-registration. Sign in or use an admin-issued invite.",
+        )
+
+    if canonical_portal not in SELF_REGISTER_PORTAL_ROLES:
+        raise ServiceError(
+            400,
+            f"Unsupported portal_role '{raw_portal}'. Must be one of: client_portal, subcontractor_portal, water_source_portal, beneficiary_portal.",
+        )
+
+    host_role = infer_portal_role_from_host(clean_host)
+    if host_role is not None and host_role != canonical_portal:
+        raise ServiceError(
+            403,
+            f"Portal subdomain mismatch: host '{clean_host}' permits only '{host_role}', not '{canonical_portal}'.",
+        )
+
+    full_name = str(payload.get("full_name") or "").strip()[:150]
+    email = str(payload.get("email") or "").strip().lower()[:255]
+    phone = str(payload.get("phone") or "").strip()[:64]
+    password = str(payload.get("password") or "")
+
+    if not full_name or len(full_name) < 2:
+        raise ServiceError(400, "Full name is required.")
+    if not email or "@" not in email or "." not in email.split("@")[-1]:
+        raise ServiceError(400, "A valid work email address is required.")
+
+    _check_self_register_rate_limit(f"{tenant_id}:{ip_address or 'unknown'}:{email}")
+    _validate_strong_password(password)
+
+    existing = tenant_db.fetch_one(
+        "SELECT id FROM users WHERE lower(email) = :em",
+        {"em": email},
+    )
+    if existing:
+        raise ServiceError(409, "An account with this email already exists in this workspace.")
+
+    enable_mfa = bool(payload.get("enable_mfa", False))
+    mfa_secret_raw = str(payload.get("mfa_secret") or "").strip()
+    mfa_code_raw = str(payload.get("mfa_code") or "").strip()
+    final_mfa_secret: Optional[str] = None
+    if enable_mfa:
+        if not mfa_secret_raw:
+            raise ServiceError(400, "MFA secret is required when enabling authenticator MFA.")
+        if not verify_totp_code(mfa_secret_raw, mfa_code_raw):
+            raise ServiceError(400, "Invalid 6-digit MFA verification code.")
+        final_mfa_secret = re.sub(r"[\s-]+", "", mfa_secret_raw.upper())
+
+    auto_approve = _get_auto_approve_setting(tenant_db)
+    onboarding_status = "approved" if auto_approve else "self_registered"
+    now_iso = _now_iso()
+    code_suffix = uuid.uuid4().hex[:6].upper()
+    user_id = str(uuid.uuid4())
+    pw_hash = hash_password_scrypt(password)
+
+    client_id: Optional[str] = None
+    subcontractor_id: Optional[str] = None
+    source_id: Optional[str] = None
+    beneficiary_id: Optional[int] = None
+    party_record: dict[str, Any] = {}
+    org_name = ""
+
+    try:
+        if canonical_portal == "client_portal":
+            org_name = str(
+                payload.get("organization_name") or payload.get("client_name") or payload.get("org_name") or ""
+            ).strip()[:255]
+            governorate = str(payload.get("governorate") or payload.get("hub_fo") or "").strip()[:128]
+            hub_fo = str(payload.get("hub_fo") or governorate or "Central Hub").strip()[:128]
+            if not org_name:
+                raise ServiceError(400, "Organization name is required for Client registration.")
+            if not governorate:
+                raise ServiceError(400, "Governorate / Hub is required for Client registration.")
+
+            client_id = str(uuid.uuid4())
+            client_code = f"CL-{code_suffix}"
+            tenant_db.execute(
+                """
+                INSERT INTO clients (
+                    client_id, tenant_id, client_code, client_name, currency,
+                    default_frc_min_ppm, default_frc_max_ppm, governorate, hub_fo,
+                    contact_phone, contact_email, onboarding_status, status, created_at
+                )
+                VALUES (
+                    :cid, :tid, :code, :name, 'USD',
+                    0.20, 0.50, :gov, :hub,
+                    :phone, :email, :onb, 'active', :now
+                )
+                """,
+                {
+                    "cid": client_id,
+                    "tid": str(tenant_id),
+                    "code": client_code,
+                    "name": org_name,
+                    "gov": governorate,
+                    "hub": hub_fo,
+                    "phone": phone or None,
+                    "email": email,
+                    "onb": onboarding_status,
+                    "now": now_iso,
+                },
+            )
+            party_record = {
+                "party_type": "client",
+                "party_id": client_id,
+                "code": client_code,
+                "name": org_name,
+                "governorate": governorate,
+                "hub_fo": hub_fo,
+                "onboarding_status": onboarding_status,
+            }
+
+        elif canonical_portal == "subcontractor_portal":
+            org_name = str(
+                payload.get("company_name") or payload.get("vendor_name") or payload.get("org_name") or ""
+            ).strip()[:255]
+            governorate = str(payload.get("governorate") or "").strip()[:128]
+            truck_count_raw = payload.get("truck_count")
+            try:
+                truck_count = int(truck_count_raw) if truck_count_raw not in (None, "") else 1
+            except (TypeError, ValueError):
+                raise ServiceError(400, "truck_count must be a positive integer.")
+            if truck_count < 0 or truck_count > 5000:
+                raise ServiceError(400, "truck_count must be between 0 and 5,000.")
+            if not org_name:
+                raise ServiceError(400, "Fleet / Company name is required for Subcontractor registration.")
+            if not governorate:
+                raise ServiceError(400, "Governorate is required for Subcontractor registration.")
+
+            subcontractor_id = str(uuid.uuid4())
+            vendor_code = f"SUB-{code_suffix}"
+            tenant_db.execute(
+                """
+                INSERT INTO subcontractors (
+                    subcontractor_id, tenant_id, vendor_code, vendor_name,
+                    contact_person, phone, governorate, truck_count,
+                    bank_details, onboarding_status, status, created_at
+                )
+                VALUES (
+                    :sid, :tid, :code, :name,
+                    :contact, :phone, :gov, :trucks,
+                    :bank, :onb, 'active', :now
+                )
+                """,
+                {
+                    "sid": subcontractor_id,
+                    "tid": str(tenant_id),
+                    "code": vendor_code,
+                    "name": org_name,
+                    "contact": full_name,
+                    "phone": phone or None,
+                    "gov": governorate,
+                    "trucks": truck_count,
+                    "bank": json.dumps({}),
+                    "onb": onboarding_status,
+                    "now": now_iso,
+                },
+            )
+            party_record = {
+                "party_type": "subcontractor",
+                "party_id": subcontractor_id,
+                "code": vendor_code,
+                "name": org_name,
+                "governorate": governorate,
+                "truck_count": truck_count,
+                "onboarding_status": onboarding_status,
+            }
+
+        elif canonical_portal == "water_source_portal":
+            org_name = str(
+                payload.get("source_name") or payload.get("well_name") or payload.get("org_name") or ""
+            ).strip()[:255]
+            governorate = str(payload.get("governorate") or "").strip()[:128]
+            location = str(payload.get("location") or payload.get("district") or "").strip()[:128]
+            cap_raw = payload.get("daily_capacity_m3")
+            try:
+                daily_cap = float(cap_raw) if cap_raw not in (None, "") else 100.0
+            except (TypeError, ValueError):
+                raise ServiceError(400, "daily_capacity_m3 must be a valid number.")
+            if daily_cap < 0:
+                raise ServiceError(400, "daily_capacity_m3 cannot be negative.")
+            if not org_name:
+                raise ServiceError(400, "Well / Source name is required for Water Source registration.")
+            if not governorate:
+                raise ServiceError(400, "Governorate / Location is required for Water Source registration.")
+
+            source_id = str(uuid.uuid4())
+            src_code = f"WS-{code_suffix}"
+            vendor_uuid = _valid_uuid_or_new(tenant_id)
+            approval_status = "approved" if auto_approve else "pending_test"
+            tenant_db.execute(
+                """
+                INSERT INTO water_sources (
+                    id, tenant_id, vendor_id, name, code, governorate, district,
+                    owner_name, owner_phone, daily_capacity_m3, cost_per_m3_usd,
+                    approval_status, onboarding_status, location_notes, is_backup,
+                    updated_at, created_at
+                )
+                VALUES (
+                    :id, :tid, :vid, :name, :code, :gov, :dist,
+                    :owner, :phone, :cap, 0,
+                    :app_status, :onb, :loc, FALSE,
+                    :now, :now
+                )
+                """,
+                {
+                    "id": source_id,
+                    "tid": str(tenant_id),
+                    "vid": vendor_uuid,
+                    "name": org_name,
+                    "code": src_code,
+                    "gov": governorate,
+                    "dist": location or governorate,
+                    "owner": full_name,
+                    "phone": phone or None,
+                    "cap": _round_3(daily_cap),
+                    "app_status": approval_status,
+                    "onb": onboarding_status,
+                    "loc": location or None,
+                    "now": now_iso,
+                },
+            )
+            party_record = {
+                "party_type": "water_source",
+                "party_id": source_id,
+                "code": src_code,
+                "name": org_name,
+                "governorate": governorate,
+                "district": location or governorate,
+                "daily_capacity_m3": _round_3(daily_cap),
+                "approval_status": approval_status,
+                "onboarding_status": onboarding_status,
+            }
+
+        elif canonical_portal == "beneficiary_portal":
+            org_name = str(
+                payload.get("facility_name") or payload.get("site_name") or payload.get("org_name") or ""
+            ).strip()[:255]
+            governorate = str(payload.get("governorate") or "").strip()[:128]
+            district = str(payload.get("district") or "").strip()[:128]
+            if not org_name:
+                raise ServiceError(400, "Health Facility / Site name is required for Beneficiary registration.")
+            if not governorate:
+                raise ServiceError(400, "Governorate / District is required for Beneficiary registration.")
+
+            hf_code = f"HF-{code_suffix}"
+            dest = district or governorate
+            tenant_db.execute(
+                """
+                INSERT INTO health_facilities (
+                    facility_code, name, hub_fo, governorate, district, destination,
+                    monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy,
+                    focal_point_phone, focal_point_email, onboarding_status, is_active, created_at
+                )
+                VALUES (
+                    :code, :name, :hub, :gov, :dist, :dest,
+                    100000, 12, 0, 0, 0,
+                    :phone, :email, :onb, TRUE, :now
+                )
+                """,
+                {
+                    "code": hf_code,
+                    "name": org_name,
+                    "hub": governorate[:64],
+                    "gov": governorate,
+                    "dist": dest,
+                    "dest": dest,
+                    "phone": phone or None,
+                    "email": email,
+                    "onb": onboarding_status,
+                    "now": now_iso,
+                },
+            )
+            created_hf = tenant_db.fetch_one(
+                "SELECT id FROM health_facilities WHERE facility_code = :code ORDER BY id DESC LIMIT 1",
+                {"code": hf_code},
+            )
+            if not created_hf or created_hf.get("id") is None:
+                raise ServiceError(500, "Failed to create beneficiary health facility record.")
+            beneficiary_id = int(created_hf["id"])
+
+            if _table_exists_portable(tenant_db, "beneficiaries_hf"):
+                tenant_db.execute(
+                    """
+                    INSERT INTO beneficiaries_hf (
+                        id, tenant_id, facility_id, hf_code, hf_name,
+                        governorate, district, hub_destination,
+                        focal_point_name, focal_point_phone, focal_point_email,
+                        target_monthly_liters, duration_months, onboarding_status,
+                        status, created_at, updated_at
+                    )
+                    VALUES (
+                        :id, :tid, :fid, :code, :name,
+                        :gov, :dist, :dest,
+                        :fp_name, :fp_phone, :fp_email,
+                        100000, 12, :onb,
+                        'active', :now, :now
+                    )
+                    """,
+                    {
+                        "id": str(uuid.uuid4()),
+                        "tid": str(tenant_id),
+                        "fid": beneficiary_id,
+                        "code": hf_code,
+                        "name": org_name,
+                        "gov": governorate,
+                        "dist": dest,
+                        "dest": dest,
+                        "fp_name": full_name,
+                        "fp_phone": phone or None,
+                        "fp_email": email,
+                        "onb": onboarding_status,
+                        "now": now_iso,
+                    },
+                )
+            party_record = {
+                "party_type": "beneficiary",
+                "party_id": str(beneficiary_id),
+                "beneficiary_id": beneficiary_id,
+                "code": hf_code,
+                "name": org_name,
+                "governorate": governorate,
+                "district": dest,
+                "onboarding_status": onboarding_status,
+            }
+
+        tenant_db.execute(
+            """
+            INSERT INTO users (
+                id, email, password_hash, full_name, role, org_name,
+                phone, is_party_admin, onboarding_status,
+                client_id, subcontractor_id, source_id, beneficiary_id,
+                mfa_enabled, mfa_secret, mfa_enrolled_at, require_mfa,
+                must_change_password, password_set_at, status, session_version,
+                is_active, last_login_at, updated_at, created_at
+            )
+            VALUES (
+                :id, :email, :pw_hash, :full_name, :role, :org_name,
+                :phone, TRUE, :onb,
+                :client_id, :subcontractor_id, :source_id, :beneficiary_id,
+                :mfa_enabled, :mfa_secret, :mfa_enrolled_at, FALSE,
+                FALSE, :now, 'active', 1,
+                TRUE, :now, :now, :now
+            )
+            """,
+            {
+                "id": user_id,
+                "email": email,
+                "pw_hash": pw_hash,
+                "full_name": full_name,
+                "role": canonical_portal,
+                "org_name": org_name,
+                "phone": phone or None,
+                "onb": onboarding_status,
+                "client_id": client_id,
+                "subcontractor_id": subcontractor_id,
+                "source_id": source_id,
+                "beneficiary_id": beneficiary_id,
+                "mfa_enabled": bool(enable_mfa),
+                "mfa_secret": final_mfa_secret,
+                "mfa_enrolled_at": now_iso if enable_mfa else None,
+                "now": now_iso,
+            },
+        )
+        if canonical_portal == "subcontractor_portal" and subcontractor_id:
+            tenant_db.execute(
+                "UPDATE subcontractors SET user_id = :uid WHERE subcontractor_id = :sid",
+                {"uid": user_id, "sid": subcontractor_id},
+            )
+        tenant_db.commit()
+    except ServiceError:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as exc:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        raise ServiceError(500, f"Partner self-registration failed: {exc}")
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor={"sub": user_id, "role": canonical_portal, "canonical_role": canonical_portal},
+        action="partner_self_registered",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=canonical_portal,
+        outcome="allowed",
+        reason=f"Partner self-registered on {canonical_portal} ({onboarding_status}) from {clean_host}.",
+        ip_address=ip_address,
+        metadata={
+            "email": email,
+            "org_name": org_name,
+            "onboarding_status": onboarding_status,
+            "party_type": party_record.get("party_type"),
+            "party_id": party_record.get("party_id"),
+            "mfa_enabled": enable_mfa,
+        },
+    )
+
+    access_token = create_host_bound_token(
+        user_id=user_id,
+        email=email,
+        full_name=full_name,
+        role=canonical_portal,
+        tenant_id=str(tenant_id),
+        tenant_slug=tenant_slug,
+        host=clean_host,
+        client_id=client_id,
+        subcontractor_id=subcontractor_id,
+        source_id=source_id,
+        beneficiary_id=beneficiary_id,
+        session_version=1,
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "portal_role": canonical_portal,
+        "onboarding_status": onboarding_status,
+        "party": party_record,
+        "user": {
+            "id": user_id,
+            "email": email,
+            "full_name": full_name,
+            "phone": phone or None,
+            "role": canonical_portal,
+            "canonical_role": canonical_portal,
+            "org_name": org_name,
+            "is_party_admin": True,
+            "onboarding_status": onboarding_status,
+            "tenant_id": str(tenant_id),
+            "tenant_slug": tenant_slug,
+            "host": clean_host,
+            "status": "active",
+            "is_active": True,
+            "must_change_password": False,
+            "mfa_enabled": bool(enable_mfa),
+            "require_mfa": False,
+            "session_version": 1,
+            "client_id": client_id,
+            "subcontractor_id": subcontractor_id,
+            "source_id": source_id,
+            "beneficiary_id": beneficiary_id,
+        },
+    }
+
+
+def get_my_portal_scope(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Returns strictly the authenticated user's OWN scoped party entity (never sibling parties
+    and never vendor financials) so every portal renders cleanly on immediate login.
+    """
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    role = _actor_role(actor)
+    out: dict[str, Any] = {
+        "role": role,
+        "is_party_admin": _as_bool(actor.get("is_party_admin", False)),
+        "onboarding_status": str(actor.get("onboarding_status") or "approved"),
+        "client": None,
+        "contracts": [],
+        "subcontractor": None,
+        "water_source": None,
+        "facility": None,
+        "beneficiary_hf": None,
+    }
+
+    if role == "client_portal" and actor.get("client_id"):
+        cid = str(actor["client_id"])
+        c = tenant_db.fetch_one(
+            "SELECT * FROM clients WHERE client_id = :cid",
+            {"cid": cid},
+        )
+        if c:
+            out["client"] = dict(c)
+        contracts = tenant_db.fetch_all(
+            "SELECT * FROM contracts WHERE client_id = :cid ORDER BY created_at DESC",
+            {"cid": cid},
+        )
+        out["contracts"] = [dict(r) for r in contracts]
+
+    elif role == "subcontractor_portal" and actor.get("subcontractor_id"):
+        sid = str(actor["subcontractor_id"])
+        s = tenant_db.fetch_one(
+            "SELECT * FROM subcontractors WHERE subcontractor_id = :sid",
+            {"sid": sid},
+        )
+        if s:
+            row = dict(s)
+            bd = row.get("bank_details")
+            if isinstance(bd, str):
+                try:
+                    row["bank_details"] = json.loads(bd)
+                except Exception:
+                    row["bank_details"] = {}
+            out["subcontractor"] = row
+
+    elif role == "water_source_portal" and actor.get("source_id"):
+        src_id = str(actor["source_id"])
+        ws = tenant_db.fetch_one(
+            "SELECT * FROM water_sources WHERE id = :id",
+            {"id": src_id},
+        )
+        if ws:
+            out["water_source"] = project_water_source_for_role(ws, role)
+
+    elif role == "beneficiary_portal" and actor.get("beneficiary_id") is not None:
+        bid = int(actor["beneficiary_id"])
+        hf = tenant_db.fetch_one(
+            """
+            SELECT id, client_id, contract_id, facility_code, name, hub_fo, governorate,
+                   district, destination, category, monthly_liters, duration_months,
+                   focal_point_phone, focal_point_email, onboarding_status, is_active, created_at
+            FROM health_facilities
+            WHERE id = :id
+            """,
+            {"id": bid},
+        )
+        if hf:
+            out["facility"] = dict(hf)
+        if _table_exists_portable(tenant_db, "beneficiaries_hf"):
+            bhf = tenant_db.fetch_one(
+                "SELECT * FROM beneficiaries_hf WHERE facility_id = :id",
+                {"id": bid},
+            )
+            if bhf:
+                out["beneficiary_hf"] = dict(bhf)
+
+    return out
+
+
+def get_own_auth_profile(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    uid = str(actor.get("sub") or actor.get("id") or "").strip()
+    user = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": uid})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+    scope = get_my_portal_scope(tenant_db, tenant_id=tenant_id, actor=actor)
+    return {
+        "user": project_user_safe(user, scope_label=_resolve_scope_label(tenant_db, user)),
+        "scope": scope,
+    }
+
+
+def update_own_auth_profile(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Self-service profile & organization update (`PATCH /api/auth/profile`) with explicit commit().
+    Strictly scoped to the authenticated user's own account and own party entity.
+    """
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    uid = str(actor.get("sub") or actor.get("id") or "").strip()
+    user = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": uid})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+
+    role = _actor_role(actor)
+    now_iso = _now_iso()
+    next_full_name = str(payload.get("full_name") if payload.get("full_name") is not None else user.get("full_name") or "").strip()[:150]
+    if not next_full_name:
+        raise ServiceError(400, "full_name cannot be empty.")
+    next_phone = (
+        str(payload.get("phone") or "").strip()[:64] or None
+        if "phone" in payload
+        else (str(user["phone"]) if user.get("phone") else None)
+    )
+    next_org_name = str(payload.get("org_name") if payload.get("org_name") is not None else user.get("org_name") or "").strip()[:255] or str(user.get("org_name") or "")
+
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET full_name = :fn, phone = :ph, org_name = :org, updated_at = :now
+        WHERE id = :id
+        """,
+        {"fn": next_full_name, "ph": next_phone, "org": next_org_name, "now": now_iso, "id": uid},
+    )
+
+    # Mirror display_name into user_profiles if table exists
+    if _table_exists_portable(tenant_db, "user_profiles"):
+        try:
+            tenant_db.execute(
+                "UPDATE user_profiles SET display_name = :dn, updated_at = :now WHERE user_id = :uid AND tenant_id = :tid",
+                {"dn": next_full_name, "now": now_iso, "uid": uid, "tid": str(tenant_id)},
+            )
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+
+    # Optional party entity update strictly for the user's OWN party
+    party_patch = payload.get("party") if isinstance(payload.get("party"), Mapping) else {}
+    if party_patch:
+        if role == "client_portal" and user.get("client_id"):
+            cid = str(user["client_id"])
+            c_row = tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :cid", {"cid": cid})
+            if c_row:
+                tenant_db.execute(
+                    """
+                    UPDATE clients
+                    SET client_name = :name,
+                        governorate = :gov,
+                        hub_fo = :hub,
+                        contact_phone = :ph,
+                        contact_email = :em,
+                        updated_at = :now
+                    WHERE client_id = :cid
+                    """,
+                    {
+                        "name": str(party_patch.get("client_name") or party_patch.get("organization_name") or c_row.get("client_name") or "").strip()[:255],
+                        "gov": str(party_patch.get("governorate") if "governorate" in party_patch else (c_row.get("governorate") or "")).strip()[:128] or None,
+                        "hub": str(party_patch.get("hub_fo") if "hub_fo" in party_patch else (c_row.get("hub_fo") or "")).strip()[:128] or None,
+                        "ph": str(party_patch.get("contact_phone") if "contact_phone" in party_patch else (c_row.get("contact_phone") or next_phone or "")).strip()[:64] or None,
+                        "em": str(party_patch.get("contact_email") if "contact_email" in party_patch else (c_row.get("contact_email") or "")).strip()[:255] or None,
+                        "now": now_iso,
+                        "cid": cid,
+                    },
+                )
+        elif role == "subcontractor_portal" and user.get("subcontractor_id"):
+            sid = str(user["subcontractor_id"])
+            s_row = tenant_db.fetch_one("SELECT * FROM subcontractors WHERE subcontractor_id = :sid", {"sid": sid})
+            if s_row:
+                cur_bank = s_row.get("bank_details")
+                if isinstance(cur_bank, str):
+                    try:
+                        cur_bank = json.loads(cur_bank)
+                    except Exception:
+                        cur_bank = {}
+                if not isinstance(cur_bank, dict):
+                    cur_bank = {}
+                if isinstance(party_patch.get("bank_details"), Mapping):
+                    cur_bank = {**cur_bank, **{str(k)[:40]: str(v or "")[:160] for k, v in party_patch["bank_details"].items()}}
+                trucks = int(party_patch["truck_count"]) if party_patch.get("truck_count") not in (None, "") else int(s_row.get("truck_count") or 0)
+                tenant_db.execute(
+                    """
+                    UPDATE subcontractors
+                    SET vendor_name = :name,
+                        contact_person = :cp,
+                        phone = :ph,
+                        governorate = :gov,
+                        truck_count = :tc,
+                        tax_id = :tax,
+                        bank_details = :bank,
+                        updated_at = :now
+                    WHERE subcontractor_id = :sid
+                    """,
+                    {
+                        "name": str(party_patch.get("vendor_name") or party_patch.get("company_name") or s_row.get("vendor_name") or "").strip()[:255],
+                        "cp": str(party_patch.get("contact_person") if "contact_person" in party_patch else (s_row.get("contact_person") or next_full_name)).strip()[:150],
+                        "ph": str(party_patch.get("phone") if "phone" in party_patch else (s_row.get("phone") or next_phone or "")).strip()[:64] or None,
+                        "gov": str(party_patch.get("governorate") if "governorate" in party_patch else (s_row.get("governorate") or "")).strip()[:128] or None,
+                        "tc": max(0, trucks),
+                        "tax": str(party_patch.get("tax_id") if "tax_id" in party_patch else (s_row.get("tax_id") or "")).strip()[:100] or None,
+                        "bank": json.dumps(cur_bank),
+                        "now": now_iso,
+                        "sid": sid,
+                    },
+                )
+        elif role == "water_source_portal" and user.get("source_id"):
+            src_id = str(user["source_id"])
+            ws_row = tenant_db.fetch_one("SELECT * FROM water_sources WHERE id = :id", {"id": src_id})
+            if ws_row:
+                cap = float(party_patch["daily_capacity_m3"]) if party_patch.get("daily_capacity_m3") not in (None, "") else float(ws_row.get("daily_capacity_m3") or 0)
+                tenant_db.execute(
+                    """
+                    UPDATE water_sources
+                    SET name = :name,
+                        governorate = :gov,
+                        district = :dist,
+                        owner_name = :oname,
+                        owner_phone = :ophone,
+                        authority_approval_no = :permit,
+                        daily_capacity_m3 = :cap,
+                        updated_at = :now
+                    WHERE id = :id
+                    """,
+                    {
+                        "name": str(party_patch.get("name") or party_patch.get("source_name") or ws_row.get("name") or "").strip()[:255],
+                        "gov": str(party_patch.get("governorate") if "governorate" in party_patch else (ws_row.get("governorate") or "")).strip()[:128],
+                        "dist": str(party_patch.get("district") if "district" in party_patch else (ws_row.get("district") or "")).strip()[:128] or None,
+                        "oname": str(party_patch.get("owner_name") if "owner_name" in party_patch else (ws_row.get("owner_name") or next_full_name)).strip()[:150],
+                        "ophone": str(party_patch.get("owner_phone") if "owner_phone" in party_patch else (ws_row.get("owner_phone") or next_phone or "")).strip()[:64] or None,
+                        "permit": str(party_patch.get("authority_approval_no") if "authority_approval_no" in party_patch else (ws_row.get("authority_approval_no") or "")).strip()[:120] or None,
+                        "cap": _round_3(max(0.0, cap)),
+                        "now": now_iso,
+                        "id": src_id,
+                    },
+                )
+        elif role == "beneficiary_portal" and user.get("beneficiary_id") is not None:
+            bid = int(user["beneficiary_id"])
+            hf_row = tenant_db.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": bid})
+            if hf_row:
+                hf_name = str(party_patch.get("name") or party_patch.get("facility_name") or hf_row.get("name") or "").strip()[:255]
+                hf_gov = str(party_patch.get("governorate") if "governorate" in party_patch else (hf_row.get("governorate") or "")).strip()[:128]
+                hf_dist = str(party_patch.get("district") if "district" in party_patch else (hf_row.get("district") or "")).strip()[:128]
+                hf_phone = str(party_patch.get("focal_point_phone") if "focal_point_phone" in party_patch else (hf_row.get("focal_point_phone") or next_phone or "")).strip()[:64] or None
+                tenant_db.execute(
+                    """
+                    UPDATE health_facilities
+                    SET name = :name, governorate = :gov, district = :dist, focal_point_phone = :ph
+                    WHERE id = :id
+                    """,
+                    {"name": hf_name, "gov": hf_gov, "dist": hf_dist, "ph": hf_phone, "id": bid},
+                )
+                if _table_exists_portable(tenant_db, "beneficiaries_hf"):
+                    tenant_db.execute(
+                        """
+                        UPDATE beneficiaries_hf
+                        SET hf_name = :name, governorate = :gov, district = :dist,
+                            focal_point_name = :fpn, focal_point_phone = :ph, updated_at = :now
+                        WHERE facility_id = :id
+                        """,
+                        {"name": hf_name, "gov": hf_gov, "dist": hf_dist, "fpn": next_full_name, "ph": hf_phone, "now": now_iso, "id": bid},
+                    )
+
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="auth.profile_updated",
+        resource_type="user",
+        resource_id=uid,
+        target_role=role,
+        outcome="allowed",
+        reason="Updated personal profile and organization details.",
+    )
+    updated_user = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": uid}) or {}
+    return {
+        "ok": True,
+        "user": project_user_safe(updated_user, scope_label=_resolve_scope_label(tenant_db, updated_user)),
+        "scope": get_my_portal_scope(tenant_db, tenant_id=tenant_id, actor=actor),
+    }
+
+
+def revoke_own_other_sessions(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    uid = str(actor.get("sub") or actor.get("id") or "").strip()
+    user = tenant_db.fetch_one("SELECT id, role, session_version FROM users WHERE id = :id", {"id": uid})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+    next_sv = int(user.get("session_version") or 1) + 1
+    now_iso = _now_iso()
+    tenant_db.execute(
+        "UPDATE users SET session_version = :sv, updated_at = :now WHERE id = :id",
+        {"sv": next_sv, "now": now_iso, "id": uid},
+    )
+    _sync_profile_session_version(tenant_db, tenant_id=tenant_id, user_id=uid, session_version=next_sv)
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="auth.sessions_revoked",
+        resource_type="user",
+        resource_id=uid,
+        target_role=normalize_role(str(user.get("role") or "")),
+        outcome="allowed",
+        reason=f"User revoked all other active sessions (session_version -> {next_sv}).",
+        metadata={"session_version": next_sv},
+    )
+    return {"ok": True, "session_version": next_sv}
+
+
+def list_own_audit_logs(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    uid = str(actor.get("sub") or actor.get("id") or "").strip()
+    if not uid:
+        return []
+    safe_tid = _safe_uuid_for_pg(tenant_id) if tenant_db.is_sqlalchemy else str(tenant_id)
+    uid_param = _safe_uuid_for_pg(uid) if tenant_db.is_sqlalchemy else str(uid)
+    rows = tenant_db.fetch_all(
+        """
+        SELECT * FROM access_audit_logs
+        WHERE tenant_id = :tid
+          AND (actor_user_id = :uid_val OR (resource_type = 'user' AND resource_id = :uid_str))
+        ORDER BY created_at DESC
+        LIMIT :lim
+        """,
+        {"tid": safe_tid, "uid_val": uid_param, "uid_str": uid, "lim": max(1, min(int(limit), 200))},
+    )
+    return [dict(r) for r in rows]
+
+
+def list_partner_registrations(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    include_all: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Vendor Control Plane: Partner Registrations Queue listing self-registered parties across
+    clients, subcontractors, water_sources, and health_facilities.
+    """
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="partner_registration.list",
+            resource_type="partner_registrations",
+            reason="Only Vendor Admin can view the Partner Registrations Queue.",
+        )
+
+    items: list[dict[str, Any]] = []
+    # Find party admin users created via self-registration (or all party admins)
+    users_rows = tenant_db.fetch_all("SELECT * FROM users ORDER BY created_at DESC")
+    users_by_client: dict[str, dict[str, Any]] = {}
+    users_by_sub: dict[str, dict[str, Any]] = {}
+    users_by_src: dict[str, dict[str, Any]] = {}
+    users_by_ben: dict[int, dict[str, Any]] = {}
+    for u in users_rows:
+        if u.get("client_id") and str(u["client_id"]) not in users_by_client:
+            users_by_client[str(u["client_id"])] = u
+        if u.get("subcontractor_id") and str(u["subcontractor_id"]) not in users_by_sub:
+            users_by_sub[str(u["subcontractor_id"])] = u
+        if u.get("source_id") and str(u["source_id"]) not in users_by_src:
+            users_by_src[str(u["source_id"])] = u
+        if u.get("beneficiary_id") is not None and int(u["beneficiary_id"]) not in users_by_ben:
+            users_by_ben[int(u["beneficiary_id"])] = u
+
+    def _should_include(onb: str, user_row: Optional[dict[str, Any]]) -> bool:
+        if include_all:
+            return True
+        if onb in ("self_registered", "suspended", "rejected"):
+            return True
+        if user_row and _as_bool(user_row.get("is_party_admin", False)):
+            return True
+        return False
+
+    for c in tenant_db.fetch_all("SELECT * FROM clients ORDER BY created_at DESC"):
+        cid = str(c["client_id"])
+        onb = str(c.get("onboarding_status") or "approved")
+        u = users_by_client.get(cid)
+        if not _should_include(onb, u):
+            continue
+        items.append(
+            {
+                "party_type": "client",
+                "portal_role": "client_portal",
+                "party_id": cid,
+                "code": c.get("client_code"),
+                "name": c.get("client_name"),
+                "governorate": c.get("governorate") or c.get("hub_fo") or "",
+                "detail": c.get("hub_fo") or "",
+                "onboarding_status": onb,
+                "entity_status": c.get("status") or "active",
+                "admin_user_id": str(u["id"]) if u else None,
+                "admin_name": u.get("full_name") if u else None,
+                "admin_email": u.get("email") if u else c.get("contact_email"),
+                "admin_phone": (u.get("phone") if u else None) or c.get("contact_phone"),
+                "created_at": str(c.get("created_at") or ""),
+            }
+        )
+
+    for s in tenant_db.fetch_all("SELECT * FROM subcontractors ORDER BY created_at DESC"):
+        sid = str(s["subcontractor_id"])
+        onb = str(s.get("onboarding_status") or "approved")
+        u = users_by_sub.get(sid)
+        if not _should_include(onb, u):
+            continue
+        items.append(
+            {
+                "party_type": "subcontractor",
+                "portal_role": "subcontractor_portal",
+                "party_id": sid,
+                "code": s.get("vendor_code"),
+                "name": s.get("vendor_name"),
+                "governorate": s.get("governorate") or "",
+                "detail": f"{int(s.get('truck_count') or 0)} trucks",
+                "truck_count": int(s.get("truck_count") or 0),
+                "onboarding_status": onb,
+                "entity_status": s.get("status") or "active",
+                "admin_user_id": str(u["id"]) if u else None,
+                "admin_name": (u.get("full_name") if u else None) or s.get("contact_person"),
+                "admin_email": u.get("email") if u else None,
+                "admin_phone": (u.get("phone") if u else None) or s.get("phone"),
+                "created_at": str(s.get("created_at") or ""),
+            }
+        )
+
+    for ws in tenant_db.fetch_all("SELECT * FROM water_sources ORDER BY created_at DESC"):
+        src_id = str(ws["id"])
+        onb = str(ws.get("onboarding_status") or "approved")
+        u = users_by_src.get(src_id)
+        if not _should_include(onb, u):
+            continue
+        items.append(
+            {
+                "party_type": "water_source",
+                "portal_role": "water_source_portal",
+                "party_id": src_id,
+                "code": ws.get("code"),
+                "name": ws.get("name"),
+                "governorate": ws.get("governorate") or "",
+                "detail": f"{float(ws.get('daily_capacity_m3') or 0):.1f} m³/day",
+                "daily_capacity_m3": float(ws.get("daily_capacity_m3") or 0),
+                "onboarding_status": onb,
+                "entity_status": ws.get("approval_status") or "pending_test",
+                "admin_user_id": str(u["id"]) if u else None,
+                "admin_name": (u.get("full_name") if u else None) or ws.get("owner_name"),
+                "admin_email": u.get("email") if u else None,
+                "admin_phone": (u.get("phone") if u else None) or ws.get("owner_phone"),
+                "created_at": str(ws.get("created_at") or ""),
+            }
+        )
+
+    for hf in tenant_db.fetch_all("SELECT * FROM health_facilities ORDER BY created_at DESC"):
+        bid = int(hf["id"])
+        onb = str(hf.get("onboarding_status") or "approved")
+        u = users_by_ben.get(bid)
+        if not _should_include(onb, u):
+            continue
+        items.append(
+            {
+                "party_type": "beneficiary",
+                "portal_role": "beneficiary_portal",
+                "party_id": str(bid),
+                "code": hf.get("facility_code") or f"HF-{bid}",
+                "name": hf.get("name"),
+                "governorate": hf.get("governorate") or hf.get("hub_fo") or "",
+                "detail": hf.get("district") or hf.get("destination") or "",
+                "linked_client_id": str(hf["client_id"]) if hf.get("client_id") else None,
+                "linked_contract_id": str(hf["contract_id"]) if hf.get("contract_id") else None,
+                "linked_lta_rate_id": int(hf["lta_rate_id"]) if hf.get("lta_rate_id") is not None else None,
+                "onboarding_status": onb,
+                "entity_status": "active" if _as_bool(hf.get("is_active", True)) else "inactive",
+                "admin_user_id": str(u["id"]) if u else None,
+                "admin_name": u.get("full_name") if u else None,
+                "admin_email": (u.get("email") if u else None) or hf.get("focal_point_email"),
+                "admin_phone": (u.get("phone") if u else None) or hf.get("focal_point_phone"),
+                "created_at": str(hf.get("created_at") or ""),
+            }
+        )
+
+    items.sort(key=lambda x: (0 if x["onboarding_status"] == "self_registered" else 1, x.get("created_at") or ""), reverse=False)
+    return items
+
+
+def review_partner_registration(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    party_type: str,
+    party_id: str,
+    action: str,
+    payload: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Vendor Admin governance action on a self-registered partner:
+    - action: 'approve' | 'suspend' | 'reject'
+    - Supports linking beneficiary facilities to existing clients/contracts/LTA rates,
+      approving water sources, and activating/suspending associated partner users.
+    """
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    if _actor_role(actor) != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="partner_registration.review",
+            resource_type="partner_registrations",
+            resource_id=party_id,
+            reason="Only Vendor Admin can review partner registrations.",
+        )
+
+    clean_type = str(party_type or "").strip().lower()
+    clean_action = str(action or "").strip().lower()
+    if clean_type not in ("client", "subcontractor", "water_source", "beneficiary"):
+        raise ServiceError(400, f"Invalid party_type '{party_type}'.")
+    if clean_action not in ("approve", "suspend", "reject"):
+        raise ServiceError(400, "action must be 'approve', 'suspend', or 'reject'.")
+
+    opts = dict(payload or {})
+    now_iso = _now_iso()
+    next_onb = {"approve": "approved", "suspend": "suspended", "reject": "rejected"}[clean_action]
+    user_status = "active" if clean_action == "approve" else "suspended"
+    user_active = clean_action == "approve"
+    reason = str(opts.get("reason") or f"Vendor {clean_action}ed {clean_type} registration.").strip()[:400]
+
+    if clean_type == "client":
+        row = tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :id", {"id": party_id})
+        if not row:
+            raise ServiceError(404, "Client registration not found.")
+        c_status = "active" if clean_action == "approve" else ("suspended" if clean_action == "suspend" else "inactive")
+        tenant_db.execute(
+            "UPDATE clients SET onboarding_status = :onb, status = :st, updated_at = :now WHERE client_id = :id",
+            {"onb": next_onb, "st": c_status, "now": now_iso, "id": party_id},
+        )
+        tenant_db.execute(
+            """
+            UPDATE users
+            SET onboarding_status = :onb, status = :ust, is_active = :uact,
+                session_version = session_version + :bump, updated_at = :now
+            WHERE client_id = :id AND role IN ('client_portal', 'client', 'client_who')
+            """,
+            {"onb": next_onb, "ust": user_status, "uact": user_active, "bump": 0 if user_active else 1, "now": now_iso, "id": party_id},
+        )
+        # Optional: create/link an active contract when approving
+        if clean_action == "approve" and opts.get("contract_ref"):
+            cref = str(opts["contract_ref"]).strip()[:64]
+            cname = str(opts.get("contract_name") or f"{row.get('client_name')} LTA").strip()[:255]
+            existing_c = tenant_db.fetch_one(
+                "SELECT contract_id FROM contracts WHERE client_id = :cid AND contract_ref = :ref",
+                {"cid": party_id, "ref": cref},
+            )
+            if not existing_c:
+                tenant_db.execute(
+                    """
+                    INSERT INTO contracts (contract_id, tenant_id, client_id, contract_ref, contract_name, currency, status, created_at)
+                    VALUES (:id, :tid, :cid, :ref, :name, 'USD', 'active', :now)
+                    """,
+                    {"id": str(uuid.uuid4()), "tid": str(tenant_id), "cid": party_id, "ref": cref, "name": cname, "now": now_iso},
+                )
+
+    elif clean_type == "subcontractor":
+        row = tenant_db.fetch_one("SELECT * FROM subcontractors WHERE subcontractor_id = :id", {"id": party_id})
+        if not row:
+            raise ServiceError(404, "Subcontractor registration not found.")
+        s_status = "active" if clean_action == "approve" else ("suspended" if clean_action == "suspend" else "inactive")
+        tenant_db.execute(
+            "UPDATE subcontractors SET onboarding_status = :onb, status = :st, updated_at = :now WHERE subcontractor_id = :id",
+            {"onb": next_onb, "st": s_status, "now": now_iso, "id": party_id},
+        )
+        tenant_db.execute(
+            """
+            UPDATE users
+            SET onboarding_status = :onb, status = :ust, is_active = :uact,
+                session_version = session_version + :bump, updated_at = :now
+            WHERE subcontractor_id = :id AND role IN ('subcontractor_portal', 'subcontractor')
+            """,
+            {"onb": next_onb, "ust": user_status, "uact": user_active, "bump": 0 if user_active else 1, "now": now_iso, "id": party_id},
+        )
+
+    elif clean_type == "water_source":
+        row = tenant_db.fetch_one("SELECT * FROM water_sources WHERE id = :id", {"id": party_id})
+        if not row:
+            raise ServiceError(404, "Water source registration not found.")
+        ws_status = "approved" if clean_action == "approve" else ("suspended" if clean_action == "suspend" else "rejected")
+        permit = str(opts.get("authority_approval_no") or row.get("authority_approval_no") or "").strip()[:120] or None
+        tenant_db.execute(
+            """
+            UPDATE water_sources
+            SET onboarding_status = :onb, approval_status = :st, authority_approval_no = :permit, updated_at = :now
+            WHERE id = :id
+            """,
+            {"onb": next_onb, "st": ws_status, "permit": permit, "now": now_iso, "id": party_id},
+        )
+        tenant_db.execute(
+            """
+            UPDATE users
+            SET onboarding_status = :onb, status = :ust, is_active = :uact,
+                session_version = session_version + :bump, updated_at = :now
+            WHERE source_id = :id AND role = 'water_source_portal'
+            """,
+            {"onb": next_onb, "ust": user_status, "uact": user_active, "bump": 0 if user_active else 1, "now": now_iso, "id": party_id},
+        )
+
+    elif clean_type == "beneficiary":
+        bid = int(party_id)
+        row = tenant_db.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": bid})
+        if not row:
+            raise ServiceError(404, "Beneficiary facility registration not found.")
+        link_client_id = str(opts.get("client_id") or row.get("client_id") or "").strip() or None
+        link_contract_id = str(opts.get("contract_id") or row.get("contract_id") or "").strip() or None
+        link_lta_rate_id = (
+            int(opts["lta_rate_id"])
+            if opts.get("lta_rate_id") not in (None, "")
+            else (int(row["lta_rate_id"]) if row.get("lta_rate_id") is not None else None)
+        )
+        hf_active = clean_action == "approve"
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET onboarding_status = :onb, is_active = :act,
+                client_id = :cid, contract_id = :ctid, lta_rate_id = :lid
+            WHERE id = :id
+            """,
+            {"onb": next_onb, "act": hf_active, "cid": link_client_id, "ctid": link_contract_id, "lid": link_lta_rate_id, "id": bid},
+        )
+        if _table_exists_portable(tenant_db, "beneficiaries_hf"):
+            bhf_status = "active" if hf_active else ("suspended" if clean_action == "suspend" else "inactive")
+            tenant_db.execute(
+                """
+                UPDATE beneficiaries_hf
+                SET onboarding_status = :onb, status = :st, client_id = :cid, updated_at = :now
+                WHERE facility_id = :id
+                """,
+                {"onb": next_onb, "st": bhf_status, "cid": link_client_id, "now": now_iso, "id": bid},
+            )
+        tenant_db.execute(
+            """
+            UPDATE users
+            SET onboarding_status = :onb, status = :ust, is_active = :uact,
+                client_id = COALESCE(:cid, client_id),
+                session_version = session_version + :bump, updated_at = :now
+            WHERE beneficiary_id = :id AND role = 'beneficiary_portal'
+            """,
+            {"onb": next_onb, "ust": user_status, "uact": user_active, "cid": link_client_id, "bump": 0 if user_active else 1, "now": now_iso, "id": bid},
+        )
+
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action=f"partner_registration.{clean_action}d",
+        resource_type=clean_type,
+        resource_id=str(party_id),
+        outcome="allowed",
+        reason=reason,
+        metadata={"party_type": clean_type, "party_id": str(party_id), "onboarding_status": next_onb, "links": opts},
+    )
+    return {
+        "ok": True,
+        "party_type": clean_type,
+        "party_id": str(party_id),
+        "onboarding_status": next_onb,
+        "action": clean_action,
     }

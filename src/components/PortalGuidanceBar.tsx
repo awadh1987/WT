@@ -78,7 +78,7 @@ export function PortalGuidanceBar({
         { id: 'fleet', labelKey: 'guide.sub.fleet', descKey: 'guide.sub.fleetDesc', done: hasTankers, actionTab: 'subcontractor-home' },
         { id: 'rates', labelKey: 'guide.sub.rates', descKey: 'guide.sub.ratesDesc', done: workspace.subcontractorRates.length > 0, actionTab: 'workbook' },
         { id: 'log', labelKey: 'guide.sub.log', descKey: 'guide.sub.logDesc', done: hasDeliveries, actionTab: 'matrix' },
-        { id: 'payout', labelKey: 'guide.sub.payout', descKey: 'guide.sub.payoutDesc', done: hasVerifiedDeliveries, actionTab: 'sub-invoices' },
+        { id: 'payout', labelKey: 'guide.sub.payout', descKey: 'guide.sub.payoutDesc', done: hasVerifiedDeliveries, actionTab: 'subcontractor-home' },
       ];
     }
 
