@@ -382,6 +382,12 @@ def ensure_tenant_schema_upgrades(tenant_db: DBAdapter) -> None:
         tenant_db.execute(stmt)
     tenant_db.commit()
 
+    # Also apply native workbook-aligned tables (`budget_lines`, `subcontractor_contracts`,
+    # `subcontractor_rate_lines`, `waybill_trip_logs`).
+    import workbooks_service as wb_svc
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+
 
 # ---------------------------------------------------------------------------
 # 2. Multi-Currency & YER Dual-Regime FX Snapshot Engine

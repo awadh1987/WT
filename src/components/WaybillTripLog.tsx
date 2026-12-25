@@ -1,21 +1,180 @@
-import { useMemo, useState } from 'react';
-import { CheckCircle2, ClipboardList, Download, Search, ShieldAlert, XCircle } from 'lucide-react';
-import { TenantWorkspaceData } from '../types/erp';
-import { ToolScope, buildWaybillTripLog } from '../utils/operationalTools';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  ClipboardList,
+  Download,
+  Droplets,
+  Lock,
+  Plus,
+  Search,
+  ShieldAlert,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { DailyDelivery, TenantWorkspaceData } from '../types/erp';
+import { ToolScope, WaybillLogRow, buildWaybillTripLog } from '../utils/operationalTools';
 import { useI18n } from '../i18n/I18nContext';
+import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+
+interface NativeWaybillRecord {
+  id: number;
+  delivery_date: string;
+  waybill_dn_no: string;
+  facility_id: number;
+  facility_name: string;
+  subcontractor_id?: string | null;
+  truck_plate?: string;
+  driver_name_phone?: string;
+  qty_delivered_liters: number;
+  frc_chlorine_mg_l?: number | null;
+  tanker_clean?: boolean | number;
+  receiver_sign_status: 'Pending' | 'Signed' | 'Rejected';
+  receiver_signed_by?: string | null;
+  receiver_signed_at?: string | null;
+  receiver_locked?: boolean | number;
+  source_confirmed_liters?: number | null;
+  source_frc_mg_l?: number | null;
+  source_confirmed_by?: string | null;
+  remarks?: string | null;
+}
 
 interface WaybillTripLogProps {
   workspace: TenantWorkspaceData;
   scope: ToolScope;
   onLogExport?: (resourceId: string) => void;
+  onUpsertDelivery?: (payload: Omit<DailyDelivery, 'id'>) => void;
 }
 
-export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLogProps) {
+export function WaybillTripLog({
+  workspace,
+  scope,
+  onLogExport,
+  onUpsertDelivery,
+}: WaybillTripLogProps) {
   const { t } = useI18n();
+  const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'verified' | 'pending' | 'rejected' | 'frc_alert'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'verified' | 'pending' | 'rejected' | 'frc_alert'
+  >('all');
+  const [nativeRows, setNativeRows] = useState<NativeWaybillRecord[]>([]);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
-  const allRows = useMemo(() => buildWaybillTripLog(workspace, scope), [workspace, scope]);
+  // Add Waybill form fields matching WAC_Subcontractor_Water_Trucking_Template-v1 Sheet 5
+  const [wbDate, setWbDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [wbNo, setWbNo] = useState(() => `DN-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-01`);
+  const [wbFacilityId, setWbFacilityId] = useState<number>(workspace.facilities[0]?.id ?? 0);
+  const [wbPlate, setWbPlate] = useState('');
+  const [wbDriver, setWbDriver] = useState('');
+  const [wbQtyLiters, setWbQtyLiters] = useState('20000');
+  const [wbFrc, setWbFrc] = useState('0.40');
+  const [wbClean, setWbClean] = useState(true);
+  const [wbRemarks, setWbRemarks] = useState('');
+
+  // Water source fill confirmation inline state
+  const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  const [sourceLiters, setSourceLiters] = useState('20000');
+  const [sourceFrc, setSourceFrc] = useState('0.45');
+
+  const canCreateWaybill =
+    scope.role === 'vendor_admin' || scope.role === 'subcontractor_portal';
+  const canSignReceipt =
+    scope.role === 'beneficiary_portal' ||
+    scope.role === 'client_portal' ||
+    scope.role === 'vendor_admin';
+  const canConfirmSource =
+    scope.role === 'water_source_portal' || scope.role === 'vendor_admin';
+
+  const loadNativeWaybills = useCallback(async () => {
+    try {
+      const res = await fetch('/api/workbooks/v1/waybills', {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as NativeWaybillRecord[];
+      if (Array.isArray(data)) {
+        setNativeRows(data);
+      }
+    } catch {
+      // Offline/preview fallback silently uses projected workspace rows
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadNativeWaybills();
+  }, [loadNativeWaybills]);
+
+  useEffect(() => {
+    if (!wbFacilityId && workspace.facilities.length > 0) {
+      setWbFacilityId(workspace.facilities[0].id);
+    }
+  }, [wbFacilityId, workspace.facilities]);
+
+  const workspaceRows = useMemo(() => buildWaybillTripLog(workspace, scope), [workspace, scope]);
+
+  type EnrichedRow = WaybillLogRow & {
+    nativeId?: number;
+    driverNamePhone?: string;
+    tankerClean?: boolean;
+    receiverLocked?: boolean;
+    sourceConfirmedLiters?: number | null;
+    sourceFrcMgL?: number | null;
+  };
+
+  const allRows: EnrichedRow[] = useMemo(() => {
+    const merged: EnrichedRow[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const nr of nativeRows) {
+      const dateStr = String(nr.delivery_date || '').slice(0, 10);
+      const key = `${nr.waybill_dn_no}|${dateStr}`;
+      seenKeys.add(key);
+      const frc =
+        nr.frc_chlorine_mg_l !== null && nr.frc_chlorine_mg_l !== undefined
+          ? Number(nr.frc_chlorine_mg_l)
+          : undefined;
+      const signStatus = nr.receiver_sign_status || 'Pending';
+      merged.push({
+        rowId: `native-wb-${nr.id}`,
+        nativeId: nr.id,
+        recordKind: 'delivery',
+        date: dateStr,
+        waybillRef: nr.waybill_dn_no,
+        siteLabel: nr.facility_name || `Facility #${nr.facility_id}`,
+        plateNo: nr.truck_plate || undefined,
+        driverNamePhone: nr.driver_name_phone || undefined,
+        volumeReceivedL: Number(nr.qty_delivered_liters || 0),
+        deliveredM3: Number(nr.qty_delivered_liters || 0) / 1000,
+        frcMgL: frc,
+        frcInSpec: frc !== undefined ? frc >= 0.2 && frc <= 0.5 : undefined,
+        tankerClean: Boolean(nr.tanker_clean ?? true),
+        podSigned: signStatus === 'Signed',
+        receiverLocked: Boolean(nr.receiver_locked) || signStatus !== 'Pending',
+        sourceConfirmedLiters: nr.source_confirmed_liters ?? null,
+        sourceFrcMgL: nr.source_frc_mg_l ?? null,
+        status:
+          signStatus === 'Signed'
+            ? 'verified'
+            : signStatus === 'Rejected'
+              ? 'rejected'
+              : 'pending',
+        remarks: nr.remarks || undefined,
+      });
+    }
+
+    for (const wr of workspaceRows) {
+      const key = `${wr.waybillRef}|${wr.date}`;
+      if (!seenKeys.has(key)) {
+        merged.push(wr);
+      }
+    }
+    return merged.sort((a, b) => b.date.localeCompare(a.date));
+  }, [nativeRows, workspaceRows]);
 
   const showClientCol = scope.role === 'vendor_admin' || scope.role === 'client_portal';
   const showTruckCol = scope.role === 'vendor_admin' || scope.role === 'subcontractor_portal';
@@ -49,6 +208,7 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
         r.waybillRef.toLowerCase().includes(q) ||
         r.siteLabel.toLowerCase().includes(q) ||
         (r.plateNo ?? '').toLowerCase().includes(q) ||
+        (r.driverNamePhone ?? '').toLowerCase().includes(q) ||
         (r.sourceCode ?? '').toLowerCase().includes(q) ||
         (r.clientCode ?? '').toLowerCase().includes(q) ||
         (r.subcontractorCode ?? '').toLowerCase().includes(q) ||
@@ -67,21 +227,196 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
     [allRows],
   );
 
+  async function handleCreateWaybill(e: FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    setActionMsg(null);
+    const qty = Math.round(Number(wbQtyLiters) || 0);
+    const frc = wbFrc.trim() ? Number(wbFrc) : null;
+    if (!wbFacilityId) {
+      setFormError('Select a health facility first.');
+      return;
+    }
+    if (!wbNo.trim()) {
+      setFormError('Waybill / DN Number is required.');
+      return;
+    }
+    if (qty <= 0) {
+      setFormError('Qty Delivered (Liters) must be greater than 0.');
+      return;
+    }
+    if (frc !== null && (!Number.isFinite(frc) || frc < 0 || frc > 5)) {
+      setFormError('Chlorine (FRC mg/L) must be between 0.0 and 5.0.');
+      return;
+    }
+    const fac = workspace.facilities.find((f) => f.id === wbFacilityId);
+
+    await runLocked('create-waybill', async () => {
+      await runWithFeedback(
+        async () => {
+          const payload = {
+            delivery_date: wbDate,
+            waybill_dn_no: wbNo.trim(),
+            facility_id: wbFacilityId,
+            facility_name: fac?.name ?? `Facility #${wbFacilityId}`,
+            subcontractor_id: scope.subcontractorId || undefined,
+            truck_plate: wbPlate.trim(),
+            driver_name_phone: wbDriver.trim(),
+            qty_delivered_liters: qty,
+            frc_chlorine_mg_l: frc,
+            tanker_clean: wbClean,
+            remarks: wbRemarks.trim() || undefined,
+          };
+          const res = await fetch('/api/workbooks/v1/waybills', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              'Idempotency-Key': createIdempotencyKey('/api/workbooks/v1/waybills'),
+            },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { detail?: string };
+            throw new Error(err.detail || `HTTP ${res.status} creating waybill.`);
+          }
+          const created = (await res.json()) as NativeWaybillRecord;
+          setNativeRows((prev) => [created, ...prev]);
+          // Sync immediately into local 365-day Daily Delivery Log matrix
+          onUpsertDelivery?.({
+            clientId: fac?.clientId,
+            contractId: fac?.contractId,
+            facilityId: wbFacilityId,
+            subcontractorId: scope.subcontractorId,
+            deliveryDate: wbDate,
+            qtyLiters: qty,
+            deliveredM3: qty / 1000,
+            waybillNo: wbNo.trim(),
+            truckPlate: wbPlate.trim() || 'TBD',
+            driverName: wbDriver.trim() || 'TBD',
+            frcChlorinePpm: frc,
+            frcMgL: frc,
+            tankerClean: wbClean,
+            podSigned: false,
+            status: 'Pending',
+            remarks: wbRemarks.trim() || undefined,
+          });
+          setShowAddForm(false);
+          setWbRemarks('');
+          setActionMsg(`Logged Waybill ${wbNo.trim()} and synced to 365-day Daily Delivery Log.`);
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Waybill ${wbNo.trim()} logged & synced`,
+        },
+      ).catch((err) => {
+        setFormError(err instanceof Error ? err.message : 'Failed to log waybill.');
+      });
+    });
+  }
+
+  async function handleSignWaybill(waybillId: number, decision: 'Signed' | 'Rejected') {
+    setActionMsg(null);
+    setFormError(null);
+    await runLocked(`sign-wb-${waybillId}`, async () => {
+      await runWithFeedback(
+        async () => {
+          const res = await fetch(`/api/workbooks/v1/waybills/${waybillId}/sign`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({ decision }),
+          });
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { detail?: string };
+            throw new Error(err.detail || `HTTP ${res.status} signing waybill.`);
+          }
+          const updated = (await res.json()) as NativeWaybillRecord;
+          setNativeRows((prev) => prev.map((r) => (r.id === waybillId ? updated : r)));
+          setActionMsg(`Waybill ${updated.waybill_dn_no} marked ${decision} (locked).`);
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Receipt ${decision.toLowerCase()}`,
+        },
+      ).catch((err) => {
+        setFormError(err instanceof Error ? err.message : 'Unable to sign waybill.');
+      });
+    });
+  }
+
+  async function handleConfirmSourceFill(waybillId: number) {
+    setActionMsg(null);
+    setFormError(null);
+    const liters = Math.round(Number(sourceLiters) || 0);
+    const frc = sourceFrc.trim() ? Number(sourceFrc) : null;
+    if (liters <= 0) {
+      setFormError('Confirmed fill liters must be greater than 0.');
+      return;
+    }
+    await runLocked(`src-wb-${waybillId}`, async () => {
+      await runWithFeedback(
+        async () => {
+          const res = await fetch(`/api/workbooks/v1/waybills/${waybillId}/source-confirm`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({
+              source_confirmed_liters: liters,
+              source_frc_mg_l: frc,
+            }),
+          });
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { detail?: string };
+            throw new Error(err.detail || `HTTP ${res.status} confirming source fill.`);
+          }
+          const updated = (await res.json()) as NativeWaybillRecord;
+          setNativeRows((prev) => prev.map((r) => (r.id === waybillId ? updated : r)));
+          setConfirmingId(null);
+          setActionMsg(`Confirmed water source fill (${liters.toLocaleString()} L) on ${updated.waybill_dn_no}.`);
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: 'Source fill confirmed',
+        },
+      ).catch((err) => {
+        setFormError(err instanceof Error ? err.message : 'Unable to confirm source fill.');
+      });
+    });
+  }
+
   function handleExportCsv() {
     const headers = [
       'Date',
-      'Waybill_Ref',
+      'Waybill_DN_No',
       ...(showClientCol ? ['Client'] : []),
-      'Site',
+      'Health_Facility',
       ...(showVendorCol ? ['Subcontractor'] : []),
       ...(showSourceCol ? ['Source_Code'] : []),
-      ...(showTruckCol ? ['Plate_No'] : []),
+      ...(showTruckCol ? ['Truck_Plate', 'Driver_Name_Phone'] : []),
+      'Qty_Delivered_Liters',
       'Volume_m3',
       'FRC_mg_L',
-      'Turbidity_NTU',
+      'Tanker_Clean',
       ...(showSealIds ? ['Top_Hatch_Seal', 'Valve_Seal'] : []),
-      'PoD_Signed',
-      'Status',
+      'Receiver_Sign_Status',
+      'Remarks',
     ];
     const lines = filtered.map((r) => [
       r.date,
@@ -90,13 +425,14 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
       `"${r.siteLabel}"`,
       ...(showVendorCol ? [`"${r.subcontractorCode ?? ''}"`] : []),
       ...(showSourceCol ? [`"${r.sourceCode ?? ''}"`] : []),
-      ...(showTruckCol ? [`"${r.plateNo ?? ''}"`] : []),
+      ...(showTruckCol ? [`"${r.plateNo ?? ''}"`, `"${r.driverNamePhone ?? ''}"`] : []),
+      Math.round(r.volumeReceivedL),
       r.deliveredM3.toFixed(2),
       r.frcMgL !== undefined ? r.frcMgL.toFixed(2) : '',
-      r.turbidityNtu !== undefined ? r.turbidityNtu.toFixed(2) : '',
+      r.tankerClean === false ? 'NO' : 'YES',
       ...(showSealIds ? [`"${r.topHatchSealId ?? ''}"`, `"${r.dischargeValveSealId ?? ''}"`] : []),
-      r.podSigned ? 'YES' : 'NO',
-      r.status,
+      r.podSigned ? 'Signed' : r.status,
+      `"${(r.remarks ?? '').replace(/"/g, '""')}"`,
     ]);
     const csv = [headers.join(','), ...lines.map((l) => l.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -116,6 +452,9 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <ClipboardList className="w-4 h-4 text-[#1E8FBC]" aria-hidden="true" />
             <span className="dir-ltr">{scope.role}</span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-sky-300">
+              v1 Sheet 5 · Synced to 365-Day Matrix
+            </span>
           </div>
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
             {t('tool.waybill.title')}
@@ -123,16 +462,177 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
           <p className="text-xs text-slate-400 max-w-3xl">{t('tool.waybill.subtitle')}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap print:hidden"
-          style={{ backgroundColor: 'var(--brand-primary)' }}
-        >
-          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-          Export CSV
-        </button>
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
+          {canCreateWaybill && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddForm((v) => !v);
+                setFormError(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              Log Waybill / Trip
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            Export CSV
+          </button>
+        </div>
       </div>
+
+      {formError && (
+        <div className="rounded-md border border-red-700/70 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200">
+          {formError}
+        </div>
+      )}
+      {actionMsg && (
+        <div className="rounded-md border border-emerald-700/60 bg-emerald-950/40 px-3.5 py-2.5 text-xs text-emerald-200">
+          {actionMsg}
+        </div>
+      )}
+
+      {/* Native v1 Sheet 5 Waybill & Trip Entry Form */}
+      {showAddForm && canCreateWaybill && (
+        <form
+          onSubmit={handleCreateWaybill}
+          className="rounded-lg border border-sky-800/60 bg-[#0F172A] p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-100">
+              New Waybill &amp; Trip Log Entry (Auto-syncs to 365-Day Matrix &amp; Periodic Reports)
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="text-slate-400 hover:text-white"
+              aria-label="Close form"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-slate-400">Delivery Date *</span>
+              <input
+                type="date"
+                required
+                value={wbDate}
+                onChange={(e) => setWbDate(e.target.value)}
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Waybill / DN Number *</span>
+              <input
+                type="text"
+                required
+                value={wbNo}
+                onChange={(e) => setWbNo(e.target.value)}
+                placeholder="DN-260301-01"
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Health Facility *</span>
+              <select
+                required
+                value={wbFacilityId}
+                onChange={(e) => setWbFacilityId(Number(e.target.value))}
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+              >
+                {workspace.facilities.length === 0 ? (
+                  <option value={0}>No facilities registered</option>
+                ) : (
+                  workspace.facilities.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name} ({f.destination})
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Qty Delivered (Liters) *</span>
+              <input
+                type="number"
+                dir="ltr"
+                min={500}
+                step={500}
+                required
+                value={wbQtyLiters}
+                onChange={(e) => setWbQtyLiters(e.target.value)}
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono tabular-nums"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Truck Plate Number</span>
+              <input
+                type="text"
+                value={wbPlate}
+                onChange={(e) => setWbPlate(e.target.value)}
+                placeholder="ADN-4421"
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Driver Name &amp; Phone</span>
+              <input
+                type="text"
+                value={wbDriver}
+                onChange={(e) => setWbDriver(e.target.value)}
+                placeholder="Saleh Naji · +967 77..."
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Chlorine (FRC mg/L)</span>
+              <input
+                type="number"
+                dir="ltr"
+                min={0}
+                max={5}
+                step={0.05}
+                value={wbFrc}
+                onChange={(e) => setWbFrc(e.target.value)}
+                className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono tabular-nums"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-slate-200 self-end pb-2">
+              <input
+                type="checkbox"
+                checked={wbClean}
+                onChange={(e) => setWbClean(e.target.checked)}
+              />
+              Tanker Clean? (Yes/No)
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <input
+              type="text"
+              value={wbRemarks}
+              onChange={(e) => setWbRemarks(e.target.value)}
+              placeholder="Remarks / field notes (optional)"
+              className="flex-1 min-w-[220px] px-3 py-2 text-xs rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+            />
+            <button
+              type="submit"
+              disabled={isLocked('create-waybill')}
+              className="px-4 py-2 text-xs font-medium text-white rounded-md disabled:opacity-50"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              Save Waybill &amp; Sync Matrix
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Summary Strip */}
       <section
@@ -185,7 +685,7 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
             aria-label="Search waybill log"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search waybill, site, date, seal..."
+            placeholder="Search waybill, site, date, driver, plate..."
             className="w-full pl-9 pr-3 py-2 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500"
           />
         </div>
@@ -225,17 +725,17 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
             <thead>
               <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
                 <th className="py-2.5 px-3">Date</th>
-                <th className="py-2.5 px-3">Waybill / Ref</th>
+                <th className="py-2.5 px-3">Waybill / DN No.</th>
                 {showClientCol && <th className="py-2.5 px-2.5">Client</th>}
-                <th className="py-2.5 px-3">Site / Destination</th>
+                <th className="py-2.5 px-3">Health Facility</th>
                 {showVendorCol && <th className="py-2.5 px-2.5">Vendor</th>}
-                {showSourceCol && <th className="py-2.5 px-2.5">Source</th>}
-                {showTruckCol && <th className="py-2.5 px-2.5">Tanker</th>}
-                <th className="py-2.5 px-2.5 text-right">m³</th>
+                {showSourceCol && <th className="py-2.5 px-2.5">Source / Fill</th>}
+                {showTruckCol && <th className="py-2.5 px-2.5">Truck &amp; Driver</th>}
+                <th className="py-2.5 px-2.5 text-right">Qty (L / m³)</th>
                 <th className="py-2.5 px-2.5 text-right">FRC</th>
-                {showSealIds && <th className="py-2.5 px-2.5">Seals</th>}
+                {showSealIds && <th className="py-2.5 px-2.5">Clean / Seals</th>}
                 <th className="py-2.5 px-2.5 text-center">PoD</th>
-                <th className="py-2.5 px-3">Status</th>
+                <th className="py-2.5 px-3">Status &amp; Sign-Off</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -273,23 +773,44 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
                       </td>
                     )}
                     {showSourceCol && (
-                      <td className="py-2.5 px-2.5 font-mono text-slate-300 whitespace-nowrap">
-                        {row.sourceCode ?? '—'}
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                        {row.sourceConfirmedLiters ? (
+                          <span className="text-sky-300">
+                            {row.sourceConfirmedLiters.toLocaleString()} L
+                            {row.sourceFrcMgL !== null && row.sourceFrcMgL !== undefined
+                              ? ` · ${Number(row.sourceFrcMgL).toFixed(2)}`
+                              : ''}
+                          </span>
+                        ) : (
+                          row.sourceCode ?? '—'
+                        )}
                       </td>
                     )}
                     {showTruckCol && (
-                      <td className="py-2.5 px-2.5 font-mono text-slate-300 whitespace-nowrap">
-                        {row.plateNo ?? '—'}
+                      <td className="py-2.5 px-2.5 text-slate-300 whitespace-nowrap">
+                        <div className="font-mono">{row.plateNo ?? '—'}</div>
+                        {row.driverNamePhone && (
+                          <div className="text-[10px] text-slate-400">{row.driverNamePhone}</div>
+                        )}
                       </td>
                     )}
-                    <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-100 whitespace-nowrap">
-                      {row.deliveredM3.toFixed(1)}
+                    <td
+                      dir="ltr"
+                      className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-100 whitespace-nowrap"
+                    >
+                      <div>{Math.round(row.volumeReceivedL).toLocaleString('en-US')} L</div>
+                      <div className="text-[10px] text-slate-400">{row.deliveredM3.toFixed(1)} m³</div>
                     </td>
-                    <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                    <td
+                      dir="ltr"
+                      className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap"
+                    >
                       {row.frcMgL !== undefined ? (
                         <span
                           className={`inline-flex items-center gap-1 ${
-                            row.frcInSpec === false ? 'text-amber-400 font-semibold' : 'text-emerald-400'
+                            row.frcInSpec === false
+                              ? 'text-amber-400 font-semibold'
+                              : 'text-emerald-400'
                           }`}
                         >
                           {row.frcInSpec === false && (
@@ -308,7 +829,9 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
                             {row.topHatchSealId ?? '—'} / {row.dischargeValveSealId ?? '—'}
                           </span>
                         ) : (
-                          <span className="text-slate-500">—</span>
+                          <span className={row.tankerClean === false ? 'text-red-400' : 'text-emerald-300'}>
+                            {row.tankerClean === false ? 'Dirty' : 'Clean'}
+                          </span>
                         )}
                       </td>
                     )}
@@ -325,18 +848,90 @@ export function WaybillTripLog({ workspace, scope, onLogExport }: WaybillTripLog
                         />
                       )}
                     </td>
-                    <td className="py-2.5 px-3 capitalize whitespace-nowrap">
-                      <span
-                        className={
-                          row.status === 'verified' || row.status === 'confirmed'
-                            ? 'text-emerald-400'
-                            : row.status === 'rejected'
-                              ? 'text-red-400'
-                              : 'text-amber-300'
-                        }
-                      >
-                        {row.status.replace(/_/g, ' ')}
-                      </span>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`capitalize ${
+                            row.status === 'verified' || row.status === 'confirmed'
+                              ? 'text-emerald-400'
+                              : row.status === 'rejected'
+                                ? 'text-red-400'
+                                : 'text-amber-300'
+                          }`}
+                        >
+                          {row.status.replace(/_/g, ' ')}
+                        </span>
+                        {row.receiverLocked && (
+                          <span
+                            title="Single-verification lock active"
+                            className="inline-flex items-center gap-0.5 text-[10px] text-slate-400"
+                          >
+                            <Lock className="w-3 h-3" />
+                          </span>
+                        )}
+                        {row.nativeId && canSignReceipt && !row.receiverLocked && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isLocked(`sign-wb-${row.nativeId}`)}
+                              onClick={() => void handleSignWaybill(row.nativeId!, 'Signed')}
+                              className="px-2 py-0.5 text-[10px] font-medium rounded bg-emerald-950/70 border border-emerald-700/70 text-emerald-200 hover:bg-emerald-900/70"
+                            >
+                              Sign
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLocked(`sign-wb-${row.nativeId}`)}
+                              onClick={() => void handleSignWaybill(row.nativeId!, 'Rejected')}
+                              className="px-2 py-0.5 text-[10px] font-medium rounded bg-red-950/60 border border-red-800/60 text-red-200 hover:bg-red-900/70"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        )}
+                        {row.nativeId && canConfirmSource && !row.sourceConfirmedLiters && (
+                          confirmingId === row.nativeId ? (
+                            <div className="inline-flex items-center gap-1">
+                              <input
+                                type="number"
+                                dir="ltr"
+                                value={sourceLiters}
+                                onChange={(e) => setSourceLiters(e.target.value)}
+                                className="w-16 px-1 py-0.5 text-[10px] bg-[#0B1120] border border-slate-700 rounded text-slate-100 font-mono"
+                                aria-label="Fill liters"
+                              />
+                              <input
+                                type="number"
+                                dir="ltr"
+                                step={0.05}
+                                value={sourceFrc}
+                                onChange={(e) => setSourceFrc(e.target.value)}
+                                className="w-12 px-1 py-0.5 text-[10px] bg-[#0B1120] border border-slate-700 rounded text-slate-100 font-mono"
+                                aria-label="Source FRC"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmSourceFill(row.nativeId!)}
+                                className="px-1.5 py-0.5 text-[10px] rounded bg-sky-700 text-white"
+                              >
+                                OK
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmingId(row.nativeId!);
+                                setSourceLiters(String(Math.round(row.volumeReceivedL) || 20000));
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded bg-sky-950/70 border border-sky-700/60 text-sky-200 hover:bg-sky-900/60"
+                            >
+                              <Droplets className="w-3 h-3" />
+                              Confirm Fill
+                            </button>
+                          )
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))

@@ -1,0 +1,1952 @@
+"""
+Native Workbook-Aligned Core Module:
+- WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx (Budget Ledger + Locked 28 LTA Rates)
+- WAC_Subcontractor_Water_Trucking_Template-v1.xlsx (Subcontractor Contracts, Rate Cards, Waybill & Trip Log)
+
+Provides:
+1. Idempotent PostgreSQL & SQLite schema migrations (`budget_lines`, `subcontractor_contracts`,
+   `subcontractor_rate_lines`, `waybill_trip_logs`).
+2. Exact server-side formula engines matching `v9_2` and `v1` Excel workbooks to the cent.
+3. Party-scoped field-level write allowlists (`403 Forbidden` on unauthorized fields/overrides).
+4. Automatic Waybill -> 365-Day `daily_deliveries` sync, Subcontractor `earned_usd` /
+   `remaining_balance_usd` rollup, Beneficiary single-verification lock, and Water Source
+   fill/FRC audit confirmation.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import date, datetime, timezone
+from typing import Any, Mapping, Optional
+
+from auth import normalize_role
+from db_adapter import DBAdapter, ServiceError
+
+# ---------------------------------------------------------------------------
+# Role & Field-Level Write Allowlists
+# ---------------------------------------------------------------------------
+
+CLIENT_V9_WRITABLE_FIELDS = {
+    "client_id",
+    "contract_id",
+    "facility_id",
+    "facility_name",
+    "lta_rate_id",
+    "hub_destination",
+    "monthly_liters",
+    "duration_months",
+    "remarks",
+}
+
+VENDOR_ADMIN_V9_WRITABLE_FIELDS = CLIENT_V9_WRITABLE_FIELDS | {
+    "km_asphalt",
+    "km_non_asphalt",
+    "km_pumpy",
+}
+
+LOCKED_V9_COMPUTED_OR_LTA_FIELDS = {
+    "lta_water_rate",
+    "water_cost_m3",
+    "asphalt_km_rate",
+    "non_asphalt_km_rate",
+    "pumpy_km_rate",
+    "road_rate_usd_m3",
+    "total_unit_rate_usd_m3",
+    "unit_rate_usd_liter",
+    "monthly_cost_usd",
+    "total_period_cost_usd",
+    "monthly_m3",
+    "total_liters",
+    "total_m3",
+}
+
+WAC_ONLY_KM_FIELDS = {"km_asphalt", "km_non_asphalt", "km_pumpy"}
+
+# Canonical 28 UNICEF LRPS-9176019 rates from WHO v9_2 (also synced with tenant `lta_rates`)
+V9_CANONICAL_LTA_LOOKUP: dict[str, tuple[str, str, float, float, float, float]] = {
+    "Sana'a Hub | Within Sana'a": ("Sana'a Hub", "Within Sana'a", 1.0, 0.60, 0.70, 0.80),
+    "Sana'a Hub | Al-Baydah": ("Sana'a Hub", "Al-Baydah", 1.0, 0.70, 0.80, 0.95),
+    "Sana'a Hub | Amran": ("Sana'a Hub", "Amran", 1.0, 0.70, 0.80, 0.90),
+    "Sana'a Hub | Dhamar": ("Sana'a Hub", "Dhamar", 1.0, 0.70, 0.80, 0.95),
+    "Sana'a Hub | Marib": ("Sana'a Hub", "Marib", 1.0, 0.35, 0.45, 0.65),
+    "Sana'a Hub | Sana'a Governorate": ("Sana'a Hub", "Sana'a Governorate", 2.0, 0.75, 0.85, 0.95),
+    "Ibb Hub | Ibb": ("Ibb Hub", "Ibb", 1.0, 0.75, 0.80, 0.95),
+    "Ibb Hub | Taiz": ("Ibb Hub", "Taiz", 1.0, 0.50, 0.65, 0.95),
+    "Ibb Hub | Al-Dhale'a": ("Ibb Hub", "Al-Dhale'a", 1.0, 0.75, 0.80, 0.95),
+    "Sada'a FO | Al Jawf": ("Sada'a FO", "Al Jawf", 1.0, 0.55, 0.70, 0.85),
+    "Sada'a FO | Saa'da": ("Sada'a FO", "Saa'da", 1.0, 0.70, 0.75, 0.95),
+    "Aden FO | Abyan": ("Aden FO", "Abyan", 1.0, 0.85, 0.95, 1.20),
+    "Aden FO | Al-Mahra": ("Aden FO", "Al-Mahra", 1.0, 0.80, 0.90, 1.20),
+    "Aden FO | Al-Dhalea": ("Aden FO", "Al-Dhalea", 1.0, 0.85, 0.95, 1.50),
+    "Aden FO | Aden": ("Aden FO", "Aden", 1.0, 0.70, 0.75, 0.85),
+    "Aden FO | Lahj": ("Aden FO", "Lahj", 1.0, 0.70, 0.75, 0.95),
+    "Aden FO | Hodeida": ("Aden FO", "Hodeida", 1.0, 0.45, 0.55, 0.70),
+    "Aden FO | Taizz": ("Aden FO", "Taizz", 1.0, 0.55, 0.65, 0.85),
+    "Aden FO | Marib": ("Aden FO", "Marib", 1.0, 0.45, 0.60, 0.80),
+    "Socotra | Mahfarhen": ("Socotra", "Mahfarhen", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Hararhenten": ("Socotra", "Hararhenten", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Brodah Wa Qbahen": ("Socotra", "Brodah Wa Qbahen", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Badohwalah": ("Socotra", "Badohwalah", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Mahatah": ("Socotra", "Mahatah", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Maharef": ("Socotra", "Maharef", 0.5, 0.70, 0.85, 1.00),
+    "Socotra | Tamer": ("Socotra", "Tamer", 0.5, 0.70, 0.85, 1.00),
+    "Hodaida Hub | Hajjah": ("Hodaida Hub", "Hajjah", 1.0, 0.55, 0.65, 0.90),
+    "Hodaida Hub | Hodiedah": ("Hodaida Hub", "Hodiedah", 1.0, 0.40, 0.55, 0.85),
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "y", "ok", "clean"):
+        return True
+    if s in ("false", "0", "no", "n", "dirty"):
+        return False
+    return default
+
+
+# ---------------------------------------------------------------------------
+# 1. Idempotent Schema Migrations (PostgreSQL + SQLite Compatible)
+# ---------------------------------------------------------------------------
+
+
+def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
+    """
+    Idempotently creates `budget_lines`, `subcontractor_contracts`,
+    `subcontractor_rate_lines`, and `waybill_trip_logs` on both PostgreSQL
+    and SQLite tenant databases.
+    """
+    if tenant_db.is_sqlalchemy:
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS budget_lines (
+                id BIGSERIAL PRIMARY KEY,
+                client_id UUID REFERENCES clients(client_id) ON DELETE RESTRICT,
+                contract_id UUID REFERENCES contracts(contract_id) ON DELETE RESTRICT,
+                facility_id INT REFERENCES health_facilities(id) ON DELETE SET NULL,
+                facility_name VARCHAR(255) NOT NULL,
+                lta_rate_id INT REFERENCES lta_rates(id) ON DELETE RESTRICT,
+                hub_destination VARCHAR(200) NOT NULL,
+                monthly_liters INT NOT NULL CHECK (monthly_liters > 0),
+                duration_months INT NOT NULL CHECK (duration_months > 0),
+                km_asphalt NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_asphalt >= 0),
+                km_non_asphalt NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_non_asphalt >= 0),
+                km_pumpy NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_pumpy >= 0),
+                monthly_m3 NUMERIC(14,4) NOT NULL DEFAULT 0,
+                total_liters BIGINT NOT NULL DEFAULT 0,
+                total_m3 NUMERIC(14,4) NOT NULL DEFAULT 0,
+                lta_water_rate NUMERIC(10,4) NOT NULL DEFAULT 0,
+                road_rate_usd_m3 NUMERIC(12,4) NOT NULL DEFAULT 0,
+                total_unit_rate_usd_m3 NUMERIC(12,4) NOT NULL DEFAULT 0,
+                unit_rate_usd_liter NUMERIC(12,6) NOT NULL DEFAULT 0,
+                monthly_cost_usd NUMERIC(14,2) NOT NULL DEFAULT 0,
+                total_period_cost_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+                remarks TEXT,
+                version INT NOT NULL DEFAULT 1,
+                created_by VARCHAR(255),
+                updated_by VARCHAR(255),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS subcontractor_contracts (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                subcontractor_id UUID REFERENCES subcontractors(subcontractor_id) ON DELETE RESTRICT,
+                subcontractor_name VARCHAR(255) NOT NULL,
+                contract_ref VARCHAR(80) NOT NULL,
+                governorate_area VARCHAR(160),
+                currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+                start_date DATE,
+                end_date DATE,
+                status VARCHAR(24) NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('draft', 'active', 'completed', 'suspended')),
+                notes TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS subcontractor_rate_lines (
+                id BIGSERIAL PRIMARY KEY,
+                subcontractor_contract_id UUID REFERENCES subcontractor_contracts(id) ON DELETE SET NULL,
+                subcontractor_id UUID REFERENCES subcontractors(subcontractor_id) ON DELETE RESTRICT,
+                facility_id INT REFERENCES health_facilities(id) ON DELETE SET NULL,
+                facility_name VARCHAR(255) NOT NULL DEFAULT '',
+                governorate_area VARCHAR(160) NOT NULL DEFAULT '',
+                assigned_monthly_liters INT NOT NULL CHECK (assigned_monthly_liters > 0),
+                duration_months INT NOT NULL DEFAULT 12 CHECK (duration_months > 0),
+                water_rate_usd_m3 NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (water_rate_usd_m3 >= 0),
+                asphalt_rate_usd_km NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (asphalt_rate_usd_km >= 0),
+                non_asphalt_rate_usd_km NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (non_asphalt_rate_usd_km >= 0),
+                pumpy_rate_usd_km NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (pumpy_rate_usd_km >= 0),
+                km_asphalt NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_asphalt >= 0),
+                km_non_asphalt NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_non_asphalt >= 0),
+                km_pumpy NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_pumpy >= 0),
+                assigned_monthly_m3 NUMERIC(14,4) NOT NULL DEFAULT 0,
+                total_assigned_liters BIGINT NOT NULL DEFAULT 0,
+                total_rate_usd_m3 NUMERIC(12,4) NOT NULL DEFAULT 0,
+                unit_rate_usd_liter NUMERIC(12,6) NOT NULL DEFAULT 0,
+                monthly_payable_usd NUMERIC(14,2) NOT NULL DEFAULT 0,
+                contracted_payable_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+                delivered_liters BIGINT NOT NULL DEFAULT 0,
+                earned_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+                remaining_balance_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+                version INT NOT NULL DEFAULT 1,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS waybill_trip_logs (
+                id BIGSERIAL PRIMARY KEY,
+                delivery_date DATE NOT NULL,
+                waybill_dn_no VARCHAR(120) NOT NULL,
+                facility_id INT REFERENCES health_facilities(id) ON DELETE RESTRICT,
+                facility_name VARCHAR(255) NOT NULL DEFAULT '',
+                subcontractor_id UUID REFERENCES subcontractors(subcontractor_id) ON DELETE SET NULL,
+                truck_plate VARCHAR(64) NOT NULL DEFAULT '',
+                driver_name_phone VARCHAR(200) NOT NULL DEFAULT '',
+                qty_delivered_liters INT NOT NULL CHECK (qty_delivered_liters > 0),
+                frc_chlorine_mg_l NUMERIC(5,2)
+                    CHECK (frc_chlorine_mg_l IS NULL OR (frc_chlorine_mg_l >= 0 AND frc_chlorine_mg_l <= 5.0)),
+                tanker_clean BOOLEAN NOT NULL DEFAULT TRUE,
+                receiver_sign_status VARCHAR(24) NOT NULL DEFAULT 'Pending'
+                    CHECK (receiver_sign_status IN ('Pending', 'Signed', 'Rejected')),
+                receiver_signed_by VARCHAR(255),
+                receiver_signed_at TIMESTAMPTZ,
+                receiver_locked BOOLEAN NOT NULL DEFAULT FALSE,
+                source_confirmed_liters INT,
+                source_frc_mg_l NUMERIC(5,2),
+                source_confirmed_by VARCHAR(255),
+                source_confirmed_at TIMESTAMPTZ,
+                daily_delivery_id BIGINT,
+                remarks TEXT,
+                entered_by VARCHAR(255),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_budget_lines_client ON budget_lines(client_id, facility_id)",
+            "CREATE INDEX IF NOT EXISTS idx_sub_rate_lines_sub ON subcontractor_rate_lines(subcontractor_id, facility_id)",
+            "CREATE INDEX IF NOT EXISTS idx_waybill_logs_date_fac ON waybill_trip_logs(delivery_date, facility_id)",
+            "CREATE INDEX IF NOT EXISTS idx_waybill_logs_sub ON waybill_trip_logs(subcontractor_id, delivery_date)",
+        ]
+    else:
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS budget_lines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT,
+                contract_id TEXT,
+                facility_id INTEGER,
+                facility_name TEXT NOT NULL,
+                lta_rate_id INTEGER,
+                hub_destination TEXT NOT NULL,
+                monthly_liters INTEGER NOT NULL CHECK (monthly_liters > 0),
+                duration_months INTEGER NOT NULL CHECK (duration_months > 0),
+                km_asphalt REAL NOT NULL DEFAULT 0 CHECK (km_asphalt >= 0),
+                km_non_asphalt REAL NOT NULL DEFAULT 0 CHECK (km_non_asphalt >= 0),
+                km_pumpy REAL NOT NULL DEFAULT 0 CHECK (km_pumpy >= 0),
+                monthly_m3 REAL NOT NULL DEFAULT 0,
+                total_liters INTEGER NOT NULL DEFAULT 0,
+                total_m3 REAL NOT NULL DEFAULT 0,
+                lta_water_rate REAL NOT NULL DEFAULT 0,
+                road_rate_usd_m3 REAL NOT NULL DEFAULT 0,
+                total_unit_rate_usd_m3 REAL NOT NULL DEFAULT 0,
+                unit_rate_usd_liter REAL NOT NULL DEFAULT 0,
+                monthly_cost_usd REAL NOT NULL DEFAULT 0,
+                total_period_cost_usd REAL NOT NULL DEFAULT 0,
+                remarks TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_by TEXT,
+                updated_by TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS subcontractor_contracts (
+                id TEXT PRIMARY KEY,
+                subcontractor_id TEXT,
+                subcontractor_name TEXT NOT NULL,
+                contract_ref TEXT NOT NULL,
+                governorate_area TEXT,
+                currency TEXT NOT NULL DEFAULT 'USD',
+                start_date TEXT,
+                end_date TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                notes TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS subcontractor_rate_lines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subcontractor_contract_id TEXT,
+                subcontractor_id TEXT,
+                facility_id INTEGER,
+                facility_name TEXT NOT NULL DEFAULT '',
+                governorate_area TEXT NOT NULL DEFAULT '',
+                assigned_monthly_liters INTEGER NOT NULL CHECK (assigned_monthly_liters > 0),
+                duration_months INTEGER NOT NULL DEFAULT 12 CHECK (duration_months > 0),
+                water_rate_usd_m3 REAL NOT NULL DEFAULT 0,
+                asphalt_rate_usd_km REAL NOT NULL DEFAULT 0,
+                non_asphalt_rate_usd_km REAL NOT NULL DEFAULT 0,
+                pumpy_rate_usd_km REAL NOT NULL DEFAULT 0,
+                km_asphalt REAL NOT NULL DEFAULT 0,
+                km_non_asphalt REAL NOT NULL DEFAULT 0,
+                km_pumpy REAL NOT NULL DEFAULT 0,
+                assigned_monthly_m3 REAL NOT NULL DEFAULT 0,
+                total_assigned_liters INTEGER NOT NULL DEFAULT 0,
+                total_rate_usd_m3 REAL NOT NULL DEFAULT 0,
+                unit_rate_usd_liter REAL NOT NULL DEFAULT 0,
+                monthly_payable_usd REAL NOT NULL DEFAULT 0,
+                contracted_payable_usd REAL NOT NULL DEFAULT 0,
+                delivered_liters INTEGER NOT NULL DEFAULT 0,
+                earned_usd REAL NOT NULL DEFAULT 0,
+                remaining_balance_usd REAL NOT NULL DEFAULT 0,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS waybill_trip_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                delivery_date TEXT NOT NULL,
+                waybill_dn_no TEXT NOT NULL,
+                facility_id INTEGER,
+                facility_name TEXT NOT NULL DEFAULT '',
+                subcontractor_id TEXT,
+                truck_plate TEXT NOT NULL DEFAULT '',
+                driver_name_phone TEXT NOT NULL DEFAULT '',
+                qty_delivered_liters INTEGER NOT NULL CHECK (qty_delivered_liters > 0),
+                frc_chlorine_mg_l REAL,
+                tanker_clean INTEGER NOT NULL DEFAULT 1,
+                receiver_sign_status TEXT NOT NULL DEFAULT 'Pending',
+                receiver_signed_by TEXT,
+                receiver_signed_at TEXT,
+                receiver_locked INTEGER NOT NULL DEFAULT 0,
+                source_confirmed_liters INTEGER,
+                source_frc_mg_l REAL,
+                source_confirmed_by TEXT,
+                source_confirmed_at TEXT,
+                daily_delivery_id INTEGER,
+                remarks TEXT,
+                entered_by TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ]
+
+    for sql in statements:
+        tenant_db.execute(sql)
+    tenant_db.commit()
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure Exact Formula Engines (v9_2 & v1 Parity)
+# ---------------------------------------------------------------------------
+
+
+def compute_v9_budget_line(
+    *,
+    monthly_liters: int,
+    duration_months: int,
+    km_asphalt: float,
+    km_non_asphalt: float,
+    km_pumpy: float,
+    lta_water_rate: float,
+    lta_asphalt_km_rate: float,
+    lta_non_asphalt_km_rate: float,
+    lta_pumpy_km_rate: float,
+) -> dict[str, Any]:
+    """
+    Exact formula parity with `WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx`
+    Sheet `Budget Breakdown`.
+    """
+    if monthly_liters <= 0:
+        raise ServiceError(400, "monthly_liters must be greater than 0.")
+    if duration_months <= 0:
+        raise ServiceError(400, "duration_months must be greater than 0.")
+    if km_asphalt < 0 or km_non_asphalt < 0 or km_pumpy < 0:
+        raise ServiceError(400, "Road distances (KM) cannot be negative.")
+
+    monthly_m3 = round(monthly_liters / 1000.0, 4)
+    total_liters = int(monthly_liters) * int(duration_months)
+    total_m3 = round(monthly_m3 * duration_months, 4)
+    asphalt_cost = km_asphalt * lta_asphalt_km_rate
+    non_asphalt_cost = km_non_asphalt * lta_non_asphalt_km_rate
+    pumpy_cost = km_pumpy * lta_pumpy_km_rate
+    road_rate_usd_m3 = round(asphalt_cost + non_asphalt_cost + pumpy_cost, 4)
+    total_unit_rate_usd_m3 = round(lta_water_rate + road_rate_usd_m3, 4)
+    unit_rate_usd_liter = round(total_unit_rate_usd_m3 / 1000.0, 6)
+    monthly_cost_usd = round(monthly_m3 * total_unit_rate_usd_m3, 2)
+    total_period_cost_usd = round(monthly_cost_usd * duration_months, 2)
+
+    return {
+        "monthly_m3": monthly_m3,
+        "total_liters": total_liters,
+        "total_m3": total_m3,
+        "lta_water_rate": round(lta_water_rate, 4),
+        "road_rate_usd_m3": road_rate_usd_m3,
+        "total_unit_rate_usd_m3": total_unit_rate_usd_m3,
+        "unit_rate_usd_liter": unit_rate_usd_liter,
+        "monthly_cost_usd": monthly_cost_usd,
+        "total_period_cost_usd": total_period_cost_usd,
+    }
+
+
+def compute_v1_rate_line(
+    *,
+    assigned_monthly_liters: int,
+    duration_months: int,
+    water_rate_usd_m3: float,
+    asphalt_rate_usd_km: float,
+    non_asphalt_rate_usd_km: float,
+    pumpy_rate_usd_km: float,
+    km_asphalt: float,
+    km_non_asphalt: float,
+    km_pumpy: float,
+    delivered_liters: int = 0,
+) -> dict[str, Any]:
+    """
+    Exact formula parity with `WAC_Subcontractor_Water_Trucking_Template-v1.xlsx`
+    Sheet `Subcontractor Rate Card`.
+    """
+    if assigned_monthly_liters <= 0:
+        raise ServiceError(400, "assigned_monthly_liters must be greater than 0.")
+    if duration_months <= 0:
+        raise ServiceError(400, "duration_months must be greater than 0.")
+    for label, val in (
+        ("water_rate_usd_m3", water_rate_usd_m3),
+        ("asphalt_rate_usd_km", asphalt_rate_usd_km),
+        ("non_asphalt_rate_usd_km", non_asphalt_rate_usd_km),
+        ("pumpy_rate_usd_km", pumpy_rate_usd_km),
+        ("km_asphalt", km_asphalt),
+        ("km_non_asphalt", km_non_asphalt),
+        ("km_pumpy", km_pumpy),
+    ):
+        if val < 0:
+            raise ServiceError(400, f"{label} cannot be negative.")
+
+    assigned_monthly_m3 = round(assigned_monthly_liters / 1000.0, 4)
+    total_assigned_liters = int(assigned_monthly_liters) * int(duration_months)
+    road_rate = (
+        km_asphalt * asphalt_rate_usd_km
+        + km_non_asphalt * non_asphalt_rate_usd_km
+        + km_pumpy * pumpy_rate_usd_km
+    )
+    total_rate_usd_m3 = round(water_rate_usd_m3 + road_rate, 4)
+    unit_rate_usd_liter = round(total_rate_usd_m3 / 1000.0, 6)
+    monthly_payable_usd = round(assigned_monthly_m3 * total_rate_usd_m3, 2)
+    contracted_payable_usd = round(monthly_payable_usd * duration_months, 2)
+    del_l = max(0, int(delivered_liters))
+    earned_usd = round((del_l / 1000.0) * total_rate_usd_m3, 2)
+    remaining_balance_usd = round(contracted_payable_usd - earned_usd, 2)
+
+    return {
+        "assigned_monthly_m3": assigned_monthly_m3,
+        "total_assigned_liters": total_assigned_liters,
+        "total_rate_usd_m3": total_rate_usd_m3,
+        "unit_rate_usd_liter": unit_rate_usd_liter,
+        "monthly_payable_usd": monthly_payable_usd,
+        "contracted_payable_usd": contracted_payable_usd,
+        "delivered_liters": del_l,
+        "earned_usd": earned_usd,
+        "remaining_balance_usd": remaining_balance_usd,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. LTA Rate Resolution & Lock Enforcement
+# ---------------------------------------------------------------------------
+
+
+def _resolve_lta_rate(
+    tenant_db: DBAdapter,
+    *,
+    lta_rate_id: Optional[int] = None,
+    hub_destination: Optional[str] = None,
+) -> dict[str, Any]:
+    row = None
+    if lta_rate_id is not None:
+        row = tenant_db.fetch_one(
+            "SELECT * FROM lta_rates WHERE id = :id",
+            {"id": int(lta_rate_id)},
+        )
+    if not row and hub_destination:
+        clean_hd = hub_destination.strip()
+        row = tenant_db.fetch_one(
+            "SELECT * FROM lta_rates WHERE LOWER(lookup_key) = LOWER(:lk)",
+            {"lk": clean_hd},
+        )
+        if not row:
+            # Try matching destination portion after '|'
+            dest_part = clean_hd.split("|")[-1].strip()
+            row = tenant_db.fetch_one(
+                "SELECT * FROM lta_rates WHERE LOWER(destination) = LOWER(:dest) ORDER BY id LIMIT 1",
+                {"dest": dest_part},
+            )
+    if row:
+        return {
+            "id": int(row["id"]),
+            "lookup_key": str(row.get("lookup_key") or f"{row.get('hub_fo', '')} | {row.get('destination', '')}"),
+            "hub_fo": str(row.get("hub_fo") or ""),
+            "destination": str(row.get("destination") or ""),
+            "water_cost_m3": _to_float(row.get("water_cost_m3"), 1.0),
+            "asphalt_km_rate": _to_float(row.get("asphalt_km_rate"), 0.7),
+            "non_asphalt_km_rate": _to_float(row.get("non_asphalt_km_rate"), 0.75),
+            "pumpy_km_rate": _to_float(row.get("pumpy_km_rate"), 0.85),
+            "lta_ref": str(row.get("lta_ref") or "LRPS-9176019"),
+        }
+    if hub_destination and hub_destination.strip() in V9_CANONICAL_LTA_LOOKUP:
+        hub, dest, w, a, na, p = V9_CANONICAL_LTA_LOOKUP[hub_destination.strip()]
+        return {
+            "id": None,
+            "lookup_key": hub_destination.strip(),
+            "hub_fo": hub,
+            "destination": dest,
+            "water_cost_m3": w,
+            "asphalt_km_rate": a,
+            "non_asphalt_km_rate": na,
+            "pumpy_km_rate": p,
+            "lta_ref": "LRPS-9176019",
+        }
+    raise ServiceError(
+        400,
+        f"Unknown hub_destination or lta_rate_id ({hub_destination or lta_rate_id}). "
+        "Select one of the 28 locked LRPS-9176019 destinations.",
+    )
+
+
+def list_locked_lta_rates(tenant_db: DBAdapter, actor: Mapping[str, Any]) -> list[dict[str, Any]]:
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' is not permitted to access UNICEF LTA Rates (Ref).")
+    rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 4. WHO Budget Ledger (`v9_2`) CRUD + Party Field-Level Enforcement
+# ---------------------------------------------------------------------------
+
+
+def _enforce_v9_field_rbac(role: str, payload: Mapping[str, Any]) -> None:
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot modify WHO v9_2 Budget Breakdown lines.")
+
+    keys = {k for k, v in payload.items() if v is not None}
+    locked_attempt = keys & LOCKED_V9_COMPUTED_OR_LTA_FIELDS
+    if locked_attempt:
+        raise ServiceError(
+            403,
+            f"Locked UNICEF LTA or auto-calculated fields cannot be overridden directly: "
+            f"{', '.join(sorted(locked_attempt))}. Use audited platform/contract versioned update.",
+        )
+    if role == "client_portal":
+        disallowed = keys - CLIENT_V9_WRITABLE_FIELDS
+        if disallowed:
+            raise ServiceError(
+                403,
+                f"Client (WHO) role cannot modify WAC/vendor-managed fields: "
+                f"{', '.join(sorted(disallowed))}.",
+            )
+
+
+def list_v9_budget_lines(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    client_id: Optional[str] = None,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access WHO v9_2 Budget Breakdown.")
+
+    bound_client = str(actor.get("client_id")) if role == "client_portal" and actor.get("client_id") else client_id
+    if bound_client:
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM budget_lines WHERE client_id = :cid ORDER BY id ASC",
+            {"cid": bound_client},
+        )
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM budget_lines ORDER BY id ASC")
+
+    items = []
+    for r in rows:
+        item = dict(r)
+        # Re-attach LTA breakdown rates for UI formula preview transparency
+        try:
+            lta = _resolve_lta_rate(
+                tenant_db,
+                lta_rate_id=item.get("lta_rate_id"),
+                hub_destination=item.get("hub_destination"),
+            )
+            item["lta_asphalt_km_rate"] = lta["asphalt_km_rate"]
+            item["lta_non_asphalt_km_rate"] = lta["non_asphalt_km_rate"]
+            item["lta_pumpy_km_rate"] = lta["pumpy_km_rate"]
+            item["lta_ref"] = lta["lta_ref"]
+        except ServiceError:
+            pass
+        items.append(item)
+
+    totals = {
+        "line_count": len(items),
+        "total_monthly_liters": sum(_to_int(i.get("monthly_liters")) for i in items),
+        "total_monthly_m3": round(sum(_to_float(i.get("monthly_m3")) for i in items), 3),
+        "total_period_liters": sum(_to_int(i.get("total_liters")) for i in items),
+        "total_period_m3": round(sum(_to_float(i.get("total_m3")) for i in items), 3),
+        "total_monthly_cost_usd": round(sum(_to_float(i.get("monthly_cost_usd")) for i in items), 2),
+        "total_period_cost_usd": round(sum(_to_float(i.get("total_period_cost_usd")) for i in items), 2),
+    }
+    return {"items": items, "totals": totals, "workbook_version": "v9_2", "lta_ref": "LRPS-9176019"}
+
+
+def create_v9_budget_line(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    _enforce_v9_field_rbac(role, payload)
+
+    facility_name = str(payload.get("facility_name") or "").strip()
+    if not facility_name:
+        raise ServiceError(400, "facility_name is required.")
+
+    lta = _resolve_lta_rate(
+        tenant_db,
+        lta_rate_id=payload.get("lta_rate_id"),
+        hub_destination=payload.get("hub_destination"),
+    )
+
+    monthly_liters = _to_int(payload.get("monthly_liters"), 0)
+    duration_months = _to_int(payload.get("duration_months"), 1)
+    km_asphalt = _to_float(payload.get("km_asphalt"), 0.0) if role == "vendor_admin" else 0.0
+    km_non_asphalt = _to_float(payload.get("km_non_asphalt"), 0.0) if role == "vendor_admin" else 0.0
+    km_pumpy = _to_float(payload.get("km_pumpy"), 0.0) if role == "vendor_admin" else 0.0
+
+    computed = compute_v9_budget_line(
+        monthly_liters=monthly_liters,
+        duration_months=duration_months,
+        km_asphalt=km_asphalt,
+        km_non_asphalt=km_non_asphalt,
+        km_pumpy=km_pumpy,
+        lta_water_rate=lta["water_cost_m3"],
+        lta_asphalt_km_rate=lta["asphalt_km_rate"],
+        lta_non_asphalt_km_rate=lta["non_asphalt_km_rate"],
+        lta_pumpy_km_rate=lta["pumpy_km_rate"],
+    )
+
+    client_id = (
+        str(actor.get("client_id"))
+        if role == "client_portal" and actor.get("client_id")
+        else (str(payload["client_id"]) if payload.get("client_id") else None)
+    )
+    contract_id = str(payload["contract_id"]) if payload.get("contract_id") else None
+    facility_id = int(payload["facility_id"]) if payload.get("facility_id") else None
+
+    # Auto-link / create matching health_facilities record if missing so 365-day matrix hydrates seamlessly
+    if facility_id is None and lta["id"] is not None:
+        existing_fac = tenant_db.fetch_one(
+            "SELECT id FROM health_facilities WHERE LOWER(name) = LOWER(:name) ORDER BY id LIMIT 1",
+            {"name": facility_name},
+        )
+        if existing_fac:
+            facility_id = int(existing_fac["id"])
+        else:
+            if tenant_db.is_sqlalchemy:
+                fac_row = tenant_db.fetch_one(
+                    """
+                    INSERT INTO health_facilities (
+                        client_id, contract_id, name, hub_fo, destination, lta_rate_id,
+                        monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+                    ) VALUES (
+                        :client_id, :contract_id, :name, :hub_fo, :destination, :lta_rate_id,
+                        :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy, TRUE
+                    ) RETURNING id
+                    """,
+                    {
+                        "client_id": client_id,
+                        "contract_id": contract_id,
+                        "name": facility_name,
+                        "hub_fo": lta["hub_fo"],
+                        "destination": lta["destination"],
+                        "lta_rate_id": lta["id"],
+                        "monthly_liters": monthly_liters,
+                        "duration_months": duration_months,
+                        "km_asphalt": km_asphalt,
+                        "km_non_asphalt": km_non_asphalt,
+                        "km_pumpy": km_pumpy,
+                    },
+                )
+                facility_id = int(fac_row["id"]) if fac_row else None
+            else:
+                tenant_db.execute(
+                    """
+                    INSERT INTO health_facilities (
+                        client_id, contract_id, name, hub_fo, destination, lta_rate_id,
+                        monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+                    ) VALUES (
+                        :client_id, :contract_id, :name, :hub_fo, :destination, :lta_rate_id,
+                        :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy, 1
+                    )
+                    """,
+                    {
+                        "client_id": client_id,
+                        "contract_id": contract_id,
+                        "name": facility_name,
+                        "hub_fo": lta["hub_fo"],
+                        "destination": lta["destination"],
+                        "lta_rate_id": lta["id"],
+                        "monthly_liters": monthly_liters,
+                        "duration_months": duration_months,
+                        "km_asphalt": km_asphalt,
+                        "km_non_asphalt": km_non_asphalt,
+                        "km_pumpy": km_pumpy,
+                    },
+                )
+                last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+                facility_id = int(last["id"]) if last else None
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    params = {
+        "client_id": client_id,
+        "contract_id": contract_id,
+        "facility_id": facility_id,
+        "facility_name": facility_name,
+        "lta_rate_id": lta["id"],
+        "hub_destination": lta["lookup_key"],
+        "monthly_liters": monthly_liters,
+        "duration_months": duration_months,
+        "km_asphalt": km_asphalt,
+        "km_non_asphalt": km_non_asphalt,
+        "km_pumpy": km_pumpy,
+        **computed,
+        "remarks": payload.get("remarks"),
+        "created_by": actor_email,
+        "updated_by": actor_email,
+    }
+
+    if tenant_db.is_sqlalchemy:
+        row = tenant_db.fetch_one(
+            """
+            INSERT INTO budget_lines (
+                client_id, contract_id, facility_id, facility_name, lta_rate_id, hub_destination,
+                monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy,
+                monthly_m3, total_liters, total_m3, lta_water_rate, road_rate_usd_m3,
+                total_unit_rate_usd_m3, unit_rate_usd_liter, monthly_cost_usd, total_period_cost_usd,
+                remarks, created_by, updated_by
+            ) VALUES (
+                :client_id, :contract_id, :facility_id, :facility_name, :lta_rate_id, :hub_destination,
+                :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy,
+                :monthly_m3, :total_liters, :total_m3, :lta_water_rate, :road_rate_usd_m3,
+                :total_unit_rate_usd_m3, :unit_rate_usd_liter, :monthly_cost_usd, :total_period_cost_usd,
+                :remarks, :created_by, :updated_by
+            ) RETURNING *
+            """,
+            params,
+        )
+    else:
+        tenant_db.execute(
+            """
+            INSERT INTO budget_lines (
+                client_id, contract_id, facility_id, facility_name, lta_rate_id, hub_destination,
+                monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy,
+                monthly_m3, total_liters, total_m3, lta_water_rate, road_rate_usd_m3,
+                total_unit_rate_usd_m3, unit_rate_usd_liter, monthly_cost_usd, total_period_cost_usd,
+                remarks, created_by, updated_by
+            ) VALUES (
+                :client_id, :contract_id, :facility_id, :facility_name, :lta_rate_id, :hub_destination,
+                :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy,
+                :monthly_m3, :total_liters, :total_m3, :lta_water_rate, :road_rate_usd_m3,
+                :total_unit_rate_usd_m3, :unit_rate_usd_liter, :monthly_cost_usd, :total_period_cost_usd,
+                :remarks, :created_by, :updated_by
+            )
+            """,
+            params,
+        )
+        row = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = last_insert_rowid()")
+
+    tenant_db.commit()
+    res = dict(row) if row else params
+    res["lta_asphalt_km_rate"] = lta["asphalt_km_rate"]
+    res["lta_non_asphalt_km_rate"] = lta["non_asphalt_km_rate"]
+    res["lta_pumpy_km_rate"] = lta["pumpy_km_rate"]
+    res["lta_ref"] = lta["lta_ref"]
+    return res
+
+
+def update_v9_budget_line(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    line_id: int,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    _enforce_v9_field_rbac(role, payload)
+
+    existing = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = :id", {"id": int(line_id)})
+    if not existing:
+        raise ServiceError(404, f"Budget line #{line_id} not found.")
+    if role == "client_portal" and actor.get("client_id") and existing.get("client_id"):
+        if str(existing["client_id"]) != str(actor["client_id"]):
+            raise ServiceError(403, "Cannot modify a budget line belonging to another client.")
+
+    facility_name = str(payload.get("facility_name", existing["facility_name"])).strip()
+    lta = _resolve_lta_rate(
+        tenant_db,
+        lta_rate_id=payload.get("lta_rate_id", existing.get("lta_rate_id")),
+        hub_destination=payload.get("hub_destination", existing.get("hub_destination")),
+    )
+    monthly_liters = _to_int(payload.get("monthly_liters", existing["monthly_liters"]))
+    duration_months = _to_int(payload.get("duration_months", existing["duration_months"]))
+    km_asphalt = _to_float(payload.get("km_asphalt", existing["km_asphalt"]))
+    km_non_asphalt = _to_float(payload.get("km_non_asphalt", existing["km_non_asphalt"]))
+    km_pumpy = _to_float(payload.get("km_pumpy", existing["km_pumpy"]))
+    remarks = payload.get("remarks", existing.get("remarks"))
+
+    computed = compute_v9_budget_line(
+        monthly_liters=monthly_liters,
+        duration_months=duration_months,
+        km_asphalt=km_asphalt,
+        km_non_asphalt=km_non_asphalt,
+        km_pumpy=km_pumpy,
+        lta_water_rate=lta["water_cost_m3"],
+        lta_asphalt_km_rate=lta["asphalt_km_rate"],
+        lta_non_asphalt_km_rate=lta["non_asphalt_km_rate"],
+        lta_pumpy_km_rate=lta["pumpy_km_rate"],
+    )
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    update_params = {
+        "id": int(line_id),
+        "facility_name": facility_name,
+        "lta_rate_id": lta["id"],
+        "hub_destination": lta["lookup_key"],
+        "monthly_liters": monthly_liters,
+        "duration_months": duration_months,
+        "km_asphalt": km_asphalt,
+        "km_non_asphalt": km_non_asphalt,
+        "km_pumpy": km_pumpy,
+        **computed,
+        "remarks": remarks,
+        "updated_by": actor_email,
+        "updated_at": _now_iso(),
+    }
+
+    tenant_db.execute(
+        """
+        UPDATE budget_lines
+        SET facility_name = :facility_name,
+            lta_rate_id = :lta_rate_id,
+            hub_destination = :hub_destination,
+            monthly_liters = :monthly_liters,
+            duration_months = :duration_months,
+            km_asphalt = :km_asphalt,
+            km_non_asphalt = :km_non_asphalt,
+            km_pumpy = :km_pumpy,
+            monthly_m3 = :monthly_m3,
+            total_liters = :total_liters,
+            total_m3 = :total_m3,
+            lta_water_rate = :lta_water_rate,
+            road_rate_usd_m3 = :road_rate_usd_m3,
+            total_unit_rate_usd_m3 = :total_unit_rate_usd_m3,
+            unit_rate_usd_liter = :unit_rate_usd_liter,
+            monthly_cost_usd = :monthly_cost_usd,
+            total_period_cost_usd = :total_period_cost_usd,
+            remarks = :remarks,
+            version = version + 1,
+            updated_by = :updated_by,
+            updated_at = :updated_at
+        WHERE id = :id
+        """,
+        update_params,
+    )
+
+    # Sync linked health_facilities row so 365-day matrix & rate card stay consistent
+    if existing.get("facility_id"):
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET name = :name,
+                hub_fo = :hub_fo,
+                destination = :destination,
+                lta_rate_id = COALESCE(:lta_rate_id, lta_rate_id),
+                monthly_liters = :monthly_liters,
+                duration_months = :duration_months,
+                km_asphalt = :km_asphalt,
+                km_non_asphalt = :km_non_asphalt,
+                km_pumpy = :km_pumpy
+            WHERE id = :fid
+            """,
+            {
+                "fid": int(existing["facility_id"]),
+                "name": facility_name,
+                "hub_fo": lta["hub_fo"],
+                "destination": lta["destination"],
+                "lta_rate_id": lta["id"],
+                "monthly_liters": monthly_liters,
+                "duration_months": duration_months,
+                "km_asphalt": km_asphalt,
+                "km_non_asphalt": km_non_asphalt,
+                "km_pumpy": km_pumpy,
+            },
+        )
+
+    tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = :id", {"id": int(line_id)})
+    res = dict(updated) if updated else update_params
+    res["lta_asphalt_km_rate"] = lta["asphalt_km_rate"]
+    res["lta_non_asphalt_km_rate"] = lta["non_asphalt_km_rate"]
+    res["lta_pumpy_km_rate"] = lta["pumpy_km_rate"]
+    res["lta_ref"] = lta["lta_ref"]
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 5. Subcontractor Contracts & Rate Lines (`v1`) CRUD + Live Earned Rollup
+# ---------------------------------------------------------------------------
+
+
+def _recompute_subcontractor_rate_line_earnings(
+    tenant_db: DBAdapter,
+    *,
+    facility_id: Optional[int] = None,
+    subcontractor_id: Optional[str] = None,
+) -> None:
+    """Recomputes delivered_liters, earned_usd, and remaining_balance_usd from waybill_trip_logs / daily_deliveries."""
+    conds = []
+    params: dict[str, Any] = {}
+    if facility_id is not None:
+        conds.append("facility_id = :fid")
+        params["fid"] = int(facility_id)
+    if subcontractor_id:
+        conds.append("subcontractor_id = :sid")
+        params["sid"] = str(subcontractor_id)
+    where = f"WHERE {' AND '.join(conds)}" if conds else ""
+    lines = tenant_db.fetch_all(f"SELECT * FROM subcontractor_rate_lines {where}", params)
+    for ln in lines:
+        fid = ln.get("facility_id")
+        sid = ln.get("subcontractor_id")
+        if fid is None:
+            continue
+        if sid:
+            wb_row = tenant_db.fetch_one(
+                """
+                SELECT COALESCE(SUM(qty_delivered_liters), 0) AS total_l
+                FROM waybill_trip_logs
+                WHERE facility_id = :fid AND subcontractor_id = :sid
+                  AND receiver_sign_status != 'Rejected'
+                """,
+                {"fid": int(fid), "sid": str(sid)},
+            )
+            dl_row = tenant_db.fetch_one(
+                """
+                SELECT COALESCE(SUM(qty_liters), 0) AS total_l
+                FROM daily_deliveries
+                WHERE facility_id = :fid AND subcontractor_id = :sid
+                  AND status != 'Rejected'
+                """,
+                {"fid": int(fid), "sid": str(sid)},
+            )
+        else:
+            wb_row = tenant_db.fetch_one(
+                """
+                SELECT COALESCE(SUM(qty_delivered_liters), 0) AS total_l
+                FROM waybill_trip_logs
+                WHERE facility_id = :fid AND receiver_sign_status != 'Rejected'
+                """,
+                {"fid": int(fid)},
+            )
+            dl_row = tenant_db.fetch_one(
+                """
+                SELECT COALESCE(SUM(qty_liters), 0) AS total_l
+                FROM daily_deliveries
+                WHERE facility_id = :fid AND status != 'Rejected'
+                """,
+                {"fid": int(fid)},
+            )
+        wb_total = _to_int((wb_row or {}).get("total_l"), 0)
+        dl_total = _to_int((dl_row or {}).get("total_l"), 0)
+        delivered_l = max(wb_total, dl_total)
+        total_rate = _to_float(ln.get("total_rate_usd_m3"), 0.0)
+        contracted = _to_float(ln.get("contracted_payable_usd"), 0.0)
+        earned = round((delivered_l / 1000.0) * total_rate, 2)
+        remaining = round(contracted - earned, 2)
+        tenant_db.execute(
+            """
+            UPDATE subcontractor_rate_lines
+            SET delivered_liters = :dl,
+                earned_usd = :earned,
+                remaining_balance_usd = :rem,
+                updated_at = :ts
+            WHERE id = :id
+            """,
+            {"dl": delivered_l, "earned": earned, "rem": remaining, "ts": _now_iso(), "id": int(ln["id"])},
+        )
+
+
+def list_v1_contracts(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    subcontractor_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access Subcontractor Execution Contracts (v1).")
+    bound_sub = (
+        str(actor.get("subcontractor_id") or actor.get("sub") or "")
+        if role == "subcontractor_portal"
+        else subcontractor_id
+    )
+    if bound_sub:
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM subcontractor_contracts WHERE subcontractor_id = :sid ORDER BY created_at DESC",
+            {"sid": bound_sub},
+        )
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM subcontractor_contracts ORDER BY created_at DESC")
+    return [dict(r) for r in rows]
+
+
+def create_v1_contract(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only Vendor Admin can author Subcontractor Contracts.")
+
+    contract_id = str(uuid.uuid4())
+    sub_name = str(payload.get("subcontractor_name") or "").strip()
+    contract_ref = str(payload.get("contract_ref") or f"SUB-{contract_id[:8].upper()}").strip()
+    if not sub_name:
+        raise ServiceError(400, "subcontractor_name is required.")
+
+    params = {
+        "id": contract_id,
+        "subcontractor_id": str(payload["subcontractor_id"]) if payload.get("subcontractor_id") else None,
+        "subcontractor_name": sub_name,
+        "contract_ref": contract_ref,
+        "governorate_area": payload.get("governorate_area"),
+        "currency": str(payload.get("currency") or "USD").upper(),
+        "start_date": payload.get("start_date"),
+        "end_date": payload.get("end_date"),
+        "status": str(payload.get("status") or "active"),
+        "notes": payload.get("notes"),
+    }
+    tenant_db.execute(
+        """
+        INSERT INTO subcontractor_contracts (
+            id, subcontractor_id, subcontractor_name, contract_ref, governorate_area,
+            currency, start_date, end_date, status, notes
+        ) VALUES (
+            :id, :subcontractor_id, :subcontractor_name, :contract_ref, :governorate_area,
+            :currency, :start_date, :end_date, :status, :notes
+        )
+        """,
+        params,
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM subcontractor_contracts WHERE id = :id", {"id": contract_id})
+    return dict(row) if row else params
+
+
+def list_v1_rate_lines(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    subcontractor_id: Optional[str] = None,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access Subcontractor Rate Card (v1).")
+
+    bound_sub = (
+        str(actor.get("subcontractor_id") or actor.get("sub") or "")
+        if role == "subcontractor_portal"
+        else subcontractor_id
+    )
+    _recompute_subcontractor_rate_line_earnings(tenant_db, subcontractor_id=bound_sub)
+    tenant_db.commit()
+
+    if bound_sub:
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM subcontractor_rate_lines WHERE subcontractor_id = :sid ORDER BY id ASC",
+            {"sid": bound_sub},
+        )
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines ORDER BY id ASC")
+
+    items = [dict(r) for r in rows]
+    totals = {
+        "line_count": len(items),
+        "total_assigned_monthly_liters": sum(_to_int(i.get("assigned_monthly_liters")) for i in items),
+        "total_assigned_monthly_m3": round(sum(_to_float(i.get("assigned_monthly_m3")) for i in items), 3),
+        "total_monthly_payable_usd": round(sum(_to_float(i.get("monthly_payable_usd")) for i in items), 2),
+        "total_contracted_payable_usd": round(sum(_to_float(i.get("contracted_payable_usd")) for i in items), 2),
+        "total_delivered_liters": sum(_to_int(i.get("delivered_liters")) for i in items),
+        "total_earned_usd": round(sum(_to_float(i.get("earned_usd")) for i in items), 2),
+        "total_remaining_balance_usd": round(sum(_to_float(i.get("remaining_balance_usd")) for i in items), 2),
+    }
+    return {
+        "items": items,
+        "totals": totals,
+        "workbook_version": "v1",
+        "read_only": role != "vendor_admin",
+    }
+
+
+def upsert_v1_rate_line(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    line_id: Optional[int] = None,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(
+            403,
+            "Subcontractor Rate Card is strictly read-only for non-admin roles. Only Vendor Admin can author or modify rates.",
+        )
+
+    existing = (
+        tenant_db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE id = :id", {"id": int(line_id)})
+        if line_id is not None
+        else None
+    )
+    if line_id is not None and not existing:
+        raise ServiceError(404, f"Subcontractor rate line #{line_id} not found.")
+
+    sub_id = str(payload.get("subcontractor_id") or (existing or {}).get("subcontractor_id") or "") or None
+    fac_id = payload.get("facility_id", (existing or {}).get("facility_id"))
+    fac_id = int(fac_id) if fac_id is not None and str(fac_id) != "" else None
+    fac_name = str(payload.get("facility_name") or (existing or {}).get("facility_name") or "").strip()
+    if fac_id and not fac_name:
+        f_row = tenant_db.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": fac_id})
+        if f_row:
+            fac_name = str(f_row["name"])
+
+    gov_area = str(payload.get("governorate_area") or (existing or {}).get("governorate_area") or "").strip()
+    assigned_monthly_liters = _to_int(
+        payload.get("assigned_monthly_liters", (existing or {}).get("assigned_monthly_liters")), 0
+    )
+    duration_months = _to_int(
+        payload.get("duration_months", (existing or {}).get("duration_months", 12)), 12
+    )
+    water_rate = _to_float(payload.get("water_rate_usd_m3", (existing or {}).get("water_rate_usd_m3", 0)))
+    asph_rate = _to_float(payload.get("asphalt_rate_usd_km", (existing or {}).get("asphalt_rate_usd_km", 0)))
+    non_asph_rate = _to_float(
+        payload.get("non_asphalt_rate_usd_km", (existing or {}).get("non_asphalt_rate_usd_km", 0))
+    )
+    pumpy_rate = _to_float(payload.get("pumpy_rate_usd_km", (existing or {}).get("pumpy_rate_usd_km", 0)))
+    km_asphalt = _to_float(payload.get("km_asphalt", (existing or {}).get("km_asphalt", 0)))
+    km_non_asphalt = _to_float(payload.get("km_non_asphalt", (existing or {}).get("km_non_asphalt", 0)))
+    km_pumpy = _to_float(payload.get("km_pumpy", (existing or {}).get("km_pumpy", 0)))
+    delivered_liters = _to_int((existing or {}).get("delivered_liters", 0))
+
+    computed = compute_v1_rate_line(
+        assigned_monthly_liters=assigned_monthly_liters,
+        duration_months=duration_months,
+        water_rate_usd_m3=water_rate,
+        asphalt_rate_usd_km=asph_rate,
+        non_asphalt_rate_usd_km=non_asph_rate,
+        pumpy_rate_usd_km=pumpy_rate,
+        km_asphalt=km_asphalt,
+        km_non_asphalt=km_non_asphalt,
+        km_pumpy=km_pumpy,
+        delivered_liters=delivered_liters,
+    )
+
+    contract_id = (
+        str(payload["subcontractor_contract_id"])
+        if payload.get("subcontractor_contract_id")
+        else (existing or {}).get("subcontractor_contract_id")
+    )
+
+    params = {
+        "subcontractor_contract_id": contract_id,
+        "subcontractor_id": sub_id,
+        "facility_id": fac_id,
+        "facility_name": fac_name or f"Facility #{fac_id or 'TBD'}",
+        "governorate_area": gov_area,
+        "assigned_monthly_liters": assigned_monthly_liters,
+        "duration_months": duration_months,
+        "water_rate_usd_m3": water_rate,
+        "asphalt_rate_usd_km": asph_rate,
+        "non_asphalt_rate_usd_km": non_asph_rate,
+        "pumpy_rate_usd_km": pumpy_rate,
+        "km_asphalt": km_asphalt,
+        "km_non_asphalt": km_non_asphalt,
+        "km_pumpy": km_pumpy,
+        **computed,
+        "updated_at": _now_iso(),
+    }
+
+    if existing:
+        params["id"] = int(line_id)  # type: ignore[arg-type]
+        tenant_db.execute(
+            """
+            UPDATE subcontractor_rate_lines
+            SET subcontractor_contract_id = :subcontractor_contract_id,
+                subcontractor_id = :subcontractor_id,
+                facility_id = :facility_id,
+                facility_name = :facility_name,
+                governorate_area = :governorate_area,
+                assigned_monthly_liters = :assigned_monthly_liters,
+                duration_months = :duration_months,
+                water_rate_usd_m3 = :water_rate_usd_m3,
+                asphalt_rate_usd_km = :asphalt_rate_usd_km,
+                non_asphalt_rate_usd_km = :non_asphalt_rate_usd_km,
+                pumpy_rate_usd_km = :pumpy_rate_usd_km,
+                km_asphalt = :km_asphalt,
+                km_non_asphalt = :km_non_asphalt,
+                km_pumpy = :km_pumpy,
+                assigned_monthly_m3 = :assigned_monthly_m3,
+                total_assigned_liters = :total_assigned_liters,
+                total_rate_usd_m3 = :total_rate_usd_m3,
+                unit_rate_usd_liter = :unit_rate_usd_liter,
+                monthly_payable_usd = :monthly_payable_usd,
+                contracted_payable_usd = :contracted_payable_usd,
+                delivered_liters = :delivered_liters,
+                earned_usd = :earned_usd,
+                remaining_balance_usd = :remaining_balance_usd,
+                version = version + 1,
+                updated_at = :updated_at
+            WHERE id = :id
+            """,
+            params,
+        )
+        saved_id = int(line_id)  # type: ignore[arg-type]
+    else:
+        if tenant_db.is_sqlalchemy:
+            ins = tenant_db.fetch_one(
+                """
+                INSERT INTO subcontractor_rate_lines (
+                    subcontractor_contract_id, subcontractor_id, facility_id, facility_name, governorate_area,
+                    assigned_monthly_liters, duration_months,
+                    water_rate_usd_m3, asphalt_rate_usd_km, non_asphalt_rate_usd_km, pumpy_rate_usd_km,
+                    km_asphalt, km_non_asphalt, km_pumpy,
+                    assigned_monthly_m3, total_assigned_liters, total_rate_usd_m3, unit_rate_usd_liter,
+                    monthly_payable_usd, contracted_payable_usd, delivered_liters, earned_usd, remaining_balance_usd,
+                    updated_at
+                ) VALUES (
+                    :subcontractor_contract_id, :subcontractor_id, :facility_id, :facility_name, :governorate_area,
+                    :assigned_monthly_liters, :duration_months,
+                    :water_rate_usd_m3, :asphalt_rate_usd_km, :non_asphalt_rate_usd_km, :pumpy_rate_usd_km,
+                    :km_asphalt, :km_non_asphalt, :km_pumpy,
+                    :assigned_monthly_m3, :total_assigned_liters, :total_rate_usd_m3, :unit_rate_usd_liter,
+                    :monthly_payable_usd, :contracted_payable_usd, :delivered_liters, :earned_usd, :remaining_balance_usd,
+                    :updated_at
+                ) RETURNING id
+                """,
+                params,
+            )
+            saved_id = int(ins["id"]) if ins else 0
+        else:
+            tenant_db.execute(
+                """
+                INSERT INTO subcontractor_rate_lines (
+                    subcontractor_contract_id, subcontractor_id, facility_id, facility_name, governorate_area,
+                    assigned_monthly_liters, duration_months,
+                    water_rate_usd_m3, asphalt_rate_usd_km, non_asphalt_rate_usd_km, pumpy_rate_usd_km,
+                    km_asphalt, km_non_asphalt, km_pumpy,
+                    assigned_monthly_m3, total_assigned_liters, total_rate_usd_m3, unit_rate_usd_liter,
+                    monthly_payable_usd, contracted_payable_usd, delivered_liters, earned_usd, remaining_balance_usd,
+                    updated_at
+                ) VALUES (
+                    :subcontractor_contract_id, :subcontractor_id, :facility_id, :facility_name, :governorate_area,
+                    :assigned_monthly_liters, :duration_months,
+                    :water_rate_usd_m3, :asphalt_rate_usd_km, :non_asphalt_rate_usd_km, :pumpy_rate_usd_km,
+                    :km_asphalt, :km_non_asphalt, :km_pumpy,
+                    :assigned_monthly_m3, :total_assigned_liters, :total_rate_usd_m3, :unit_rate_usd_liter,
+                    :monthly_payable_usd, :contracted_payable_usd, :delivered_liters, :earned_usd, :remaining_balance_usd,
+                    :updated_at
+                )
+                """,
+                params,
+            )
+            last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+            saved_id = int(last["id"]) if last else 0
+
+    # Keep legacy `subcontractor_rates` synchronized so existing margin & filter views match
+    if sub_id and fac_id:
+        existing_legacy = tenant_db.fetch_one(
+            "SELECT id FROM subcontractor_rates WHERE subcontractor_id = :sid AND facility_id = :fid",
+            {"sid": sub_id, "fid": fac_id},
+        )
+        if existing_legacy:
+            tenant_db.execute(
+                """
+                UPDATE subcontractor_rates
+                SET cost_rate_usd = :total_rate,
+                    water_cost_m3 = :w,
+                    asphalt_km_rate = :a,
+                    non_asphalt_km_rate = :na,
+                    pumpy_km_rate = :p
+                WHERE id = :id
+                """,
+                {
+                    "total_rate": computed["total_rate_usd_m3"],
+                    "w": water_rate,
+                    "a": asph_rate,
+                    "na": non_asph_rate,
+                    "p": pumpy_rate,
+                    "id": int(existing_legacy["id"]),
+                },
+            )
+        else:
+            tenant_db.execute(
+                """
+                INSERT INTO subcontractor_rates (
+                    subcontractor_id, facility_id, cost_rate_usd, rate_type,
+                    water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate
+                ) VALUES (
+                    :sid, :fid, :total_rate, 'per_m3', :w, :a, :na, :p
+                )
+                """,
+                {
+                    "sid": sub_id,
+                    "fid": fac_id,
+                    "total_rate": computed["total_rate_usd_m3"],
+                    "w": water_rate,
+                    "a": asph_rate,
+                    "na": non_asph_rate,
+                    "p": pumpy_rate,
+                },
+            )
+
+    _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id, subcontractor_id=sub_id)
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE id = :id", {"id": saved_id})
+    return dict(row) if row else params
+
+
+# ---------------------------------------------------------------------------
+# 6. Waybill & Trip Logs (`v1` Sheet 5) -> 365-Day Matrix & Periodic Rollup
+# ---------------------------------------------------------------------------
+
+
+def _sync_waybill_to_daily_delivery(tenant_db: DBAdapter, facility_id: int, delivery_date: str) -> Optional[int]:
+    """
+    Aggregates all non-rejected `waybill_trip_logs` for `(facility_id, delivery_date)`
+    and upserts the matching `daily_deliveries` row so the 365-day Daily Delivery Log
+    matrix and Periodic Reports stay automatically synchronized.
+    """
+    rows = tenant_db.fetch_all(
+        """
+        SELECT * FROM waybill_trip_logs
+        WHERE facility_id = :fid AND delivery_date = :dt
+        ORDER BY id ASC
+        """,
+        {"fid": int(facility_id), "dt": str(delivery_date)[:10]},
+    )
+    if not rows:
+        return None
+
+    active = [r for r in rows if str(r.get("receiver_sign_status") or "Pending") != "Rejected"]
+    total_liters = sum(_to_int(r.get("qty_delivered_liters"), 0) for r in active)
+    trip_count = len(active)
+    latest = active[-1] if active else rows[-1]
+    waybill_refs = ",".join(str(r.get("waybill_dn_no") or "") for r in active if r.get("waybill_dn_no"))[:100]
+    all_signed = bool(active) and all(str(r.get("receiver_sign_status")) == "Signed" for r in active)
+    all_clean = bool(active) and all(_to_bool(r.get("tanker_clean"), True) for r in active)
+    frc_vals = [_to_float(r.get("frc_chlorine_mg_l")) for r in active if r.get("frc_chlorine_mg_l") is not None]
+    avg_frc = round(sum(frc_vals) / len(frc_vals), 2) if frc_vals else None
+    status = "Verified" if all_signed else ("Rejected" if not active else "Pending")
+
+    fac = tenant_db.fetch_one(
+        "SELECT client_id, contract_id FROM health_facilities WHERE id = :fid",
+        {"fid": int(facility_id)},
+    )
+    client_id = (fac or {}).get("client_id")
+    contract_id = (fac or {}).get("contract_id")
+    sub_id = latest.get("subcontractor_id")
+
+    existing = tenant_db.fetch_one(
+        "SELECT id FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt ORDER BY id ASC LIMIT 1",
+        {"fid": int(facility_id), "dt": str(delivery_date)[:10]},
+    )
+
+    if existing:
+        dd_id = int(existing["id"])
+        tenant_db.execute(
+            """
+            UPDATE daily_deliveries
+            SET qty_liters = :qty_l,
+                delivered_m3 = :m3,
+                trip_count = :trips,
+                waybill_no = :wb,
+                truck_plate = :plate,
+                driver_name = :driver,
+                frc_chlorine_ppm = :frc,
+                frc_mg_l = :frc,
+                tanker_clean = :clean,
+                pod_signed = :pod,
+                status = :status,
+                subcontractor_id = COALESCE(:sid, subcontractor_id),
+                remarks = :remarks
+            WHERE id = :id
+            """,
+            {
+                "id": dd_id,
+                "qty_l": total_liters,
+                "m3": round(total_liters / 1000.0, 3),
+                "trips": trip_count,
+                "wb": waybill_refs or latest.get("waybill_dn_no"),
+                "plate": latest.get("truck_plate") or "",
+                "driver": latest.get("driver_name_phone") or "",
+                "frc": avg_frc,
+                "clean": all_clean if tenant_db.is_sqlalchemy else (1 if all_clean else 0),
+                "pod": all_signed if tenant_db.is_sqlalchemy else (1 if all_signed else 0),
+                "status": status,
+                "sid": sub_id,
+                "remarks": latest.get("remarks"),
+            },
+        )
+    else:
+        insert_params = {
+            "client_id": client_id,
+            "contract_id": contract_id,
+            "facility_id": int(facility_id),
+            "subcontractor_id": sub_id,
+            "delivery_date": str(delivery_date)[:10],
+            "planned_m3": round(total_liters / 1000.0, 3),
+            "delivered_m3": round(total_liters / 1000.0, 3),
+            "qty_liters": total_liters,
+            "trip_count": trip_count,
+            "waybill_no": waybill_refs or latest.get("waybill_dn_no"),
+            "truck_plate": latest.get("truck_plate") or "",
+            "driver_name": latest.get("driver_name_phone") or "",
+            "frc_chlorine_ppm": avg_frc,
+            "frc_mg_l": avg_frc,
+            "tanker_clean": all_clean if tenant_db.is_sqlalchemy else (1 if all_clean else 0),
+            "pod_signed": all_signed if tenant_db.is_sqlalchemy else (1 if all_signed else 0),
+            "status": status,
+            "remarks": latest.get("remarks"),
+        }
+        if tenant_db.is_sqlalchemy:
+            ins = tenant_db.fetch_one(
+                """
+                INSERT INTO daily_deliveries (
+                    client_id, contract_id, facility_id, subcontractor_id, delivery_date,
+                    planned_m3, delivered_m3, qty_liters, trip_count, waybill_no,
+                    truck_plate, driver_name, frc_chlorine_ppm, frc_mg_l,
+                    tanker_clean, pod_signed, status, remarks
+                ) VALUES (
+                    :client_id, :contract_id, :facility_id, :subcontractor_id, :delivery_date,
+                    :planned_m3, :delivered_m3, :qty_liters, :trip_count, :waybill_no,
+                    :truck_plate, :driver_name, :frc_chlorine_ppm, :frc_mg_l,
+                    :tanker_clean, :pod_signed, :status, :remarks
+                ) RETURNING id
+                """,
+                insert_params,
+            )
+            dd_id = int(ins["id"]) if ins else None
+        else:
+            tenant_db.execute(
+                """
+                INSERT INTO daily_deliveries (
+                    client_id, contract_id, facility_id, subcontractor_id, delivery_date,
+                    planned_m3, delivered_m3, qty_liters, trip_count, waybill_no,
+                    truck_plate, driver_name, frc_chlorine_ppm, frc_mg_l,
+                    tanker_clean, pod_signed, status, remarks
+                ) VALUES (
+                    :client_id, :contract_id, :facility_id, :subcontractor_id, :delivery_date,
+                    :planned_m3, :delivered_m3, :qty_liters, :trip_count, :waybill_no,
+                    :truck_plate, :driver_name, :frc_chlorine_ppm, :frc_mg_l,
+                    :tanker_clean, :pod_signed, :status, :remarks
+                )
+                """,
+                insert_params,
+            )
+            last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+            dd_id = int(last["id"]) if last else None
+
+    if dd_id is not None:
+        tenant_db.execute(
+            "UPDATE waybill_trip_logs SET daily_delivery_id = :dd_id WHERE facility_id = :fid AND delivery_date = :dt",
+            {"dd_id": dd_id, "fid": int(facility_id), "dt": str(delivery_date)[:10]},
+        )
+    return dd_id
+
+
+def _subcontractor_assigned_facility_ids(tenant_db: DBAdapter, subcontractor_id: str) -> set[int]:
+    r1 = tenant_db.fetch_all(
+        "SELECT facility_id FROM subcontractor_rate_lines WHERE subcontractor_id = :sid AND facility_id IS NOT NULL",
+        {"sid": subcontractor_id},
+    )
+    r2 = tenant_db.fetch_all(
+        "SELECT facility_id FROM subcontractor_rates WHERE subcontractor_id = :sid AND facility_id IS NOT NULL",
+        {"sid": subcontractor_id},
+    )
+    return {int(r["facility_id"]) for r in (*r1, *r2) if r.get("facility_id") is not None}
+
+
+def list_waybill_trip_logs(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    facility_id: Optional[int] = None,
+    subcontractor_id: Optional[str] = None,
+    year: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    rows = tenant_db.fetch_all("SELECT * FROM waybill_trip_logs ORDER BY delivery_date DESC, id DESC")
+    items = [dict(r) for r in rows]
+
+    if year:
+        prefix = f"{int(year)}-"
+        items = [i for i in items if str(i.get("delivery_date") or "").startswith(prefix)]
+
+    if role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or actor.get("sub") or "")
+        assigned = _subcontractor_assigned_facility_ids(tenant_db, sid) if sid else set()
+        items = [
+            i for i in items
+            if (sid and str(i.get("subcontractor_id") or "") == sid)
+            or (i.get("facility_id") is not None and int(i["facility_id"]) in assigned)
+        ]
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "")
+        if cid:
+            client_facs = {
+                int(f["id"])
+                for f in tenant_db.fetch_all(
+                    "SELECT id FROM health_facilities WHERE client_id = :cid", {"cid": cid}
+                )
+            }
+            items = [i for i in items if i.get("facility_id") in client_facs]
+        # Zero-knowledge redaction: strip subcontractor & truck/driver details for client portal
+        for i in items:
+            i["subcontractor_id"] = None
+            i["truck_plate"] = ""
+            i["driver_name_phone"] = ""
+    elif role == "beneficiary_portal":
+        bid = actor.get("beneficiary_id")
+        if bid is not None:
+            items = [i for i in items if i.get("facility_id") is not None and int(i["facility_id"]) == int(bid)]
+        for i in items:
+            i["subcontractor_id"] = None
+            i["truck_plate"] = ""
+            i["driver_name_phone"] = ""
+    elif role == "water_source_portal":
+        # Water source sees fill-relevant details without commercial info
+        pass
+    elif role == "vendor_admin":
+        if subcontractor_id:
+            items = [i for i in items if str(i.get("subcontractor_id") or "") == subcontractor_id]
+
+    if facility_id is not None:
+        items = [i for i in items if i.get("facility_id") is not None and int(i["facility_id"]) == int(facility_id)]
+
+    return items
+
+
+def create_waybill_trip_log(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot create Waybill & Trip Log entries.")
+
+    delivery_date = str(payload.get("delivery_date") or "").strip()[:10]
+    try:
+        date.fromisoformat(delivery_date)
+    except ValueError:
+        raise ServiceError(400, "delivery_date must be a valid YYYY-MM-DD date.")
+
+    waybill_dn_no = str(payload.get("waybill_dn_no") or "").strip()
+    if not waybill_dn_no:
+        raise ServiceError(400, "waybill_dn_no is required.")
+
+    fac_id = payload.get("facility_id")
+    if fac_id is None:
+        raise ServiceError(400, "facility_id is required.")
+    fac_id = int(fac_id)
+
+    qty_liters = _to_int(payload.get("qty_delivered_liters"), 0)
+    if qty_liters <= 0:
+        raise ServiceError(400, "qty_delivered_liters must be greater than 0.")
+
+    frc = payload.get("frc_chlorine_mg_l")
+    frc_val = _to_float(frc) if frc is not None and str(frc) != "" else None
+    if frc_val is not None and (frc_val < 0 or frc_val > 5.0):
+        raise ServiceError(400, "frc_chlorine_mg_l must be between 0.0 and 5.0 mg/L.")
+
+    sub_id = (
+        str(actor.get("subcontractor_id") or actor.get("sub") or "")
+        if role == "subcontractor_portal"
+        else (str(payload["subcontractor_id"]) if payload.get("subcontractor_id") else None)
+    )
+    if role == "subcontractor_portal":
+        assigned = _subcontractor_assigned_facility_ids(tenant_db, sub_id or "")
+        if assigned and fac_id not in assigned:
+            raise ServiceError(
+                403,
+                f"Subcontractor is not assigned to facility #{fac_id}. Waybill entry rejected.",
+            )
+        if str(payload.get("receiver_sign_status") or "Pending") != "Pending":
+            raise ServiceError(
+                403,
+                "Subcontractors cannot self-sign receiver status. Beneficiary or Client sign-off is required.",
+            )
+
+    fac_row = tenant_db.fetch_one("SELECT id, name FROM health_facilities WHERE id = :id", {"id": fac_id})
+    if not fac_row:
+        raise ServiceError(404, f"Facility #{fac_id} not found.")
+
+    fac_name = str(payload.get("facility_name") or fac_row["name"])
+    tanker_clean = _to_bool(payload.get("tanker_clean"), True)
+    sign_status = (
+        str(payload.get("receiver_sign_status") or "Pending")
+        if role == "vendor_admin"
+        else "Pending"
+    )
+    if sign_status not in ("Pending", "Signed", "Rejected"):
+        raise ServiceError(400, "receiver_sign_status must be Pending, Signed, or Rejected.")
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    params = {
+        "delivery_date": delivery_date,
+        "waybill_dn_no": waybill_dn_no,
+        "facility_id": fac_id,
+        "facility_name": fac_name,
+        "subcontractor_id": sub_id,
+        "truck_plate": str(payload.get("truck_plate") or "").strip(),
+        "driver_name_phone": str(payload.get("driver_name_phone") or "").strip(),
+        "qty_delivered_liters": qty_liters,
+        "frc_chlorine_mg_l": frc_val,
+        "tanker_clean": tanker_clean if tenant_db.is_sqlalchemy else (1 if tanker_clean else 0),
+        "receiver_sign_status": sign_status,
+        "receiver_locked": (sign_status != "Pending") if tenant_db.is_sqlalchemy else (1 if sign_status != "Pending" else 0),
+        "remarks": payload.get("remarks"),
+        "entered_by": actor_email,
+    }
+
+    if tenant_db.is_sqlalchemy:
+        ins = tenant_db.fetch_one(
+            """
+            INSERT INTO waybill_trip_logs (
+                delivery_date, waybill_dn_no, facility_id, facility_name, subcontractor_id,
+                truck_plate, driver_name_phone, qty_delivered_liters, frc_chlorine_mg_l,
+                tanker_clean, receiver_sign_status, receiver_locked, remarks, entered_by
+            ) VALUES (
+                :delivery_date, :waybill_dn_no, :facility_id, :facility_name, :subcontractor_id,
+                :truck_plate, :driver_name_phone, :qty_delivered_liters, :frc_chlorine_mg_l,
+                :tanker_clean, :receiver_sign_status, :receiver_locked, :remarks, :entered_by
+            ) RETURNING id
+            """,
+            params,
+        )
+        new_id = int(ins["id"]) if ins else 0
+    else:
+        tenant_db.execute(
+            """
+            INSERT INTO waybill_trip_logs (
+                delivery_date, waybill_dn_no, facility_id, facility_name, subcontractor_id,
+                truck_plate, driver_name_phone, qty_delivered_liters, frc_chlorine_mg_l,
+                tanker_clean, receiver_sign_status, receiver_locked, remarks, entered_by
+            ) VALUES (
+                :delivery_date, :waybill_dn_no, :facility_id, :facility_name, :subcontractor_id,
+                :truck_plate, :driver_name_phone, :qty_delivered_liters, :frc_chlorine_mg_l,
+                :tanker_clean, :receiver_sign_status, :receiver_locked, :remarks, :entered_by
+            )
+            """,
+            params,
+        )
+        last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+        new_id = int(last["id"]) if last else 0
+
+    _sync_waybill_to_daily_delivery(tenant_db, fac_id, delivery_date)
+    _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id, subcontractor_id=sub_id)
+    tenant_db.commit()
+
+    saved = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": new_id})
+    return dict(saved) if saved else params
+
+
+def sign_waybill_receipt(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    waybill_id: int,
+    *,
+    decision: str = "Signed",
+    remarks: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Beneficiary / Client / Vendor Admin delivery receipt sign-off with
+    strict single-verification lock (HTTP 409 on duplicate sign-off).
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("beneficiary_portal", "client_portal", "vendor_admin"):
+        raise ServiceError(403, f"Role '{role}' cannot sign waybill receipts.")
+    if decision not in ("Signed", "Rejected"):
+        raise ServiceError(400, "decision must be 'Signed' or 'Rejected'.")
+
+    row = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(waybill_id)})
+    if not row:
+        raise ServiceError(404, f"Waybill trip log #{waybill_id} not found.")
+
+    if role == "beneficiary_portal" and actor.get("beneficiary_id") is not None:
+        if int(row.get("facility_id") or -1) != int(actor["beneficiary_id"]):
+            raise ServiceError(403, "Beneficiary can only sign receipts for their own assigned facility.")
+
+    if _to_bool(row.get("receiver_locked"), False) or str(row.get("receiver_sign_status")) in ("Signed", "Rejected"):
+        raise ServiceError(
+            409,
+            f"Waybill #{waybill_id} ({row.get('waybill_dn_no')}) is already {row.get('receiver_sign_status')} "
+            "and locked by single-verification guard.",
+        )
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    now_ts = _now_iso()
+    merged_remarks = remarks if remarks is not None else row.get("remarks")
+    tenant_db.execute(
+        """
+        UPDATE waybill_trip_logs
+        SET receiver_sign_status = :status,
+            receiver_signed_by = :by,
+            receiver_signed_at = :ts,
+            receiver_locked = :locked,
+            remarks = :remarks,
+            updated_at = :ts
+        WHERE id = :id
+        """,
+        {
+            "id": int(waybill_id),
+            "status": decision,
+            "by": actor_email,
+            "ts": now_ts,
+            "locked": True if tenant_db.is_sqlalchemy else 1,
+            "remarks": merged_remarks,
+        },
+    )
+
+    if row.get("facility_id") and row.get("delivery_date"):
+        _sync_waybill_to_daily_delivery(tenant_db, int(row["facility_id"]), str(row["delivery_date"])[:10])
+        _recompute_subcontractor_rate_line_earnings(
+            tenant_db,
+            facility_id=int(row["facility_id"]),
+            subcontractor_id=row.get("subcontractor_id"),
+        )
+    tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(waybill_id)})
+    return dict(updated) if updated else dict(row)
+
+
+def confirm_waybill_source_fill(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    waybill_id: int,
+    *,
+    source_confirmed_liters: int,
+    source_frc_mg_l: Optional[float] = None,
+    remarks: Optional[str] = None,
+) -> dict[str, Any]:
+    """Water Source / Vendor Admin fill volume & FRC confirmation feeding the audit trail."""
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("water_source_portal", "vendor_admin"):
+        raise ServiceError(403, f"Role '{role}' cannot confirm water source fill volumes.")
+
+    if source_confirmed_liters <= 0:
+        raise ServiceError(400, "source_confirmed_liters must be greater than 0.")
+    if source_frc_mg_l is not None and (source_frc_mg_l < 0 or source_frc_mg_l > 5.0):
+        raise ServiceError(400, "source_frc_mg_l must be between 0.0 and 5.0 mg/L.")
+
+    row = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(waybill_id)})
+    if not row:
+        raise ServiceError(404, f"Waybill trip log #{waybill_id} not found.")
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    now_ts = _now_iso()
+    merged_remarks = remarks if remarks is not None else row.get("remarks")
+    tenant_db.execute(
+        """
+        UPDATE waybill_trip_logs
+        SET source_confirmed_liters = :liters,
+            source_frc_mg_l = :frc,
+            source_confirmed_by = :by,
+            source_confirmed_at = :ts,
+            remarks = :remarks,
+            updated_at = :ts
+        WHERE id = :id
+        """,
+        {
+            "id": int(waybill_id),
+            "liters": int(source_confirmed_liters),
+            "frc": source_frc_mg_l,
+            "by": actor_email,
+            "ts": now_ts,
+            "remarks": merged_remarks,
+        },
+    )
+    tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(waybill_id)})
+    return dict(updated) if updated else dict(row)
+
+
+# ---------------------------------------------------------------------------
+# 7. Periodic Reports Rollup (Exact 12-Month + ANNUAL TOTAL Parity)
+# ---------------------------------------------------------------------------
+
+
+def build_periodic_report_rollup(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    workbook: str = "v9",
+    year: int = 2026,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Produces the exact 12-month `Periodic Reports` rollup matching both
+    `WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx` and
+    `WAC_Subcontractor_Water_Trucking_Template-v1.xlsx`.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+
+    if workbook == "v9" and role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access WHO v9 Periodic Reports.")
+    if workbook == "v1" and role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access Subcontractor v1 Periodic Reports.")
+
+    rate_by_fac: dict[int, float] = {}
+    monthly_target_liters = 0
+    allowed_fids: Optional[set[int]] = None
+
+    if workbook == "v9":
+        v9_data = list_v9_budget_lines(tenant_db, actor, client_id=client_id)
+        for line in v9_data["items"]:
+            if line.get("facility_id"):
+                rate_by_fac[int(line["facility_id"])] = _to_float(line.get("total_unit_rate_usd_m3"), 0.0)
+            monthly_target_liters += _to_int(line.get("monthly_liters"), 0)
+        if role == "client_portal" and actor.get("client_id"):
+            allowed_fids = {int(i["facility_id"]) for i in v9_data["items"] if i.get("facility_id")}
+    else:
+        v1_data = list_v1_rate_lines(tenant_db, actor, subcontractor_id=subcontractor_id)
+        for line in v1_data["items"]:
+            if line.get("facility_id"):
+                rate_by_fac[int(line["facility_id"])] = _to_float(line.get("total_rate_usd_m3"), 0.0)
+            monthly_target_liters += _to_int(line.get("assigned_monthly_liters"), 0)
+        if role == "subcontractor_portal":
+            sid = str(actor.get("subcontractor_id") or actor.get("sub") or "")
+            allowed_fids = _subcontractor_assigned_facility_ids(tenant_db, sid)
+
+    dels = tenant_db.fetch_all(
+        "SELECT facility_id, delivery_date, qty_liters, status FROM daily_deliveries WHERE status != 'Rejected'"
+    )
+
+    month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    buckets: dict[int, dict[str, Any]] = {
+        m: {"active_dates": set(), "delivered_liters": 0, "est_value_usd": 0.0}
+        for m in range(1, 13)
+    }
+
+    prefix = f"{int(year)}-"
+    for d in dels:
+        dt_str = str(d.get("delivery_date") or "")[:10]
+        if not dt_str.startswith(prefix):
+            continue
+        fid = int(d.get("facility_id") or 0)
+        if allowed_fids is not None and fid not in allowed_fids:
+            continue
+        try:
+            mo = int(dt_str[5:7])
+        except ValueError:
+            continue
+        qty_l = _to_int(d.get("qty_liters"), 0)
+        if qty_l <= 0:
+            continue
+        b = buckets[mo]
+        b["active_dates"].add(dt_str)
+        b["delivered_liters"] += qty_l
+        b["est_value_usd"] += (qty_l / 1000.0) * rate_by_fac.get(fid, 0.0)
+
+    annual_liters = sum(b["delivered_liters"] for b in buckets.values())
+    annual_value = round(sum(b["est_value_usd"] for b in buckets.values()), 2)
+    annual_days = sum(len(b["active_dates"]) for b in buckets.values())
+
+    months = []
+    for m in range(1, 13):
+        b = buckets[m]
+        dl = b["delivered_liters"]
+        share = round((dl / annual_liters) * 100.0, 2) if annual_liters > 0 else 0.0
+        months.append(
+            {
+                "month_index": m,
+                "month_label": f"{month_names[m - 1]} {year}",
+                "period_yyyy_mm": f"{year}-{m:02d}",
+                "active_days": len(b["active_dates"]),
+                "delivered_liters": dl,
+                "delivered_m3": round(dl / 1000.0, 3),
+                "est_value_usd": round(b["est_value_usd"], 2),
+                "share_of_annual_pct": share,
+                "target_liters_mo": monthly_target_liters,
+            }
+        )
+
+    return {
+        "workbook": workbook,
+        "year": int(year),
+        "months": months,
+        "annual_total": {
+            "active_days": annual_days,
+            "delivered_liters": annual_liters,
+            "delivered_m3": round(annual_liters / 1000.0, 3),
+            "est_value_usd": annual_value,
+            "share_of_annual_pct": 100.0 if annual_liters > 0 else 0.0,
+            "target_liters_annual": monthly_target_liters * 12,
+        },
+    }

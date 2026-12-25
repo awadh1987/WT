@@ -498,6 +498,26 @@ export default function App() {
   });
   const [selectedClientId, setSelectedClientId] = useState<string>('all');
   const [selectedSubcontractorId, setSelectedSubcontractorId] = useState<string>('all');
+
+  // Guard against stale Client/Subcontractor filter IDs hiding live workspace data
+  const activeTenantForFilterGuard = hostKey !== 'root' ? datasets[hostKey] : undefined;
+  useEffect(() => {
+    if (!activeTenantForFilterGuard) return;
+    if (
+      selectedClientId !== 'all' &&
+      !activeTenantForFilterGuard.clients.some((c) => c.clientId === selectedClientId)
+    ) {
+      setSelectedClientId('all');
+    }
+    if (
+      selectedSubcontractorId !== 'all' &&
+      !activeTenantForFilterGuard.subcontractors.some(
+        (s) => s.subcontractorId === selectedSubcontractorId,
+      )
+    ) {
+      setSelectedSubcontractorId('all');
+    }
+  }, [activeTenantForFilterGuard, selectedClientId, selectedSubcontractorId]);
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<number>(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -3726,6 +3746,18 @@ export default function App() {
                     ))}
                   </select>
                 </label>
+                {(selectedClientId !== 'all' || selectedSubcontractorId !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedClientId('all');
+                      setSelectedSubcontractorId('all');
+                    }}
+                    className="hidden xl:inline-flex items-center px-2 py-1.5 text-[11px] font-medium text-amber-200 border border-amber-700/60 bg-amber-950/40 hover:bg-amber-900/50 rounded-md whitespace-nowrap"
+                  >
+                    Reset Filters
+                  </button>
+                )}
               </>
             )}
 
@@ -4083,7 +4115,11 @@ export default function App() {
               initialSubTab="sub-rates"
               onAddFacility={handleAddFacility}
               onUpdateFacility={handleUpdateFacility}
-              onOpenExcelModal={() => handleOpenExcelAdapter('client_budget_v9_2')}
+              onOpenExcelModal={() => handleOpenExcelAdapter('subcontractor_template_v1_2')}
+              onResetFilters={() => {
+                setSelectedClientId('all');
+                setSelectedSubcontractorId('all');
+              }}
             />
           )}
 
@@ -4120,6 +4156,15 @@ export default function App() {
                   onVerifyDelivery={handleVerifyDelivery}
                   onTogglePodSigned={handleTogglePodSigned}
                   onOpenExcelModal={() => setExcelModalOpen(true)}
+                  onResetFilters={() => {
+                    setSelectedClientId('all');
+                    setSelectedSubcontractorId('all');
+                  }}
+                  onNavigateToFacilities={
+                    activeRole === 'vendor_admin' || activeRole === 'client_portal'
+                      ? () => setActiveTab('facilities')
+                      : undefined
+                  }
                 />
               );
             })()}
@@ -4158,6 +4203,7 @@ export default function App() {
                 sourceId: boundSourceId,
                 beneficiaryId: boundBeneficiaryId,
               }}
+              onUpsertDelivery={handleUpsertDelivery}
               onLogExport={(resourceId) =>
                 handlePortalAuditEvent({
                   action: 'waybill.export',
@@ -4201,6 +4247,10 @@ export default function App() {
               onAddFacility={handleAddFacility}
               onUpdateFacility={handleUpdateFacility}
               onOpenExcelModal={() => handleOpenExcelAdapter('client_budget_v9_2')}
+              onResetFilters={() => {
+                setSelectedClientId('all');
+                setSelectedSubcontractorId('all');
+              }}
             />
           )}
 

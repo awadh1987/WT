@@ -1,10 +1,11 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
   CheckCircle2,
   FileSpreadsheet,
   FlaskConical,
+  Lock,
   Plus,
   Truck,
 } from 'lucide-react';
@@ -89,6 +90,41 @@ export function SubcontractorPortal({
 
   // Add tanker form state
   const [showAddTanker, setShowAddTanker] = useState(false);
+  const [myV1RateLines, setMyV1RateLines] = useState<
+    Array<{
+      id: number;
+      facility_name: string;
+      governorate_area: string;
+      assigned_monthly_liters: number;
+      duration_months: number;
+      total_rate_usd_m3: number;
+      unit_rate_usd_liter: number;
+      monthly_payable_usd: number;
+      contracted_payable_usd: number;
+      earned_usd: number;
+      remaining_balance_usd: number;
+    }>
+  >([]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/workbooks/v1/rate-lines', {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && Array.isArray(data.items)) {
+          setMyV1RateLines(data.items);
+        }
+      })
+      .catch(() => {
+        // Offline/preview fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [subcontractor?.subcontractorId]);
   const [plateNo, setPlateNo] = useState('');
   const [internalCode, setInternalCode] = useState('');
   const [capacityM3, setCapacityM3] = useState('15');
@@ -730,6 +766,67 @@ export function SubcontractorPortal({
           )}
         </section>
       </div>
+
+      {/* Scoped Read-Only Subcontractor Rate Card (v1 — Zero Client LTA Exposure) */}
+      <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+            <Lock className="w-4 h-4 text-amber-400" aria-hidden="true" />
+            My Subcontractor Rate Card (Template v1 · Read-Only)
+          </h3>
+          <span className="text-[11px] font-mono text-slate-400">
+            Scoped strictly to {subcontractor.vendorCode}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
+                <th className="py-2.5 px-4">Assigned Site / Area</th>
+                <th className="py-2.5 px-3 text-right">Assigned Monthly (L)</th>
+                <th className="py-2.5 px-3 text-right">Total Rate ($/m³ · $/L)</th>
+                <th className="py-2.5 px-3 text-right">Monthly Payable</th>
+                <th className="py-2.5 px-3 text-right">Earned USD</th>
+                <th className="py-2.5 px-4 text-right">Remaining Balance</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {myV1RateLines.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-6 px-4 text-center text-slate-400">
+                    No v1 subcontractor rate lines assigned yet. Contact Vendor Admin for rate sheet publication.
+                  </td>
+                </tr>
+              ) : (
+                myV1RateLines.map((ln) => (
+                  <tr key={ln.id} className="hover:bg-slate-800/30">
+                    <td className="py-2.5 px-4 text-slate-100">
+                      <div className="font-medium">{ln.facility_name}</div>
+                      <div className="text-[10px] text-slate-400">{ln.governorate_area || 'Assigned Sector'}</div>
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">
+                      {Number(ln.assigned_monthly_liters).toLocaleString('en-US')} L ({ln.duration_months}m)
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-300">
+                      <div>${Number(ln.total_rate_usd_m3).toFixed(2)}/m³</div>
+                      <div className="text-[10px] text-slate-400">${Number(ln.unit_rate_usd_liter).toFixed(5)}/L</div>
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">
+                      ${Number(ln.monthly_payable_usd).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-sky-300">
+                      ${Number(ln.earned_usd).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-4 text-right font-mono tabular-nums text-amber-300 font-medium">
+                      ${Number(ln.remaining_balance_usd).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Own Bank Details & Payout Status */}
       <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4">

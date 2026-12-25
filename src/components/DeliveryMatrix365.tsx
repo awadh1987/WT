@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, Copy, FileSpreadsheet, Plus, Square, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckSquare, Copy, FileSpreadsheet, Plus, RotateCcw, Square, Sparkles, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
@@ -14,6 +14,7 @@ import {
   WtsPortalRole,
 } from '../types/erp';
 import { build365DayCalendar, isFrcWithinClientSpec } from '../utils/erpLogic';
+import { resolveScopedFacilities } from '../utils/workbookFormulas';
 import { ExcelRoundTripModal } from './ExcelRoundTripModal';
 import { StickySaveBar } from './ui/StickySaveBar';
 
@@ -31,6 +32,8 @@ interface DeliveryMatrix365Props {
   onVerifyDelivery: (deliveryId: number, status: DeliveryStatus, remarks?: string) => void;
   onTogglePodSigned: (deliveryId: number, podSigned: boolean) => void;
   onOpenExcelModal?: () => void;
+  onResetFilters?: () => void;
+  onNavigateToFacilities?: () => void;
 }
 
 const MONTH_FILTERS = [
@@ -63,13 +66,22 @@ export function DeliveryMatrix365({
   onVerifyDelivery,
   onTogglePodSigned,
   onOpenExcelModal,
+  onResetFilters,
+  onNavigateToFacilities,
 }: DeliveryMatrix365Props) {
   const { t } = useI18n();
   const { isLocked, runLocked } = useAsyncLock();
   const { runWithFeedback } = useProcessingFeedback();
   const calendar = useMemo(() => build365DayCalendar(2026), []);
-  // Default to Feb so seeded Verified/Pending/Rejected/Unsigned cells are visible immediately
-  const [monthFilter, setMonthFilter] = useState<string>('1');
+  // Smart default: show month with deliveries (or full 365-day 'all' view when workspace is fresh)
+  const initialMonthFilter = useMemo(() => {
+    if (deliveries.length === 0) return 'all';
+    const febHasData = deliveries.some((d) => d.deliveryDate.slice(5, 7) === '02');
+    if (febHasData) return '1';
+    const firstMonth = Number(deliveries[0].deliveryDate.slice(5, 7)) - 1;
+    return Number.isFinite(firstMonth) && firstMonth >= 0 && firstMonth <= 11 ? String(firstMonth) : 'all';
+  }, [deliveries]);
+  const [monthFilter, setMonthFilter] = useState<string>(initialMonthFilter);
   const [editingCell, setEditingCell] = useState<{ facilityId: number; isoDate: string } | null>(
     null,
   );
@@ -95,27 +107,20 @@ export function DeliveryMatrix365({
   const activeSubcontractor =
     selectedSubcontractorId !== 'all' ? subcontractorMap.get(selectedSubcontractorId) : undefined;
 
-  // Scope facilities and deliveries by active Client & Subcontractor selectors
-  const scopedFacilities = useMemo(() => {
-    let list = facilities;
-    if (selectedClientId !== 'all') {
-      list = list.filter((f) => f.clientId === selectedClientId);
-    }
-    if (selectedSubcontractorId !== 'all' && role !== 'client_who') {
-      const assignedIds = new Set(
-        workspace.subcontractorRates
-          .filter((r) => r.subcontractorId === selectedSubcontractorId)
-          .map((r) => r.facilityId),
-      );
-      const deliveredIds = new Set(
-        deliveries
-          .filter((d) => d.subcontractorId === selectedSubcontractorId)
-          .map((d) => d.facilityId),
-      );
-      list = list.filter((f) => assignedIds.has(f.id) || deliveredIds.has(f.id));
-    }
-    return list;
-  }, [facilities, deliveries, selectedClientId, selectedSubcontractorId, role, workspace.subcontractorRates]);
+  // Scope facilities and deliveries cleanly, distinguishing empty workspace vs active filters
+  const facilityScope = useMemo(
+    () =>
+      resolveScopedFacilities({
+        facilities,
+        deliveries,
+        subcontractorRates: workspace.subcontractorRates,
+        selectedClientId,
+        selectedSubcontractorId,
+        role,
+      }),
+    [facilities, deliveries, workspace.subcontractorRates, selectedClientId, selectedSubcontractorId, role],
+  );
+  const scopedFacilities = facilityScope.scopedFacilities;
 
   const scopedDeliveries = useMemo(() => {
     return deliveries.filter((d) => {
@@ -473,29 +478,45 @@ export function DeliveryMatrix365({
         </div>
       </div>
 
-      {/* Month Scope Selector + Legend */}
+      {/* Month Scope Selector + Reset Filters + Legend */}
       <div className="flex flex-col gap-3">
-        <div
-          role="group"
-          aria-label="Filter 365-day calendar by month"
-          className="flex flex-nowrap overflow-x-auto items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg w-fit max-w-full"
-        >
-          {MONTH_FILTERS.map((m) => (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="Filter 365-day calendar by month"
+            className="flex flex-nowrap overflow-x-auto items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg w-fit max-w-full"
+          >
+            {MONTH_FILTERS.map((m) => (
+              <button
+                key={m.key}
+                type="button"
+                aria-pressed={monthFilter === m.key}
+                onClick={() => setMonthFilter(m.key)}
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                  monthFilter === m.key
+                    ? 'text-white'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                }`}
+                style={monthFilter === m.key ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {(facilityScope.hasActiveFilter || monthFilter !== 'all') && (
             <button
-              key={m.key}
               type="button"
-              aria-pressed={monthFilter === m.key}
-              onClick={() => setMonthFilter(m.key)}
-              className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-                monthFilter === m.key
-                  ? 'text-white'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
-              }`}
-              style={monthFilter === m.key ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+              onClick={() => {
+                setMonthFilter('all');
+                onResetFilters?.();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-200 border border-amber-700/60 bg-amber-950/35 hover:bg-amber-900/45 rounded-md whitespace-nowrap"
             >
-              {m.label}
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              Reset Filters
             </button>
-          ))}
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
@@ -596,9 +617,57 @@ export function DeliveryMatrix365({
                 <tr>
                   <td
                     colSpan={2 + visibleDays.length}
-                    className="py-8 px-4 text-center text-xs text-slate-400"
+                    className="py-10 px-6 text-center text-xs text-slate-400"
                   >
-                    No facilities match the active client/vendor filter.
+                    {facilityScope.isWorkspaceEmpty ? (
+                      <div className="max-w-md mx-auto space-y-3">
+                        <p className="text-slate-200 font-medium">
+                          No health facilities are registered in this workspace yet.
+                        </p>
+                        <p className="text-slate-400">
+                          Add your first facility in the WHO v9_2 Budget Breakdown or import an existing Excel workbook to populate the 365-day Daily Delivery Log.
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          {onNavigateToFacilities && (
+                            <button
+                              type="button"
+                              onClick={onNavigateToFacilities}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                              style={{ backgroundColor: 'var(--brand-primary)' }}
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                              Add First Facility
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => (onOpenExcelModal ? onOpenExcelModal() : setShowExcelModal(true))}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                            Import v9_2 / v1 Excel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="max-w-md mx-auto space-y-3">
+                        <p className="text-slate-200 font-medium">
+                          {facilityScope.filteredOutCount} facility record(s) exist but are hidden by the active Client/Vendor filter.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMonthFilter('all');
+                            onResetFilters?.();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                          style={{ backgroundColor: 'var(--brand-primary)' }}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                          Reset Filters
+                        </button>
+                      </div>
+                    )}
                   </td>
                 </tr>
               ) : (

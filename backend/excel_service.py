@@ -363,6 +363,8 @@ def _write_xlsx_with_openpyxl(sheets: list[_SheetSpec], brand_hex: str) -> bytes
                     cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
                 elif c_idx in spec.weekend_cols:
                     cell.fill = weekend_fill
+                elif spec.title == "Year Calendar" and len(row) >= 5 and str(row[4]).upper() == "YES":
+                    cell.fill = weekend_fill
 
                 if spec.positive_highlight_from is not None:
                     start_r, start_c = spec.positive_highlight_from
@@ -2040,86 +2042,203 @@ def export_adapter_workbook(
 
     sheets: list[_SheetSpec] = []
     if profile == "client_budget_v9_2":
+        import workbooks_service as wb_svc
+
+        wb_svc.ensure_workbooks_schema(tenant_db)
         is_admin = role == "vendor_admin"
         bound_cid = str(actor.get("client_id")) if role == "client_portal" else client_id
         if bound_cid:
             facs = tenant_db.fetch_all("SELECT * FROM health_facilities WHERE client_id = :cid ORDER BY id", {"cid": bound_cid})
+            blines = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE client_id = :cid ORDER BY id", {"cid": bound_cid})
         else:
             facs = tenant_db.fetch_all("SELECT * FROM health_facilities ORDER BY id")
+            blines = tenant_db.fetch_all("SELECT * FROM budget_lines ORDER BY id")
         fac_ids = {int(f["id"]) for f in facs}
         dels = tenant_db.fetch_all("SELECT * FROM daily_deliveries ORDER BY delivery_date DESC")
-        scoped_dels = [d for d in dels if int(d.get("facility_id") or -1) in fac_ids]
+        scoped_dels = [d for d in dels if (not fac_ids) or int(d.get("facility_id") or -1) in fac_ids]
         lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+        lta_by_id = {int(r["id"]): r for r in lta_rows}
 
         exec_rows: list[list[Any]] = [
             ["metric", "value"],
             ["adapter_profile", "client_budget_v9_2"],
             ["year", year],
-            ["facility_count", len(facs)],
+            ["facility_count", max(len(facs), len(blines))],
             ["delivery_rows", len(scoped_dels)],
         ]
         if is_admin:
             exec_rows.append(["visibility", "prime_vendor_full"])
         else:
             exec_rows.append(["visibility", "client_redacted"])
-        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows))
+        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows, freeze_cell="A2"))
 
-        b_headers = ["facility_id", "facility_name", "hub_fo", "destination", "monthly_liters", "duration_months", "client_unit_rate_usd"]
+        b_headers = [
+            "facility_id",
+            "facility_name",
+            "hub_fo",
+            "destination",
+            "monthly_liters",
+            "monthly_m3",
+            "duration_months",
+            "total_liters",
+            "total_m3",
+            "km_asphalt",
+            "km_non_asphalt",
+            "km_pumpy",
+            "lta_water_rate",
+            "road_rate_usd_m3",
+            "client_unit_rate_usd",
+            "unit_rate_usd_liter",
+            "monthly_cost_usd",
+            "total_period_cost_usd",
+        ]
         if is_admin:
             b_headers.extend(["subcontractor_cost_rate_usd", "gross_margin_usd"])
         b_rows: list[list[Any]] = [b_headers]
-        for f in facs:
-            line: list[Any] = [
-                f.get("id"),
-                f.get("name", ""),
-                f.get("hub_fo", ""),
-                f.get("destination", ""),
-                f.get("monthly_liters", 0),
-                f.get("duration_months", 0),
-                float(f.get("unit_rate_usd") or f.get("lta_unit_rate_usd") or 0),
-            ]
-            if is_admin:
-                line.extend([0, 0])
-            b_rows.append(line)
-        sheets.append(_SheetSpec(title="Budget Breakdown", rows=b_rows))
+        if blines:
+            for bl in blines:
+                hd = str(bl.get("hub_destination") or "")
+                hub_part, dest_part = (hd.split("|", 1) + [""])[:2] if "|" in hd else ("", hd)
+                line: list[Any] = [
+                    bl.get("facility_id") or bl.get("id"),
+                    bl.get("facility_name", ""),
+                    hub_part.strip(),
+                    dest_part.strip(),
+                    int(bl.get("monthly_liters") or 0),
+                    float(bl.get("monthly_m3") or 0),
+                    int(bl.get("duration_months") or 1),
+                    int(bl.get("total_liters") or 0),
+                    float(bl.get("total_m3") or 0),
+                    float(bl.get("km_asphalt") or 0),
+                    float(bl.get("km_non_asphalt") or 0),
+                    float(bl.get("km_pumpy") or 0),
+                    float(bl.get("lta_water_rate") or 0),
+                    float(bl.get("road_rate_usd_m3") or 0),
+                    float(bl.get("total_unit_rate_usd_m3") or 0),
+                    float(bl.get("unit_rate_usd_liter") or 0),
+                    float(bl.get("monthly_cost_usd") or 0),
+                    float(bl.get("total_period_cost_usd") or 0),
+                ]
+                if is_admin:
+                    line.extend([0.0, 0.0])
+                b_rows.append(line)
+        else:
+            for f in facs:
+                lta = lta_by_id.get(int(f.get("lta_rate_id") or 1), {})
+                calc = wb_svc.compute_v9_budget_line(
+                    monthly_liters=max(1, int(f.get("monthly_liters") or 1000)),
+                    duration_months=max(1, int(f.get("duration_months") or 1)),
+                    km_asphalt=float(f.get("km_asphalt") or 0),
+                    km_non_asphalt=float(f.get("km_non_asphalt") or 0),
+                    km_pumpy=float(f.get("km_pumpy") or 0),
+                    lta_water_rate=float(lta.get("water_cost_m3") or 1.0),
+                    lta_asphalt_km_rate=float(lta.get("asphalt_km_rate") or 0.7),
+                    lta_non_asphalt_km_rate=float(lta.get("non_asphalt_km_rate") or 0.75),
+                    lta_pumpy_km_rate=float(lta.get("pumpy_km_rate") or 0.85),
+                )
+                line = [
+                    f.get("id"),
+                    f.get("name", ""),
+                    f.get("hub_fo", ""),
+                    f.get("destination", ""),
+                    int(f.get("monthly_liters") or 0),
+                    calc["monthly_m3"],
+                    int(f.get("duration_months") or 1),
+                    calc["total_liters"],
+                    calc["total_m3"],
+                    float(f.get("km_asphalt") or 0),
+                    float(f.get("km_non_asphalt") or 0),
+                    float(f.get("km_pumpy") or 0),
+                    calc["lta_water_rate"],
+                    calc["road_rate_usd_m3"],
+                    calc["total_unit_rate_usd_m3"],
+                    calc["unit_rate_usd_liter"],
+                    calc["monthly_cost_usd"],
+                    calc["total_period_cost_usd"],
+                ]
+                if is_admin:
+                    line.extend([0.0, 0.0])
+                b_rows.append(line)
+        sheets.append(_SheetSpec(title="Budget Breakdown", rows=b_rows, freeze_cell="C2"))
 
-        m_rows: list[list[Any]] = [["delivery_date", "facility_id", "qty_liters", "waybill_no", "frc_chlorine_ppm", "pod_signed", "status"]]
+        cal_days = build_365_day_headers(year)
+        weekend_cols = {idx + 3 for idx, d in enumerate(cal_days) if d["is_yemen_weekend"]}
+        del_map: dict[tuple[int, str], int] = {}
         for d in scoped_dels:
-            m_rows.append([
-                d.get("delivery_date", ""),
-                d.get("facility_id", ""),
-                d.get("qty_liters", 0),
-                d.get("waybill_no", ""),
-                d.get("frc_chlorine_ppm", ""),
-                "YES" if d.get("pod_signed") else "NO",
-                d.get("status", "pending"),
-            ])
-        sheets.append(_SheetSpec(title="Daily Delivery Log", rows=m_rows))
+            key = (int(d.get("facility_id") or 0), str(d.get("delivery_date") or "")[:10])
+            del_map[key] = del_map.get(key, 0) + int(d.get("qty_liters") or 0)
+        m_rows: list[list[Any]] = [["facility_id", "facility_name", *[d["iso_date"] for d in cal_days]]]
+        for f in facs:
+            fid = int(f["id"])
+            m_rows.append([fid, f.get("name", ""), *[del_map.get((fid, d["iso_date"]), 0) for d in cal_days]])
+        sheets.append(
+            _SheetSpec(
+                title="Daily Delivery Log",
+                rows=m_rows,
+                freeze_cell="C2",
+                weekend_cols=weekend_cols,
+                positive_highlight_from=(2, 3),
+            )
+        )
         sheets.append(_build_year_calendar_spec(year))
 
-        buckets: dict[str, int] = {}
-        for d in scoped_dels:
-            mk = str(d.get("delivery_date") or "")[:7]
-            if mk:
-                buckets[mk] = buckets.get(mk, 0) + int(d.get("qty_liters") or 0)
-        p_rows: list[list[Any]] = [["period_month", "delivered_liters", "delivered_m3"]]
-        for mk in sorted(buckets.keys()):
-            p_rows.append([mk, buckets[mk], round(buckets[mk] / 1000.0, 3)])
-        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows))
+        rollup = wb_svc.build_periodic_report_rollup(
+            tenant_db, actor, workbook="v9", year=year, client_id=bound_cid
+        )
+        p_rows: list[list[Any]] = [
+            ["period_month", "active_days", "delivered_liters", "delivered_m3", "est_value_usd", "share_of_annual_pct", "target_liters_mo"]
+        ]
+        for mo in rollup["months"]:
+            p_rows.append([
+                mo["period_yyyy_mm"],
+                mo["active_days"],
+                mo["delivered_liters"],
+                mo["delivered_m3"],
+                mo["est_value_usd"],
+                mo["share_of_annual_pct"],
+                mo["target_liters_mo"],
+            ])
+        tot = rollup["annual_total"]
+        p_rows.append([
+            "ANNUAL TOTAL",
+            tot["active_days"],
+            tot["delivered_liters"],
+            tot["delivered_m3"],
+            tot["est_value_usd"],
+            tot["share_of_annual_pct"],
+            tot["target_liters_annual"],
+        ])
+        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows, freeze_cell="A2"))
 
-        l_rows: list[list[Any]] = [["rate_code", "destination", "lta_unit_rate_usd_m3", "category"]]
+        l_rows: list[list[Any]] = [
+            ["rate_code", "hub_fo", "destination", "water_cost_m3", "asphalt_km_rate", "non_asphalt_km_rate", "pumpy_km_rate", "lta_ref"]
+        ]
         for r in lta_rows:
-            l_rows.append([r.get("rate_code", ""), r.get("destination", ""), float(r.get("total_rate_usd_m3") or r.get("unit_rate_usd") or 0), r.get("category", "Standard")])
-        sheets.append(_SheetSpec(title="Reference LTA Rates", rows=l_rows))
+            l_rows.append([
+                r.get("rate_code", ""),
+                r.get("hub_fo", ""),
+                r.get("destination", ""),
+                float(r.get("water_cost_m3") or 0),
+                float(r.get("asphalt_km_rate") or 0),
+                float(r.get("non_asphalt_km_rate") or 0),
+                float(r.get("pumpy_km_rate") or 0),
+                r.get("lta_ref", "LRPS-9176019"),
+            ])
+        sheets.append(_SheetSpec(title="Reference LTA Rates", rows=l_rows, freeze_cell="A2", protect_locked=True))
 
     elif profile == "subcontractor_template_v1_2":
+        import workbooks_service as wb_svc
+
+        wb_svc.ensure_workbooks_schema(tenant_db)
         is_admin = role == "vendor_admin"
         bound_sub = str(actor.get("subcontractor_id") or actor.get("sub") or "") if role == "subcontractor_portal" else subcontractor_id
         if bound_sub:
             rates = tenant_db.fetch_all("SELECT * FROM subcontractor_rates WHERE subcontractor_id = :sid ORDER BY id", {"sid": bound_sub})
+            v1_lines = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines WHERE subcontractor_id = :sid ORDER BY id", {"sid": bound_sub})
         else:
             rates = tenant_db.fetch_all("SELECT * FROM subcontractor_rates ORDER BY id")
-        assigned_fids = {int(r["facility_id"]) for r in rates if r.get("facility_id") is not None}
+            v1_lines = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines ORDER BY id")
+        assigned_fids = {int(r["facility_id"]) for r in (*rates, *v1_lines) if r.get("facility_id") is not None}
         dels = tenant_db.fetch_all("SELECT * FROM daily_deliveries ORDER BY delivery_date DESC")
         scoped_dels = [
             d for d in dels
@@ -2127,75 +2246,202 @@ def export_adapter_workbook(
             or str(d.get("subcontractor_id") or "") == bound_sub
             or int(d.get("facility_id") or -1) in assigned_fids
         ]
+        waybills = wb_svc.list_waybill_trip_logs(
+            tenant_db, actor, subcontractor_id=bound_sub, year=year
+        )
 
         exec_rows = [
             ["metric", "value"],
             ["adapter_profile", "subcontractor_template_v1_2"],
             ["year", year],
-            ["assigned_sites", len(assigned_fids) if bound_sub else len(rates)],
+            ["assigned_sites", len(assigned_fids) if assigned_fids else max(len(rates), len(v1_lines))],
             ["delivery_rows", len(scoped_dels)],
+            ["waybill_rows", len(waybills)],
         ]
-        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows))
+        sheets.append(_SheetSpec(title="Executive Dashboard", rows=exec_rows, freeze_cell="A2"))
 
-        r_headers = ["facility_id", "site_code", "rate_type", "cost_rate_usd", "water_cost_m3", "asphalt_km_rate", "non_asphalt_km_rate", "pumpy_km_rate"]
+        r_headers = [
+            "facility_id",
+            "site_code",
+            "governorate_area",
+            "assigned_monthly_liters",
+            "duration_months",
+            "water_cost_m3",
+            "asphalt_km_rate",
+            "non_asphalt_km_rate",
+            "pumpy_km_rate",
+            "km_asphalt",
+            "km_non_asphalt",
+            "km_pumpy",
+            "cost_rate_usd",
+            "unit_rate_usd_liter",
+            "monthly_payable_usd",
+            "contracted_payable_usd",
+            "earned_usd",
+            "remaining_balance_usd",
+        ]
         if is_admin:
             r_headers.append("client_unit_rate_usd")
         r_rows: list[list[Any]] = [r_headers]
-        for r in rates:
-            fid = int(r.get("facility_id") or 0)
-            row_vals: list[Any] = [
-                fid,
-                f"SITE-{fid:03d}",
-                r.get("rate_type", "per_m3"),
-                float(r.get("cost_rate_usd") or 0),
-                float(r.get("water_cost_m3") or 0),
-                float(r.get("asphalt_km_rate") or 0),
-                float(r.get("non_asphalt_km_rate") or 0),
-                float(r.get("pumpy_km_rate") or 0),
-            ]
-            if is_admin:
-                row_vals.append(0)
-            r_rows.append(row_vals)
-        sheets.append(_SheetSpec(title="Subcontractor Rate Card", rows=r_rows))
+        if v1_lines:
+            for ln in v1_lines:
+                fid = int(ln.get("facility_id") or 0)
+                row_vals: list[Any] = [
+                    fid,
+                    f"SITE-{fid:03d}",
+                    ln.get("governorate_area", ""),
+                    int(ln.get("assigned_monthly_liters") or 0),
+                    int(ln.get("duration_months") or 12),
+                    float(ln.get("water_rate_usd_m3") or 0),
+                    float(ln.get("asphalt_rate_usd_km") or 0),
+                    float(ln.get("non_asphalt_rate_usd_km") or 0),
+                    float(ln.get("pumpy_rate_usd_km") or 0),
+                    float(ln.get("km_asphalt") or 0),
+                    float(ln.get("km_non_asphalt") or 0),
+                    float(ln.get("km_pumpy") or 0),
+                    float(ln.get("total_rate_usd_m3") or 0),
+                    float(ln.get("unit_rate_usd_liter") or 0),
+                    float(ln.get("monthly_payable_usd") or 0),
+                    float(ln.get("contracted_payable_usd") or 0),
+                    float(ln.get("earned_usd") or 0),
+                    float(ln.get("remaining_balance_usd") or 0),
+                ]
+                if is_admin:
+                    row_vals.append(0.0)
+                r_rows.append(row_vals)
+        else:
+            for r in rates:
+                fid = int(r.get("facility_id") or 0)
+                row_vals = [
+                    fid,
+                    f"SITE-{fid:03d}",
+                    r.get("governorate", ""),
+                    0,
+                    12,
+                    float(r.get("water_cost_m3") or 0),
+                    float(r.get("asphalt_km_rate") or 0),
+                    float(r.get("non_asphalt_km_rate") or 0),
+                    float(r.get("pumpy_km_rate") or 0),
+                    0.0,
+                    0.0,
+                    0.0,
+                    float(r.get("cost_rate_usd") or 0),
+                    round(float(r.get("cost_rate_usd") or 0) / 1000.0, 6),
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]
+                if is_admin:
+                    row_vals.append(0.0)
+                r_rows.append(row_vals)
+        sheets.append(_SheetSpec(title="Subcontractor Rate Card", rows=r_rows, freeze_cell="C2"))
 
-        d_rows: list[list[Any]] = [["delivery_date", "facility_id", "site_code", "qty_liters", "pod_signed"]]
+        cal_days = build_365_day_headers(year)
+        weekend_cols = {idx + 3 for idx, d in enumerate(cal_days) if d["is_yemen_weekend"]}
+        del_map_sub: dict[tuple[int, str], int] = {}
         for d in scoped_dels:
-            fid = int(d.get("facility_id") or 0)
-            d_rows.append([d.get("delivery_date", ""), fid, f"SITE-{fid:03d}", d.get("qty_liters", 0), "YES" if d.get("pod_signed") else "NO"])
-        sheets.append(_SheetSpec(title="Daily Delivery Log", rows=d_rows))
+            key = (int(d.get("facility_id") or 0), str(d.get("delivery_date") or "")[:10])
+            del_map_sub[key] = del_map_sub.get(key, 0) + int(d.get("qty_liters") or 0)
+        d_rows: list[list[Any]] = [["facility_id", "site_code", *[d["iso_date"] for d in cal_days]]]
+        for fid in sorted(assigned_fids):
+            d_rows.append([fid, f"SITE-{fid:03d}", *[del_map_sub.get((fid, d["iso_date"]), 0) for d in cal_days]])
+        sheets.append(
+            _SheetSpec(
+                title="Daily Delivery Log",
+                rows=d_rows,
+                freeze_cell="C2",
+                weekend_cols=weekend_cols,
+                positive_highlight_from=(2, 3),
+            )
+        )
 
-        buckets = {}
-        for d in scoped_dels:
-            mk = str(d.get("delivery_date") or "")[:7]
-            if mk:
-                buckets[mk] = buckets.get(mk, 0) + int(d.get("qty_liters") or 0)
-        p_rows = [["period_month", "delivered_liters", "delivered_m3"]]
-        for mk in sorted(buckets.keys()):
-            p_rows.append([mk, buckets[mk], round(buckets[mk] / 1000.0, 3)])
-        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows))
+        rollup_v1 = wb_svc.build_periodic_report_rollup(
+            tenant_db, actor, workbook="v1", year=year, subcontractor_id=bound_sub
+        )
+        p_rows = [
+            ["period_month", "active_days", "delivered_liters", "delivered_m3", "est_payable_usd", "share_of_annual_pct", "target_liters_mo"]
+        ]
+        for mo in rollup_v1["months"]:
+            p_rows.append([
+                mo["period_yyyy_mm"],
+                mo["active_days"],
+                mo["delivered_liters"],
+                mo["delivered_m3"],
+                mo["est_value_usd"],
+                mo["share_of_annual_pct"],
+                mo["target_liters_mo"],
+            ])
+        tot_v1 = rollup_v1["annual_total"]
+        p_rows.append([
+            "ANNUAL TOTAL",
+            tot_v1["active_days"],
+            tot_v1["delivered_liters"],
+            tot_v1["delivered_m3"],
+            tot_v1["est_value_usd"],
+            tot_v1["share_of_annual_pct"],
+            tot_v1["target_liters_annual"],
+        ])
+        sheets.append(_SheetSpec(title="Periodic Reports", rows=p_rows, freeze_cell="A2"))
 
-        w_headers = ["delivery_date", "facility_id", "site_code", "job_ref", "qty_liters", "truck_plate", "driver_name", "frc_mg_l", "pod_signed", "remarks"]
+        w_headers = [
+            "delivery_date",
+            "facility_id",
+            "site_code",
+            "job_ref",
+            "qty_liters",
+            "truck_plate",
+            "driver_name",
+            "frc_mg_l",
+            "tanker_clean",
+            "pod_signed",
+            "receiver_sign_status",
+            "remarks",
+        ]
         if is_admin:
             w_headers.extend(["client_id", "client_waybill_ref"])
         w_rows: list[list[Any]] = [w_headers]
-        for d in scoped_dels:
-            fid = int(d.get("facility_id") or 0)
-            w_line: list[Any] = [
-                d.get("delivery_date", ""),
-                fid,
-                f"SITE-{fid:03d}",
-                d.get("waybill_no", ""),
-                d.get("qty_liters", 0),
-                d.get("truck_plate", ""),
-                d.get("driver_name", ""),
-                d.get("frc_chlorine_ppm", ""),
-                "YES" if d.get("pod_signed") else "NO",
-                d.get("remarks", ""),
-            ]
-            if is_admin:
-                w_line.extend([d.get("client_id", ""), d.get("waybill_no", "")])
-            w_rows.append(w_line)
-        sheets.append(_SheetSpec(title="Waybill & Trip Log", rows=w_rows))
+        if waybills:
+            for wb_row in waybills:
+                fid = int(wb_row.get("facility_id") or 0)
+                w_line: list[Any] = [
+                    str(wb_row.get("delivery_date") or "")[:10],
+                    fid,
+                    f"SITE-{fid:03d}",
+                    wb_row.get("waybill_dn_no", ""),
+                    int(wb_row.get("qty_delivered_liters") or 0),
+                    wb_row.get("truck_plate", ""),
+                    wb_row.get("driver_name_phone", ""),
+                    wb_row.get("frc_chlorine_mg_l", ""),
+                    "YES" if wb_row.get("tanker_clean") else "NO",
+                    "YES" if str(wb_row.get("receiver_sign_status")) == "Signed" else "NO",
+                    wb_row.get("receiver_sign_status", "Pending"),
+                    wb_row.get("remarks", ""),
+                ]
+                if is_admin:
+                    w_line.extend(["", wb_row.get("waybill_dn_no", "")])
+                w_rows.append(w_line)
+        else:
+            for d in scoped_dels:
+                fid = int(d.get("facility_id") or 0)
+                w_line = [
+                    d.get("delivery_date", ""),
+                    fid,
+                    f"SITE-{fid:03d}",
+                    d.get("waybill_no", ""),
+                    d.get("qty_liters", 0),
+                    d.get("truck_plate", ""),
+                    d.get("driver_name", ""),
+                    d.get("frc_chlorine_ppm", ""),
+                    "YES" if d.get("tanker_clean", True) else "NO",
+                    "YES" if d.get("pod_signed") else "NO",
+                    "Signed" if d.get("pod_signed") else str(d.get("status", "Pending")),
+                    d.get("remarks", ""),
+                ]
+                if is_admin:
+                    w_line.extend([d.get("client_id", ""), d.get("waybill_no", "")])
+                w_rows.append(w_line)
+        sheets.append(_SheetSpec(title="Waybill & Trip Log", rows=w_rows, freeze_cell="A2"))
         sheets.append(_build_year_calendar_spec(year))
 
     else:  # beneficiary_portal

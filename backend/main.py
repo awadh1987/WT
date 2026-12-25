@@ -27,6 +27,7 @@ import idempotency as idem
 import media_and_profile_service as media_svc
 import onboarding_service as onboarding_svc
 import platform_control_service as platform_svc
+import workbooks_service as wb_svc
 import wts_five_portal_service as wts
 from auth import (
     COOKIE_NAME,
@@ -5067,6 +5068,322 @@ def platform_admin_payment_receipt(
     master_db: DBAdapter = Depends(get_master_db),
 ):
     return HTMLResponse(content=platform_svc.get_platform_payment_receipt_html(master_db, payment_id))
+
+
+# ============================================================================
+# Native Workbook Modules: WHO Budget Ledger (v9_2) & WAC Subcontractor (v1)
+# ============================================================================
+
+
+class V9BudgetLinePayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    client_id: Optional[str] = None
+    contract_id: Optional[str] = None
+    facility_id: Optional[int] = None
+    facility_name: Optional[str] = None
+    lta_rate_id: Optional[int] = None
+    hub_destination: Optional[str] = None
+    monthly_liters: Optional[int] = None
+    duration_months: Optional[int] = None
+    km_asphalt: Optional[float] = None
+    km_non_asphalt: Optional[float] = None
+    km_pumpy: Optional[float] = None
+    remarks: Optional[str] = None
+
+
+class V1SubcontractorContractPayload(BaseModel):
+    subcontractor_id: Optional[str] = None
+    subcontractor_name: str
+    contract_ref: Optional[str] = None
+    governorate_area: Optional[str] = None
+    currency: str = "USD"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    status: str = "active"
+    notes: Optional[str] = None
+
+
+class V1SubcontractorRateLinePayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    subcontractor_contract_id: Optional[str] = None
+    subcontractor_id: Optional[str] = None
+    facility_id: Optional[int] = None
+    facility_name: Optional[str] = None
+    governorate_area: Optional[str] = None
+    assigned_monthly_liters: Optional[int] = None
+    duration_months: Optional[int] = 12
+    water_rate_usd_m3: Optional[float] = 0.0
+    asphalt_rate_usd_km: Optional[float] = 0.0
+    non_asphalt_rate_usd_km: Optional[float] = 0.0
+    pumpy_rate_usd_km: Optional[float] = 0.0
+    km_asphalt: Optional[float] = 0.0
+    km_non_asphalt: Optional[float] = 0.0
+    km_pumpy: Optional[float] = 0.0
+
+
+class V1WaybillTripPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    delivery_date: str
+    waybill_dn_no: str
+    facility_id: int
+    facility_name: Optional[str] = None
+    subcontractor_id: Optional[str] = None
+    truck_plate: Optional[str] = ""
+    driver_name_phone: Optional[str] = ""
+    qty_delivered_liters: int
+    frc_chlorine_mg_l: Optional[float] = None
+    tanker_clean: Optional[bool] = True
+    receiver_sign_status: Optional[str] = "Pending"
+    remarks: Optional[str] = None
+
+
+class V1WaybillSignPayload(BaseModel):
+    decision: str = "Signed"
+    remarks: Optional[str] = None
+
+
+class V1WaybillSourceConfirmPayload(BaseModel):
+    source_confirmed_liters: int
+    source_frc_mg_l: Optional[float] = None
+    remarks: Optional[str] = None
+
+
+@app.get("/api/workbooks/v9/lta-rates")
+def workbook_v9_lta_rates(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.list_locked_lta_rates(tenant_db, actor)
+
+
+@app.put("/api/workbooks/v9/lta-rates/{rate_id}")
+@app.patch("/api/workbooks/v9/lta-rates/{rate_id}")
+@app.delete("/api/workbooks/v9/lta-rates/{rate_id}")
+def workbook_v9_lta_rates_locked(
+    rate_id: int,
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"UNICEF LTA Rate #{rate_id} (LRPS-9176019) is protected and read-only. "
+            "Direct mutations are blocked; use an audited platform/contract versioned update."
+        ),
+    )
+
+
+@app.get("/api/workbooks/v9/budget-lines")
+def workbook_v9_list_budget_lines(
+    request: Request,
+    client_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.list_v9_budget_lines(tenant_db, actor, client_id=client_id)
+
+
+@app.post("/api/workbooks/v9/budget-lines", status_code=201)
+def workbook_v9_create_budget_line(
+    payload: V9BudgetLinePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbooks/v9/budget-lines",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: wb_svc.create_v9_budget_line(tenant_db, actor, body),
+    )
+
+
+@app.put("/api/workbooks/v9/budget-lines/{line_id}")
+def workbook_v9_update_budget_line(
+    line_id: int,
+    payload: V9BudgetLinePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.update_v9_budget_line(tenant_db, actor, line_id, payload.model_dump(exclude_none=True))
+
+
+@app.get("/api/workbooks/v9/periodic-reports")
+def workbook_v9_periodic_reports(
+    request: Request,
+    year: int = Query(default=2026),
+    client_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.build_periodic_report_rollup(
+        tenant_db, actor, workbook="v9", year=year, client_id=client_id
+    )
+
+
+@app.get("/api/workbooks/v1/contracts")
+def workbook_v1_list_contracts(
+    request: Request,
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.list_v1_contracts(tenant_db, actor, subcontractor_id=subcontractor_id)
+
+
+@app.post("/api/workbooks/v1/contracts", status_code=201)
+def workbook_v1_create_contract(
+    payload: V1SubcontractorContractPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbooks/v1/contracts",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: wb_svc.create_v1_contract(tenant_db, actor, body),
+    )
+
+
+@app.get("/api/workbooks/v1/rate-lines")
+def workbook_v1_list_rate_lines(
+    request: Request,
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.list_v1_rate_lines(tenant_db, actor, subcontractor_id=subcontractor_id)
+
+
+@app.post("/api/workbooks/v1/rate-lines", status_code=201)
+def workbook_v1_create_rate_line(
+    payload: V1SubcontractorRateLinePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbooks/v1/rate-lines",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: wb_svc.upsert_v1_rate_line(tenant_db, actor, body),
+    )
+
+
+@app.put("/api/workbooks/v1/rate-lines/{line_id}")
+def workbook_v1_update_rate_line(
+    line_id: int,
+    payload: V1SubcontractorRateLinePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.upsert_v1_rate_line(
+        tenant_db, actor, payload.model_dump(exclude_none=True), line_id=line_id
+    )
+
+
+@app.get("/api/workbooks/v1/waybills")
+def workbook_v1_list_waybills(
+    request: Request,
+    facility_id: Optional[int] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    year: Optional[int] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.list_waybill_trip_logs(
+        tenant_db, actor, facility_id=facility_id, subcontractor_id=subcontractor_id, year=year
+    )
+
+
+@app.post("/api/workbooks/v1/waybills", status_code=201)
+def workbook_v1_create_waybill(
+    payload: V1WaybillTripPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbooks/v1/waybills",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: wb_svc.create_waybill_trip_log(tenant_db, actor, body),
+    )
+
+
+@app.post("/api/workbooks/v1/waybills/{waybill_id}/sign")
+def workbook_v1_sign_waybill(
+    waybill_id: int,
+    payload: V1WaybillSignPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.sign_waybill_receipt(
+        tenant_db, actor, waybill_id, decision=payload.decision, remarks=payload.remarks
+    )
+
+
+@app.post("/api/workbooks/v1/waybills/{waybill_id}/source-confirm")
+def workbook_v1_source_confirm_waybill(
+    waybill_id: int,
+    payload: V1WaybillSourceConfirmPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.confirm_waybill_source_fill(
+        tenant_db,
+        actor,
+        waybill_id,
+        source_confirmed_liters=payload.source_confirmed_liters,
+        source_frc_mg_l=payload.source_frc_mg_l,
+        remarks=payload.remarks,
+    )
+
+
+@app.get("/api/workbooks/v1/periodic-reports")
+def workbook_v1_periodic_reports(
+    request: Request,
+    year: int = Query(default=2026),
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.build_periodic_report_rollup(
+        tenant_db, actor, workbook="v1", year=year, subcontractor_id=subcontractor_id
+    )
 
 
 

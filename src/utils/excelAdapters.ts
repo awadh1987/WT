@@ -11,6 +11,7 @@ import {
   getFacilityLtaUnitRate,
   getFacilitySubUnitRate,
 } from './erpLogic';
+import { computeV1SubRateLine, computeV9BudgetLine } from './workbookFormulas';
 import {
   SheetPayload,
   WorkbookValidationRowError,
@@ -265,22 +266,44 @@ export function buildClientBudgetV92WorkbookXlsx(
     execRows.push(['gross_margin_usd', Number((totalRevenue - totalCost).toFixed(2))]);
   }
 
-  // Sheet 2: Budget Breakdown (firewall-safe)
+  // Sheet 2: Budget Breakdown (firewall-safe, full v9_2 formula parity)
   const budgetHeaders = [
     'facility_id',
     'facility_name',
     'hub_fo',
     'destination',
     'monthly_liters',
+    'monthly_m3',
     'duration_months',
+    'total_liters',
+    'total_m3',
+    'km_asphalt',
+    'km_non_asphalt',
+    'km_pumpy',
+    'lta_water_rate',
+    'road_rate_usd_m3',
     'client_unit_rate_usd',
+    'unit_rate_usd_liter',
+    'monthly_cost_usd',
     'contract_budget_usd',
   ];
   if (isAdmin) {
     budgetHeaders.push('subcontractor_cost_rate_usd', 'unit_margin_usd');
   }
   const budgetRows = facilities.map((f) => {
-    const clientRate = getFacilityLtaUnitRate(f);
+    const lta = LTA_RATES_28.find((r) => r.id === f.ltaRateId) ?? LTA_RATES_28[0];
+    const calc = computeV9BudgetLine({
+      monthlyLiters: f.monthlyLiters,
+      durationMonths: f.durationMonths,
+      kmAsphalt: f.kmAsphalt,
+      kmNonAsphalt: f.kmNonAsphalt,
+      kmPumpy: f.kmPumpy,
+      ltaWaterRate: lta.waterCostM3,
+      ltaAsphaltKmRate: lta.asphaltKmRate,
+      ltaNonAsphaltKmRate: lta.nonAsphaltKmRate,
+      ltaPumpyKmRate: lta.pumpyKmRate,
+    });
+    const clientRate = calc.totalUnitRateUsdM3 || getFacilityLtaUnitRate(f);
     const subRate = getFacilitySubUnitRate(f, workspace.subcontractorRates);
     const line: (string | number)[] = [
       f.id,
@@ -288,9 +311,19 @@ export function buildClientBudgetV92WorkbookXlsx(
       sanitizeExcelCellText(f.hubFo),
       sanitizeExcelCellText(f.destination),
       f.monthlyLiters,
+      calc.monthlyM3,
       f.durationMonths,
+      calc.totalLiters,
+      calc.totalM3,
+      f.kmAsphalt,
+      f.kmNonAsphalt,
+      f.kmPumpy,
+      calc.ltaWaterRate,
+      calc.roadRateUsdM3,
       Number(clientRate.toFixed(4)),
-      Number(calculateFacilityContractBudgetUsd(f).toFixed(2)),
+      calc.unitRateUsdLiter,
+      calc.monthlyCostUsd,
+      Number((calc.totalPeriodCostUsd || calculateFacilityContractBudgetUsd(f)).toFixed(2)),
     ];
     if (isAdmin) {
       line.push(Number(subRate.toFixed(4)), Number((clientRate - subRate).toFixed(4)));
@@ -322,12 +355,27 @@ export function buildClientBudgetV92WorkbookXlsx(
     facilityRateMap,
   );
 
-  // Sheet 6: Reference LTA Rates
-  const ltaHeaders = ['rate_code', 'destination', 'lta_unit_rate_usd_m3', 'distance_band_km'];
+  // Sheet 6: Reference LTA Rates (exact 28 LRPS-9176019 rates)
+  const ltaHeaders = [
+    'rate_code',
+    'hub_fo',
+    'destination',
+    'water_cost_m3',
+    'asphalt_km_rate',
+    'non_asphalt_km_rate',
+    'pumpy_km_rate',
+    'lta_unit_rate_usd_m3',
+    'distance_band_km',
+  ];
   const ltaRows = LTA_RATES_28.map((r) => [
     sanitizeExcelCellText(r.rateCode ?? r.lookupKey),
+    sanitizeExcelCellText(r.hubFo),
     sanitizeExcelCellText(r.destination),
-    Number((r.clientUnitRateUsd ?? 0).toFixed(4)),
+    r.waterCostM3,
+    r.asphaltKmRate,
+    r.nonAsphaltKmRate,
+    r.pumpyKmRate,
+    Number((r.clientUnitRateUsd ?? r.waterCostM3).toFixed(4)),
     sanitizeExcelCellText(r.distanceBandKm ?? 'Standard'),
   ]);
 
@@ -409,32 +457,67 @@ export function buildSubcontractorV12WorkbookXlsx(
     execRows.push(['gross_margin_usd', Number((rev - totalCost).toFixed(2))]);
   }
 
-  // Sheet 2: Subcontractor Rate Card (NO client rates for subcontractor_portal)
+  // Sheet 2: Subcontractor Rate Card (NO client rates for subcontractor_portal, full v1 formula parity)
   const rateHeaders = [
     'facility_id',
     'site_code',
     'destination',
+    'assigned_monthly_liters',
+    'duration_months',
     'rate_type',
     'cost_rate_usd',
+    'unit_rate_usd_liter',
     'water_cost_m3',
     'asphalt_km_rate',
     'non_asphalt_km_rate',
     'pumpy_km_rate',
+    'km_asphalt',
+    'km_non_asphalt',
+    'km_pumpy',
+    'monthly_payable_usd',
+    'contracted_payable_usd',
+    'earned_usd',
+    'remaining_balance_usd',
   ];
   if (isAdmin) rateHeaders.push('client_unit_rate_usd');
   const rateRows = facilities.map((f) => {
     const sr = subRates.find((r) => r.facilityId === f.id);
-    const subRate = getFacilitySubUnitRate(f, subRates);
+    const facDelLiters = deliveries
+      .filter((d) => d.facilityId === f.id)
+      .reduce((s, d) => s + d.qtyLiters, 0);
+    const v1Calc = computeV1SubRateLine({
+      assignedMonthlyLiters: f.monthlyLiters,
+      durationMonths: f.durationMonths,
+      waterRateUsdM3: sr?.waterCostM3 ?? 0,
+      asphaltRateUsdKm: sr?.asphaltKmRate ?? 0,
+      nonAsphaltRateUsdKm: sr?.nonAsphaltKmRate ?? 0,
+      pumpyRateUsdKm: sr?.pumpyKmRate ?? 0,
+      kmAsphalt: f.kmAsphalt,
+      kmNonAsphalt: f.kmNonAsphalt,
+      kmPumpy: f.kmPumpy,
+      deliveredLiters: facDelLiters,
+    });
+    const subRate = v1Calc.totalRateUsdM3 || getFacilitySubUnitRate(f, subRates);
     const line: (string | number)[] = [
       f.id,
       `SITE-${String(f.id).padStart(3, '0')}`,
       sanitizeExcelCellText(f.destination),
+      f.monthlyLiters,
+      f.durationMonths,
       sr?.rateType ?? 'per_m3',
       Number(subRate.toFixed(4)),
+      v1Calc.unitRateUsdLiter,
       sr?.waterCostM3 ?? 0,
       sr?.asphaltKmRate ?? 0,
       sr?.nonAsphaltKmRate ?? 0,
       sr?.pumpyKmRate ?? 0,
+      f.kmAsphalt,
+      f.kmNonAsphalt,
+      f.kmPumpy,
+      v1Calc.monthlyPayableUsd,
+      v1Calc.contractedPayableUsd,
+      v1Calc.earnedUsd,
+      v1Calc.remainingBalanceUsd,
     ];
     if (isAdmin) line.push(Number(getFacilityLtaUnitRate(f).toFixed(4)));
     return line;
