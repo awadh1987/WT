@@ -218,12 +218,22 @@ const MONTH_NAMES_AR = [
 ];
 
 function sheetToBackendKey(sheet: WorkbookSheetId): string {
+  // Mirrors backend WORKBOOK_SHEET_KEY_ALIASES (single canonical normalization map)
   if (sheet === 'budget') return 'budget_breakdown';
   if (sheet === 'rate_card') return 'subcontractor_rate_card';
   if (sheet === 'beneficiaries') return 'beneficiaries_hf';
   if (sheet === 'sources') return 'water_sources';
   if (sheet === 'waybills') return 'waybill_trip_log';
+  if (sheet === 'daily_log') return 'daily_delivery_log';
+  if (sheet === 'lta') return 'unicef_lta_rates';
   return sheet;
+}
+
+// The grids are hydrated from legacy/mirror tables; map UI row kinds to the backend entity that owns the row id
+function toBackendEntityType(kind: string): string {
+  if (kind === 'subcontractor_rate_line') return 'subcontractor_rate';
+  if (kind === 'waybill_trip_log') return 'daily_delivery';
+  return kind;
 }
 
 function sheetToDeleteKind(sheet: WorkbookSheetId): EntityDeleteKind {
@@ -317,7 +327,9 @@ export function WorkbookWorkspace({
     archivable_count: number;
     protected_count: number;
     protected_reasons: string[];
+    reason_code?: string;
   } | null>(null);
+  const [cleanPreviewError, setCleanPreviewError] = useState<string | null>(null);
   const [cleanReason, setCleanReason] = useState('');
 
   // 1-Click Cell Health Audit drawer state (Vendor Admin)
@@ -2148,7 +2160,7 @@ export function WorkbookWorkspace({
           reason: 'Soft-deleted from Workbook Control Panel',
         })),
         ...draft.pendingEntityDeletes.map((d) => ({
-          entity_type: d.entityType,
+          entity_type: toBackendEntityType(d.entityType),
           entity_id: d.entityId,
           reason: 'Soft-deleted from Workbook Control Panel',
         })),
@@ -2197,7 +2209,7 @@ export function WorkbookWorkspace({
           entity_id: String(id),
         })),
         ...draft.pendingEntityRestores.map((r) => ({
-          entity_type: r.entityType,
+          entity_type: toBackendEntityType(r.entityType),
           entity_id: r.entityId,
         })),
       ];
@@ -2245,7 +2257,7 @@ export function WorkbookWorkspace({
             } else if (detail.toLowerCase().includes('waybill')) {
               setErrorJumpCell({ sheet: 'waybills', label: detail });
             }
-            if (res.status !== 401 && res.status !== 404) {
+            if (res.status !== 401) {
               throw new Error(detail);
             }
           }
@@ -3518,11 +3530,11 @@ export function WorkbookWorkspace({
             <button
               type="button"
               onClick={async () => {
-                const sk = sheetToBackendKey(effectiveSheet === 'daily_log' ? 'daily_log' : effectiveSheet);
-                const backendKey = effectiveSheet === 'daily_log' ? 'daily_delivery_log' : sk;
+                const backendKey = sheetToBackendKey(effectiveSheet);
                 setCleanModalOpen(true);
                 setCleanLoading(true);
                 setCleanPreview(null);
+                setCleanPreviewError(null);
                 setCleanReason('');
                 try {
                   await executeWithAbortTimeout(async (signal) => {
@@ -3531,24 +3543,15 @@ export function WorkbookWorkspace({
                       signal,
                       headers: { Accept: 'application/json' },
                     });
-                    if (res.ok) {
-                      setCleanPreview(await res.json());
-                    } else {
-                      setCleanPreview({
-                        sheet_key: backendKey,
-                        archivable_count: activeSheetRowCount,
-                        protected_count: 0,
-                        protected_reasons: [],
-                      });
+                    if (!res.ok) {
+                      const err = await res.json().catch(() => ({}));
+                      throw new Error(String((err as { detail?: string }).detail || `HTTP ${res.status}`));
                     }
+                    setCleanPreview(await res.json());
                   }, { timeoutMs: 15000 });
-                } catch {
-                  setCleanPreview({
-                    sheet_key: backendKey,
-                    archivable_count: activeSheetRowCount,
-                    protected_count: 0,
-                    protected_reasons: [],
-                  });
+                } catch (err) {
+                  // Never fabricate counts: surface the exact server error instead
+                  setCleanPreviewError(err instanceof Error ? err.message : t('feedback.error'));
                 } finally {
                   setCleanLoading(false);
                 }
@@ -5823,8 +5826,19 @@ export function WorkbookWorkspace({
 
             {cleanLoading && !cleanPreview ? (
               <div className="py-6 text-center text-xs text-slate-400">{t('wb.ribbon.saving')}</div>
+            ) : cleanPreviewError ? (
+              <div className="rounded-lg border border-red-800/70 bg-red-950/40 px-3 py-3 text-xs text-red-200 text-start">
+                {t('wb.cleanSheet.previewFailed', { error: cleanPreviewError })}
+              </div>
             ) : cleanPreview ? (
               <div className="space-y-3 text-xs">
+                {cleanPreview.archivable_count === 0 && (
+                  <div className="rounded-lg border border-amber-700/70 bg-amber-950/40 px-3 py-2 text-amber-200 text-start">
+                    {cleanPreview.reason_code === 'all_protected'
+                      ? t('wb.cleanSheet.allProtected')
+                      : t('wb.cleanSheet.noActiveRows')}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-3">
                   <div className="rounded-lg border border-amber-700/60 bg-amber-950/30 p-3">
                     <div className="text-[10px] uppercase text-amber-300">{t('wb.cleanSheet.toArchive')}</div>

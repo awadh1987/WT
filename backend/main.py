@@ -6640,6 +6640,7 @@ def workbook_clean_sheet_preview_endpoint(
         tenant_id=str(tenant["id"]),
         actor=actor,
         sheet_key=sheet_key,
+        include_ui_rows=True,
     )
 
 
@@ -6668,6 +6669,7 @@ def workbook_clean_sheet_endpoint(
             sheet_key=payload.sheet_key,
             reason=payload.reason,
             create_snapshot=True,
+            include_ui_rows=True,
         ),
     )
 

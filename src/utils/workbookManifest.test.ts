@@ -368,8 +368,19 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     'wb.lta.unlockedBanner',
     'wb.lta.lockedBanner',
     'wb.lta.addDestination',
+    'wb.cleanSheet.noActiveRows',
+    'wb.cleanSheet.allProtected',
+    'wb.cleanSheet.previewFailed',
+    'wb.delete.zeroAffected',
   ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Clean Sheet / Delete persistence wiring: canonical sheet keys, backend entity mapping, and no fabricated counts
+  assert.ok(wbWsSrc.includes("if (sheet === 'daily_log') return 'daily_delivery_log';"), 'sheetToBackendKey must map daily_log');
+  assert.ok(wbWsSrc.includes("if (sheet === 'lta') return 'unicef_lta_rates';"), 'sheetToBackendKey must map lta');
+  assert.ok(wbWsSrc.includes('toBackendEntityType'), 'Delete/restore must map grid row kinds to owning backend entity');
+  assert.ok(!wbWsSrc.includes('archivable_count: activeSheetRowCount'), 'Clean Sheet preview must never fabricate counts on failure');
+  assert.ok(!wbWsSrc.includes('res.status !== 401 && res.status !== 404'), 'batch-save 404 must not be silently swallowed');
 });

@@ -2196,6 +2196,185 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         del_chk = self.tdb.fetch_one("SELECT deleted_at FROM lta_rates WHERE id = :id", {"id": int(new_lta["id"])})
         self.assertIsNotNone(del_chk["deleted_at"])
 
+    def test_18_clean_sheet_counts_and_row_deletes_persist_across_reload_on_all_sheets(self):
+        actor = {"id": "admin", "email": "admin@wac.wts-ye.online", "canonical_role": "vendor_admin", "role": "vendor_admin"}
+        c_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-T18", "client_name": "T18 Org"}
+        ).json()["client_id"]
+        s_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-T18", "vendor_name": "T18 Fleet"}
+        ).json()["subcontractor_id"]
+        n = {"i": 0}
+
+        def seed_budget(name: str) -> dict:
+            r = self.client.post(
+                "/api/workbooks/v9/budget-lines",
+                headers=self.admin_headers,
+                json={"client_id": c_id, "facility_name": name, "hub_destination": "Aden FO | Aden",
+                      "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 10},
+            )
+            self.assertEqual(r.status_code, 201, r.text)
+            return r.json()
+
+        def seed_rate(fac_id: int, name: str) -> dict:
+            r = self.client.post(
+                "/api/workbooks/v1/rate-lines",
+                headers=self.admin_headers,
+                json={"subcontractor_id": s_id, "facility_id": fac_id, "facility_name": name, "governorate_area": "Aden",
+                      "assigned_monthly_liters": 100000, "duration_months": 3, "water_rate_usd_m3": 1.0,
+                      "asphalt_rate_usd_km": 0.5, "km_asphalt": 10},
+            )
+            self.assertEqual(r.status_code, 201, r.text)
+            return r.json()
+
+        def seed_source(code: str) -> str:
+            sid = f"ws-t18-{code}"
+            self.tdb.execute(
+                "INSERT INTO water_sources (id, tenant_id, vendor_id, code, name, governorate, authority_approval_no, daily_capacity_m3, cost_per_m3_usd, approval_status) "
+                "VALUES (:id, :tid, :tid, :code, :name, 'Aden', 'P', 100, 0.5, 'approved')",
+                {"id": sid, "tid": self.tenant_id, "code": code, "name": f"Source {code}"},
+            )
+            self.tdb.commit()
+            return sid
+
+        def seed_delivery(fid: int, day: str, wb: str) -> int:
+            self.tdb.execute(
+                "INSERT INTO daily_deliveries (client_id, facility_id, subcontractor_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status) "
+                "VALUES (:c, :f, :s, :d, 10, 10, 10000, 1, :wb, 1, 0, 'Pending')",
+                {"c": c_id, "f": fid, "s": s_id, "d": day, "wb": wb},
+            )
+            self.tdb.commit()
+            return int(self.tdb.fetch_one("SELECT id FROM daily_deliveries WHERE waybill_no = :wb", {"wb": wb})["id"])
+
+        def save(body: dict, key: str):
+            n["i"] += 1
+            return self.client.post(
+                "/api/workbook/batch-save",
+                headers={**self.admin_headers, "Idempotency-Key": f"idem-t18-{key}-{n['i']}"},
+                json=body,
+            )
+
+        # ---- PART A: row deletes via batch-save never come back after reload -------------------------------------
+        bl_a = seed_budget("T18 Delete Clinic A")
+        fac_a = int(bl_a["facility_id"])
+        rl_a = seed_rate(fac_a, "T18 Delete Clinic A")
+        legacy_a = self.tdb.fetch_one(
+            "SELECT id FROM subcontractor_rates WHERE subcontractor_id = :s AND facility_id = :f", {"s": s_id, "f": fac_a}
+        )
+        self.assertIsNotNone(legacy_a)
+        dl_id = seed_delivery(fac_a, "2026-07-01", "WB-T18-DEL-1")
+        ws_id = seed_source("T18-A")
+        ben = self.client.post(
+            "/api/beneficiaries", headers=self.admin_headers,
+            json={"client_id": c_id, "hf_code": "HF-T18-A", "hf_name": "T18 Beneficiary A", "governorate": "Aden",
+                  "hub_destination": "Aden FO | Aden", "target_monthly_liters": 90000, "duration_months": 3},
+        )
+        self.assertEqual(ben.status_code, 201, ben.text)
+        ben_id = str(ben.json().get("id") or ben.json().get("beneficiary_hf_id"))
+
+        # Rate Card grid is hydrated from legacy subcontractor_rates -> delete by that id must persist
+        r = save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["counts"]["soft_deleted"], 1)
+        rates_after = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
+        self.assertNotIn(int(legacy_a["id"]), [int(x["id"]) for x in rates_after])
+        self.assertIsNotNone(
+            self.tdb.fetch_one("SELECT deleted_at FROM subcontractor_rate_lines WHERE id = :id", {"id": rl_a["id"]})["deleted_at"]
+        )
+
+        # Waybill grid is hydrated from daily_deliveries
+        r = save({"soft_deletes": [{"entity_type": "daily_delivery", "entity_id": str(dl_id)}]}, "wb")
+        self.assertEqual(r.status_code, 200, r.text)
+        deliveries_after = self.client.get("/api/admin/deliveries", headers=self.admin_headers).json()
+        deliveries_after = deliveries_after.get("items", deliveries_after) if isinstance(deliveries_after, dict) else deliveries_after
+        self.assertNotIn(dl_id, [int(x["id"]) for x in deliveries_after])
+
+        # Water source + beneficiary + budget facility
+        r = save({"soft_deletes": [{"entity_type": "water_source", "entity_id": ws_id}]}, "ws")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNotNone(self.tdb.fetch_one("SELECT deleted_at FROM water_sources WHERE id = :id", {"id": ws_id})["deleted_at"])
+        r = save({"soft_deletes": [{"entity_type": "beneficiary_hf", "entity_id": ben_id}]}, "ben")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNotNone(self.tdb.fetch_one("SELECT deleted_at FROM beneficiaries_hf WHERE id = :id", {"id": ben_id})["deleted_at"])
+        r = save({"soft_deletes": [{"entity_type": "facility", "entity_id": str(fac_a)}]}, "fac")
+        self.assertEqual(r.status_code, 200, r.text)
+        fac_row = self.tdb.fetch_one("SELECT deleted_at, is_active FROM health_facilities WHERE id = :id", {"id": fac_a})
+        self.assertIsNotNone(fac_row["deleted_at"])
+        self.assertEqual(
+            int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM budget_lines WHERE facility_id = :f AND deleted_at IS NULL", {"f": fac_a})["c"]), 0
+        )
+
+        # Deleting a non-existent / already-deleted row is NEVER a silent 200
+        r = save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate-again")
+        self.assertIn(r.status_code, (404, 409), r.text)
+        r = save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": "99999999"}]}, "rate-missing")
+        self.assertEqual(r.status_code, 404, r.text)
+
+        # ---- PART B: Clean Sheet preview/execute report REAL counts on all 6 sheets (incl. legacy aliases) --------
+        bl_b = seed_budget("T18 Clean Clinic B")
+        fac_b = int(bl_b["facility_id"])
+        seed_rate(fac_b, "T18 Clean Clinic B")
+        seed_delivery(fac_b, "2026-08-01", "WB-T18-CLN-1")
+        wb_svc.create_waybill_trip_log(
+            self.tdb, actor,
+            {"delivery_date": "2026-08-02", "waybill_dn_no": "WB-T18-LOG-1", "facility_id": fac_b,
+             "facility_name": "T18 Clean Clinic B", "subcontractor_id": s_id, "truck_plate": "T18-1",
+             "driver_name_phone": "Driver", "qty_delivered_liters": 5000, "frc_chlorine_mg_l": 0.35},
+        )
+        self.tdb.commit()
+        seed_source("T18-B")
+        self.client.post(
+            "/api/beneficiaries", headers=self.admin_headers,
+            json={"client_id": c_id, "hf_code": "HF-T18-B", "hf_name": "T18 Beneficiary B", "governorate": "Aden",
+                  "hub_destination": "Aden FO | Aden", "target_monthly_liters": 90000, "duration_months": 3},
+        )
+
+        # Legacy aliases resolve to the same canonical sheet (never 400/0)
+        prev_alias = self.client.get("/api/workbook/clean-sheet/preview?sheet_key=rate_card", headers=self.admin_headers)
+        self.assertEqual(prev_alias.status_code, 200, prev_alias.text)
+        self.assertEqual(prev_alias.json()["sheet_key"], "subcontractor_rate_card")
+        self.assertEqual(prev_alias.json()["archivable_count"], 1)  # 1 visible row (line + legacy mirror counted once)
+
+        snapshots: dict[str, str] = {}
+        for alias, canonical in (
+            ("daily_log", "daily_delivery_log"),
+            ("waybills", "waybill_trip_log"),
+            ("rate_card", "subcontractor_rate_card"),
+            ("sources", "water_sources"),
+            ("beneficiaries", "beneficiaries_hf"),
+            ("budget", "budget_breakdown"),
+        ):
+            pv = self.client.get(f"/api/workbook/clean-sheet/preview?sheet_key={alias}", headers=self.admin_headers)
+            self.assertEqual(pv.status_code, 200, f"{alias}: {pv.text}")
+            self.assertEqual(pv.json()["sheet_key"], canonical)
+            self.assertGreater(pv.json()["archivable_count"], 0, f"{canonical} reported 0 archivable with active rows")
+            cl = self.client.post(
+                "/api/workbook/clean-sheet",
+                headers={**self.admin_headers, "Idempotency-Key": f"idem-t18-clean-{alias}"},
+                json={"sheet_key": alias, "reason": "t18"},
+            )
+            self.assertEqual(cl.status_code, 200, f"{alias}: {cl.text}")
+            self.assertEqual(cl.json()["archived_count"], pv.json()["archivable_count"])
+            snapshots[canonical] = cl.json()["snapshot_id"]
+            after = self.client.get(f"/api/workbook/clean-sheet/preview?sheet_key={alias}", headers=self.admin_headers).json()
+            self.assertEqual(after["archivable_count"], 0, f"{canonical} rows came back after clean")
+            self.assertIn(after["reason_code"], ("no_active_rows", "all_protected"))
+
+        # Rate card rows stay gone on reload and return on 1-click snapshot restore
+        rates_now = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
+        self.assertEqual([x for x in rates_now if int(x["facility_id"]) == fac_b], [])
+        rs = self.client.post(
+            f"/api/workbook/snapshots/{snapshots['subcontractor_rate_card']}/restore",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-t18-restore-rate"},
+        )
+        self.assertEqual(rs.status_code, 200, rs.text)
+        rates_back = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
+        self.assertEqual(len([x for x in rates_back if int(x["facility_id"]) == fac_b]), 1)
+
+        # Unknown sheet key is a loud 400, never a silent zero
+        bad = self.client.get("/api/workbook/clean-sheet/preview?sheet_key=nonsense_sheet", headers=self.admin_headers)
+        self.assertEqual(bad.status_code, 400, bad.text)
+
 
 if __name__ == "__main__":
     unittest.main()

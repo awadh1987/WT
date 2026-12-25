@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS subcontractor_rates (
     asphalt_km_rate NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (asphalt_km_rate >= 0),
     non_asphalt_km_rate NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (non_asphalt_km_rate >= 0),
     pumpy_km_rate NUMERIC(10,4) NOT NULL DEFAULT 0 CHECK (pumpy_km_rate >= 0),
+    deleted_at TIMESTAMPTZ,
     UNIQUE (subcontractor_id, facility_id)
 );
 

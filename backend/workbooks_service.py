@@ -589,6 +589,7 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS delete_reason TEXT",
             "ALTER TABLE lta_rates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE subcontractor_rates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             """
             CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -913,6 +914,7 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE daily_deliveries ADD COLUMN deleted_by TEXT",
             "ALTER TABLE daily_deliveries ADD COLUMN delete_reason TEXT",
             "ALTER TABLE lta_rates ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE subcontractor_rates ADD COLUMN deleted_at TEXT",
         ):
             try:
                 tenant_db.execute(col_sql)
@@ -2226,7 +2228,8 @@ def upsert_v1_rate_line(
                     water_cost_m3 = :w,
                     asphalt_km_rate = :a,
                     non_asphalt_km_rate = :na,
-                    pumpy_km_rate = :p
+                    pumpy_km_rate = :p,
+                    deleted_at = NULL
                 WHERE id = :id
                 """,
                 {
@@ -3387,6 +3390,31 @@ def soft_delete_workbook_entity(
     if role != "vendor_admin":
         raise ServiceError(403, f"Only Vendor Admin can soft-delete '{entity_type}' records.")
 
+    if entity_type == "subcontractor_rate":
+        # Legacy `subcontractor_rates` row (what the Rate Card grid is hydrated from) + its v1 mirror line
+        legacy = tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(entity_id)})
+        if not legacy:
+            raise ServiceError(404, f"Rate card row #{entity_id} not found (0 rows affected).")
+        if legacy.get("deleted_at"):
+            raise ServiceError(409, f"Rate card row #{entity_id} is already deleted (0 rows affected).")
+        now_ts = _now_iso()
+        actor_email = str(actor.get("email") or actor.get("sub") or role)
+        tenant_db.execute("UPDATE subcontractor_rates SET deleted_at = :ts WHERE id = :id", {"ts": now_ts, "id": int(entity_id)})
+        tenant_db.execute(
+            """
+            UPDATE subcontractor_rate_lines SET deleted_at = :ts, deleted_by = :by, delete_reason = :reason
+            WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL
+            """,
+            {"ts": now_ts, "by": actor_email, "reason": (reason or "Soft-deleted from Rate Card")[:500],
+             "sid": legacy.get("subcontractor_id"), "fid": legacy.get("facility_id")},
+        )
+        after = dict(tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(entity_id)}) or {})
+        if not after.get("deleted_at"):
+            raise ServiceError(409, f"Rate card row #{entity_id} delete affected 0 rows.")
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after, "affected_rows": 1}
+
     table_map = {
         "facility": "health_facilities",
         "budget_line": "budget_lines",
@@ -3571,6 +3599,11 @@ def soft_delete_workbook_entity(
             """,
             {"id": int(entity_id), "ts": now_ts, "by": actor_email, "reason": clean_reason, "ver": next_ver},
         )
+        if entity_type == "subcontractor_rate_line":
+            tenant_db.execute(
+                "UPDATE subcontractor_rates SET deleted_at = :ts WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL",
+                {"ts": now_ts, "sid": existing.get("subcontractor_id"), "fid": existing.get("facility_id")},
+            )
 
     if entity_type == "daily_delivery":
         try:
@@ -3607,6 +3640,8 @@ def soft_delete_workbook_entity(
         )
 
     after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
+    if not after.get("deleted_at"):
+        raise ServiceError(409, f"Delete of {entity_type} #{entity_id} affected 0 rows (record not marked deleted).")
     amend = _record_entity_amendment(
         tenant_db,
         entity_type=entity_type,
@@ -3620,7 +3655,7 @@ def soft_delete_workbook_entity(
     )
     if autocommit:
         tenant_db.commit()
-    return {"entity": after, "amendment": amend}
+    return {"entity": after, "amendment": amend, "affected_rows": 1}
 
 
 def restore_workbook_entity(
@@ -3635,6 +3670,20 @@ def restore_workbook_entity(
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role != "vendor_admin":
         raise ServiceError(403, f"Only Vendor Admin can restore '{entity_type}' records.")
+
+    if entity_type == "subcontractor_rate":
+        legacy = tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(entity_id)})
+        if not legacy:
+            raise ServiceError(404, f"Rate card row #{entity_id} not found (0 rows affected).")
+        tenant_db.execute("UPDATE subcontractor_rates SET deleted_at = NULL WHERE id = :id", {"id": int(entity_id)})
+        tenant_db.execute(
+            "UPDATE subcontractor_rate_lines SET deleted_at = NULL WHERE subcontractor_id = :sid AND facility_id = :fid",
+            {"sid": legacy.get("subcontractor_id"), "fid": legacy.get("facility_id")},
+        )
+        after = dict(tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(entity_id)}) or {})
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after}
 
     table_map = {
         "facility": "health_facilities",
@@ -5394,7 +5443,7 @@ def create_workbook_snapshot(
     Captures a lightweight JSON restore snapshot before any Clean Sheet or Universal Import.
     """
     ensure_workbooks_schema(tenant_db)
-    sheets = [str(s).strip().lower() for s in target_sheets if str(s).strip()]
+    sheets = [normalize_sheet_key(s) for s in target_sheets if str(s).strip()]
     if not sheets:
         sheets = sorted(CLEANABLE_SHEETS)
 
@@ -5402,14 +5451,14 @@ def create_workbook_snapshot(
     if any(s in ("budget_breakdown", "beneficiaries_hf") for s in sheets):
         tables_to_capture.extend(["health_facilities", "budget_lines", "beneficiaries_hf"])
     if "subcontractor_rate_card" in sheets:
-        tables_to_capture.append("subcontractor_rate_lines")
-    if "daily_delivery_log" in sheets:
+        tables_to_capture.extend(["subcontractor_rate_lines", "subcontractor_rates"])
+    if "daily_delivery_log" in sheets or "waybill_trip_log" in sheets:
         tables_to_capture.append("daily_deliveries")
     if "waybill_trip_log" in sheets:
         tables_to_capture.append("waybill_trip_logs")
     if "water_sources" in sheets:
         tables_to_capture.append("water_sources")
-    if any(s in ("unicef_lta_rates", "reference_lta_locked") for s in sheets):
+    if "unicef_lta_rates" in sheets:
         tables_to_capture.append("lta_rates")
 
     # Deduplicate preserving order
@@ -5510,17 +5559,23 @@ def _evaluate_clean_sheet(
     tenant_db: DBAdapter,
     *,
     sheet_key: str,
+    include_ui_rows: bool = False,
 ) -> dict[str, Any]:
     """
     Classifies active rows on `sheet_key` into archivable IDs vs protected/immutable IDs
     (closed accounting periods, verified/invoiced/settled deliveries, signed/locked PODs/waybills).
+    `include_ui_rows=True` (Workbook UI) also counts the rows the grid is actually hydrated from
+    (legacy mirrors / delivery-backed waybill rows) so preview counts match what the user sees.
     """
-    sk = str(sheet_key or "").strip().lower()
+    sk = normalize_sheet_key(sheet_key)
     if sk not in CLEANABLE_SHEETS:
         raise ServiceError(400, f"Sheet '{sk}' cannot be cleaned.")
 
     closed_periods = _get_closed_periods(tenant_db)
     archivable_ids: list[Any] = []
+    archivable_legacy_rate_ids: list[int] = []
+    archivable_delivery_ids: list[int] = []
+    archivable_facility_ids: list[int] = []
     protected_reasons: list[str] = []
     # Structured deduplicated warning buckets: (code, reason_key) -> ordered unique sample labels
     warn_buckets: dict[tuple[str, str], list[str]] = {}
@@ -5581,6 +5636,22 @@ def _evaluate_clean_sheet(
             else:
                 archivable_ids.append(r["id"])
 
+        if include_ui_rows:
+            # The Waybill & Trip Log grid is hydrated from daily_deliveries → count/archive the same rows the user sees
+            for d in tenant_db.fetch_all("SELECT * FROM daily_deliveries WHERE deleted_at IS NULL"):
+                dt = str(d.get("delivery_date") or "")[:10]
+                per = dt[:7]
+                st = str(d.get("status") or "").lower()
+                qty_l = _to_int(d.get("qty_liters"), 0)
+                if per in closed_periods:
+                    _add_protected("CLOSED_PERIOD", "hub.warn.closedPeriod", f"{dt} (#{d['id']})",
+                                   f"Delivery #{d['id']} ({dt}) is inside closed accounting period {per}.")
+                elif st in ("verified", "invoiced", "settled") or (bool(d.get("pod_signed")) and qty_l > 0):
+                    _add_protected("SIGNED_OR_VERIFIED", "hub.warn.signedOrVerified", f"{dt} ({qty_l:,} L)",
+                                   f"Delivery #{d['id']} ({dt}) is signed/verified ({d.get('status')}).")
+                else:
+                    archivable_delivery_ids.append(int(d["id"]))
+
     elif sk in ("budget_breakdown", "beneficiaries_hf"):
         if sk == "budget_breakdown":
             rows = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE deleted_at IS NULL")
@@ -5623,10 +5694,31 @@ def _evaluate_clean_sheet(
             else:
                 archivable_ids.append(r["id"])
 
+        if sk == "budget_breakdown":
+            # Facilities shown in the grid that have no active budget_line row
+            covered = {int(r["facility_id"]) for r in rows if r.get("facility_id") is not None}
+            for hf in tenant_db.fetch_all("SELECT id, name FROM health_facilities WHERE deleted_at IS NULL"):
+                hid = int(hf["id"])
+                if hid in covered:
+                    continue
+                if hid in protected_facs:
+                    _add_protected("PROTECTED_HISTORY", "hub.warn.protectedHistory", str(hf.get("name") or hid),
+                                   f"Facility '{hf.get('name')}' has signed POD / verified or closed-period history.")
+                else:
+                    archivable_facility_ids.append(hid)
+
     elif sk == "subcontractor_rate_card":
         rows = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines WHERE deleted_at IS NULL")
+        mirrored: set[tuple[str, int]] = set()
         for r in rows:
             archivable_ids.append(r["id"])
+            if r.get("subcontractor_id") is not None and r.get("facility_id") is not None:
+                mirrored.add((str(r["subcontractor_id"]), int(r["facility_id"])))
+        # Legacy `subcontractor_rates` rows power the Rate Card grid — count the ones without a v1 mirror line
+        for lg in tenant_db.fetch_all("SELECT id, subcontractor_id, facility_id FROM subcontractor_rates WHERE deleted_at IS NULL"):
+            key = (str(lg["subcontractor_id"]), int(lg["facility_id"]))
+            if key not in mirrored:
+                archivable_legacy_rate_ids.append(int(lg["id"]))
 
     elif sk == "water_sources":
         rows = tenant_db.fetch_all("SELECT * FROM water_sources WHERE deleted_at IS NULL")
@@ -5659,13 +5751,25 @@ def _evaluate_clean_sheet(
         for (code, reason_key), samples in warn_buckets.items()
     ]
 
+    total_archivable = (
+        len(archivable_ids) + len(archivable_legacy_rate_ids)
+        + len(archivable_delivery_ids) + len(archivable_facility_ids)
+    )
+    reason_code = "ok"
+    if total_archivable == 0:
+        reason_code = "all_protected" if protected_reasons else "no_active_rows"
+
     return {
         "sheet_key": sk,
         "archivable_ids": archivable_ids,
-        "archivable_count": len(archivable_ids),
+        "archivable_legacy_rate_ids": archivable_legacy_rate_ids,
+        "archivable_delivery_ids": archivable_delivery_ids,
+        "archivable_facility_ids": archivable_facility_ids,
+        "archivable_count": total_archivable,
         "protected_count": len(protected_reasons),
         "protected_reasons": protected_reasons[:25],
         "warning_summary": warning_summary,
+        "reason_code": reason_code,
     }
 
 
@@ -5675,18 +5779,20 @@ def preview_clean_workbook_sheet(
     tenant_id: str,
     actor: Mapping[str, Any],
     sheet_key: str,
+    include_ui_rows: bool = False,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role != "vendor_admin":
         raise ServiceError(403, "Only vendor_admin can clean workbook sheets.")
-    res = _evaluate_clean_sheet(tenant_db, sheet_key=sheet_key)
+    res = _evaluate_clean_sheet(tenant_db, sheet_key=sheet_key, include_ui_rows=include_ui_rows)
     return {
         "sheet_key": res["sheet_key"],
         "archivable_count": res["archivable_count"],
         "protected_count": res["protected_count"],
         "protected_reasons": res["protected_reasons"],
         "warning_summary": res["warning_summary"],
+        "reason_code": res["reason_code"],
         "will_create_snapshot": True,
     }
 
@@ -5700,6 +5806,7 @@ def clean_workbook_sheet(
     reason: str = "",
     create_snapshot: bool = True,
     autocommit: bool = True,
+    include_ui_rows: bool = False,
 ) -> dict[str, Any]:
     """
     Safely soft-archives unlocked/unverified/open-period rows on `sheet_key` while
@@ -5711,8 +5818,8 @@ def clean_workbook_sheet(
     if role != "vendor_admin":
         raise ServiceError(403, "Only vendor_admin can clean workbook sheets.")
 
-    sk = str(sheet_key or "").strip().lower()
-    eval_res = _evaluate_clean_sheet(tenant_db, sheet_key=sk)
+    sk = normalize_sheet_key(sheet_key)
+    eval_res = _evaluate_clean_sheet(tenant_db, sheet_key=sk, include_ui_rows=include_ui_rows)
     snapshot_id: Optional[str] = None
     now_iso = _now_iso()
     actor_email = str(actor.get("email") or actor.get("sub") or role)
@@ -5728,6 +5835,22 @@ def clean_workbook_sheet(
                 autocommit=False,
             )
             snapshot_id = snap["id"]
+
+        for lid in eval_res["archivable_legacy_rate_ids"]:
+            tenant_db.execute(
+                "UPDATE subcontractor_rates SET deleted_at = :ts WHERE id = :id AND deleted_at IS NULL",
+                {"ts": now_iso, "id": int(lid)},
+            )
+        for did in eval_res["archivable_delivery_ids"]:
+            tenant_db.execute(
+                "UPDATE daily_deliveries SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
+                {"ts": now_iso, "by": actor_email, "id": int(did)},
+            )
+        for fid in eval_res["archivable_facility_ids"]:
+            tenant_db.execute(
+                "UPDATE health_facilities SET is_active = :act, deleted_at = :ts WHERE id = :fid",
+                {"act": False if tenant_db.is_sqlalchemy else 0, "ts": now_iso, "fid": int(fid)},
+            )
 
         for rid in eval_res["archivable_ids"]:
             if sk == "budget_breakdown":
@@ -5765,6 +5888,14 @@ def clean_workbook_sheet(
                     "UPDATE subcontractor_rate_lines SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
                     {"ts": now_iso, "by": actor_email, "id": rid},
                 )
+                mirror = tenant_db.fetch_one(
+                    "SELECT subcontractor_id, facility_id FROM subcontractor_rate_lines WHERE id = :id", {"id": rid}
+                )
+                if mirror and mirror.get("facility_id") is not None:
+                    tenant_db.execute(
+                        "UPDATE subcontractor_rates SET deleted_at = :ts WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL",
+                        {"ts": now_iso, "sid": mirror.get("subcontractor_id"), "fid": mirror["facility_id"]},
+                    )
             elif sk == "daily_delivery_log":
                 tenant_db.execute(
                     "UPDATE daily_deliveries SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
@@ -5781,6 +5912,15 @@ def clean_workbook_sheet(
                     {"ts": now_iso, "id": str(rid)},
                 )
 
+        # Never report success if archivable rows are still active (key mismatch / silent no-op guard)
+        leftover = _evaluate_clean_sheet(tenant_db, sheet_key=sk, include_ui_rows=include_ui_rows)
+        if leftover["archivable_count"] > 0:
+            raise ServiceError(
+                409,
+                f"Clean Sheet '{sk}' could not archive {leftover['archivable_count']} of "
+                f"{eval_res['archivable_count']} rows (0 rows affected by key mismatch). Nothing was changed.",
+            )
+
         if autocommit:
             tenant_db.commit()
     except Exception:
@@ -5795,6 +5935,7 @@ def clean_workbook_sheet(
         "protected_count": eval_res["protected_count"],
         "protected_reasons": eval_res["protected_reasons"],
         "warning_summary": eval_res["warning_summary"],
+        "reason_code": eval_res["reason_code"],
         "snapshot_id": snapshot_id,
         "reason": reason,
     }
@@ -5839,6 +5980,7 @@ def restore_workbook_snapshot(
             "budget_lines",
             "beneficiaries_hf",
             "subcontractor_rate_lines",
+            "subcontractor_rates",
             "water_sources",
             "daily_deliveries",
             "waybill_trip_logs",
@@ -5892,7 +6034,7 @@ def restore_workbook_snapshot(
 
             # 2. Restore snapshot rows' exact active/deleted & core mutable values
             for cid, srow in snap_by_id.items():
-                pk: Any = int(cid) if tbl in ("lta_rates", "health_facilities", "budget_lines", "subcontractor_rate_lines", "daily_deliveries", "waybill_trip_logs") and cid.isdigit() else cid
+                pk: Any = int(cid) if tbl in ("lta_rates", "health_facilities", "budget_lines", "subcontractor_rate_lines", "subcontractor_rates", "daily_deliveries", "waybill_trip_logs") and cid.isdigit() else cid
                 if tbl == "lta_rates":
                     tenant_db.execute(
                         """
@@ -5995,6 +6137,11 @@ def restore_workbook_snapshot(
                             "da": srow.get("deleted_at"),
                             "id": pk,
                         },
+                    )
+                elif tbl == "subcontractor_rates":
+                    tenant_db.execute(
+                        "UPDATE subcontractor_rates SET deleted_at = :da WHERE id = :id",
+                        {"da": srow.get("deleted_at"), "id": pk},
                     )
                 elif tbl == "water_sources":
                     tenant_db.execute(
@@ -6240,8 +6387,10 @@ def deduplicate_pending_cells(
 WORKBOOK_SHEET_KEY_ALIASES: dict[str, str] = {
     "budget": "budget_breakdown",
     "budget_breakdown": "budget_breakdown",
+    "client_budget": "budget_breakdown",
     "rate_card": "subcontractor_rate_card",
     "subcontractor_rate_card": "subcontractor_rate_card",
+    "subcontractor_rates": "subcontractor_rate_card",
     "daily_log": "daily_delivery_log",
     "daily_delivery_log": "daily_delivery_log",
     "waybills": "waybill_trip_log",
@@ -6250,14 +6399,22 @@ WORKBOOK_SHEET_KEY_ALIASES: dict[str, str] = {
     "beneficiaries_hf": "beneficiaries_hf",
     "sources": "water_sources",
     "water_sources": "water_sources",
+    "lta": "unicef_lta_rates",
+    "unicef_lta_rates": "unicef_lta_rates",
+    "reference_lta_locked": "unicef_lta_rates",
 }
 
 
-def normalize_lock_sheet_key(raw: str) -> str:
+def normalize_sheet_key(raw: str) -> str:
+    """ONE canonical sheet-key normalizer shared by locks, clean-sheet, snapshots and batch-save."""
     k = str(raw or "").strip().lower()
     if k not in WORKBOOK_SHEET_KEY_ALIASES:
-        raise ServiceError(400, f"Unsupported workbook sheet key for locking: '{raw}'.")
+        raise ServiceError(400, f"Unsupported workbook sheet key: '{raw}'.")
     return WORKBOOK_SHEET_KEY_ALIASES[k]
+
+
+def normalize_lock_sheet_key(raw: str) -> str:
+    return normalize_sheet_key(raw)
 
 
 def _resolve_or_create_facility_by_name(
