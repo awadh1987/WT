@@ -2121,6 +2121,82 @@ export default function App() {
     });
   }
 
+  function handleAmendDeliveryLocal(
+    deliveryId: number,
+    patch: Record<string, string | number | boolean>,
+  ) {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      deliveries: cur.deliveries.map((d) => {
+        if (d.id !== deliveryId) return d;
+        const nextQty =
+          patch.qty_liters !== undefined ? Number(patch.qty_liters) : d.qtyLiters;
+        return {
+          ...d,
+          qtyLiters: Number.isFinite(nextQty) ? nextQty : d.qtyLiters,
+          deliveredM3: Number.isFinite(nextQty)
+            ? Math.round((nextQty / 1000) * 1000) / 1000
+            : d.deliveredM3,
+          waybillNo:
+            patch.waybill_no !== undefined ? String(patch.waybill_no) : d.waybillNo,
+          truckPlate:
+            patch.truck_plate !== undefined ? String(patch.truck_plate) : d.truckPlate,
+          driverName:
+            patch.driver_name !== undefined ? String(patch.driver_name) : d.driverName,
+          frcMgL:
+            patch.frc_mg_l !== undefined
+              ? patch.frc_mg_l === ''
+                ? null
+                : Number(patch.frc_mg_l)
+              : d.frcMgL,
+          status:
+            patch.status !== undefined
+              ? (String(patch.status) as DeliveryStatus)
+              : d.status,
+          podSigned:
+            patch.pod_signed !== undefined ? Boolean(patch.pod_signed) : d.podSigned,
+          remarks: patch.remarks !== undefined ? String(patch.remarks) : d.remarks,
+          version: (d.version ?? 1) + 1,
+        };
+      }),
+    }));
+  }
+
+  function handleSoftDeleteDeliveryLocal(deliveryId: number, reason: string) {
+    const nowIso = new Date().toISOString();
+    updateActiveTenant((cur) => ({
+      ...cur,
+      deliveries: cur.deliveries.map((d) =>
+        d.id === deliveryId
+          ? {
+              ...d,
+              deletedAt: nowIso,
+              deletedBy: authSession?.email ?? activeRole,
+              deleteReason: reason || 'Soft-deleted',
+              version: (d.version ?? 1) + 1,
+            }
+          : d,
+      ),
+    }));
+  }
+
+  function handleRestoreDeliveryLocal(deliveryId: number) {
+    updateActiveTenant((cur) => ({
+      ...cur,
+      deliveries: cur.deliveries.map((d) =>
+        d.id === deliveryId
+          ? {
+              ...d,
+              deletedAt: null,
+              deletedBy: null,
+              deleteReason: null,
+              version: (d.version ?? 1) + 1,
+            }
+          : d,
+      ),
+    }));
+  }
+
   function handleVerifyDelivery(deliveryId: number, status: DeliveryStatus, remarks?: string) {
     try {
       setGateAlert(null);
@@ -4092,6 +4168,15 @@ export default function App() {
                 onChangeSubcontractorId={
                   activeRole === 'vendor_admin' ? setSelectedSubcontractorId : undefined
                 }
+                onUpsertDelivery={handleUpsertDelivery}
+                onAmendDelivery={handleAmendDeliveryLocal}
+                onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+                onRestoreDelivery={handleRestoreDeliveryLocal}
+                onUpdateFacility={handleUpdateFacility}
+                onResetFilters={() => {
+                  setSelectedClientId('all');
+                  setSelectedSubcontractorId('all');
+                }}
                 onNavigate={(tab) => {
                   const target = tab as PortalTab;
                   if (
@@ -4157,6 +4242,9 @@ export default function App() {
                   onImportDeliveries={handleImportDeliveries}
                   onVerifyDelivery={handleVerifyDelivery}
                   onTogglePodSigned={handleTogglePodSigned}
+                  onAmendDelivery={handleAmendDeliveryLocal}
+                  onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+                  onRestoreDelivery={handleRestoreDeliveryLocal}
                   onOpenExcelModal={() => setExcelModalOpen(true)}
                   onResetFilters={() => {
                     setSelectedClientId('all');
@@ -4191,6 +4279,14 @@ export default function App() {
                   reason: `Exported ${resourceId}.`,
                 })
               }
+              onUpsertDelivery={handleUpsertDelivery}
+              onAmendDelivery={handleAmendDeliveryLocal}
+              onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+              onRestoreDelivery={handleRestoreDeliveryLocal}
+              onResetFilters={() => {
+                setSelectedClientId('all');
+                setSelectedSubcontractorId('all');
+              }}
             />
           )}
 
@@ -4229,6 +4325,10 @@ export default function App() {
                 sourceId: boundSourceId,
                 beneficiaryId: boundBeneficiaryId,
               }}
+              onUpsertDelivery={handleUpsertDelivery}
+              onAmendDelivery={handleAmendDeliveryLocal}
+              onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+              onRestoreDelivery={handleRestoreDeliveryLocal}
             />
           )}
 

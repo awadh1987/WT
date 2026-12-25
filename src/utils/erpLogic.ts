@@ -731,7 +731,7 @@ export function buildFacilityFinancialChartData(params: {
   return params.facilities.map((fac) => {
     const unitRate = getFacilityLtaUnitRate(fac);
     const verifiedM3 = params.deliveries
-      .filter((d) => d.facilityId === fac.id && d.status === 'Verified')
+      .filter((d) => !d.deletedAt && d.facilityId === fac.id && d.status === 'Verified')
       .reduce((acc, d) => acc + d.qtyLiters / 1000, 0);
     const invoicedUsd = params.clientInvoices
       .filter((inv) => inv.status !== 'void')
@@ -745,6 +745,7 @@ export function buildFacilityFinancialChartData(params: {
         ? words.slice(0, 2).join(' ').slice(0, 14)
         : words[0].slice(0, 14);
     return {
+      facilityId: fac.id,
       facility: shortName,
       fullName: fac.name,
       budgetMonthlyUsd: roundMoney((fac.monthlyLiters / 1000) * unitRate),
@@ -755,27 +756,43 @@ export function buildFacilityFinancialChartData(params: {
 }
 
 export function buildMonthlyVolumeChartData(deliveries: DailyDelivery[]) {
-  const buckets = new Map<string, { month: string; verifiedM3: number; pendingM3: number }>();
+  const buckets = new Map<
+    string,
+    { monthKey: string; month: string; verifiedM3: number; pendingM3: number; verifiedL: number; pendingL: number }
+  >();
   for (let m = 0; m < 6; m++) {
     const key = `2026-${String(m + 1).padStart(2, '0')}`;
-    buckets.set(key, { month: `${MONTH_NAMES[m]} 2026`, verifiedM3: 0, pendingM3: 0 });
+    buckets.set(key, {
+      monthKey: key,
+      month: `${MONTH_NAMES[m]} 2026`,
+      verifiedM3: 0,
+      pendingM3: 0,
+      verifiedL: 0,
+      pendingL: 0,
+    });
   }
   for (const d of deliveries) {
+    if (d.deletedAt) continue;
     const key = d.deliveryDate.slice(0, 7);
     const monthIdx = Number(d.deliveryDate.slice(5, 7)) - 1;
     if (!buckets.has(key) && monthIdx >= 0 && monthIdx < 12) {
       buckets.set(key, {
+        monthKey: key,
         month: `${MONTH_NAMES[monthIdx]} ${d.deliveryDate.slice(0, 4)}`,
         verifiedM3: 0,
         pendingM3: 0,
+        verifiedL: 0,
+        pendingL: 0,
       });
     }
     const bucket = buckets.get(key);
     if (!bucket) continue;
     if (d.status === 'Verified') {
       bucket.verifiedM3 = Math.round((bucket.verifiedM3 + d.qtyLiters / 1000) * 10) / 10;
+      bucket.verifiedL += d.qtyLiters;
     } else if (d.status === 'Pending') {
       bucket.pendingM3 = Math.round((bucket.pendingM3 + d.qtyLiters / 1000) * 10) / 10;
+      bucket.pendingL += d.qtyLiters;
     }
   }
   return Array.from(buckets.entries())

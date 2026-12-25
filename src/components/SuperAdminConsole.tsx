@@ -450,15 +450,15 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     icon: typeof LayoutDashboard;
     badge?: number;
   }> = [
-    { id: 'overview', label: L.navOverview, icon: LayoutDashboard },
-    { id: 'tenants', label: L.navTenants, icon: Building2, badge: overview?.tenant_counts.total ?? tenantsTotal },
-    { id: 'onboarding', label: L.navOnboarding, icon: ClipboardCheck, badge: overview?.pending_onboarding_count ?? 0 },
-    { id: 'billing', label: L.navBilling, icon: CreditCard, badge: overview?.pending_payments_count ?? 0 },
-    { id: 'announcements', label: L.navAnnouncements, icon: Megaphone },
-    { id: 'database', label: L.navDatabase, icon: Database },
-    { id: 'audit', label: L.navAudit, icon: FileSearch },
-    { id: 'security', label: L.navSecurity, icon: ShieldCheck },
-  ];
+      { id: 'overview', label: L.navOverview, icon: LayoutDashboard },
+      { id: 'tenants', label: L.navTenants, icon: Building2, badge: overview?.tenant_counts.total ?? tenantsTotal },
+      { id: 'onboarding', label: L.navOnboarding, icon: ClipboardCheck, badge: overview?.pending_onboarding_count ?? 0 },
+      { id: 'billing', label: L.navBilling, icon: CreditCard, badge: overview?.pending_payments_count ?? 0 },
+      { id: 'announcements', label: L.navAnnouncements, icon: Megaphone },
+      { id: 'database', label: L.navDatabase, icon: Database },
+      { id: 'audit', label: L.navAudit, icon: FileSearch },
+      { id: 'security', label: L.navSecurity, icon: ShieldCheck },
+    ];
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
@@ -486,11 +486,10 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
                 setActionNotice(null);
                 setActionError(null);
               }}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm rounded-md transition ${
-                active
-                  ? 'bg-sky-700 text-white font-medium'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
-              }`}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm rounded-md transition ${active
+                ? 'bg-sky-700 text-white font-medium'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                }`}
             >
               <span className="flex items-center gap-2.5 truncate">
                 <Icon className="w-4 h-4 shrink-0" />
@@ -709,11 +708,10 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
                         </span>
                       </span>
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
-                          overview.health.backup_stale
-                            ? 'bg-amber-950/70 text-amber-300 border border-amber-800/70'
-                            : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70'
-                        }`}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${overview.health.backup_stale
+                          ? 'bg-amber-950/70 text-amber-300 border border-amber-800/70'
+                          : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70'
+                          }`}
                       >
                         {overview.health.backup_stale
                           ? 'BACKUP STALE (>24h)'
@@ -867,7 +865,7 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
                       {tenants.length === 0 && (
                         <tr>
                           <td colSpan={6} className="py-8 text-center text-slate-500">
-                            No tenants match the current filter.
+                            No tenants match the current filter
                           </td>
                         </tr>
                       )}

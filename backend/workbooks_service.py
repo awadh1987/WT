@@ -21,6 +21,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Mapping, Optional
 
 from auth import normalize_role
+import data_control_service as dc_svc
 from db_adapter import DBAdapter, ServiceError
 
 # ---------------------------------------------------------------------------
@@ -269,6 +270,10 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
             "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS delete_reason TEXT",
             "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1",
+            "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1",
+            "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
+            "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS delete_reason TEXT",
             """
             CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -440,6 +445,17 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
 
     for sql in statements:
         tenant_db.execute(sql)
+    if not tenant_db.is_sqlalchemy:
+        for col_sql in (
+            "ALTER TABLE daily_deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE daily_deliveries ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE daily_deliveries ADD COLUMN deleted_by TEXT",
+            "ALTER TABLE daily_deliveries ADD COLUMN delete_reason TEXT",
+        ):
+            try:
+                tenant_db.execute(col_sql)
+            except Exception:
+                pass
     tenant_db.commit()
 
 
@@ -1048,6 +1064,7 @@ def _recompute_subcontractor_rate_line_earnings(
                 FROM waybill_trip_logs
                 WHERE facility_id = :fid AND subcontractor_id = :sid
                   AND receiver_sign_status != 'Rejected'
+                  AND deleted_at IS NULL
                 """,
                 {"fid": int(fid), "sid": str(sid)},
             )
@@ -1057,6 +1074,7 @@ def _recompute_subcontractor_rate_line_earnings(
                 FROM daily_deliveries
                 WHERE facility_id = :fid AND subcontractor_id = :sid
                   AND status != 'Rejected'
+                  AND deleted_at IS NULL
                 """,
                 {"fid": int(fid), "sid": str(sid)},
             )
@@ -1066,6 +1084,7 @@ def _recompute_subcontractor_rate_line_earnings(
                 SELECT COALESCE(SUM(qty_delivered_liters), 0) AS total_l
                 FROM waybill_trip_logs
                 WHERE facility_id = :fid AND receiver_sign_status != 'Rejected'
+                  AND deleted_at IS NULL
                 """,
                 {"fid": int(fid)},
             )
@@ -1074,6 +1093,7 @@ def _recompute_subcontractor_rate_line_earnings(
                 SELECT COALESCE(SUM(qty_liters), 0) AS total_l
                 FROM daily_deliveries
                 WHERE facility_id = :fid AND status != 'Rejected'
+                  AND deleted_at IS NULL
                 """,
                 {"fid": int(fid)},
             )
@@ -2303,6 +2323,138 @@ def amend_workbook_entity(
         tenant_db.commit()
         return {"entity": after, "amendment": amend}
 
+    if entity_type == "daily_delivery":
+        if role not in ("vendor_admin", "client_portal", "subcontractor_portal"):
+            raise ServiceError(403, f"Role '{role}' cannot amend daily delivery chart/matrix records.")
+        existing = tenant_db.fetch_one("SELECT * FROM daily_deliveries WHERE id = :id", {"id": int(entity_id)})
+        if not existing:
+            raise ServiceError(404, f"Daily delivery #{entity_id} not found.")
+        if existing.get("delivery_date"):
+            dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
+
+        cur_ver = _to_int(existing.get("version"), 1)
+        if expected_version is not None and int(expected_version) != cur_ver:
+            raise ServiceError(409, f"Version conflict on daily_delivery #{entity_id} (expected {expected_version}, current {cur_ver}).")
+
+        if role == "client_portal":
+            allowed_fields = {"status", "pod_signed", "remarks"}
+            disallowed = set(patch.keys()) - allowed_fields
+            if disallowed:
+                raise ServiceError(
+                    403,
+                    f"Client role cannot amend operational delivery fields {sorted(disallowed)}; only verification status, PoD sign-off, and remarks are writable.",
+                )
+        elif role == "subcontractor_portal":
+            bound_sub = str(actor.get("subcontractor_id") or actor.get("sub") or "")
+            if existing.get("subcontractor_id") and bound_sub and str(existing["subcontractor_id"]) != bound_sub:
+                raise ServiceError(403, f"Daily delivery #{entity_id} belongs to another subcontractor.")
+            if str(existing.get("status")) == "Verified" or bool(existing.get("pod_signed")):
+                raise ServiceError(
+                    409,
+                    f"Daily delivery #{entity_id} is Verified/PoD-signed and locked; only Vendor Admin can submit a formal amendment.",
+                )
+            allowed_fields = {
+                "qty_liters",
+                "frc_mg_l",
+                "frc_chlorine_ppm",
+                "tanker_clean",
+                "waybill_no",
+                "truck_plate",
+                "driver_name",
+                "remarks",
+            }
+            disallowed = set(patch.keys()) - allowed_fields
+            if disallowed:
+                raise ServiceError(
+                    403,
+                    f"Subcontractor role cannot amend verification fields {sorted(disallowed)}.",
+                )
+
+        new_qty = max(0, _to_int(patch.get("qty_liters", existing.get("qty_liters")), 0))
+        new_m3 = round(new_qty / 1000.0, 3)
+        raw_frc = patch.get("frc_mg_l", patch.get("frc_chlorine_ppm", existing.get("frc_mg_l", existing.get("frc_chlorine_ppm"))))
+        new_frc = _to_float(raw_frc) if raw_frc is not None and str(raw_frc).strip() != "" else None
+        if new_frc is not None and (new_frc < 0 or new_frc > 5.0):
+            raise ServiceError(400, "frc_mg_l must be between 0.0 and 5.0 mg/L.")
+        new_status = str(patch.get("status", existing.get("status") or "Pending"))
+        if new_status not in ("Pending", "Verified", "Rejected"):
+            raise ServiceError(400, f"Invalid delivery status '{new_status}'.")
+        new_clean = bool(patch.get("tanker_clean", existing.get("tanker_clean", True)))
+        new_pod = bool(patch.get("pod_signed", existing.get("pod_signed", False)))
+        new_wb = str(patch.get("waybill_no", existing.get("waybill_no") or "")).strip() or existing.get("waybill_no")
+        new_plate = str(patch.get("truck_plate", existing.get("truck_plate") or "")).strip() or existing.get("truck_plate")
+        new_driver = str(patch.get("driver_name", existing.get("driver_name") or "")).strip() or existing.get("driver_name")
+        new_remarks = patch.get("remarks", existing.get("remarks"))
+
+        next_ver = cur_ver + 1
+        tenant_db.execute(
+            """
+            UPDATE daily_deliveries
+            SET qty_liters = :qty,
+                delivered_m3 = :m3,
+                frc_mg_l = :frc,
+                frc_chlorine_ppm = :frc,
+                tanker_clean = :clean,
+                pod_signed = :pod,
+                status = :status,
+                waybill_no = :wb,
+                truck_plate = :plate,
+                driver_name = :driver,
+                remarks = :remarks,
+                version = :ver
+            WHERE id = :id
+            """,
+            {
+                "id": int(entity_id),
+                "qty": new_qty,
+                "m3": new_m3,
+                "frc": new_frc,
+                "clean": new_clean if tenant_db.is_sqlalchemy else (1 if new_clean else 0),
+                "pod": new_pod if tenant_db.is_sqlalchemy else (1 if new_pod else 0),
+                "status": new_status,
+                "wb": new_wb,
+                "plate": new_plate,
+                "driver": new_driver,
+                "remarks": new_remarks,
+                "ver": next_ver,
+            },
+        )
+        try:
+            if new_qty > 0:
+                tenant_db.execute(
+                    """
+                    UPDATE waybill_trip_logs
+                    SET qty_delivered_liters = :qty,
+                        frc_chlorine_mg_l = COALESCE(:frc, frc_chlorine_mg_l),
+                        remarks = COALESCE(:remarks, remarks),
+                        updated_at = :ts
+                    WHERE daily_delivery_id = :did AND deleted_at IS NULL
+                    """,
+                    {"qty": new_qty, "frc": new_frc, "remarks": new_remarks, "ts": _now_iso(), "did": int(entity_id)},
+                )
+        except Exception:
+            pass
+        if existing.get("facility_id"):
+            _recompute_subcontractor_rate_line_earnings(
+                tenant_db,
+                facility_id=int(existing["facility_id"]),
+                subcontractor_id=existing.get("subcontractor_id"),
+            )
+        after = dict(tenant_db.fetch_one("SELECT * FROM daily_deliveries WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type="daily_delivery",
+            entity_id=str(entity_id),
+            version_before=cur_ver,
+            version_after=next_ver,
+            reason=clean_reason,
+            before_obj=dict(existing),
+            after_obj=after,
+            actor=actor,
+        )
+        tenant_db.commit()
+        return {"entity": after, "amendment": amend}
+
     raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
 
 
@@ -2326,6 +2478,7 @@ def soft_delete_workbook_entity(
         "budget_line": "budget_lines",
         "subcontractor_rate_line": "subcontractor_rate_lines",
         "waybill": "waybill_trip_logs",
+        "daily_delivery": "daily_deliveries",
     }
     table = table_map.get(entity_type)
     if not table:
@@ -2371,8 +2524,18 @@ def soft_delete_workbook_entity(
         except Exception:
             pass
     elif entity_type == "waybill":
+        if existing.get("delivery_date"):
+            dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
         if str(existing.get("receiver_sign_status")) == "Signed":
             raise ServiceError(409, f"Cannot delete waybill #{entity_id}: receipt is already Signed and locked.")
+    elif entity_type == "daily_delivery":
+        if existing.get("delivery_date"):
+            dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
+        if bool(existing.get("pod_signed")) or str(existing.get("status")) == "Verified":
+            raise ServiceError(
+                409,
+                f"Cannot delete daily delivery #{entity_id}: record is Verified or PoD-signed. Submit a formal amendment instead.",
+            )
 
     actor_email = str(actor.get("email") or actor.get("sub") or role)
     now_ts = _now_iso()
@@ -2405,6 +2568,25 @@ def soft_delete_workbook_entity(
             """,
             {"id": int(entity_id), "ts": now_ts, "by": actor_email, "reason": clean_reason, "ver": next_ver},
         )
+
+    if entity_type == "daily_delivery":
+        try:
+            tenant_db.execute(
+                """
+                UPDATE waybill_trip_logs
+                SET deleted_at = :ts, deleted_by = :by, delete_reason = :reason
+                WHERE daily_delivery_id = :did AND receiver_sign_status != 'Signed' AND deleted_at IS NULL
+                """,
+                {"ts": now_ts, "by": actor_email, "reason": clean_reason, "did": int(entity_id)},
+            )
+        except Exception:
+            pass
+        if existing.get("facility_id"):
+            _recompute_subcontractor_rate_line_earnings(
+                tenant_db,
+                facility_id=int(existing["facility_id"]),
+                subcontractor_id=existing.get("subcontractor_id"),
+            )
 
     after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
     amend = _record_entity_amendment(
@@ -2439,6 +2621,7 @@ def restore_workbook_entity(
         "budget_line": "budget_lines",
         "subcontractor_rate_line": "subcontractor_rate_lines",
         "waybill": "waybill_trip_logs",
+        "daily_delivery": "daily_deliveries",
     }
     table = table_map.get(entity_type)
     if not table:
@@ -2447,6 +2630,8 @@ def restore_workbook_entity(
     existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)})
     if not existing:
         raise ServiceError(404, f"{entity_type} #{entity_id} not found.")
+    if entity_type in ("daily_delivery", "waybill") and existing.get("delivery_date"):
+        dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
 
     cur_ver = _to_int(existing.get("version"), 1)
     next_ver = cur_ver + 1
@@ -2468,6 +2653,24 @@ def restore_workbook_entity(
             """,
             {"id": int(entity_id), "ver": next_ver},
         )
+    if entity_type == "daily_delivery":
+        try:
+            tenant_db.execute(
+                """
+                UPDATE waybill_trip_logs
+                SET deleted_at = NULL, deleted_by = NULL, delete_reason = NULL
+                WHERE daily_delivery_id = :did AND deleted_at IS NOT NULL
+                """,
+                {"did": int(entity_id)},
+            )
+        except Exception:
+            pass
+        if existing.get("facility_id"):
+            _recompute_subcontractor_rate_line_earnings(
+                tenant_db,
+                facility_id=int(existing["facility_id"]),
+                subcontractor_id=existing.get("subcontractor_id"),
+            )
     after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
     amend = _record_entity_amendment(
         tenant_db,

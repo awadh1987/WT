@@ -688,9 +688,8 @@ export function WaybillTripLog({
         <div className="p-4">
           <div className="text-xs text-slate-400">FRC Out-of-Spec Alerts</div>
           <div
-            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${
-              counts.frcAlerts > 0 ? 'text-amber-400' : 'text-emerald-400'
-            }`}
+            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${counts.frcAlerts > 0 ? 'text-amber-400' : 'text-emerald-400'
+              }`}
           >
             {counts.frcAlerts}
           </div>
@@ -698,9 +697,8 @@ export function WaybillTripLog({
         <div className="p-4">
           <div className="text-xs text-slate-400">Seal Integrity Issues</div>
           <div
-            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${
-              counts.sealIssues > 0 ? 'text-red-400' : 'text-emerald-400'
-            }`}
+            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${counts.sealIssues > 0 ? 'text-red-400' : 'text-emerald-400'
+              }`}
           >
             {counts.sealIssues}
           </div>
@@ -736,30 +734,29 @@ export function WaybillTripLog({
             </label>
           )}
           <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg">
-          {(
-            [
-              { key: 'all', label: 'All' },
-              { key: 'verified', label: 'Signed / Verified' },
-              { key: 'pending', label: 'Pending' },
-              { key: 'frc_alert', label: 'FRC Alert' },
-              { key: 'rejected', label: 'Rejected' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.key}
-              type="button"
-              aria-pressed={statusFilter === f.key}
-              onClick={() => setStatusFilter(f.key)}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap ${
-                statusFilter === f.key ? 'text-white' : 'text-slate-300 hover:text-white'
-              }`}
-              style={
-                statusFilter === f.key ? { backgroundColor: 'var(--brand-primary)' } : undefined
-              }
-            >
-              {f.label}
-            </button>
-          ))}
+            {(
+              [
+                { key: 'all', label: 'All' },
+                { key: 'verified', label: 'Signed / Verified' },
+                { key: 'pending', label: 'Pending' },
+                { key: 'frc_alert', label: 'FRC Alert' },
+                { key: 'rejected', label: 'Rejected' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                aria-pressed={statusFilter === f.key}
+                onClick={() => setStatusFilter(f.key)}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap ${statusFilter === f.key ? 'text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                style={
+                  statusFilter === f.key ? { backgroundColor: 'var(--brand-primary)' } : undefined
+                }
+              >
+                {f.label}
+              </button>
+            ))}
           </div>
         </div>
       </div>
@@ -788,7 +785,7 @@ export function WaybillTripLog({
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={12} className="py-8 text-center text-slate-400">
-                    No waybill records match the current filter within your portal scope.
+                    {t('chart.noMatchingWaybills')}
                   </td>
                 </tr>
               ) : (
@@ -853,11 +850,10 @@ export function WaybillTripLog({
                     >
                       {row.frcMgL !== undefined ? (
                         <span
-                          className={`inline-flex items-center gap-1 ${
-                            row.frcInSpec === false
-                              ? 'text-amber-400 font-semibold'
-                              : 'text-emerald-400'
-                          }`}
+                          className={`inline-flex items-center gap-1 ${row.frcInSpec === false
+                            ? 'text-amber-400 font-semibold'
+                            : 'text-emerald-400'
+                            }`}
                         >
                           {row.frcInSpec === false && (
                             <ShieldAlert className="w-3 h-3" aria-hidden="true" />
@@ -897,13 +893,12 @@ export function WaybillTripLog({
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
-                          className={`capitalize ${
-                            row.status === 'verified' || row.status === 'confirmed'
-                              ? 'text-emerald-400'
-                              : row.status === 'rejected'
-                                ? 'text-red-400'
-                                : 'text-amber-300'
-                          }`}
+                          className={`capitalize ${row.status === 'verified' || row.status === 'confirmed'
+                            ? 'text-emerald-400'
+                            : row.status === 'rejected'
+                              ? 'text-red-400'
+                              : 'text-amber-300'
+                            }`}
                         >
                           {row.status.replace(/_/g, ' ')}
                         </span>

@@ -1672,9 +1672,12 @@ def list_deliveries(
     subcontractor_id: Optional[str] = None,
     vendor_code: Optional[str] = None,
     pod_signed: Optional[bool] = None,
+    include_deleted: bool = False,
 ) -> list[dict[str, Any]]:
     clauses = ["1=1"]
     params: dict[str, Any] = {}
+    if not include_deleted:
+        clauses.append("d.deleted_at IS NULL")
     if facility_id is not None:
         clauses.append("d.facility_id = :facility_id")
         params["facility_id"] = facility_id

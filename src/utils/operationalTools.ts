@@ -516,6 +516,7 @@ export function buildWaybillTripLog(
     scope.role === 'subcontractor_portal'
   ) {
     for (const del of workspace.deliveries) {
+      if (del.deletedAt) continue;
       const fac = facMap.get(del.facilityId);
       const cl = clientMap.get(del.clientId ?? fac?.clientId ?? '');
       const sub = subMap.get(del.subcontractorId ?? '');

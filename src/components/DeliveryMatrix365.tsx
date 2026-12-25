@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, Copy, FileSpreadsheet, Plus, RotateCcw, Square, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckSquare, Copy, FileEdit, FileSpreadsheet, History, Plus, RotateCcw, Square, Sparkles, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
@@ -15,8 +15,17 @@ import {
 } from '../types/erp';
 import { build365DayCalendar, isFrcWithinClientSpec } from '../utils/erpLogic';
 import { resolveScopedFacilities } from '../utils/workbookFormulas';
+import { ChartMetricUnit, sanitizeBidiText } from '../utils/chartActionState';
 import { ExcelRoundTripModal } from './ExcelRoundTripModal';
 import { StickySaveBar } from './ui/StickySaveBar';
+import { ChartActionShell } from './ui/ChartActionShell';
+import {
+  AmendFieldSpec,
+  RowAmendModal,
+  RowHistoryModal,
+  RowSoftDeleteModal,
+  restoreWorkbookEntityRequest,
+} from './ui/RowAuditActionModals';
 
 interface DeliveryMatrix365Props {
   workspace: TenantWorkspaceData;
@@ -31,6 +40,9 @@ interface DeliveryMatrix365Props {
   onImportDeliveries: (payloads: Omit<DailyDelivery, 'id'>[]) => void;
   onVerifyDelivery: (deliveryId: number, status: DeliveryStatus, remarks?: string) => void;
   onTogglePodSigned: (deliveryId: number, podSigned: boolean) => void;
+  onAmendDelivery?: (deliveryId: number, patch: Record<string, string | number | boolean>) => void;
+  onSoftDeleteDelivery?: (deliveryId: number, reason: string) => void;
+  onRestoreDelivery?: (deliveryId: number) => void;
   onOpenExcelModal?: () => void;
   onResetFilters?: () => void;
   onNavigateToFacilities?: () => void;
@@ -65,6 +77,9 @@ export function DeliveryMatrix365({
   onImportDeliveries,
   onVerifyDelivery,
   onTogglePodSigned,
+  onAmendDelivery,
+  onSoftDeleteDelivery,
+  onRestoreDelivery,
   onOpenExcelModal,
   onResetFilters,
   onNavigateToFacilities,
@@ -90,6 +105,14 @@ export function DeliveryMatrix365({
   const [quickFillLiters, setQuickFillLiters] = useState('20000');
   const [showLogModal, setShowLogModal] = useState(false);
   const [showExcelModal, setShowExcelModal] = useState(false);
+  const [matrixEditMode, setMatrixEditMode] = useState(false);
+  const [matrixUnit, setMatrixUnit] = useState<ChartMetricUnit>('m3');
+  const [showDeleted, setShowDeleted] = useState(false);
+  const [selectedCell, setSelectedCell] = useState<{ facilityId: number; isoDate: string } | null>(null);
+  const [matrixBanner, setMatrixBanner] = useState<string | null>(null);
+  const [amendTarget, setAmendTarget] = useState<DailyDelivery | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DailyDelivery | null>(null);
+  const [historyTarget, setHistoryTarget] = useState<DailyDelivery | null>(null);
 
   useEffect(() => {
     if (!showLogModal) return;
@@ -136,6 +159,7 @@ export function DeliveryMatrix365({
 
   const scopedDeliveries = useMemo(() => {
     return deliveries.filter((d) => {
+      if (!showDeleted && d.deletedAt) return false;
       if (selectedClientId !== 'all') {
         const fac = facilities.find((f) => f.id === d.facilityId);
         const delClientId = d.clientId ?? fac?.clientId;
@@ -146,9 +170,16 @@ export function DeliveryMatrix365({
       }
       return true;
     });
-  }, [deliveries, facilities, selectedClientId, selectedSubcontractorId, role]);
+  }, [deliveries, facilities, selectedClientId, selectedSubcontractorId, role, showDeleted]);
+
+  const deletedDeliveriesCount = useMemo(
+    () => deliveries.filter((d) => Boolean(d.deletedAt)).length,
+    [deliveries],
+  );
 
   const canEditDeliveries = role === 'wac_admin' || role === 'subcontractor';
+  const canAmendDeliveries = role === 'wac_admin' || role === 'client_who' || role === 'subcontractor';
+  const canDeleteDeliveries = role === 'wac_admin';
   const canVerifyDeliveries = role === 'wac_admin' || role === 'client_who';
   const showSubcontractorCol = role !== 'client_who';
 
@@ -240,9 +271,76 @@ export function DeliveryMatrix365({
   );
 
   function startInlineEdit(facilityId: number, isoDate: string, existing?: DailyDelivery) {
+    setSelectedCell({ facilityId, isoDate });
     if (!canEditDeliveries) return;
-    setEditingCell({ facilityId, isoDate });
-    setInlineLiters(existing ? String(existing.qtyLiters) : '');
+    if (matrixEditMode || !existing) {
+      setEditingCell({ facilityId, isoDate });
+      setInlineLiters(existing ? String(existing.qtyLiters) : '');
+    }
+  }
+
+  const selectedCellEntry = useMemo(() => {
+    if (!selectedCell) return undefined;
+    return deliveryLookup.get(`${selectedCell.facilityId}|${selectedCell.isoDate}`);
+  }, [selectedCell, deliveryLookup]);
+
+  const selectedCellFacility = useMemo(() => {
+    if (!selectedCell) return undefined;
+    return facilities.find((f) => f.id === selectedCell.facilityId);
+  }, [selectedCell, facilities]);
+
+  function buildDeliveryAmendFields(del: DailyDelivery): AmendFieldSpec[] {
+    const clientOnly = role === 'client_who';
+    return [
+      {
+        key: 'qty_liters',
+        label: 'Delivered Quantity (L)',
+        type: 'number',
+        value: del.qtyLiters,
+        min: 0,
+        step: 500,
+        readOnly: clientOnly,
+      },
+      {
+        key: 'frc_mg_l',
+        label: 'FRC Chlorine (mg/L)',
+        type: 'number',
+        value: del.frcMgL ?? 0.4,
+        min: 0,
+        step: 0.05,
+        readOnly: clientOnly,
+      },
+      {
+        key: 'waybill_no',
+        label: 'Waybill / DN',
+        type: 'text',
+        value: del.waybillNo,
+        readOnly: clientOnly,
+      },
+      {
+        key: 'remarks',
+        label: 'Audit Remarks',
+        type: 'text',
+        value: del.remarks ?? '',
+      },
+    ];
+  }
+
+  async function handleRestoreDelivery(del: DailyDelivery) {
+    await runLocked(`restore-del-${del.id}`, async () => {
+      await runWithFeedback(
+        async () => {
+          await restoreWorkbookEntityRequest('daily_delivery', del.id);
+        },
+        {
+          label: t('feedback.restoring'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Restored ${del.waybillNo || del.deliveryDate}`,
+        },
+      );
+      onRestoreDelivery?.(del.id);
+    });
   }
 
   function commitInlineEdit(facilityId: number, isoDate: string, existing?: DailyDelivery) {
@@ -551,25 +649,153 @@ export function DeliveryMatrix365({
         </div>
       </div>
 
-      {/* Horizontal Scrollable 365-Day Grid */}
-      <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="border-collapse text-xs w-max min-w-full">
-            <thead>
-              {/* Row 1: Grouped Month Headers */}
-              <tr className="bg-slate-900/80 border-b border-slate-800 text-slate-300">
-                <th
-                  rowSpan={4}
-                  className="sticky left-0 z-10 bg-slate-900 px-4 py-2 text-left font-semibold border-r border-slate-800 min-w-[220px]"
-                >
-                  Health Facility
-                </th>
-                <th
-                  rowSpan={4}
-                  className="px-3 py-2 text-right font-semibold border-r border-slate-800 min-w-[90px]"
-                >
-                  Visible m³
-                </th>
+      {/* Horizontal Scrollable 365-Day Grid wrapped with ChartActionShell */}
+      <ChartActionShell
+        id="delivery-matrix-365-shell"
+        title="365-Day Daily Delivery Matrix"
+        subtitle={t('chart.clickPointHint')}
+        badge={`${scopedFacilities.length} facilities · ${visibleDays.length} days`}
+        canEdit={canEditDeliveries}
+        canAmend={canAmendDeliveries}
+        canDelete={canDeleteDeliveries}
+        isEditing={matrixEditMode}
+        onToggleEdit={() => setMatrixEditMode((v) => !v)}
+        dirtyCount={Object.keys(pendingCellEdits).length}
+        isMutating={isLocked('save-matrix-batch')}
+        onSave={handleCommitPendingMatrix}
+        onCancel={() => {
+          setPendingCellEdits({});
+          setEditingCell(null);
+          setMatrixEditMode(false);
+          setMatrixBanner(null);
+        }}
+        metricUnit={matrixUnit}
+        supportedUnits={['m3', 'L']}
+        onChangeMetricUnit={setMatrixUnit}
+        onResetScope={() => {
+          setMonthFilter('all');
+          setSelectedCell(null);
+          setEditingCell(null);
+          onResetFilters?.();
+        }}
+        selectedLabel={
+          selectedCell
+            ? `${selectedCellFacility?.name ?? `Facility #${selectedCell.facilityId}`} · ${selectedCell.isoDate}`
+            : null
+        }
+        hasSelection={Boolean(selectedCellEntry && selectedCellEntry.id > 0)}
+        onAmendSelected={() => {
+          if (selectedCellEntry && selectedCellEntry.id > 0) setAmendTarget(selectedCellEntry);
+        }}
+        onDeleteSelected={() => {
+          if (selectedCellEntry && selectedCellEntry.id > 0) setDeleteTarget(selectedCellEntry);
+        }}
+        onHistorySelected={() => {
+          if (selectedCellEntry && selectedCellEntry.id > 0) setHistoryTarget(selectedCellEntry);
+        }}
+        showDeleted={showDeleted}
+        deletedCount={deletedDeliveriesCount}
+        onToggleShowDeleted={() => setShowDeleted((v) => !v)}
+        bannerText={matrixBanner}
+        onDismissBanner={() => setMatrixBanner(null)}
+        inspectorOpen={Boolean(selectedCell)}
+        onDismissInspector={() => {
+          setSelectedCell(null);
+          setEditingCell(null);
+        }}
+        inspectorContent={
+          selectedCell && (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-medium text-slate-100">
+                  {selectedCellFacility?.name ?? `Facility #${selectedCell.facilityId}`} —{' '}
+                  <span className="font-mono">{selectedCell.isoDate}</span>
+                </div>
+                {selectedCellEntry ? (
+                  <div className="text-slate-400 font-mono" dir="ltr">
+                    {selectedCellEntry.qtyLiters.toLocaleString('en-US')} L ({(selectedCellEntry.qtyLiters / 1000).toFixed(1)} m³) · {selectedCellEntry.waybillNo} · {selectedCellEntry.status}
+                    {selectedCellEntry.deletedAt ? ' · SOFT-DELETED' : ''}
+                  </div>
+                ) : (
+                  <div className="text-slate-400">No delivery recorded on this date yet</div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {canEditDeliveries && !selectedCellEntry?.deletedAt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCell(selectedCell);
+                      setInlineLiters(selectedCellEntry ? String(selectedCellEntry.qtyLiters) : '');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-100 text-[11px]"
+                  >
+                    {t('chart.edit')}
+                  </button>
+                )}
+                {selectedCellEntry && selectedCellEntry.id > 0 && !selectedCellEntry.deletedAt && canAmendDeliveries && (
+                  <button
+                    type="button"
+                    onClick={() => setAmendTarget(selectedCellEntry)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-800/70 bg-sky-950/50 text-sky-200 text-[11px]"
+                  >
+                    <FileEdit className="w-3 h-3" />
+                    {t('chart.amend')}
+                  </button>
+                )}
+                {selectedCellEntry && selectedCellEntry.id > 0 && !selectedCellEntry.deletedAt && canDeleteDeliveries && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(selectedCellEntry)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-800/70 bg-red-950/40 text-red-200 text-[11px]"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    {t('chart.delete')}
+                  </button>
+                )}
+                {selectedCellEntry && selectedCellEntry.id > 0 && selectedCellEntry.deletedAt && canDeleteDeliveries && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreDelivery(selectedCellEntry)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-700/70 bg-emerald-950/60 text-emerald-200 text-[11px]"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {t('chart.restore')}
+                  </button>
+                )}
+                {selectedCellEntry && selectedCellEntry.id > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryTarget(selectedCellEntry)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-900 text-slate-300 text-[11px]"
+                  >
+                    <History className="w-3 h-3" />
+                    {t('chart.history')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        }
+      >
+        <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="border-collapse text-xs w-max min-w-full">
+              <thead>
+                {/* Row 1: Grouped Month Headers */}
+                <tr className="bg-slate-900/80 border-b border-slate-800 text-slate-300">
+                  <th
+                    rowSpan={4}
+                    className="sticky left-0 z-10 bg-slate-900 px-4 py-2 text-left font-semibold border-r border-slate-800 min-w-[220px]"
+                  >
+                    Health Facility
+                  </th>
+                  <th
+                    rowSpan={4}
+                    className="px-3 py-2 text-right font-semibold border-r border-slate-800 min-w-[90px]"
+                  >
+                    {matrixUnit === 'L' ? 'Visible L' : 'Visible m³'}
+                  </th>
                 {visibleMonths.map((span) => (
                   <th
                     key={span.monthIndex}
@@ -634,10 +860,10 @@ export function DeliveryMatrix365({
                     {facilityScope.isWorkspaceEmpty ? (
                       <div className="max-w-md mx-auto space-y-3">
                         <p className="text-slate-200 font-medium">
-                          No health facilities are registered in this workspace yet.
+                          No health facilities are registered in this workspace yet
                         </p>
                         <p className="text-slate-400">
-                          Add your first facility in the WHO v9_2 Budget Breakdown or import an existing Excel workbook to populate the 365-day Daily Delivery Log.
+                          Add your first facility in the WHO v9_2 Budget Breakdown or import an existing Excel workbook to populate the 365-day Daily Delivery Log
                         </p>
                         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                           {onNavigateToFacilities && (
@@ -664,7 +890,7 @@ export function DeliveryMatrix365({
                     ) : (
                       <div className="max-w-md mx-auto space-y-3">
                         <p className="text-slate-200 font-medium">
-                          {facilityScope.filteredOutCount} facility record(s) exist but are hidden by the active Client/Vendor filter.
+                          {facilityScope.filteredOutCount} facility record(s) exist but are hidden by the active Client/Vendor filter
                         </p>
                         <button
                           type="button"
@@ -704,8 +930,10 @@ export function DeliveryMatrix365({
                         </div>
                       </td>
 
-                      <td className="px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold">
-                        {(visibleSumLiters / 1000).toFixed(1)}
+                      <td className="px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
+                        {matrixUnit === 'L'
+                          ? visibleSumLiters.toLocaleString('en-US')
+                          : (visibleSumLiters / 1000).toFixed(1)}
                       </td>
 
                       {visibleDays.map((day) => {
@@ -776,16 +1004,19 @@ export function DeliveryMatrix365({
                             ) : (
                               <button
                                 type="button"
-                                disabled={!canEditDeliveries}
                                 title={tooltipParts.join(' · ')}
                                 onClick={() => startInlineEdit(fac.id, day.isoDate, entry)}
-                                className={`relative w-full py-1.5 px-1 rounded text-[11px] ${
-                                  canEditDeliveries
-                                    ? 'hover:bg-slate-700/40 cursor-pointer'
-                                    : 'cursor-default'
-                                }`}
+                                className={`relative w-full py-1.5 px-1 rounded text-[11px] hover:bg-slate-700/40 cursor-pointer ${
+                                  selectedCell?.facilityId === fac.id && selectedCell?.isoDate === day.isoDate
+                                    ? 'ring-2 ring-sky-400'
+                                    : ''
+                                } ${entry?.deletedAt ? 'opacity-55 line-through' : ''}`}
                               >
-                                {hasQty ? `${(entry!.qtyLiters / 1000).toFixed(0)}k` : '—'}
+                                {hasQty
+                                  ? matrixUnit === 'L'
+                                    ? `${(entry!.qtyLiters / 1000).toFixed(0)}k`
+                                    : `${(entry!.qtyLiters / 1000).toFixed(1)}`
+                                  : '—'}
                                 {(isFrcFlagged || isUnsignedPod) && (
                                   <span
                                     aria-hidden="true"
@@ -812,7 +1043,7 @@ export function DeliveryMatrix365({
           </table>
         </div>
       </div>
-
+      </ChartActionShell>
       {/* Waybill / FRC Compliance & Client Verification Ledger */}
       <section aria-labelledby="waybill-log-heading" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -841,16 +1072,17 @@ export function DeliveryMatrix365({
                   <th className="py-2.5 px-3">Hygiene</th>
                   <th className="py-2.5 px-3">{statusColumnLabel}</th>
                   {canVerifyDeliveries && <th className="py-2.5 px-3 text-right">Verification</th>}
+                  <th className="py-2.5 px-3 text-right">{t('rowActions.actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {scopedDeliveries.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={showSubcontractorCol ? 12 : 11}
+                      colSpan={showSubcontractorCol ? 13 : 12}
                       className="py-8 px-4 text-center text-xs text-slate-400"
                     >
-                      No delivery records match the current filter.
+                      {sanitizeBidiText(t('chart.noMatchingDeliveries'))}
                     </td>
                   </tr>
                 ) : (
@@ -991,6 +1223,53 @@ export function DeliveryMatrix365({
                               )}
                             </td>
                           )}
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {!del.deletedAt ? (
+                                <>
+                                  {canAmendDeliveries && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setAmendTarget(del)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-sky-800/70 bg-sky-950/50 text-sky-200 hover:bg-sky-900/60"
+                                    >
+                                      <FileEdit className="w-3 h-3" />
+                                      {t('chart.amend')}
+                                    </button>
+                                  )}
+                                  {canDeleteDeliveries && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteTarget(del)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-red-800/70 bg-red-950/40 text-red-200 hover:bg-red-900/50"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      {t('chart.delete')}
+                                    </button>
+                                  )}
+                                </>
+                              ) : (
+                                canDeleteDeliveries && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRestoreDelivery(del)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-emerald-700/70 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-900/60"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    {t('chart.restore')}
+                                  </button>
+                                )
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setHistoryTarget(del)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+                              >
+                                <History className="w-3 h-3" />
+                                {t('chart.history')}
+                              </button>
+                            </div>
+                          </td>
                         </tr>
                       );
                     })
@@ -1254,6 +1533,44 @@ export function DeliveryMatrix365({
           isWriteBlocked={isWriteBlocked}
           onImportDeliveries={onImportDeliveries}
           onClose={() => setShowExcelModal(false)}
+        />
+      )}
+
+      {amendTarget && (
+        <RowAmendModal
+          open={Boolean(amendTarget)}
+          entityType="daily_delivery"
+          entityId={amendTarget.id}
+          entityTitle={`${amendTarget.deliveryDate} · ${amendTarget.waybillNo || `DL-${amendTarget.id}`}`}
+          version={amendTarget.version}
+          fields={buildDeliveryAmendFields(amendTarget)}
+          onClose={() => setAmendTarget(null)}
+          onSuccess={(patch) => {
+            onAmendDelivery?.(amendTarget.id, patch);
+          }}
+        />
+      )}
+
+      {deleteTarget && (
+        <RowSoftDeleteModal
+          open={Boolean(deleteTarget)}
+          entityType="daily_delivery"
+          entityId={deleteTarget.id}
+          entityTitle={`${deleteTarget.deliveryDate} · ${deleteTarget.waybillNo || `DL-${deleteTarget.id}`}`}
+          onClose={() => setDeleteTarget(null)}
+          onSuccess={() => {
+            onSoftDeleteDelivery?.(deleteTarget.id, 'Soft-deleted from Daily Delivery Matrix');
+          }}
+        />
+      )}
+
+      {historyTarget && (
+        <RowHistoryModal
+          open={Boolean(historyTarget)}
+          entityType="daily_delivery"
+          entityId={historyTarget.id}
+          entityTitle={`${historyTarget.deliveryDate} · ${historyTarget.waybillNo || `DL-${historyTarget.id}`}`}
+          onClose={() => setHistoryTarget(null)}
         />
       )}
     </div>

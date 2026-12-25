@@ -903,6 +903,7 @@ def admin_list_deliveries(
     start_date: Optional[date] = Query(None),
     end_date: Optional[date] = Query(None),
     status: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
@@ -917,6 +918,7 @@ def admin_list_deliveries(
         start_date=start_date.isoformat() if start_date else None,
         end_date=end_date.isoformat() if end_date else None,
         status=status,
+        include_deleted=include_deleted,
     )
 
 

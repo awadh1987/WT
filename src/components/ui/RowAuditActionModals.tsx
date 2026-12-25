@@ -17,7 +17,8 @@ export type WorkbookEntityType =
   | 'budget_line'
   | 'subcontractor_rate_line'
   | 'lta_rate'
-  | 'waybill';
+  | 'waybill'
+  | 'daily_delivery';
 
 export interface AmendFieldSpec {
   key: string;

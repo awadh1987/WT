@@ -214,6 +214,10 @@ CREATE TABLE IF NOT EXISTS daily_deliveries (
     entered_by UUID REFERENCES users(id),
     verified_by UUID REFERENCES users(id),
     remarks TEXT,
+    version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

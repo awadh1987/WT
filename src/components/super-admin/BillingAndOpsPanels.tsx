@@ -229,27 +229,24 @@ export function BillingAndPlansPanel({
           <button
             type="button"
             onClick={() => setSubTab('payments')}
-            className={`px-3.5 py-2 text-xs font-medium rounded-md ${
-              subTab === 'payments' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
-            }`}
+            className={`px-3.5 py-2 text-xs font-medium rounded-md ${subTab === 'payments' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+              }`}
           >
             Payments Queue &amp; Revenue Ledger
           </button>
           <button
             type="button"
             onClick={() => setSubTab('plans')}
-            className={`px-3.5 py-2 text-xs font-medium rounded-md ${
-              subTab === 'plans' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
-            }`}
+            className={`px-3.5 py-2 text-xs font-medium rounded-md ${subTab === 'plans' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+              }`}
           >
             Plans &amp; Pricing Catalog ({plans.length})
           </button>
           <button
             type="button"
             onClick={() => setSubTab('fx')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md ${
-              subTab === 'fx' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md ${subTab === 'fx' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+              }`}
           >
             <Coins className="w-3.5 h-3.5" />
             FX Rates (USD / YER / SAR)
@@ -425,7 +422,7 @@ export function BillingAndPlansPanel({
                   {payments.length === 0 && (
                     <tr>
                       <td colSpan={canEdit ? 6 : 5} className="py-8 text-center text-slate-500">
-                        No platform subscription payments match the current filters.
+                        No platform subscription payments match the current filters
                       </td>
                     </tr>
                   )}
@@ -1054,18 +1051,16 @@ export function DatabaseAndBackupsPanel({
           <button
             type="button"
             onClick={() => setSchemaPlane('control')}
-            className={`px-3 py-1.5 text-xs rounded-md ${
-              schemaPlane === 'control' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
-            }`}
+            className={`px-3 py-1.5 text-xs rounded-md ${schemaPlane === 'control' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+              }`}
           >
             Control Plane Schema
           </button>
           <button
             type="button"
             onClick={() => setSchemaPlane('data')}
-            className={`px-3 py-1.5 text-xs rounded-md ${
-              schemaPlane === 'data' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
-            }`}
+            className={`px-3 py-1.5 text-xs rounded-md ${schemaPlane === 'data' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+              }`}
           >
             Tenant Data Plane Schema
           </button>
@@ -1645,9 +1640,8 @@ export function SecurityAndAccountPanel({
                         type="button"
                         disabled={op.id === user.id}
                         onClick={() => void handleUpdateOperator(op.id, { is_active: !op.is_active })}
-                        className={`px-2.5 py-1 rounded font-mono text-[11px] disabled:opacity-50 ${
-                          op.is_active ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70' : 'bg-red-950/70 text-red-300 border border-red-800/70'
-                        }`}
+                        className={`px-2.5 py-1 rounded font-mono text-[11px] disabled:opacity-50 ${op.is_active ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/70' : 'bg-red-950/70 text-red-300 border border-red-800/70'
+                          }`}
                       >
                         {op.is_active ? 'active' : 'disabled'}
                       </button>

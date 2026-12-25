@@ -333,6 +333,10 @@ export interface DailyDelivery {
   podSigned?: boolean;
   status: DeliveryStatus;
   remarks?: string;
+  version?: number;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  deleteReason?: string | null;
 }
 
 export interface InvoiceLine {
