@@ -85,7 +85,7 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
         r_coa = self.client.get("/api/accounting/coa", headers=self.headers)
         self.assertEqual(r_coa.status_code, 200, r_coa.text)
         codes = {a["code"] for a in r_coa.json()["accounts"]}
-        self.assertTrue({"1000", "1010", "1020", "1100", "2000", "2050", "2100", "2110", "3100", "4000", "5000"}.issubset(codes))
+        self.assertTrue({"1100", "1200", "1210", "1250", "1260", "2100", "2110", "2120", "3100", "4100", "5100", "5110", "5200"}.issubset(codes))
 
         r_new = self.client.post(
             "/api/accounting/coa",
@@ -118,7 +118,7 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
                 "description": "Owner capital injection",
                 "entry_type": "opening",
                 "lines": [
-                    {"account_code": "1010", "debit_usd": 10000.0, "credit_usd": 0.0},
+                    {"account_code": "1100", "debit_usd": 10000.0, "credit_usd": 0.0},
                     {"account_code": "3000", "debit_usd": 0.0, "credit_usd": 10000.0},
                 ],
             },
@@ -134,7 +134,7 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
                 "description": "Duplicate lab invoice entry",
                 "lines": [
                     {"account_code": "5150", "debit_usd": 250.0, "credit_usd": 0.0},
-                    {"account_code": "1010", "debit_usd": 0.0, "credit_usd": 250.0},
+                    {"account_code": "1100", "debit_usd": 0.0, "credit_usd": 250.0},
                 ],
             },
         )
@@ -245,7 +245,7 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
             "/api/accounting/bank-reconciliation/import",
             headers=self.headers,
             json={
-                "gl_account_code": "1010",
+                "gl_account_code": "1100",
                 "lines": [
                     {"statement_date": "2026-02-28", "reference_no": "WIRE-WHO-500", "description": "WHO Receipt", "amount_usd": 500.0},
                     {"statement_date": "2026-02-28", "reference_no": "WIRE-SUB-450", "description": "Sub Payout", "amount_usd": -450.0},
@@ -253,12 +253,12 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
             },
         )
         self.assertEqual(r_imp.status_code, 201)
-        r_match = self.client.post("/api/accounting/bank-reconciliation/auto-match?gl_account_code=1010", headers=self.headers)
+        r_match = self.client.post("/api/accounting/bank-reconciliation/auto-match?gl_account_code=1100", headers=self.headers)
         self.assertEqual(r_match.json()["matched"], 2)
         r_fin = self.client.post(
             "/api/accounting/bank-reconciliation/finalize",
             headers=self.headers,
-            json={"gl_account_code": "1010", "statement_date": "2026-12-31", "statement_ending_balance_usd": 10050.0},
+            json={"gl_account_code": "1100", "statement_date": "2026-12-31", "statement_ending_balance_usd": 10050.0},
         )
         self.assertEqual(r_fin.status_code, 201)
         self.assertEqual(r_fin.json()["status"], "finalized")
@@ -333,8 +333,8 @@ class TestPhases2To5AccountingEngineHTTP(unittest.TestCase):
                 "entry_date": "2026-06-15",
                 "description": "Late entry into closed FY",
                 "lines": [
-                    {"account_code": "1010", "debit_usd": 10.0, "credit_usd": 0.0},
-                    {"account_code": "4000", "debit_usd": 0.0, "credit_usd": 10.0},
+                    {"account_code": "1100", "debit_usd": 10.0, "credit_usd": 0.0},
+                    {"account_code": "4100", "debit_usd": 0.0, "credit_usd": 10.0},
                 ],
             },
         )
@@ -402,8 +402,8 @@ class TestPhases2To5PostgresGLImmutability(unittest.TestCase):
                 entry_date="2026-05-01",
                 description="PG Immutability Check",
                 lines=[
-                    {"account_code": "1010", "debit_usd": 500.0, "credit_usd": 0.0},
-                    {"account_code": "4000", "debit_usd": 0.0, "credit_usd": 500.0},
+                    {"account_code": "1100", "debit_usd": 500.0, "credit_usd": 0.0},
+                    {"account_code": "4100", "debit_usd": 0.0, "credit_usd": 500.0},
                 ],
             )
             # Direct UPDATE on gl_journal_lines MUST be blocked by PostgreSQL trigger!

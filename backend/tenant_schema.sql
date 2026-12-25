@@ -1252,7 +1252,76 @@ CREATE INDEX IF NOT EXISTS idx_gl_je_period ON gl_journal_entries(accounting_per
 CREATE INDEX IF NOT EXISTS idx_gl_je_ref ON gl_journal_entries(reference_type, reference_id);
 CREATE INDEX IF NOT EXISTS idx_gl_lines_journal ON gl_journal_lines(journal_id);
 CREATE INDEX IF NOT EXISTS idx_gl_lines_acct ON gl_journal_lines(account_code);
+CREATE INDEX IF NOT EXISTS idx_gl_lines_party ON gl_journal_lines(party_type, party_id, account_code);
 CREATE INDEX IF NOT EXISTS idx_bank_stmt_status ON bank_statement_lines(gl_account_code, match_status, statement_date);
+
+-- Sub-Ledger Entries (Clients AR 1200, Subcontractors AP 2100 / Advances 1250, Water Sources AP 2110)
+CREATE TABLE IF NOT EXISTS party_ledger_entries (
+    id BIGSERIAL PRIMARY KEY,
+    journal_entry_id UUID NOT NULL REFERENCES gl_journal_entries(id) ON DELETE RESTRICT,
+    gl_account_code VARCHAR(32) NOT NULL REFERENCES gl_accounts(code) ON DELETE RESTRICT,
+    entry_date DATE NOT NULL,
+    due_date DATE,
+    party_type VARCHAR(24) NOT NULL
+        CHECK (party_type IN ('client', 'subcontractor', 'water_source')),
+    party_id VARCHAR(128) NOT NULL,
+    reference_type VARCHAR(48) NOT NULL DEFAULT 'JE',
+    reference_id VARCHAR(128),
+    reference_no VARCHAR(64),
+    description TEXT NOT NULL DEFAULT '',
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    debit_usd NUMERIC(16,2) NOT NULL DEFAULT 0 CHECK (debit_usd >= 0),
+    credit_usd NUMERIC(16,2) NOT NULL DEFAULT 0 CHECK (credit_usd >= 0),
+    status VARCHAR(24) NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'settled', 'reversed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK ((debit_usd > 0 AND credit_usd = 0) OR (credit_usd > 0 AND debit_usd = 0))
+);
+CREATE INDEX IF NOT EXISTS idx_party_ledger_lookup ON party_ledger_entries(party_type, party_id, entry_date, id);
+CREATE INDEX IF NOT EXISTS idx_party_ledger_acct ON party_ledger_entries(gl_account_code, party_type, party_id);
+CREATE INDEX IF NOT EXISTS idx_party_ledger_je ON party_ledger_entries(journal_entry_id);
+
+-- Credit Notes & Debit Notes (Clients, Subcontractors, Water Sources)
+CREATE TABLE IF NOT EXISTS credit_debit_notes (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    note_no VARCHAR(64) UNIQUE NOT NULL,
+    note_type VARCHAR(16) NOT NULL
+        CHECK (note_type IN ('credit_note', 'debit_note')),
+    party_type VARCHAR(24) NOT NULL
+        CHECK (party_type IN ('client', 'subcontractor', 'water_source')),
+    party_id VARCHAR(128) NOT NULL,
+    invoice_or_cert_id VARCHAR(128),
+    amount_usd NUMERIC(16,2) NOT NULL CHECK (amount_usd > 0),
+    reason TEXT NOT NULL,
+    entry_date DATE NOT NULL,
+    journal_entry_id UUID REFERENCES gl_journal_entries(id) ON DELETE RESTRICT,
+    status VARCHAR(24) NOT NULL DEFAULT 'posted'
+        CHECK (status IN ('draft', 'posted', 'reversed')),
+    created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_cd_notes_party ON credit_debit_notes(party_type, party_id, entry_date);
+
+-- Party Payments (Client Receipts, Subcontractor Payouts/Advances/Offsets, Water Source Payouts)
+CREATE TABLE IF NOT EXISTS party_payments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    payment_no VARCHAR(64) UNIQUE NOT NULL,
+    direction VARCHAR(24) NOT NULL
+        CHECK (direction IN ('receipt', 'payout', 'advance', 'advance_offset')),
+    party_type VARCHAR(24) NOT NULL
+        CHECK (party_type IN ('client', 'subcontractor', 'water_source')),
+    party_id VARCHAR(128) NOT NULL,
+    invoice_or_cert_id VARCHAR(128),
+    payment_method VARCHAR(64) NOT NULL DEFAULT 'BANK_TRANSFER',
+    bank_reference VARCHAR(150),
+    amount_usd NUMERIC(16,2) NOT NULL CHECK (amount_usd > 0),
+    payment_date DATE NOT NULL,
+    journal_entry_id UUID REFERENCES gl_journal_entries(id) ON DELETE RESTRICT,
+    notes TEXT,
+    created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_party_payments_party ON party_payments(party_type, party_id, payment_date);
 
 -- Granular Cell / Row / Column / Sheet Locking Registry
 CREATE TABLE IF NOT EXISTS workbook_cell_locks (

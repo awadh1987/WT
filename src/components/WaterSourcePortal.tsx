@@ -22,6 +22,7 @@ import {
 import { useI18n } from '../i18n/I18nContext';
 import { AuthenticatedSession } from '../services/authService';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { PartnerStatementCard } from './PartnerStatementCard';
 import { PortalAccountPanel } from './PortalAccountPanel';
 
 interface WaterSourcePortalProps {
@@ -562,6 +563,13 @@ export function WaterSourcePortal({
           </form>
         </section>
       </div>
+
+      {/* Scoped Read-Only Statement of Account (Debit / Credit) */}
+      <PartnerStatementCard
+        partyType="water_source"
+        partyId={source.id}
+        partyName={projectedSource.name ?? source.name}
+      />
 
       {extractionLogs.length === 0 && projectedTests.length === 0 && (
         <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">

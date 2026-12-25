@@ -3324,9 +3324,10 @@ def settle_trip_ar_ap(
                     entry_type="ar_invoice",
                     reference_type="trip_ar_invoice",
                     reference_id=str(trip_id),
+                    reference_no=str(trip.get("waybill_no") or trip_id),
                     lines=[
-                        {"account_code": "1100", "description": f"AR {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
-                        {"account_code": "4000", "description": f"Water Trucking Revenue {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                        {"account_code": "1200", "description": f"AR {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00"), "doc_ref_type": "F-09", "doc_ref_no": str(trip.get("waybill_no") or trip_id)},
+                        {"account_code": "4100", "description": f"Water Trucking Revenue {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
                     ],
                 )
             except Exception:
@@ -3365,9 +3366,10 @@ def settle_trip_ar_ap(
                     entry_type="ar_payment",
                     reference_type="trip_ar_paid",
                     reference_id=str(trip_id),
+                    reference_no=str(ref or trip_id),
                     lines=[
-                        {"account_code": "1010", "description": f"Bank Receipt {ref or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
-                        {"account_code": "1100", "description": f"AR Cleared {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                        {"account_code": "1100", "description": f"Bank Receipt {ref or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
+                        {"account_code": "1200", "description": f"AR Cleared {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d, "doc_ref_type": "PAY", "doc_ref_no": str(ref or trip_id)},
                     ],
                 )
             except Exception:
@@ -3406,9 +3408,10 @@ def settle_trip_ar_ap(
                     entry_type="ap_payment",
                     reference_type="trip_ap_paid",
                     reference_id=str(trip_id),
+                    reference_no=str(ref or trip_id),
                     lines=[
-                        {"account_code": "5000", "description": f"Haulage Cost {trip.get('sub_job_ref') or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
-                        {"account_code": "1010", "description": f"Bank Payout {ref or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                        {"account_code": "5100", "description": f"Haulage Cost {trip.get('sub_job_ref') or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
+                        {"account_code": "1100", "description": f"Bank Payout {ref or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
                     ],
                 )
             except Exception:

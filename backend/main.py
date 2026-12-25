@@ -7543,13 +7543,13 @@ class BankStatementLineInput(BaseModel):
 
 
 class BankStatementImportPayload(BaseModel):
-    gl_account_code: str = Field("1010", max_length=32)
+    gl_account_code: str = Field("1100", max_length=32)
     bank_account_id: Optional[str] = None
     lines: list[BankStatementLineInput] = Field(..., min_length=1)
 
 
 class BankReconcileFinalizePayload(BaseModel):
-    gl_account_code: str = Field("1010", max_length=32)
+    gl_account_code: str = Field("1100", max_length=32)
     bank_account_id: Optional[str] = None
     statement_date: str = Field(..., min_length=10, max_length=10)
     statement_ending_balance_usd: float
@@ -7603,11 +7603,28 @@ def accounting_list_journals(
     request: Request,
     period: Optional[str] = Query(None),
     entry_type: Optional[str] = Query(None),
+    account_code: Optional[str] = Query(None),
+    party_type: Optional[str] = Query(None),
+    party_id: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return {"journals": acct_svc.list_journal_entries(tenant_db, period=period, entry_type=entry_type, limit=limit)}
+    return {
+        "journals": acct_svc.list_journal_entries(
+            tenant_db,
+            period=period,
+            entry_type=entry_type,
+            account_code=account_code,
+            party_type=party_type,
+            party_id=party_id,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+    }
 
 
 @app.post("/api/accounting/journals", status_code=201)
@@ -7760,7 +7777,7 @@ def accounting_tax_summary(
 @app.get("/api/accounting/bank-reconciliation")
 def accounting_list_bank_reconciliation(
     request: Request,
-    gl_account_code: str = Query("1010"),
+    gl_account_code: str = Query("1100"),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
@@ -7787,7 +7804,7 @@ def accounting_import_bank_statement(
 @app.post("/api/accounting/bank-reconciliation/auto-match")
 def accounting_auto_match_bank(
     request: Request,
-    gl_account_code: str = Query("1010"),
+    gl_account_code: str = Query("1100"),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
@@ -7868,6 +7885,435 @@ def accounting_close_fiscal_year(
             reason=body["reason"],
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Full Sub-Ledger Accounts (Clients AR, Subcontractors AP, Water Sources AP),
+# Party Payments/Advances, Credit/Debit Notes, Reconciliation & IFRS Exports
+# ---------------------------------------------------------------------------
+
+class PartyPaymentPayload(BaseModel):
+    direction: str = Field(..., description="receipt | payout | advance | advance_offset")
+    party_type: str = Field(..., description="client | subcontractor | water_source")
+    party_id: str = Field(..., min_length=1, max_length=128)
+    amount_usd: float = Field(..., gt=0.0)
+    payment_date: Optional[str] = Field(None, min_length=10, max_length=10)
+    payment_method: str = Field("BANK_TRANSFER", max_length=64)
+    bank_reference: Optional[str] = Field(None, max_length=150)
+    invoice_or_cert_id: Optional[str] = Field(None, max_length=128)
+    notes: Optional[str] = Field(None, max_length=500)
+    cash_account_code: str = Field("1100", max_length=32)
+
+
+class CreditDebitNotePayload(BaseModel):
+    note_type: str = Field(..., description="credit_note | debit_note")
+    party_type: str = Field(..., description="client | subcontractor | water_source")
+    party_id: str = Field(..., min_length=1, max_length=128)
+    amount_usd: float = Field(..., gt=0.0)
+    reason: str = Field(..., min_length=3, max_length=500)
+    entry_date: Optional[str] = Field(None, min_length=10, max_length=10)
+    invoice_or_cert_id: Optional[str] = Field(None, max_length=128)
+
+
+class WaterSourceChargePayload(BaseModel):
+    source_id: str = Field(..., min_length=1, max_length=128)
+    entry_date: Optional[str] = Field(None, min_length=10, max_length=10)
+    due_date: Optional[str] = Field(None, min_length=10, max_length=10)
+    volume_m3: Optional[float] = Field(None, gt=0.0)
+    rate_per_m3_usd: Optional[float] = Field(None, ge=0.0)
+    amount_usd: Optional[float] = Field(None, gt=0.0)
+    reference_id: Optional[str] = Field(None, max_length=128)
+    reference_no: Optional[str] = Field(None, max_length=64)
+    description: Optional[str] = Field(None, max_length=500)
+
+
+def _authorize_party_statement_access(
+    actor: Mapping[str, Any],
+    party_type: str,
+    party_id: str,
+) -> tuple[str, str]:
+    """
+    Enforces strict 5-portal RBAC isolation on Statement of Account endpoints:
+      - vendor_admin: unrestricted across client, subcontractor, water_source
+      - client_portal: ONLY party_type='client' AND own client_id (or 'me')
+      - subcontractor_portal: ONLY party_type='subcontractor' AND own subcontractor_id (or 'me')
+      - water_source_portal: ONLY party_type='water_source' AND own source_id (or 'me')
+      - beneficiary_portal: ALWAYS 403 Forbidden
+    """
+    clean_pt = str(party_type or "").strip().lower()
+    if clean_pt not in ("client", "subcontractor", "water_source"):
+        raise HTTPException(status_code=400, detail="party_type must be client, subcontractor, or water_source.")
+    role = normalize_role(actor.get("role"))
+    req_pid = str(party_id or "").strip()
+
+    if role == "vendor_admin":
+        if not req_pid or req_pid == "me":
+            raise HTTPException(status_code=400, detail="Explicit party_id is required for Vendor Admin.")
+        return clean_pt, req_pid
+
+    if role == "client_portal":
+        if clean_pt != "client":
+            raise HTTPException(status_code=403, detail="Client Portal can only access its own Client Statement of Account.")
+        own_id = str(actor.get("client_id") or "").strip()
+        if not own_id:
+            raise HTTPException(status_code=403, detail="Authenticated Client account has no bound client_id.")
+        resolved = own_id if req_pid == "me" else req_pid
+        if resolved != own_id:
+            raise HTTPException(status_code=403, detail="Cross-client Statement of Account access denied.")
+        return clean_pt, resolved
+
+    if role == "subcontractor_portal":
+        if clean_pt != "subcontractor":
+            raise HTTPException(status_code=403, detail="Subcontractor Portal can only access its own Subcontractor Statement of Account.")
+        own_id = str(actor.get("subcontractor_id") or "").strip()
+        if not own_id:
+            raise HTTPException(status_code=403, detail="Authenticated Subcontractor account has no bound subcontractor_id.")
+        resolved = own_id if req_pid == "me" else req_pid
+        if resolved != own_id:
+            raise HTTPException(status_code=403, detail="Cross-subcontractor Statement of Account access denied.")
+        return clean_pt, resolved
+
+    if role == "water_source_portal":
+        if clean_pt != "water_source":
+            raise HTTPException(status_code=403, detail="Water Source Portal can only access its own Water Source Statement of Account.")
+        own_id = str(actor.get("source_id") or "").strip()
+        if not own_id:
+            raise HTTPException(status_code=403, detail="Authenticated Water Source account has no bound source_id.")
+        resolved = own_id if req_pid == "me" else req_pid
+        if resolved != own_id:
+            raise HTTPException(status_code=403, detail="Cross-source Statement of Account access denied.")
+        return clean_pt, resolved
+
+    raise HTTPException(status_code=403, detail="Accounting statements are not accessible for this portal role.")
+
+
+@app.get("/api/accounting/subledgers/{party_type}")
+def accounting_list_subledger(
+    party_type: str,
+    request: Request,
+    as_of_date: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_party_subledger_summary(
+        tenant_db,
+        party_type=party_type,
+        as_of_date=as_of_date,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
+
+
+@app.get("/api/accounting/subledgers/{party_type}/{party_id}/statement")
+def accounting_party_statement(
+    party_type: str,
+    party_id: str,
+    request: Request,
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    clean_pt, resolved_pid = _authorize_party_statement_access(actor, party_type, party_id)
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_party_statement_of_account(
+        tenant_db,
+        party_type=clean_pt,
+        party_id=resolved_pid,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+
+@app.get("/api/accounting/subledgers/{party_type}/{party_id}/statement/export-pdf")
+def accounting_party_statement_export_pdf(
+    party_type: str,
+    party_id: str,
+    request: Request,
+    lang: str = Query("en"),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    clean_pt, resolved_pid = _authorize_party_statement_access(actor, party_type, party_id)
+    tenant, tenant_db = require_tenant_context(request)
+    filename, pdf_bytes = acct_svc.export_party_statement_pdf(
+        tenant_db,
+        tenant,
+        party_type=clean_pt,
+        party_id=resolved_pid,
+        lang=lang,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/accounting/subledgers/{party_type}/{party_id}/statement/export-csv")
+def accounting_party_statement_export_csv(
+    party_type: str,
+    party_id: str,
+    request: Request,
+    lang: str = Query("en"),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    clean_pt, resolved_pid = _authorize_party_statement_access(actor, party_type, party_id)
+    tenant, tenant_db = require_tenant_context(request)
+    filename, csv_bytes = acct_svc.export_party_statement_csv(
+        tenant_db,
+        tenant,
+        party_type=clean_pt,
+        party_id=resolved_pid,
+        lang=lang,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/accounting/payments", status_code=201)
+def accounting_record_party_payment(
+    payload: PartyPaymentPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/payments",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.record_party_payment(
+            tenant_db,
+            actor=actor,
+            direction=body["direction"],
+            party_type=body["party_type"],
+            party_id=body["party_id"],
+            amount_usd=body["amount_usd"],
+            payment_date=body.get("payment_date"),
+            payment_method=body["payment_method"],
+            bank_reference=body.get("bank_reference"),
+            invoice_or_cert_id=body.get("invoice_or_cert_id"),
+            notes=body.get("notes"),
+            cash_account_code=body["cash_account_code"],
+        ),
+    )
+
+
+@app.post("/api/accounting/credit-debit-notes", status_code=201)
+def accounting_post_credit_debit_note(
+    payload: CreditDebitNotePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/credit-debit-notes",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.post_credit_debit_note(
+            tenant_db,
+            actor=actor,
+            note_type=body["note_type"],
+            party_type=body["party_type"],
+            party_id=body["party_id"],
+            amount_usd=body["amount_usd"],
+            reason=body["reason"],
+            entry_date=body.get("entry_date"),
+            invoice_or_cert_id=body.get("invoice_or_cert_id"),
+        ),
+    )
+
+
+@app.post("/api/accounting/water-source-charges", status_code=201)
+def accounting_post_water_source_charge(
+    payload: WaterSourceChargePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/water-source-charges",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.post_water_source_charge_to_gl(
+            tenant_db,
+            source_id=body["source_id"],
+            actor=actor,
+            entry_date=body.get("entry_date"),
+            due_date=body.get("due_date"),
+            volume_m3=body.get("volume_m3"),
+            rate_per_m3_usd=body.get("rate_per_m3_usd"),
+            amount_usd=body.get("amount_usd"),
+            reference_id=body.get("reference_id"),
+            reference_no=body.get("reference_no"),
+            description=body.get("description"),
+        ),
+    )
+
+
+@app.get("/api/accounting/reconciliation")
+def accounting_gl_subledger_reconciliation(
+    request: Request,
+    as_of_date: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_gl_subledger_reconciliation(tenant_db, as_of_date=as_of_date)
+
+
+@app.get("/api/accounting/reports/trial-balance")
+def accounting_report_trial_balance(
+    request: Request,
+    as_of_date: Optional[str] = Query(None),
+    period_start: Optional[str] = Query(None),
+    period_end: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_trial_balance(
+        tenant_db, as_of_date=as_of_date, period_start=period_start, period_end=period_end
+    )
+
+
+@app.get("/api/accounting/reports/trial-balance/export-pdf")
+def accounting_report_trial_balance_pdf(
+    request: Request,
+    lang: str = Query("en"),
+    as_of_date: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_pdf(
+        tenant_db, tenant, report_type="trial_balance", lang=lang, as_of_date=as_of_date
+    )
+    return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/accounting/reports/trial-balance/export-csv")
+def accounting_report_trial_balance_csv(
+    request: Request,
+    lang: str = Query("en"),
+    as_of_date: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_csv(
+        tenant_db, tenant, report_type="trial_balance", lang=lang, as_of_date=as_of_date
+    )
+    return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/accounting/reports/income-statement")
+def accounting_report_income_statement(
+    request: Request,
+    period_start: str = Query("2026-01-01"),
+    period_end: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_income_statement_ias1(tenant_db, period_start=period_start, period_end=period_end)
+
+
+@app.get("/api/accounting/reports/income-statement/export-pdf")
+def accounting_report_income_statement_pdf(
+    request: Request,
+    lang: str = Query("en"),
+    period_start: str = Query("2026-01-01"),
+    period_end: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_pdf(
+        tenant_db, tenant, report_type="income_statement", lang=lang, period_start=period_start, period_end=period_end
+    )
+    return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/accounting/reports/income-statement/export-csv")
+def accounting_report_income_statement_csv(
+    request: Request,
+    lang: str = Query("en"),
+    period_start: str = Query("2026-01-01"),
+    period_end: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_csv(
+        tenant_db, tenant, report_type="income_statement", lang=lang, period_start=period_start, period_end=period_end
+    )
+    return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/accounting/reports/balance-sheet")
+def accounting_report_balance_sheet(
+    request: Request,
+    as_of_date: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_balance_sheet_ias1(tenant_db, as_of_date=as_of_date)
+
+
+@app.get("/api/accounting/reports/balance-sheet/export-pdf")
+def accounting_report_balance_sheet_pdf(
+    request: Request,
+    lang: str = Query("en"),
+    as_of_date: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_pdf(
+        tenant_db, tenant, report_type="balance_sheet", lang=lang, as_of_date=as_of_date
+    )
+    return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/accounting/reports/balance-sheet/export-csv")
+def accounting_report_balance_sheet_csv(
+    request: Request,
+    lang: str = Query("en"),
+    as_of_date: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = acct_svc.export_financial_report_csv(
+        tenant_db, tenant, report_type="balance_sheet", lang=lang, as_of_date=as_of_date
+    )
+    return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 

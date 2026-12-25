@@ -34,6 +34,7 @@ import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
 import { AuthenticatedSession } from '../services/authService';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { PartnerStatementCard } from './PartnerStatementCard';
 import { PortalAccountPanel } from './PortalAccountPanel';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 
@@ -1020,6 +1021,13 @@ export function SubcontractorPortal({
           </div>
         </div>
       </section>
+
+      {/* Scoped Read-Only Statement of Account (Debit / Credit) */}
+      <PartnerStatementCard
+        partyType="subcontractor"
+        partyId={subcontractor.subcontractorId}
+        partyName={subcontractor.vendorName}
+      />
 
       {myJobs.length === 0 && myTankers.length === 0 && (
         <div className="rounded-lg border border-sky-900/60 bg-sky-950/25 p-4 text-xs text-start space-y-1">

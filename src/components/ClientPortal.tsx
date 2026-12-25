@@ -38,6 +38,7 @@ import { CreateInviteFormPayload, PortalInvitesManager } from './PortalInvitesMa
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
 import { AuthenticatedSession } from '../services/authService';
+import { PartnerStatementCard } from './PartnerStatementCard';
 import { PortalAccountPanel } from './PortalAccountPanel';
 
 interface ClientPortalProps {
@@ -663,6 +664,13 @@ export function ClientPortal({
           <p className="text-slate-300">{t('portalEmpty.clientBody')}</p>
         </div>
       )}
+
+      {/* Scoped Read-Only Statement of Account (Debit / Credit) */}
+      <PartnerStatementCard
+        partyType="client"
+        partyId={client.clientId}
+        partyName={client.clientName}
+      />
 
       {/* Scoped Hidden Beneficiary Receipt Links (Client may only invite own beneficiaries) */}
       {workspace && client && onCreateInvite && onRevokeInvite && (
