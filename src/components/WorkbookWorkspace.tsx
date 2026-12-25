@@ -25,6 +25,7 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   History,
   Lock,
   Maximize2,
@@ -51,6 +52,11 @@ import {
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { useI18n } from '../i18n/I18nContext';
 import { EntityActionBar } from './ui/EntityActionBar';
+import { GuidedEmptyState } from './ui/GuidedEmptyState';
+import {
+  buildClientBudgetWorkbookXlsx,
+  buildSubcontractorWorkbookXlsx,
+} from '../utils/excelWorkbook';
 import {
   DailyDelivery,
   HealthFacility,
@@ -293,6 +299,65 @@ export function WorkbookWorkspace({
   const [showFindReplace, setShowFindReplace] = useState<boolean>(false);
   const [findText, setFindText] = useState<string>('');
   const [replaceText, setReplaceText] = useState<string>('');
+
+  const handleDownloadTemplate = useCallback(async () => {
+    const scope: 'client' | 'subcontractor' | 'full' =
+      activeRole === 'subcontractor_portal'
+        ? 'subcontractor'
+        : activeRole === 'client_portal'
+          ? 'client'
+          : 'full';
+    const triggerDownload = (filename: string, bytes: Uint8Array) => {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    };
+    try {
+      const qs = new URLSearchParams({
+        scope,
+        year: '2026',
+        include_extended: 'true',
+      });
+      if (selectedClientId && selectedClientId !== 'all') qs.set('client_id', selectedClientId);
+      if (selectedSubcontractorId && selectedSubcontractorId !== 'all') {
+        qs.set('subcontractor_id', selectedSubcontractorId);
+      }
+      const res = await fetch(`/api/workbook/export?${qs.toString()}`, {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const m = (res.headers.get('content-disposition') ?? '').match(/filename="([^"]+)"/);
+        const fn = m?.[1] ?? `WTS_${scope}_template_2026.xlsx`;
+        triggerDownload(fn, bytes);
+        return;
+      }
+    } catch {
+      // Offline fallback below
+    }
+    const legacyRole =
+      activeRole === 'vendor_admin'
+        ? 'wac_admin'
+        : activeRole === 'client_portal'
+          ? 'client_who'
+          : 'subcontractor';
+    const built =
+      scope === 'subcontractor'
+        ? buildSubcontractorWorkbookXlsx(workspace, legacyRole, { year: 2026 })
+        : buildClientBudgetWorkbookXlsx(workspace, legacyRole, { year: 2026 });
+    triggerDownload(built.filename, built.bytes);
+  }, [activeRole, selectedClientId, selectedSubcontractorId, workspace]);
   const [findMatchIdx, setFindMatchIdx] = useState<number>(0);
 
   // Resizable primary columns to prevent clipping of Health Facility & Hub/Destination
@@ -4245,18 +4310,42 @@ export function WorkbookWorkspace({
                 <tbody>
                   {activeBudgetRows.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="p-8 text-center space-y-3">
-                        <div className="text-slate-500">{t('wb.emptySheet')}</div>
-                        <EntityActionBar
-                          variant="empty-state"
-                          addLabel={t('wb.addRow')}
-                          importLabel={t('actionBar.importCsvXlsx')}
-                          onAdd={() => {
-                            setActiveSheet(isSub ? 'rate_card' : 'budget');
+                      <td colSpan={10} className="p-6">
+                        <GuidedEmptyState
+                          icon={FileSpreadsheet}
+                          title={t('empty.workbookTitle')}
+                          description={t('empty.workbookDesc')}
+                          theme={crispLight ? 'light' : 'dark'}
+                          compact
+                          primaryAction={
+                            canEditClientCells || canEditVendorCells
+                              ? {
+                                  label: t('empty.addRow'),
+                                  onClick: () => {
+                                    setActiveSheet(isSub ? 'rate_card' : 'budget');
+                                    openCustomAddModal();
+                                  },
+                                  icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                                }
+                              : undefined
+                          }
+                          secondaryAction={
+                            onOpenImport || onOpenSyncHub
+                              ? {
+                                  label: t('empty.importExcel'),
+                                  onClick: () => {
+                                    if (onOpenImport) onOpenImport(t('wb.sheet.budget'));
+                                    else onOpenSyncHub?.();
+                                  },
+                                  icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                                }
+                              : undefined
+                          }
+                          tertiaryAction={{
+                            label: t('empty.downloadTemplate'),
+                            onClick: () => void handleDownloadTemplate(),
+                            icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
                           }}
-                          onImport={onOpenSyncHub}
-                          canAdd={canEditClientCells || canEditVendorCells}
-                          canImport={Boolean(onOpenSyncHub)}
                         />
                       </td>
                     </tr>
@@ -4349,7 +4438,41 @@ export function WorkbookWorkspace({
               <tbody>
                 {budgetRows.length === 0 ? (
                   <tr>
-                    <td colSpan={15 + activeSheetCustomCols.length} className="p-8 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={15 + activeSheetCustomCols.length} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileSpreadsheet}
+                        title={t('empty.workbookTitle')}
+                        description={t('empty.workbookDesc')}
+                        theme={crispLight ? 'light' : 'dark'}
+                        compact
+                        primaryAction={
+                          canAddRowsOnActiveSheet
+                            ? {
+                                label: t('empty.addRow'),
+                                onClick: () => openCustomAddModal(),
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenSyncHub
+                            ? {
+                                label: t('empty.importExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.budget'));
+                                  else onOpenSyncHub?.();
+                                },
+                                icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        tertiaryAction={{
+                          label: t('empty.downloadTemplate'),
+                          onClick: () => void handleDownloadTemplate(),
+                          icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                        }}
+                      />
+                    </td>
                   </tr>
                 ) : (
                   budgetRows.map((r, rIdx) => {
@@ -4654,7 +4777,44 @@ export function WorkbookWorkspace({
               <tbody>
                 {subRateRows.length === 0 ? (
                   <tr>
-                    <td colSpan={13 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={13 + activeSheetCustomCols.length} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileSpreadsheet}
+                        title={t('empty.subRatesTitle')}
+                        description={t('empty.workbookDesc')}
+                        prerequisiteHint={
+                          activeBudgetRows.length === 0 ? t('empty.subRatesPrereq') : undefined
+                        }
+                        theme={crispLight ? 'light' : 'dark'}
+                        compact
+                        primaryAction={
+                          canAddRowsOnActiveSheet
+                            ? {
+                                label: t('empty.addRow'),
+                                onClick: () => openCustomAddModal(),
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenSyncHub
+                            ? {
+                                label: t('empty.importExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.rateCard'));
+                                  else onOpenSyncHub?.();
+                                },
+                                icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        tertiaryAction={{
+                          label: t('empty.downloadTemplate'),
+                          onClick: () => void handleDownloadTemplate(),
+                          icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                        }}
+                      />
+                    </td>
                   </tr>
                 ) : (
                   subRateRows.map((r, rIdx) => {
@@ -4891,6 +5051,44 @@ export function WorkbookWorkspace({
                 </select>
               </div>
             </div>
+            {activeBudgetRows.length === 0 ? (
+              <GuidedEmptyState
+                icon={CalendarIcon}
+                title={t('empty.matrixTitle')}
+                description={t('empty.workbookDesc')}
+                prerequisiteHint={t('empty.workbookDailyPrereq')}
+                theme={crispLight ? 'light' : 'dark'}
+                primaryAction={
+                  canEditClientCells || canEditVendorCells
+                    ? {
+                        label: t('empty.addRow'),
+                        onClick: () => {
+                          setActiveSheet('budget');
+                          openCustomAddModal();
+                        },
+                        icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                      }
+                    : undefined
+                }
+                secondaryAction={
+                  onOpenImport || onOpenSyncHub
+                    ? {
+                        label: t('empty.importExcel'),
+                        onClick: () => {
+                          if (onOpenImport) onOpenImport(t('wb.sheet.dailyLog'));
+                          else onOpenSyncHub?.();
+                        },
+                        icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                      }
+                    : undefined
+                }
+                tertiaryAction={{
+                  label: t('empty.downloadTemplate'),
+                  onClick: () => void handleDownloadTemplate(),
+                  icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                }}
+              />
+            ) : (
             <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
               <table
                 style={{ width: `${624 + visibleDays.length * 72}px` }}
@@ -5070,6 +5268,7 @@ export function WorkbookWorkspace({
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
 
@@ -5097,7 +5296,41 @@ export function WorkbookWorkspace({
               <tbody>
                 {waybillRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={10 + activeSheetCustomCols.length} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileSpreadsheet}
+                        title={t('empty.deliveriesLogTitle')}
+                        description={t('empty.workbookDesc')}
+                        theme={crispLight ? 'light' : 'dark'}
+                        compact
+                        primaryAction={
+                          canAddRowsOnActiveSheet
+                            ? {
+                                label: t('empty.addRow'),
+                                onClick: () => openCustomAddModal(),
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenSyncHub
+                            ? {
+                                label: t('empty.importExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.waybill'));
+                                  else onOpenSyncHub?.();
+                                },
+                                icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        tertiaryAction={{
+                          label: t('empty.downloadTemplate'),
+                          onClick: () => void handleDownloadTemplate(),
+                          icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                        }}
+                      />
+                    </td>
                   </tr>
                 ) : (
                   waybillRows.map((item, rIdx) => {
@@ -5554,7 +5787,41 @@ export function WorkbookWorkspace({
               <tbody>
                 {budgetRows.length === 0 ? (
                   <tr>
-                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileSpreadsheet}
+                        title={t('empty.workbookTitle')}
+                        description={t('empty.workbookDesc')}
+                        theme={crispLight ? 'light' : 'dark'}
+                        compact
+                        primaryAction={
+                          canAddRowsOnActiveSheet
+                            ? {
+                                label: t('empty.addRow'),
+                                onClick: () => openCustomAddModal(),
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenSyncHub
+                            ? {
+                                label: t('empty.importExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.beneficiaries'));
+                                  else onOpenSyncHub?.();
+                                },
+                                icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        tertiaryAction={{
+                          label: t('empty.downloadTemplate'),
+                          onClick: () => void handleDownloadTemplate(),
+                          icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                        }}
+                      />
+                    </td>
                   </tr>
                 ) : (
                   budgetRows.map((r, rIdx) => {
@@ -5683,7 +5950,41 @@ export function WorkbookWorkspace({
               <tbody>
                 {waterSourceRows.length === 0 ? (
                   <tr>
-                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6">
+                      <GuidedEmptyState
+                        icon={Droplets}
+                        title={t('empty.workbookTitle')}
+                        description={t('empty.workbookDesc')}
+                        theme={crispLight ? 'light' : 'dark'}
+                        compact
+                        primaryAction={
+                          canAddRowsOnActiveSheet
+                            ? {
+                                label: t('empty.addRow'),
+                                onClick: () => openCustomAddModal(),
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenSyncHub
+                            ? {
+                                label: t('empty.importExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.waterSources'));
+                                  else onOpenSyncHub?.();
+                                },
+                                icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        tertiaryAction={{
+                          label: t('empty.downloadTemplate'),
+                          onClick: () => void handleDownloadTemplate(),
+                          icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                        }}
+                      />
+                    </td>
                   </tr>
                 ) : (
                   waterSourceRows.map((item, rIdx) => {

@@ -5351,6 +5351,7 @@ export default function App() {
               activeRole={activeRole}
               onNavigateTab={(tab) => setActiveTab(tab as PortalTab)}
               onOpenSyncHub={() => setExcelModalOpen(true)}
+              onOpenImport={openImportHub}
             />
 
             {/* 5 ISOLATED PORTAL VIEWS */}
@@ -5678,6 +5679,7 @@ export default function App() {
                         setSelectedClientId('all');
                         setSelectedSubcontractorId('all');
                       }}
+                      onOpenImport={openImportHub}
                       onNavigateToFacilities={
                         activeRole === 'vendor_admin' || activeRole === 'client_portal'
                           ? () => setActiveTab('facilities')
@@ -5841,6 +5843,7 @@ export default function App() {
                 onReviewSubInvoice={handleReviewSubInvoice}
                 onRecordPayment={handleRecordPayment}
                 onDecidePayment={handleDecidePayment}
+                onNavigate={(tab) => setActiveTab(tab as PortalTab)}
               />
             )}
 
@@ -5862,6 +5865,7 @@ export default function App() {
                 onReviewSubInvoice={handleReviewSubInvoice}
                 onRecordPayment={handleRecordPayment}
                 onDecidePayment={handleDecidePayment}
+                onNavigate={(tab) => setActiveTab(tab as PortalTab)}
               />
             )}
 

@@ -417,4 +417,148 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(!wbWsSrc.includes('archivable_count: activeSheetRowCount'), 'Clean Sheet preview must never fabricate counts on failure');
   assert.ok(!wbWsSrc.includes('res.status !== 401 && res.status !== 404'), 'batch-save 404 must not be silently swallowed');
   assert.ok(matrixSrc.includes('f.isActive !== false && !f.deletedAt'), 'DeliveryMatrix365 must exclude soft-deleted/inactive facilities by default');
+
+  // Verify 6-Step Interactive Onboarding Guide, GuidedEmptyState across core modules, and full DeliveryMatrix365 EN/AR localization
+  const onboardingSrc = fs.readFileSync(path.join(srcRoot, 'components/OnboardingGuide.tsx'), 'utf8');
+  const guidedEmptyPath = path.join(srcRoot, 'components/ui/GuidedEmptyState.tsx');
+  assert.ok(fs.existsSync(guidedEmptyPath), 'GuidedEmptyState.tsx must exist');
+  assert.ok(onboardingSrc.includes("t('guide.continueNext')"), 'OnboardingGuide must render Continue Next Step CTA');
+  assert.ok(onboardingSrc.includes("t('guide.completePill'"), 'OnboardingGuide must auto-collapse into compact progress pill when complete');
+  assert.ok(onboardingSrc.includes("guide.action.importClientExcel") && onboardingSrc.includes("guide.action.addFacility") && onboardingSrc.includes("guide.action.importSubExcel"), 'OnboardingGuide must include direct quick action buttons');
+  assert.ok(onboardingSrc.includes("activeRole === 'client_portal'") && onboardingSrc.includes("activeRole === 'subcontractor_portal'") && onboardingSrc.includes("activeRole === 'water_source_portal'"), 'OnboardingGuide must provide role-aware quick-start banners for all 5 portals');
+
+  const dashSrc = fs.readFileSync(path.join(srcRoot, 'components/ExecutiveDashboard.tsx'), 'utf8');
+  const invSrc = fs.readFileSync(path.join(srcRoot, 'components/InvoicingModule.tsx'), 'utf8');
+  for (const [name, src] of [
+    ['DeliveryMatrix365.tsx', matrixSrc],
+    ['FacilitiesAndRates.tsx', facSrc],
+    ['ExecutiveDashboard.tsx', dashSrc],
+    ['WorkbookWorkspace.tsx', wbWsSrc],
+    ['InvoicingModule.tsx', invSrc],
+  ] as const) {
+    assert.ok(src.includes('GuidedEmptyState'), `${name} must wire GuidedEmptyState for zero-row states`);
+  }
+
+  // Verify DeliveryMatrix365 has zero remaining hardcoded English UI headers/labels
+  for (const hardcoded of [
+    "'Full 365 Days'",
+    'Fri–Sat · Yemen Weekend',
+    '· Daily Qty (Liters)',
+    'Waybill / DN, FRC Chlorine &amp; PoD Compliance Log',
+    'Client-specific FRC thresholds applied',
+    '<th className="py-2.5 px-3">Date</th>',
+    '<th className="py-2.5 px-3">Waybill / DN</th>',
+    '<th className="py-2.5 px-3">PoD Signed</th>',
+    '<th className="py-2.5 px-3">Hygiene</th>',
+  ]) {
+    assert.ok(!matrixSrc.includes(hardcoded), `DeliveryMatrix365.tsx must localize '${hardcoded}'`);
+  }
+
+  // Verify all new onboarding, GuidedEmptyState, and DeliveryMatrix365 EN/AR keys exist in both locales
+  for (const key of [
+    'guide.continueNext',
+    'guide.completePill',
+    'guide.quickStartBadge',
+    'guide.action.importClientExcel',
+    'guide.action.addFacility',
+    'guide.action.importSubExcel',
+    'guide.admin.subRateAndLog',
+    'guide.admin.subRateAndLogDesc',
+    'guide.portal.clientSubtitle',
+    'guide.portal.subSubtitle',
+    'guide.portal.sourceSubtitle',
+    'guide.portal.benSubtitle',
+    'empty.prereqLabel',
+    'empty.importClientExcel',
+    'empty.importSubExcel',
+    'empty.downloadTemplate',
+    'empty.importExcel',
+    'empty.addRow',
+    'empty.openDailyLog',
+    'empty.openWorkbook',
+    'empty.dashboardTitle',
+    'empty.dashboardDesc',
+    'empty.dashboardSubDesc',
+    'empty.matrixTitle',
+    'empty.matrixDesc',
+    'empty.matrixPrereq',
+    'empty.subRatesTitle',
+    'empty.subRatesDesc',
+    'empty.subRatesPrereq',
+    'empty.workbookTitle',
+    'empty.workbookDesc',
+    'empty.workbookDailyPrereq',
+    'empty.clientInvoicesTitle',
+    'empty.clientInvoicesDesc',
+    'empty.clientInvoicesPrereq',
+    'empty.paymentCertsTitle',
+    'empty.paymentCertsDesc',
+    'empty.paymentCertsPrereq',
+    'empty.deliveriesLogTitle',
+    'empty.deliveriesLogDesc',
+    'matrix.full365Days',
+    'matrix.month.0',
+    'matrix.month.1',
+    'matrix.month.2',
+    'matrix.month.3',
+    'matrix.month.4',
+    'matrix.month.5',
+    'matrix.month.6',
+    'matrix.month.7',
+    'matrix.month.8',
+    'matrix.month.9',
+    'matrix.month.10',
+    'matrix.month.11',
+    'matrix.dow.sun',
+    'matrix.dow.mon',
+    'matrix.dow.tue',
+    'matrix.dow.wed',
+    'matrix.dow.thu',
+    'matrix.dow.fri',
+    'matrix.dow.sat',
+    'matrix.friSatYemenWeekend',
+    'matrix.dailyQtyLiters',
+    'matrix.totalsAndValue365',
+    'matrix.waybillLogTitle',
+    'matrix.recordedDeliveriesSummary',
+    'matrix.clientSpecificFrc',
+    'matrix.targetFrcRange',
+    'matrix.col.date',
+    'matrix.col.client',
+    'matrix.col.vendor',
+    'matrix.col.facility',
+    'matrix.col.volL',
+    'matrix.col.waybillDn',
+    'matrix.col.tankerDriver',
+    'matrix.col.frcPpm',
+    'matrix.col.podSigned',
+    'matrix.col.hygiene',
+    'matrix.col.clientStatus',
+    'matrix.col.namedClientStatus',
+    'matrix.col.verification',
+    'matrix.pod.signed',
+    'matrix.pod.unsigned',
+    'matrix.hygiene.clean',
+    'matrix.hygiene.flagged',
+    'matrix.action.verify',
+    'matrix.action.reject',
+    'matrix.daysActive',
+    'matrix.noDeliveryOnDate',
+    'matrix.filteredOutNotice',
+    'matrix.specLabel',
+    'matrix.modal.title',
+    'matrix.modal.subcontractor',
+    'matrix.modal.deliveryDate',
+    'matrix.modal.qtyLiters',
+    'matrix.modal.waybillNo',
+    'matrix.modal.truckPlate',
+    'matrix.modal.driverName',
+    'matrix.modal.tankerClean',
+    'matrix.modal.podSigned',
+    'matrix.modal.saveDelivery',
+    'matrix.modal.frcOutOfRange',
+  ] as const) {
+    assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
+    assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
+  }
 });

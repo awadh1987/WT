@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { FileEdit, FileSpreadsheet, History, Lock, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { Building2, FileEdit, FileSpreadsheet, History, Lock, Plus, Receipt, RotateCcw, Trash2 } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { HealthFacility, PortalRole, TenantWorkspaceData } from '../types/erp';
 import {
@@ -20,6 +20,7 @@ import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import { EntityActionBar } from './ui/EntityActionBar';
+import { GuidedEmptyState } from './ui/GuidedEmptyState';
 import { AttachmentChipBar } from './AttachmentChipBar';
 import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 import {
@@ -710,42 +711,55 @@ export function FacilitiesAndRates({
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredFacilities.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-12 px-4 text-center">
-                        <div className="max-w-md mx-auto space-y-3">
-                          <div className="text-sm font-semibold text-slate-100">
-                            {workspace.facilities.length > 0
-                              ? `${workspace.facilities.length} facility record(s) hidden by active filter`
-                              : t('empty.facilitiesTitle')}
+                      <td colSpan={10} className="p-6">
+                        {workspace.facilities.length > 0 ? (
+                          <div className="max-w-md mx-auto py-6 text-center space-y-3">
+                            <div className="text-sm font-semibold text-slate-100">
+                              {workspace.facilities.length} facility record(s) hidden by active filter
+                            </div>
+                            <p className="text-xs text-slate-400">
+                              Clear the Client or Subcontractor filter to view all registered health facilities.
+                            </p>
+                            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                              {onResetFilters && (
+                                <button
+                                  type="button"
+                                  onClick={onResetFilters}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md"
+                                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  {t('matrix.resetFilters')}
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <p className="text-xs text-slate-400">
-                            {workspace.facilities.length > 0
-                              ? 'Clear the Client or Subcontractor filter to view all registered health facilities.'
-                              : t('empty.facilitiesBody')}
-                          </p>
-                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                            {workspace.facilities.length > 0 && onResetFilters && (
-                              <button
-                                type="button"
-                                onClick={onResetFilters}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md"
-                                style={{ backgroundColor: 'var(--brand-primary)' }}
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                {t('matrix.resetFilters')}
-                              </button>
-                            )}
-                            {canEditWhoFields && (
-                              <EntityActionBar
-                                variant="empty-state"
-                                addLabel={t('empty.addFirstFacility')}
-                                onAdd={() => setShowAddForm(true)}
-                                onImport={onOpenImport ? () => onOpenImport(t('wb.sheet.budget')) : undefined}
-                                canAdd={canEditWhoFields}
-                                canImport={Boolean(onOpenImport)}
-                              />
-                            )}
-                          </div>
-                        </div>
+                        ) : (
+                          <GuidedEmptyState
+                            icon={Building2}
+                            title={t('empty.facilitiesTitle')}
+                            description={t('empty.facilitiesBody')}
+                            primaryAction={
+                              canEditWhoFields
+                                ? {
+                                    label: t('empty.addFirstFacility'),
+                                    onClick: () => setShowAddForm(true),
+                                    icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                                  }
+                                : undefined
+                            }
+                            secondaryAction={
+                              onOpenImport
+                                ? {
+                                    label: t('empty.importClientExcel'),
+                                    onClick: () => onOpenImport(t('wb.sheet.budget')),
+                                    icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+                                  }
+                                : undefined
+                            }
+                            compact
+                          />
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -1492,7 +1506,46 @@ export function FacilitiesAndRates({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {filteredSubRates.map((sr) => {
+                {filteredSubRates.length === 0 &&
+                v1RateLines.filter((ln) => showDeletedSubRates || !ln.deleted_at).length === 0 ? (
+                  <tr>
+                    <td colSpan={role === 'wac_admin' ? 9 : 7} className="p-6">
+                      <GuidedEmptyState
+                        icon={Receipt}
+                        title={t('empty.subRatesTitle')}
+                        description={t('empty.subRatesDesc')}
+                        prerequisiteHint={
+                          workspace.facilities.some((f) => !f.deletedAt && f.isActive !== false)
+                            ? undefined
+                            : t('empty.subRatesPrereq')
+                        }
+                        primaryAction={
+                          role === 'wac_admin'
+                            ? {
+                                label: t('rates.addSubRateLine'),
+                                onClick: () => {
+                                  setShowAddV1Form(true);
+                                  setV1Error(null);
+                                },
+                                icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport
+                            ? {
+                                label: t('empty.importSubExcel'),
+                                onClick: () => onOpenImport(t('wb.sheet.rateCard')),
+                                icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        compact
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                filteredSubRates.map((sr) => {
                   const fac = workspace.facilities.find((f) => f.id === sr.facilityId);
                   const clientRate = fac ? getEffectiveClientUnitRate(fac) : 0;
                   const costRate =
@@ -1573,7 +1626,8 @@ export function FacilitiesAndRates({
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
             </table>
           </div>

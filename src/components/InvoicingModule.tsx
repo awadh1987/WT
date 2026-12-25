@@ -1,5 +1,6 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Check, CreditCard, Eye, FileText, Printer, ShieldAlert, X } from 'lucide-react';
+import { CalendarDays, Check, CreditCard, Eye, FileText, Printer, ShieldAlert, X } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import {
   Client,
   ClientInvoice,
@@ -22,6 +23,7 @@ import { buildPrintableReceiptHtml, formatCurrencyAmount, getPaymentMethodDispla
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import { AttachmentChipBar } from './AttachmentChipBar';
 import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
+import { GuidedEmptyState } from './ui/GuidedEmptyState';
 
 interface InvoicingModuleProps {
   mode: 'client' | 'subcontractor';
@@ -60,6 +62,7 @@ interface InvoicingModuleProps {
     },
   ) => void;
   onDecidePayment: (paymentId: string, decision: 'confirmed' | 'rejected') => void;
+  onNavigate?: (tab: string) => void;
 }
 
 export function InvoicingModule({
@@ -76,7 +79,9 @@ export function InvoicingModule({
   onReviewSubInvoice,
   onRecordPayment,
   onDecidePayment,
+  onNavigate,
 }: InvoicingModuleProps) {
+  const { t } = useI18n();
   const clientMap = useMemo(() => {
     const m = new Map<string, Client>();
     for (const c of workspace.clients) m.set(c.clientId, c);
@@ -689,8 +694,27 @@ export function InvoicingModule({
               <tbody className="divide-y divide-slate-800/70">
                 {visibleClientInvoices.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-8 px-4 text-center text-slate-400">
-                      No client invoices match the selected filter.
+                    <td colSpan={8} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileText}
+                        title={t('empty.clientInvoicesTitle')}
+                        description={t('empty.clientInvoicesDesc')}
+                        prerequisiteHint={
+                          workspace.deliveries.some((d) => !d.deletedAt && d.status === 'Verified')
+                            ? undefined
+                            : t('empty.clientInvoicesPrereq')
+                        }
+                        primaryAction={
+                          onNavigate
+                            ? {
+                                label: t('empty.openDailyLog'),
+                                onClick: () => onNavigate('matrix'),
+                                icon: <CalendarDays className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        compact
+                      />
                     </td>
                   </tr>
                 ) : (
@@ -829,8 +853,27 @@ export function InvoicingModule({
               <tbody className="divide-y divide-slate-800/70">
                 {visibleSubInvoices.length === 0 ? (
                   <tr>
-                    <td colSpan={11} className="py-8 px-4 text-center text-slate-400 text-xs">
-                      No payment certificates match the selected filter.
+                    <td colSpan={11} className="p-6">
+                      <GuidedEmptyState
+                        icon={FileText}
+                        title={t('empty.paymentCertsTitle')}
+                        description={t('empty.paymentCertsDesc')}
+                        prerequisiteHint={
+                          workspace.deliveries.some((d) => !d.deletedAt && d.podSigned === true)
+                            ? undefined
+                            : t('empty.paymentCertsPrereq')
+                        }
+                        primaryAction={
+                          onNavigate
+                            ? {
+                                label: t('empty.openDailyLog'),
+                                onClick: () => onNavigate('matrix'),
+                                icon: <CalendarDays className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        compact
+                      />
                     </td>
                   </tr>
                 ) : (

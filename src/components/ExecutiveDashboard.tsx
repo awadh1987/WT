@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, FileEdit, History, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Building2, FileEdit, FileSpreadsheet, History, Plus, RotateCcw, Sliders, Sparkles, Table2, Trash2, X } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -41,6 +41,7 @@ import {
 import { notifyWorkspaceMutated, subscribeWorkspaceSync } from '../utils/workspaceSync';
 import { ChartActionShell } from './ui/ChartActionShell';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
+import { GuidedEmptyState } from './ui/GuidedEmptyState';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -1030,6 +1031,26 @@ export function ExecutiveDashboard({
           </button>
         </div>
 
+        {(serverKpis?.active_facility_count ?? scopedFacilities.length) === 0 &&
+          workspace.facilities.filter((f) => !f.deletedAt && f.isActive !== false).length === 0 && (
+            <GuidedEmptyState
+              icon={Sparkles}
+              title={t('empty.dashboardTitle')}
+              description={t('empty.dashboardSubDesc')}
+              primaryAction={{
+                label: t('empty.openDailyLog'),
+                onClick: () => onNavigate('matrix'),
+                icon: <Table2 className="w-3.5 h-3.5" aria-hidden="true" />,
+              }}
+              secondaryAction={{
+                label: t('empty.openWorkbook'),
+                onClick: () => onNavigate('workbook'),
+                icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+              }}
+              compact
+            />
+          )}
+
         <section
           aria-label={t('tool.dashboard.title')}
           className="grid grid-cols-2 lg:grid-cols-4 border border-slate-800 rounded-lg bg-[#0F172A] divide-y lg:divide-y-0 lg:divide-x divide-slate-800"
@@ -1235,6 +1256,35 @@ export function ExecutiveDashboard({
           {role === 'wac_admin' ? t('exec.generateClientInvoice') : t('exec.viewClientInvoices')}
         </button>
       </div>
+
+      {/* Welcome Quick-Start Banner when tenant has 0 active facilities */}
+      {activeFacCount === 0 &&
+        workspace.facilities.filter((f) => !f.deletedAt && f.isActive !== false).length === 0 && (
+          <GuidedEmptyState
+            icon={Building2}
+            title={t('empty.dashboardTitle')}
+            description={t('empty.dashboardDesc')}
+            primaryAction={{
+              label: t('empty.addFirstFacility'),
+              onClick: () => onNavigate('facilities'),
+              icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+            }}
+            secondaryAction={
+              onOpenImport
+                ? {
+                    label: t('empty.importClientExcel'),
+                    onClick: () => onOpenImport(t('wb.sheet.budget')),
+                    icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+                  }
+                : undefined
+            }
+            tertiaryAction={{
+              label: t('empty.openWorkbook'),
+              onClick: () => onNavigate('workbook'),
+              icon: <Table2 className="w-3.5 h-3.5" aria-hidden="true" />,
+            }}
+          />
+        )}
 
       {/* Dismissible Budget Cap & Negative Margin Alert Banner */}
       {!alertDismissed &&

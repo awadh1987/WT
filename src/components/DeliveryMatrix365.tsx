@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, Copy, FileEdit, FileSpreadsheet, History, Plus, RotateCcw, Square, Sparkles, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Building2, CalendarDays, Check, CheckSquare, Copy, FileEdit, FileSpreadsheet, History, Plus, RotateCcw, Square, Sparkles, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
@@ -21,6 +21,7 @@ import { AttachmentChipBar } from './AttachmentChipBar';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { ChartActionShell } from './ui/ChartActionShell';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
+import { GuidedEmptyState } from './ui/GuidedEmptyState';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -46,25 +47,26 @@ interface DeliveryMatrix365Props {
   onSoftDeleteDelivery?: (deliveryId: number, reason: string) => void;
   onRestoreDelivery?: (deliveryId: number) => void;
   onOpenExcelModal?: () => void;
+  onOpenImport?: (entityHint?: string) => void;
   onResetFilters?: () => void;
   onNavigateToFacilities?: () => void;
 }
 
 const MONTH_FILTERS = [
-  { key: 'all', label: 'Full 365 Days' },
-  { key: '0', label: 'Jan' },
-  { key: '1', label: 'Feb' },
-  { key: '2', label: 'Mar' },
-  { key: '3', label: 'Apr' },
-  { key: '4', label: 'May' },
-  { key: '5', label: 'Jun' },
-  { key: '6', label: 'Jul' },
-  { key: '7', label: 'Aug' },
-  { key: '8', label: 'Sep' },
-  { key: '9', label: 'Oct' },
-  { key: '10', label: 'Nov' },
-  { key: '11', label: 'Dec' },
-];
+  { key: 'all', labelKey: 'matrix.full365Days' },
+  { key: '0', labelKey: 'matrix.month.0' },
+  { key: '1', labelKey: 'matrix.month.1' },
+  { key: '2', labelKey: 'matrix.month.2' },
+  { key: '3', labelKey: 'matrix.month.3' },
+  { key: '4', labelKey: 'matrix.month.4' },
+  { key: '5', labelKey: 'matrix.month.5' },
+  { key: '6', labelKey: 'matrix.month.6' },
+  { key: '7', labelKey: 'matrix.month.7' },
+  { key: '8', labelKey: 'matrix.month.8' },
+  { key: '9', labelKey: 'matrix.month.9' },
+  { key: '10', labelKey: 'matrix.month.10' },
+  { key: '11', labelKey: 'matrix.month.11' },
+] as const;
 
 export function DeliveryMatrix365({
   workspace,
@@ -83,10 +85,11 @@ export function DeliveryMatrix365({
   onSoftDeleteDelivery,
   onRestoreDelivery,
   onOpenExcelModal,
+  onOpenImport,
   onResetFilters,
   onNavigateToFacilities,
 }: DeliveryMatrix365Props) {
-  const { t } = useI18n();
+  const { t, dir } = useI18n();
   const { isLocked, runLocked } = useAsyncLock();
   const { runWithFeedback } = useProcessingFeedback();
   const calendar = useMemo(() => build365DayCalendar(2026), []);
@@ -304,7 +307,7 @@ export function DeliveryMatrix365({
     return [
       {
         key: 'qty_liters',
-        label: 'Delivered Quantity (L)',
+        label: t('exec.amend.qtyLiters'),
         type: 'number',
         value: del.qtyLiters,
         min: 0,
@@ -313,7 +316,7 @@ export function DeliveryMatrix365({
       },
       {
         key: 'frc_mg_l',
-        label: 'FRC Chlorine (mg/L)',
+        label: t('exec.amend.frc'),
         type: 'number',
         value: del.frcMgL ?? 0.4,
         min: 0,
@@ -322,14 +325,14 @@ export function DeliveryMatrix365({
       },
       {
         key: 'waybill_no',
-        label: 'Waybill / DN',
+        label: t('exec.amend.waybillNo'),
         type: 'text',
         value: del.waybillNo,
         readOnly: clientOnly,
       },
       {
         key: 'remarks',
-        label: 'Audit Remarks',
+        label: t('exec.amend.remarks'),
         type: 'text',
         value: del.remarks ?? '',
       },
@@ -525,10 +528,22 @@ export function DeliveryMatrix365({
   }
 
   const frcRangeLabel = activeClient
-    ? `${activeClient.clientCode} target FRC: ${activeClient.defaultFrcMinPpm.toFixed(1)}–${activeClient.defaultFrcMaxPpm.toFixed(1)} ppm`
-    : 'Client-specific FRC thresholds applied';
+    ? t('matrix.targetFrcRange', {
+        client: activeClient.clientCode,
+        min: activeClient.defaultFrcMinPpm.toFixed(1),
+        max: activeClient.defaultFrcMaxPpm.toFixed(1),
+      })
+    : t('matrix.clientSpecificFrc');
 
-  const statusColumnLabel = activeClient ? `${activeClient.clientCode} Status` : 'Client Status';
+  const statusColumnLabel = activeClient
+    ? t('matrix.col.namedClientStatus', { client: activeClient.clientCode })
+    : t('matrix.col.clientStatus');
+
+  function translateDeliveryStatus(status: DeliveryStatus): string {
+    if (status === 'Verified') return t('exec.statusVerified');
+    if (status === 'Rejected') return t('exec.statusRejected');
+    return t('exec.statusPending');
+  }
 
   return (
     <div className="space-y-8">
@@ -611,7 +626,7 @@ export function DeliveryMatrix365({
                 }`}
                 style={monthFilter === m.key ? { backgroundColor: 'var(--brand-primary)' } : undefined}
               >
-                {m.label}
+                {t(m.labelKey)}
               </button>
             ))}
           </div>
@@ -719,7 +734,7 @@ export function DeliveryMatrix365({
                     {selectedCellEntry.deletedAt ? ' · SOFT-DELETED' : ''}
                   </div>
                 ) : (
-                  <div className="text-slate-400">No delivery recorded on this date yet</div>
+                  <div className="text-slate-400">{t('matrix.noDeliveryOnDate')}</div>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -813,13 +828,42 @@ export function DeliveryMatrix365({
       >
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-1.5">
-            <WorkbookFieldBadge kind="wac_input" extra="· Daily Qty (Liters)" />
-            <WorkbookFieldBadge kind="auto_calculated" extra="· 365-Day Totals & Value" />
+            <WorkbookFieldBadge kind="wac_input" extra={`· ${t('matrix.dailyQtyLiters')}`} />
+            <WorkbookFieldBadge kind="auto_calculated" extra={`· ${t('matrix.totalsAndValue365')}`} />
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-700/60 bg-amber-950/45 text-amber-300 text-[10px] font-medium">
-              Fri–Sat · Yemen Weekend
+              {t('matrix.friSatYemenWeekend')}
             </span>
           </div>
         </div>
+        {scopedFacilities.length === 0 && facilityScope.isWorkspaceEmpty ? (
+          <GuidedEmptyState
+            icon={Building2}
+            title={t('empty.matrixTitle')}
+            description={t('empty.matrixDesc')}
+            prerequisiteHint={t('empty.matrixPrereq')}
+            primaryAction={
+              onNavigateToFacilities
+                ? {
+                    label: t('empty.addFirstFacility'),
+                    onClick: onNavigateToFacilities,
+                    icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                  }
+                : undefined
+            }
+            secondaryAction={
+              onOpenImport || onOpenExcelModal
+                ? {
+                    label: t('empty.importClientExcel'),
+                    onClick: () => {
+                      if (onOpenImport) onOpenImport(t('wb.sheet.budget'));
+                      else onOpenExcelModal?.();
+                    },
+                    icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+                  }
+                : undefined
+            }
+          />
+        ) : (
         <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="border-collapse text-xs w-max min-w-full">
@@ -842,9 +886,9 @@ export function DeliveryMatrix365({
                   <th
                     key={span.monthIndex}
                     colSpan={span.count}
-                    className="px-3 py-1.5 text-left font-semibold border-r border-slate-800"
+                    className="px-3 py-1.5 text-start font-semibold border-e border-slate-800"
                   >
-                    {span.label}
+                    {t(`matrix.month.${span.monthIndex}`)} 2026
                   </th>
                 ))}
               </tr>
@@ -854,7 +898,7 @@ export function DeliveryMatrix365({
                 {visibleDays.map((day) => (
                   <th
                     key={`wk-${day.isoDate}`}
-                    className={`px-1 py-1 text-center font-normal border-r border-slate-800/60 min-w-[56px] ${
+                    className={`px-1 py-1 text-center font-normal border-e border-slate-800/60 min-w-[56px] ${
                       day.isYemenWeekend ? 'bg-amber-950/30' : ''
                     }`}
                   >
@@ -868,7 +912,7 @@ export function DeliveryMatrix365({
                 {visibleDays.map((day) => (
                   <th
                     key={`dom-${day.isoDate}`}
-                    className={`px-1 py-1 text-center font-medium border-r border-slate-800/60 ${
+                    className={`px-1 py-1 text-center font-medium border-e border-slate-800/60 ${
                       day.isYemenWeekend ? 'bg-amber-950/35 text-amber-300' : ''
                     }`}
                   >
@@ -882,11 +926,11 @@ export function DeliveryMatrix365({
                 {visibleDays.map((day) => (
                   <th
                     key={`dow-${day.isoDate}`}
-                    className={`px-1 py-1 text-center font-normal border-r border-slate-800/60 ${
+                    className={`px-1 py-1 text-center font-normal border-e border-slate-800/60 ${
                       day.isYemenWeekend ? 'bg-amber-950/45 text-amber-300 font-medium' : ''
                     }`}
                   >
-                    {day.weekdayShort}
+                    {t(`matrix.dow.${day.weekdayShort.toLowerCase()}`)}
                   </th>
                 ))}
               </tr>
@@ -899,47 +943,23 @@ export function DeliveryMatrix365({
                     colSpan={2 + visibleDays.length}
                     className="py-10 px-6 text-center text-xs text-slate-400"
                   >
-                    {facilityScope.isWorkspaceEmpty ? (
-                      <div className="max-w-md mx-auto space-y-3">
-                        <p className="text-slate-200 font-medium">
-                          {t('matrix.emptyTitle')}
-                        </p>
-                        <p className="text-slate-400">
-                          {t('matrix.emptyHint')}
-                        </p>
-                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                          {onNavigateToFacilities && (
-                            <button
-                              type="button"
-                              onClick={onNavigateToFacilities}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
-                              style={{ backgroundColor: 'var(--brand-primary)' }}
-                            >
-                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                              {t('empty.addFirstFacility')}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="max-w-md mx-auto space-y-3">
-                        <p className="text-slate-200 font-medium">
-                          {facilityScope.filteredOutCount} facility record(s) exist but are hidden by the active Client/Vendor filter
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMonthFilter('all');
-                            onResetFilters?.();
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
-                          style={{ backgroundColor: 'var(--brand-primary)' }}
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                          {t('matrix.resetFilters')}
-                        </button>
-                      </div>
-                    )}
+                    <div className="max-w-md mx-auto space-y-3">
+                      <p className="text-slate-200 font-medium">
+                        {t('matrix.filteredOutNotice', { count: String(facilityScope.filteredOutCount) })}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMonthFilter('all');
+                          onResetFilters?.();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-md"
+                        style={{ backgroundColor: 'var(--brand-primary)' }}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {t('matrix.resetFilters')}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ) : (
@@ -957,7 +977,7 @@ export function DeliveryMatrix365({
 
                   return (
                     <tr key={fac.id} className="hover:bg-slate-800/25">
-                      <td className="sticky left-0 z-10 bg-[#0F172A] px-4 py-2.5 border-r border-slate-800 font-medium text-slate-100">
+                      <td className="sticky start-0 z-10 bg-[#0F172A] px-4 py-2.5 border-e border-slate-800 font-medium text-slate-100 text-start">
                         <div className="truncate max-w-[205px]" title={fac.name}>
                           {fac.name}
                         </div>
@@ -969,7 +989,7 @@ export function DeliveryMatrix365({
                         </div>
                       </td>
 
-                      <td className="sticky left-[220px] z-10 bg-[#0F172A] px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
+                      <td className="sticky start-[220px] z-10 bg-[#0F172A] px-3 py-2.5 text-end border-e border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
                         <FormulaTooltip
                           workbook={role === 'subcontractor' ? 'Subcontractor v1' : 'Client v9'}
                           badgeKind="auto_calculated"
@@ -977,14 +997,14 @@ export function DeliveryMatrix365({
                           formula='=SUM(I8:NI8) | =E8/1000 | =COUNTIF(I8:NI8,">0")'
                           inputsSummary={`${visibleSumLiters.toLocaleString('en-US')} L = ${(visibleSumLiters / 1000).toFixed(1)} m³ across ${activeDayCount} active day(s)`}
                         >
-                          <div className="text-right">
+                          <div className="text-end">
                             <div>
                               {matrixUnit === 'L'
                                 ? visibleSumLiters.toLocaleString('en-US')
                                 : (visibleSumLiters / 1000).toFixed(1)}
                             </div>
                             <div className="text-[10px] font-normal text-slate-400">
-                              {activeDayCount}d active
+                              {t('matrix.daysActive', { count: String(activeDayCount) })}
                             </div>
                           </div>
                         </FormulaTooltip>
@@ -1018,7 +1038,7 @@ export function DeliveryMatrix365({
                               `FRC ${frcCheck.valuePpm !== null ? `${frcCheck.valuePpm.toFixed(2)} ppm` : 'missing'} (${frcCheck.minPpm}–${frcCheck.maxPpm}${isFrcFlagged ? ' OUT OF SPEC' : ''})`,
                             );
                           }
-                          tooltipParts.push(isUnsignedPod ? 'PoD UNSIGNED' : 'PoD Signed');
+                          tooltipParts.push(isUnsignedPod ? t('matrix.pod.unsigned') : t('matrix.pod.signed'));
                         } else {
                           tooltipParts.push(`Day ${day.dayIndex} (${day.isoDate})`);
                         }
@@ -1097,36 +1117,40 @@ export function DeliveryMatrix365({
           </table>
         </div>
       </div>
+        )}
       </ChartActionShell>
       {/* Waybill / FRC Compliance & Client Verification Ledger */}
       <section aria-labelledby="waybill-log-heading" className="space-y-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 id="waybill-log-heading" className="text-base font-semibold text-slate-100">
-            Waybill / DN, FRC Chlorine &amp; PoD Compliance Log
+            {t('matrix.waybillLogTitle')}
           </h3>
           <span className="text-xs font-mono text-slate-400">
-            {scopedDeliveries.length} recorded deliveries · {frcRangeLabel}
+            {t('matrix.recordedDeliveriesSummary', {
+              count: String(scopedDeliveries.length),
+              frcSpec: frcRangeLabel,
+            })}
           </span>
         </div>
 
         <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full text-start border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
-                  <th className="py-2.5 px-3">Date</th>
-                  <th className="py-2.5 px-3">Client</th>
-                  {showSubcontractorCol && <th className="py-2.5 px-3">Vendor</th>}
-                  <th className="py-2.5 px-3">Facility</th>
-                  <th className="py-2.5 px-3 text-right">Vol (L)</th>
-                  <th className="py-2.5 px-3">Waybill / DN</th>
-                  <th className="py-2.5 px-3">Tanker &amp; Driver</th>
-                  <th className="py-2.5 px-3 text-right">FRC (ppm)</th>
-                  <th className="py-2.5 px-3">PoD Signed</th>
-                  <th className="py-2.5 px-3">Hygiene</th>
-                  <th className="py-2.5 px-3">{statusColumnLabel}</th>
-                  {canVerifyDeliveries && <th className="py-2.5 px-3 text-right">Verification</th>}
-                  <th className="py-2.5 px-3 text-right">{t('rowActions.actions')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.date')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.client')}</th>
+                  {showSubcontractorCol && <th className="py-2.5 px-3 text-start">{t('matrix.col.vendor')}</th>}
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.facility')}</th>
+                  <th className="py-2.5 px-3 text-end">{t('matrix.col.volL')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.waybillDn')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.tankerDriver')}</th>
+                  <th className="py-2.5 px-3 text-end">{t('matrix.col.frcPpm')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.podSigned')}</th>
+                  <th className="py-2.5 px-3 text-start">{t('matrix.col.hygiene')}</th>
+                  <th className="py-2.5 px-3 text-start">{statusColumnLabel}</th>
+                  {canVerifyDeliveries && <th className="py-2.5 px-3 text-end">{t('matrix.col.verification')}</th>}
+                  <th className="py-2.5 px-3 text-end">{t('rowActions.actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -1134,9 +1158,50 @@ export function DeliveryMatrix365({
                   <tr>
                     <td
                       colSpan={showSubcontractorCol ? 13 : 12}
-                      className="py-8 px-4 text-center text-xs text-slate-400"
+                      className="p-6"
                     >
-                      {sanitizeBidiText(t('chart.noMatchingDeliveries'))}
+                      <GuidedEmptyState
+                        icon={CalendarDays}
+                        title={t('empty.deliveriesLogTitle')}
+                        description={
+                          facilityScope.isWorkspaceEmpty
+                            ? t('empty.matrixDesc')
+                            : t('empty.deliveriesLogDesc')
+                        }
+                        prerequisiteHint={
+                          facilityScope.isWorkspaceEmpty ? t('empty.matrixPrereq') : undefined
+                        }
+                        primaryAction={
+                          facilityScope.isWorkspaceEmpty
+                            ? onNavigateToFacilities
+                              ? {
+                                  label: t('empty.addFirstFacility'),
+                                  onClick: onNavigateToFacilities,
+                                  icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                                }
+                              : undefined
+                            : canEditDeliveries
+                              ? {
+                                  label: t('matrix.logDeliveryBtn'),
+                                  onClick: openLogModal,
+                                  icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                                }
+                              : undefined
+                        }
+                        secondaryAction={
+                          onOpenImport || onOpenExcelModal
+                            ? {
+                                label: t('empty.importClientExcel'),
+                                onClick: () => {
+                                  if (onOpenImport) onOpenImport(t('wb.sheet.dailyLog'));
+                                  else onOpenExcelModal?.();
+                                },
+                                icon: <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />,
+                              }
+                            : undefined
+                        }
+                        compact
+                      />
                     </td>
                   </tr>
                 ) : (
@@ -1202,7 +1267,10 @@ export function DeliveryMatrix365({
                             </span>
                             {!frcCheck.compliant && (
                               <span className="block text-[10px] font-sans font-normal text-slate-400">
-                                Spec {frcCheck.minPpm.toFixed(1)}–{frcCheck.maxPpm.toFixed(1)}
+                                {t('matrix.specLabel', {
+                                  min: frcCheck.minPpm.toFixed(1),
+                                  max: frcCheck.maxPpm.toFixed(1),
+                                })}
                               </span>
                             )}
                           </td>
@@ -1227,16 +1295,16 @@ export function DeliveryMatrix365({
                                 ) : (
                                   <Square className="w-3 h-3" aria-hidden="true" />
                                 )}
-                                {isPodOk ? 'Signed' : 'Unsigned'}
+                                {isPodOk ? t('matrix.pod.signed') : t('matrix.pod.unsigned')}
                               </button>
                             ) : (
                               <span className={isPodOk ? 'text-emerald-300' : 'text-amber-300'}>
-                                {isPodOk ? 'Signed' : 'Unsigned'}
+                                {isPodOk ? t('matrix.pod.signed') : t('matrix.pod.unsigned')}
                               </span>
                             )}
                           </td>
                           <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                            {del.tankerClean ? 'Clean' : 'Flagged'}
+                            {del.tankerClean ? t('matrix.hygiene.clean') : t('matrix.hygiene.flagged')}
                           </td>
                           <td className="py-2.5 px-3 font-medium whitespace-nowrap">
                             <span
@@ -1248,11 +1316,11 @@ export function DeliveryMatrix365({
                                     : 'text-amber-400'
                               }
                             >
-                              {del.status}
+                              {translateDeliveryStatus(del.status)}
                             </span>
                           </td>
                           {canVerifyDeliveries && (
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                            <td className="py-2.5 px-3 text-end whitespace-nowrap space-x-1.5 rtl:space-x-reverse">
                               {del.status !== 'Verified' && (
                                 <button
                                   type="button"
@@ -1260,7 +1328,7 @@ export function DeliveryMatrix365({
                                   className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-300 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/70 rounded"
                                 >
                                   <Check className="w-3 h-3" aria-hidden="true" />
-                                  Verify
+                                  {t('matrix.action.verify')}
                                 </button>
                               )}
                               {del.status !== 'Rejected' && (
@@ -1272,7 +1340,7 @@ export function DeliveryMatrix365({
                                   className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-300 bg-red-950/50 hover:bg-red-900/50 border border-red-800/60 rounded"
                                 >
                                   <X className="w-3 h-3" aria-hidden="true" />
-                                  Reject
+                                  {t('matrix.action.reject')}
                                 </button>
                               )}
                             </td>
@@ -1337,6 +1405,7 @@ export function DeliveryMatrix365({
       {/* Log Delivery Modal */}
       {showLogModal && (
         <div
+          dir={dir}
           role="dialog"
           aria-modal="true"
           aria-labelledby="log-delivery-title"
@@ -1345,11 +1414,11 @@ export function DeliveryMatrix365({
           <div className="w-full max-w-lg border border-slate-700 rounded-lg bg-[#0F172A] p-6 space-y-5">
             <div className="flex items-center justify-between">
               <h3 id="log-delivery-title" className="text-base font-semibold text-slate-50">
-                Log Daily Water Delivery &amp; Waybill
+                {t('matrix.modal.title')}
               </h3>
               <button
                 type="button"
-                aria-label="Close delivery modal"
+                aria-label={t('common.close')}
                 onClick={() => setShowLogModal(false)}
                 className="text-slate-400 hover:text-white p-1"
               >
@@ -1361,7 +1430,7 @@ export function DeliveryMatrix365({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label htmlFor="dl-client" className="block text-xs font-medium text-slate-300">
-                    Client
+                    {t('matrix.col.client')}
                   </label>
                   <select
                     id="dl-client"
@@ -1385,7 +1454,7 @@ export function DeliveryMatrix365({
                 {showSubcontractorCol && (
                   <div className="space-y-1.5">
                     <label htmlFor="dl-sub" className="block text-xs font-medium text-slate-300">
-                      Subcontractor / Vendor
+                      {t('matrix.modal.subcontractor')}
                     </label>
                     <select
                       id="dl-sub"
@@ -1405,7 +1474,7 @@ export function DeliveryMatrix365({
 
               <div className="space-y-1.5">
                 <label htmlFor="dl-fac" className="block text-xs font-medium text-slate-300">
-                  Health Facility
+                  {t('matrix.healthFacility')}
                 </label>
                 <select
                   id="dl-fac"
@@ -1424,11 +1493,12 @@ export function DeliveryMatrix365({
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label htmlFor="dl-date" className="block text-xs font-medium text-slate-300">
-                    Delivery Date
+                    {t('matrix.modal.deliveryDate')}
                   </label>
                   <input
                     id="dl-date"
                     type="date"
+                    dir="ltr"
                     value={logDate}
                     onChange={(e) => setLogDate(e.target.value)}
                     className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
@@ -1436,11 +1506,12 @@ export function DeliveryMatrix365({
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="dl-liters" className="block text-xs font-medium text-slate-300">
-                    Quantity (Liters)
+                    {t('matrix.modal.qtyLiters')}
                   </label>
                   <input
                     id="dl-liters"
                     type="number"
+                    dir="ltr"
                     min={1000}
                     step={1000}
                     value={logLiters}
@@ -1453,11 +1524,12 @@ export function DeliveryMatrix365({
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label htmlFor="dl-wb" className="block text-xs font-medium text-slate-300">
-                    Waybill / DN No.
+                    {t('matrix.modal.waybillNo')}
                   </label>
                   <input
                     id="dl-wb"
                     type="text"
+                    dir="ltr"
                     value={logWaybill}
                     onChange={(e) => setLogWaybill(e.target.value)}
                     className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
@@ -1465,7 +1537,7 @@ export function DeliveryMatrix365({
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="dl-frc" className="block text-xs font-medium text-slate-300">
-                    FRC Chlorine (ppm){' '}
+                    {t('matrix.col.frcPpm')}{' '}
                     {modalClient && (
                       <span className="text-slate-500 font-mono">
                         ({modalClient.defaultFrcMinPpm.toFixed(1)}–{modalClient.defaultFrcMaxPpm.toFixed(1)})
@@ -1475,6 +1547,7 @@ export function DeliveryMatrix365({
                   <input
                     id="dl-frc"
                     type="number"
+                    dir="ltr"
                     step="0.05"
                     min={0}
                     max={5}
@@ -1486,7 +1559,11 @@ export function DeliveryMatrix365({
                   />
                   {!modalFrcCheck.compliant && (
                     <p className="text-[11px] text-amber-300">
-                      Out of {modalClient?.clientCode ?? 'client'} FRC range ({modalFrcCheck.minPpm.toFixed(1)}–{modalFrcCheck.maxPpm.toFixed(1)} ppm).
+                      {t('matrix.modal.frcOutOfRange', {
+                        client: modalClient?.clientCode ?? t('matrix.col.client'),
+                        min: modalFrcCheck.minPpm.toFixed(1),
+                        max: modalFrcCheck.maxPpm.toFixed(1),
+                      })}
                     </p>
                   )}
                 </div>
@@ -1495,11 +1572,12 @@ export function DeliveryMatrix365({
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label htmlFor="dl-plate" className="block text-xs font-medium text-slate-300">
-                    Truck Plate
+                    {t('matrix.modal.truckPlate')}
                   </label>
                   <input
                     id="dl-plate"
                     type="text"
+                    dir="ltr"
                     value={logPlate}
                     onChange={(e) => setLogPlate(e.target.value)}
                     className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
@@ -1507,7 +1585,7 @@ export function DeliveryMatrix365({
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="dl-driver" className="block text-xs font-medium text-slate-300">
-                    Driver Name
+                    {t('matrix.modal.driverName')}
                   </label>
                   <input
                     id="dl-driver"
@@ -1526,7 +1604,7 @@ export function DeliveryMatrix365({
                     checked={logClean}
                     onChange={(e) => setLogClean(e.target.checked)}
                   />
-                  Tanker passed WASH cleanliness inspection
+                  {t('matrix.modal.tankerClean')}
                 </label>
                 <label className="flex items-center gap-2 text-xs text-slate-300">
                   <input
@@ -1534,7 +1612,7 @@ export function DeliveryMatrix365({
                     checked={logPodSigned}
                     onChange={(e) => setLogPodSigned(e.target.checked)}
                   />
-                  Proof of Delivery (PoD) signed
+                  {t('matrix.modal.podSigned')}
                 </label>
               </div>
 
@@ -1555,14 +1633,14 @@ export function DeliveryMatrix365({
                   onClick={() => setShowLogModal(false)}
                   className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-white bg-slate-800 rounded-md"
                 >
-                  Cancel
+                  {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
                   className="px-4 py-2 text-xs font-medium text-white rounded-md"
                   style={{ backgroundColor: 'var(--brand-primary)' }}
                 >
-                  Save Delivery
+                  {t('matrix.modal.saveDelivery')}
                 </button>
               </div>
             </form>
