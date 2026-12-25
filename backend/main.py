@@ -1267,6 +1267,7 @@ def admin_list_subcontractor_rates(
     subcontractor_id: Optional[str] = Query(None),
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
@@ -1275,6 +1276,7 @@ def admin_list_subcontractor_rates(
         subcontractor_id=subcontractor_id,
         client_id=client_id,
         contract_id=contract_id,
+        include_deleted=include_deleted,
     )
 
 
@@ -6217,10 +6219,11 @@ def workbook_canonical_template_registry(
 @app.get("/api/workbooks/v9/lta-rates")
 def workbook_v9_lta_rates(
     request: Request,
+    include_deleted: bool = Query(False),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return wb_svc.list_locked_lta_rates(tenant_db, actor)
+    return wb_svc.list_locked_lta_rates(tenant_db, actor, include_deleted=include_deleted)
 
 
 @app.put("/api/workbooks/v9/lta-rates/{rate_id}")

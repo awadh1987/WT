@@ -405,10 +405,94 @@ export function WorkbookWorkspace({
     Object.keys(ltaRateDrafts).length + addedLtaRows.length + ltaSoftDeleteIds.length;
   const dirtyCount = countDirtyDraftOperations(draft) + ltaDirtyCount;
 
+  const [deletedSubRatesOverlay, setDeletedSubRatesOverlay] = useState<Array<SubcontractorRate & { deletedAt?: string | null }>>([]);
+  const [deletedDeliveriesOverlay, setDeletedDeliveriesOverlay] = useState<DailyDelivery[]>([]);
+
+  // Fetch soft-deleted rows from PostgreSQL whenever Vendor Admin toggles "Show Deleted"
+  useEffect(() => {
+    if (!showDeleted || activeRole !== 'vendor_admin') {
+      setDeletedSubRatesOverlay([]);
+      setDeletedDeliveriesOverlay([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [rRates, rDels] = await Promise.all([
+          fetch('/api/admin/subcontractor-rates?include_deleted=true', {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }).catch(() => null),
+          fetch('/api/admin/deliveries?include_deleted=true', {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }).catch(() => null),
+        ]);
+        if (!cancelled && rRates?.ok) {
+          const rows = (await rRates.json()) as Array<Record<string, unknown>>;
+          if (Array.isArray(rows)) {
+            setDeletedSubRatesOverlay(
+              rows
+                .filter((r) => Boolean(r.deleted_at))
+                .map((r) => ({
+                  id: Number(r.id),
+                  subcontractorId: String(r.subcontractor_id ?? ''),
+                  subcontractorName: String(r.subcontractor_name ?? r.vendor_name ?? ''),
+                  vendorCode: r.vendor_code ? String(r.vendor_code) : undefined,
+                  vendorName: r.vendor_name ? String(r.vendor_name) : undefined,
+                  governorate: r.governorate ? String(r.governorate) : undefined,
+                  facilityId: Number(r.facility_id ?? 0),
+                  costRateUsd: Number(r.cost_rate_usd ?? 0),
+                  rateType: (String(r.rate_type ?? 'per_m3') as SubcontractorRate['rateType']),
+                  waterCostM3: Number(r.water_cost_m3 ?? 0),
+                  asphaltKmRate: Number(r.asphalt_km_rate ?? 0),
+                  nonAsphaltKmRate: Number(r.non_asphalt_km_rate ?? 0),
+                  pumpyKmRate: Number(r.pumpy_km_rate ?? 0),
+                  deletedAt: r.deleted_at ? String(r.deleted_at) : null,
+                })),
+            );
+          }
+        }
+        if (!cancelled && rDels?.ok) {
+          const raw = await rDels.json();
+          const list = Array.isArray(raw) ? raw : Array.isArray((raw as { items?: unknown[] }).items) ? (raw as { items: Record<string, unknown>[] }).items : [];
+          setDeletedDeliveriesOverlay(
+            list
+              .filter((d: Record<string, unknown>) => Boolean(d.deleted_at))
+              .map((d: Record<string, unknown>) => ({
+                id: Number(d.id),
+                clientId: d.client_id ? String(d.client_id) : undefined,
+                facilityId: Number(d.facility_id ?? 0),
+                subcontractorId: d.subcontractor_id ? String(d.subcontractor_id) : undefined,
+                deliveryDate: String(d.delivery_date ?? '').slice(0, 10),
+                plannedM3: Number(d.planned_m3 ?? 0),
+                deliveredM3: Number(d.delivered_m3 ?? 0),
+                qtyLiters: Number(d.qty_liters ?? 0),
+                tripCount: Number(d.trip_count ?? 1),
+                waybillNo: String(d.waybill_no ?? ''),
+                truckPlate: String(d.truck_plate ?? ''),
+                driverName: String(d.driver_name ?? ''),
+                frcChlorinePpm: Number(d.frc_chlorine_ppm ?? 0.35),
+                frcMgL: Number(d.frc_chlorine_ppm ?? 0.35),
+                tankerClean: Boolean(d.tanker_clean ?? true),
+                podSigned: Boolean(d.pod_signed ?? false),
+                status: (String(d.status ?? 'Pending') as DailyDelivery['status']),
+                deletedAt: d.deleted_at ? String(d.deleted_at) : null,
+              })),
+          );
+        }
+      } catch { /* non-fatal */ }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showDeleted, activeRole, workspace.subcontractorRates.length, workspace.deliveries.length]);
+
   const refreshLiveLtaRates = useCallback(async () => {
     if (activeRole !== 'vendor_admin' && activeRole !== 'client_portal') return;
     try {
-      const res = await fetch('/api/workbooks/v9/lta-rates', {
+      const qs = showDeleted && activeRole === 'vendor_admin' ? '?include_deleted=true' : '';
+      const res = await fetch(`/api/workbooks/v9/lta-rates${qs}`, {
         credentials: 'include',
         headers: { Accept: 'application/json' },
       });
@@ -429,7 +513,7 @@ export function WorkbookWorkspace({
         );
       }
     } catch { /* fallback to LTA_RATES_28 */ }
-  }, [activeRole]);
+  }, [activeRole, showDeleted]);
 
   useEffect(() => {
     void refreshLiveLtaRates();
@@ -1015,9 +1099,14 @@ export function WorkbookWorkspace({
   // Subcontractor Rate Card rows (v1 formulas + staged adds + soft-delete/restore + search/sort)
   const subRateRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const scoped = workspace.subcontractorRates
+    const existingIds = new Set(workspace.subcontractorRates.map((sr) => sr.id));
+    const mergedSource: Array<SubcontractorRate & { deletedAt?: string | null }> = [
+      ...workspace.subcontractorRates,
+      ...(showDeleted ? deletedSubRatesOverlay.filter((d) => !existingIds.has(d.id)) : []),
+    ];
+    const scoped = mergedSource
       .filter((sr) => {
-        const deleted = isEntityDeleted('subcontractor_rate_line', String(sr.id), true);
+        const deleted = isEntityDeleted('subcontractor_rate_line', String(sr.id), !sr.deletedAt);
         if (deleted && !showDeleted) return false;
         if (selectedSubcontractorId && selectedSubcontractorId !== 'all' && sr.subcontractorId !== selectedSubcontractorId) {
           return false;
@@ -1033,7 +1122,7 @@ export function WorkbookWorkspace({
         return {
           rowKey: String(sr.id),
           isStagedNew: false,
-          isDeleted: isEntityDeleted('subcontractor_rate_line', String(sr.id), true),
+          isDeleted: isEntityDeleted('subcontractor_rate_line', String(sr.id), !sr.deletedAt),
           sr: merged,
           fac,
           displayFacilityName,
@@ -1134,12 +1223,18 @@ export function WorkbookWorkspace({
     showDeleted,
     searchQuery,
     sortBy,
+    deletedSubRatesOverlay,
   ]);
 
   // Waybill & Trip Log rows (editable + staged adds + soft-delete/restore + search/sort)
   const waybillRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const base = workspace.deliveries
+    const existingDelIds = new Set(workspace.deliveries.map((d) => d.id));
+    const mergedDeliveries: DailyDelivery[] = [
+      ...workspace.deliveries,
+      ...(showDeleted ? deletedDeliveriesOverlay.filter((d) => !existingDelIds.has(d.id)) : []),
+    ];
+    const base = mergedDeliveries
       .filter((d) => {
         const deleted = isEntityDeleted('waybill_trip_log', String(d.id), !d.deletedAt);
         if (deleted && !showDeleted) return false;
@@ -1219,7 +1314,7 @@ export function WorkbookWorkspace({
       return [...filtered].sort((a, b) => b.row.qtyLiters - a.row.qtyLiters);
     }
     return filtered;
-  }, [workspace.deliveries, workspace.facilities, draft.waybillDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, searchQuery, sortBy, year]);
+  }, [workspace.deliveries, workspace.facilities, draft.waybillDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, deletedDeliveriesOverlay, searchQuery, sortBy, year]);
 
   // Water Sources rows (editable + staged adds + soft-delete/restore + search/sort)
   const waterSourceRows = useMemo(() => {
@@ -2009,13 +2104,17 @@ export function WorkbookWorkspace({
 
       // Existing Rate Card edits (including inline Subcontractor, HF, Liters, Months, KM, Rates!)
       for (const [idStr, patch] of Object.entries(draft.subRateDrafts)) {
+        const orig = workspace.subcontractorRates.find((r) => r.id === Number(idStr));
+        const origFac = orig ? workspace.facilities.find((f) => f.id === orig.facilityId) : undefined;
         const editMode = draft.facilityEditModes?.[`rc:${idStr}`] ?? 'rename_global';
         rateUpdates.push({
           id: Number(idStr),
-          subcontractor_id: patch.subcontractorId,
-          facility_name: patch.facilityName,
+          legacy_rate_id: Number(idStr),
+          subcontractor_id: patch.subcontractorId ?? orig?.subcontractorId,
+          facility_id: orig?.facilityId,
+          facility_name: patch.facilityName ?? origFac?.name,
           facility_edit_mode: editMode,
-          governorate_area: patch.governorateArea,
+          governorate_area: patch.governorateArea ?? orig?.governorate,
           assigned_monthly_liters: patch.assignedMonthlyLiters,
           duration_months: patch.durationMonths,
           water_rate_usd_m3: patch.waterCostM3,
@@ -2357,6 +2456,7 @@ export function WorkbookWorkspace({
     workspace.facilities,
     workspace.clients,
     workspace.subcontractors,
+    workspace.subcontractorRates,
     workspace.deliveries,
     workspace.waterSources,
     canEditVendorCells,

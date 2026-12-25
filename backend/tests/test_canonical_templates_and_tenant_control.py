@@ -2272,15 +2272,57 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(ben.status_code, 201, ben.text)
         ben_id = str(ben.json().get("id") or ben.json().get("beneficiary_hf_id"))
 
-        # Rate Card grid is hydrated from legacy subcontractor_rates -> delete by that id must persist
+        # Rate Card grid is hydrated from legacy subcontractor_rates -> inline edit by legacy_rate_id persists cleanly!
+        r_ed = save(
+            {"rate_updates": [{"id": int(legacy_a["id"]), "legacy_rate_id": int(legacy_a["id"]), "water_rate_usd_m3": 1.35}]},
+            "rate-edit",
+        )
+        self.assertEqual(r_ed.status_code, 200, r_ed.text)
+        rates_edited = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
+        edited_match = [x for x in rates_edited if int(x["id"]) == int(legacy_a["id"])]
+        self.assertEqual(len(edited_match), 1)
+        self.assertAlmostEqual(float(edited_match[0]["water_cost_m3"]), 1.35, places=2)
+
+        # Active workbook sheet lock on subcontractor_rate_card blocks delete with HTTP 423 until unlocked!
+        r_lck = self.client.post(
+            "/api/workbook/locks",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-t18-lck-rc"},
+            json={"locks": [{"sheet_key": "subcontractor_rate_card", "lock_scope": "sheet", "reason": "T18 freeze"}]},
+        )
+        self.assertEqual(r_lck.status_code, 200, r_lck.text)
+        rc_lck_id = r_lck.json()["locked"][0]["id"]
+        r_del_423 = save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate-423")
+        self.assertEqual(r_del_423.status_code, 423, r_del_423.text)
+        self.assertEqual(
+            self.client.request(
+                "DELETE",
+                "/api/workbook/locks",
+                headers={**self.admin_headers, "Idempotency-Key": "idem-t18-unlk-rc"},
+                json={"lock_ids": [rc_lck_id]},
+            ).status_code,
+            200,
+        )
+
+        # Delete by legacy_rate_id persists, disappears from default list, appears under include_deleted=true, and restores cleanly!
         r = save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["counts"]["soft_deleted"], 1)
         rates_after = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
         self.assertNotIn(int(legacy_a["id"]), [int(x["id"]) for x in rates_after])
+        rates_incl_del = self.client.get("/api/admin/subcontractor-rates?include_deleted=true", headers=self.admin_headers).json()
+        del_match = [x for x in rates_incl_del if int(x["id"]) == int(legacy_a["id"])]
+        self.assertEqual(len(del_match), 1)
+        self.assertIsNotNone(del_match[0].get("deleted_at"))
         self.assertIsNotNone(
             self.tdb.fetch_one("SELECT deleted_at FROM subcontractor_rate_lines WHERE id = :id", {"id": rl_a["id"]})["deleted_at"]
         )
+
+        # 1-Click Restore via batch-save brings the rate card row back, then re-delete for remaining checks
+        r_res = save({"restores": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate-res")
+        self.assertEqual(r_res.status_code, 200, r_res.text)
+        rates_restored = self.client.get("/api/admin/subcontractor-rates", headers=self.admin_headers).json()
+        self.assertIn(int(legacy_a["id"]), [int(x["id"]) for x in rates_restored])
+        self.assertEqual(save({"soft_deletes": [{"entity_type": "subcontractor_rate", "entity_id": str(legacy_a["id"])}]}, "rate-redel").status_code, 200)
 
         # Waybill grid is hydrated from daily_deliveries
         r = save({"soft_deletes": [{"entity_type": "daily_delivery", "entity_id": str(dl_id)}]}, "wb")

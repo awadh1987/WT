@@ -3911,13 +3911,14 @@ def batch_save_workbook_changes(
                 create_v9_budget_line(tenant_db, actor, {**dict(bu), "tenant_id": tenant_id}, autocommit=False)
             counts["budget_updated"] += 1
 
-        # 2. Subcontractor Rate Card (subcontractor_rate_lines)
+        # 2. Subcontractor Rate Card (subcontractor_rate_lines + synced legacy subcontractor_rates)
         for ru in payload.get("rate_updates") or []:
             rl_id = ru.get("id")
-            row_lock_ids = [str(rl_id)] if rl_id is not None and not str(rl_id).startswith("new-") else []
+            legacy_id = ru.get("legacy_rate_id")
+            row_lock_ids = [str(x) for x in (rl_id, legacy_id) if x is not None and not str(x).startswith("new-")]
             mutated_cols = [
                 k for k in ru.keys()
-                if k not in ("id", "tenant_id", "facility_edit_mode", "allow_duplicate")
+                if k not in ("id", "legacy_rate_id", "tenant_id", "facility_edit_mode", "allow_duplicate")
             ]
             assert_workbook_target_unlocked(
                 active_locks,
@@ -3925,11 +3926,44 @@ def batch_save_workbook_changes(
                 row_ids=row_lock_ids,
                 col_keys=mutated_cols,
             )
+            ru_payload = {**dict(ru), "tenant_id": tenant_id}
+            resolved_line_id: Optional[int] = None
+            if legacy_id is not None and str(legacy_id).isdigit():
+                leg = tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(legacy_id)})
+                if leg:
+                    ru_payload.setdefault("subcontractor_id", leg.get("subcontractor_id"))
+                    ru_payload.setdefault("facility_id", leg.get("facility_id"))
+                    matched_v1 = tenant_db.fetch_one(
+                        "SELECT id FROM subcontractor_rate_lines WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL LIMIT 1",
+                        {"sid": leg.get("subcontractor_id"), "fid": leg.get("facility_id")},
+                    )
+                    if matched_v1:
+                        resolved_line_id = int(matched_v1["id"])
+                    else:
+                        ru_payload.setdefault("water_rate_usd_m3", _to_float(leg.get("water_cost_m3"), 0.0))
+                        ru_payload.setdefault("asphalt_rate_usd_km", _to_float(leg.get("asphalt_km_rate"), 0.0))
+                        ru_payload.setdefault("non_asphalt_rate_usd_km", _to_float(leg.get("non_asphalt_km_rate"), 0.0))
+                        ru_payload.setdefault("pumpy_rate_usd_km", _to_float(leg.get("pumpy_km_rate"), 0.0))
+            elif rl_id is not None and str(rl_id).isdigit():
+                direct_v1 = tenant_db.fetch_one("SELECT id FROM subcontractor_rate_lines WHERE id = :id", {"id": int(rl_id)})
+                if direct_v1:
+                    resolved_line_id = int(direct_v1["id"])
+                else:
+                    leg = tenant_db.fetch_one("SELECT * FROM subcontractor_rates WHERE id = :id", {"id": int(rl_id)})
+                    if leg:
+                        ru_payload.setdefault("subcontractor_id", leg.get("subcontractor_id"))
+                        ru_payload.setdefault("facility_id", leg.get("facility_id"))
+                        matched_v1 = tenant_db.fetch_one(
+                            "SELECT id FROM subcontractor_rate_lines WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL LIMIT 1",
+                            {"sid": leg.get("subcontractor_id"), "fid": leg.get("facility_id")},
+                        )
+                        if matched_v1:
+                            resolved_line_id = int(matched_v1["id"])
             upsert_v1_rate_line(
                 tenant_db,
                 actor,
-                {**dict(ru), "tenant_id": tenant_id},
-                line_id=int(rl_id) if rl_id is not None and str(rl_id).isdigit() else None,
+                ru_payload,
+                line_id=resolved_line_id,
                 autocommit=False,
             )
             counts["rates_updated"] += 1
@@ -4046,17 +4080,29 @@ def batch_save_workbook_changes(
                 row_ids=wb_row_ids,
                 col_keys=wb_cols,
             )
+            existing_dd = None
             if wb_id is not None and str(wb_id).isdigit():
                 existing_wb = tenant_db.fetch_one(
                     "SELECT * FROM waybill_trip_logs WHERE id = :id AND deleted_at IS NULL",
                     {"id": int(wb_id)},
                 )
+                if not existing_wb:
+                    existing_wb = tenant_db.fetch_one(
+                        "SELECT * FROM waybill_trip_logs WHERE daily_delivery_id = :id AND deleted_at IS NULL LIMIT 1",
+                        {"id": int(wb_id)},
+                    )
+                if not existing_wb:
+                    existing_dd = tenant_db.fetch_one(
+                        "SELECT * FROM daily_deliveries WHERE id = :id AND deleted_at IS NULL",
+                        {"id": int(wb_id)},
+                    )
             else:
                 existing_wb = None
 
             if existing_wb:
+                target_wb_id = int(existing_wb["id"])
                 if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
-                    raise ServiceError(409, f"Waybill #{wb_id} is signed/locked and requires a formal Amendment.")
+                    raise ServiceError(409, f"Waybill #{target_wb_id} is signed/locked and requires a formal Amendment.")
                 dt_str = str(wu.get("delivery_date") or existing_wb["delivery_date"])[:10]
                 dc_svc.assert_period_open(tenant_db, dt_str[:7])
                 qty_l = _to_int(wu.get("qty_delivered_liters", existing_wb["qty_delivered_liters"]), 0)
@@ -4098,11 +4144,53 @@ def batch_save_workbook_changes(
                         "frc": frc_val,
                         "cln": clean_b if tenant_db.is_sqlalchemy else (1 if clean_b else 0),
                         "rem": wu.get("remarks", existing_wb.get("remarks")),
-                        "id": int(wb_id),
+                        "id": target_wb_id,
                     },
                 )
                 _sync_waybill_to_daily_delivery(tenant_db, fac_id_wb, dt_str)
                 _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id_wb)
+            elif existing_dd:
+                if bool(existing_dd.get("pod_signed")) or str(existing_dd.get("status") or "").lower() in ("verified", "invoiced", "settled"):
+                    raise ServiceError(409, f"Delivery/Waybill #{wb_id} is verified/POD-signed and requires a formal Amendment.")
+                dt_str = str(wu.get("delivery_date") or existing_dd["delivery_date"])[:10]
+                dc_svc.assert_period_open(tenant_db, dt_str[:7])
+                qty_l = _to_int(wu.get("qty_delivered_liters", existing_dd.get("qty_liters")), 0)
+                if qty_l < 0:
+                    raise ServiceError(400, "Waybill qty_delivered_liters cannot be negative.")
+                frc_raw = wu.get("frc_chlorine_mg_l", existing_dd.get("frc_chlorine_ppm"))
+                frc_val = _to_float(frc_raw) if frc_raw is not None and str(frc_raw) != "" else None
+                if frc_val is not None and (frc_val < 0 or frc_val > 5.0):
+                    raise ServiceError(400, "frc_chlorine_mg_l must be between 0.0 and 5.0 mg/L.")
+                clean_b = _to_bool(wu.get("tanker_clean", existing_dd.get("tanker_clean")), True)
+                fac_id_dd = int(wu.get("facility_id") or existing_dd["facility_id"])
+                tenant_db.execute(
+                    """
+                    UPDATE daily_deliveries
+                    SET delivery_date = :dt,
+                        waybill_no = :wb_no,
+                        facility_id = :fid,
+                        truck_plate = :plate,
+                        driver_name = :drv,
+                        qty_liters = :qty,
+                        delivered_m3 = :m3,
+                        frc_chlorine_ppm = :frc,
+                        tanker_clean = :cln
+                    WHERE id = :id
+                    """,
+                    {
+                        "dt": dt_str,
+                        "wb_no": str(wu.get("waybill_dn_no") or existing_dd.get("waybill_no") or "").strip(),
+                        "fid": fac_id_dd,
+                        "plate": str(wu.get("truck_plate", existing_dd.get("truck_plate") or "")).strip(),
+                        "drv": str(wu.get("driver_name_phone", existing_dd.get("driver_name") or "")).strip(),
+                        "qty": qty_l,
+                        "m3": round(qty_l / 1000.0, 3),
+                        "frc": frc_val,
+                        "cln": clean_b if tenant_db.is_sqlalchemy else (1 if clean_b else 0),
+                        "id": int(existing_dd["id"]),
+                    },
+                )
+                _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id_dd)
             else:
                 create_waybill_trip_log(tenant_db, actor, wu, autocommit=False)
             counts["waybills_upserted"] += 1
@@ -4274,7 +4362,9 @@ def batch_save_workbook_changes(
             "facility": "budget_breakdown",
             "budget_line": "budget_breakdown",
             "subcontractor_rate_line": "subcontractor_rate_card",
+            "subcontractor_rate": "subcontractor_rate_card",
             "waybill_trip_log": "waybill_trip_log",
+            "daily_delivery": "waybill_trip_log",
             "beneficiary_hf": "beneficiaries_hf",
             "water_source": "water_sources",
             "lta_rate": "unicef_lta_rates",
@@ -4291,6 +4381,13 @@ def batch_save_workbook_changes(
                 assert_workbook_target_unlocked(
                     active_locks,
                     sheet_key=_entity_to_sheet[et],
+                    row_ids=[str(eid)],
+                    col_keys=[],
+                )
+            if et == "daily_delivery":
+                assert_workbook_target_unlocked(
+                    active_locks,
+                    sheet_key="daily_delivery_log",
                     row_ids=[str(eid)],
                     col_keys=[],
                 )
