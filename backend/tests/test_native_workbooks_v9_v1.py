@@ -550,9 +550,8 @@ class TestNativeWorkbooksV9AndV1(unittest.TestCase):
     def test_attached_v9_and_v1_workbooks_formula_import_and_exact_export_parity(self) -> None:
         from test_phase1_provisioning import TENANT_SQL_PATH, _pg_to_sqlite_ddl
 
-        repo_root = Path(__file__).resolve().parents[2]
-        v9_path = repo_root / "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx"
-        v1_path = repo_root / "WAC_Subcontractor_Water_Trucking_Template-v1.xlsx"
+        v9_path = wb_svc.resolve_canonical_template_path("client")
+        v1_path = wb_svc.resolve_canonical_template_path("subcontractor")
         self.assertTrue(v9_path.exists(), f"Missing {v9_path}")
         self.assertTrue(v1_path.exists(), f"Missing {v1_path}")
 

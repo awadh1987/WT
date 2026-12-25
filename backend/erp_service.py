@@ -788,6 +788,12 @@ def create_client(
     if frc_min < 0 or frc_max > 5.0 or frc_max < frc_min:
         raise ServiceError(400, "default_frc_min_ppm / default_frc_max_ppm must satisfy 0 <= min <= max <= 5.0.")
     client_id = str(payload.get("client_id") or uuid.uuid4())
+    dup = tenant_db.fetch_one(
+        "SELECT client_id FROM clients WHERE tenant_id = :tid AND upper(client_code) = :code",
+        {"tid": tenant_id, "code": client_code},
+    )
+    if dup:
+        raise ServiceError(409, f"Client code '{client_code}' already exists in this tenant.")
     tenant_db.execute(
         """
         INSERT INTO clients (
@@ -811,6 +817,88 @@ def create_client(
     )
     tenant_db.commit()
     return tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :id", {"id": client_id}) or {}
+
+
+def update_client(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    client_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM clients WHERE client_id = :cid AND tenant_id = :tid",
+        {"cid": client_id, "tid": tenant_id},
+    )
+    if not existing:
+        raise ServiceError(404, f"Client '{client_id}' not found.")
+    client_name = str(payload.get("client_name", existing["client_name"])).strip()
+    if not client_name:
+        raise ServiceError(400, "client_name cannot be empty.")
+    currency = str(payload.get("currency", existing.get("currency") or "USD")).strip().upper() or "USD"
+    frc_min = float(payload.get("default_frc_min_ppm", existing.get("default_frc_min_ppm") or DEFAULT_FRC_MIN_PPM))
+    frc_max = float(payload.get("default_frc_max_ppm", existing.get("default_frc_max_ppm") or DEFAULT_FRC_MAX_PPM))
+    if frc_min < 0 or frc_max > 5.0 or frc_max < frc_min:
+        raise ServiceError(400, "default_frc_min_ppm / default_frc_max_ppm must satisfy 0 <= min <= max <= 5.0.")
+    status = str(payload.get("status", existing.get("status") or "active")).strip().lower()
+    if status not in ("active", "inactive", "archived"):
+        raise ServiceError(400, "status must be 'active', 'inactive', or 'archived'.")
+    tenant_db.execute(
+        """
+        UPDATE clients
+        SET client_name = :name,
+            currency = :currency,
+            default_frc_min_ppm = :frc_min,
+            default_frc_max_ppm = :frc_max,
+            status = :status
+        WHERE client_id = :cid AND tenant_id = :tid
+        """,
+        {
+            "name": client_name,
+            "currency": currency,
+            "frc_min": frc_min,
+            "frc_max": frc_max,
+            "status": status,
+            "cid": client_id,
+            "tid": tenant_id,
+        },
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :cid", {"cid": client_id}) or {}
+
+
+def deactivate_client(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    client_id: str,
+) -> dict[str, Any]:
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM clients WHERE client_id = :cid AND tenant_id = :tid",
+        {"cid": client_id, "tid": tenant_id},
+    )
+    if not existing:
+        raise ServiceError(404, f"Client '{client_id}' not found.")
+    try:
+        open_inv = tenant_db.fetch_one(
+            "SELECT COUNT(*) AS c FROM client_invoices WHERE client_id = :cid AND status IN ('issued', 'partially_paid')",
+            {"cid": client_id},
+        )
+        if int((open_inv or {}).get("c") or 0) > 0:
+            raise ServiceError(
+                409,
+                "Cannot deactivate client while open/unpaid client invoices exist. Settle or void invoices first.",
+            )
+    except ServiceError:
+        raise
+    except Exception:
+        pass
+    tenant_db.execute(
+        "UPDATE clients SET status = 'inactive' WHERE client_id = :cid AND tenant_id = :tid",
+        {"cid": client_id, "tid": tenant_id},
+    )
+    tenant_db.commit()
+    return tenant_db.fetch_one("SELECT * FROM clients WHERE client_id = :cid", {"cid": client_id}) or {}
 
 
 def list_contracts(
@@ -897,6 +985,12 @@ def create_subcontractor(
     if not vendor_code or not vendor_name:
         raise ServiceError(400, "vendor_code and vendor_name are required.")
     subcontractor_id = str(payload.get("subcontractor_id") or uuid.uuid4())
+    dup_sub = tenant_db.fetch_one(
+        "SELECT subcontractor_id FROM subcontractors WHERE tenant_id = :tid AND upper(vendor_code) = :code",
+        {"tid": tenant_id, "code": vendor_code},
+    )
+    if dup_sub:
+        raise ServiceError(409, f"Subcontractor vendor_code '{vendor_code}' already exists in this tenant.")
     bank_raw = payload.get("bank_details", {})
     bank_str = json.dumps(bank_raw) if isinstance(bank_raw, (dict, list)) else (str(bank_raw) if bank_raw else "{}")
     tenant_db.execute(
@@ -927,6 +1021,93 @@ def create_subcontractor(
         tenant_db.fetch_one(
             "SELECT * FROM subcontractors WHERE subcontractor_id = :id", {"id": subcontractor_id}
         )
+        or {}
+    )
+
+
+def update_subcontractor(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    subcontractor_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM subcontractors WHERE subcontractor_id = :sid AND tenant_id = :tid",
+        {"sid": subcontractor_id, "tid": tenant_id},
+    )
+    if not existing:
+        raise ServiceError(404, f"Subcontractor '{subcontractor_id}' not found.")
+    vendor_name = str(payload.get("vendor_name", existing["vendor_name"])).strip()
+    if not vendor_name:
+        raise ServiceError(400, "vendor_name cannot be empty.")
+    status = str(payload.get("status", existing.get("status") or "active")).strip().lower()
+    if status not in ("active", "inactive", "suspended"):
+        raise ServiceError(400, "status must be 'active', 'inactive', or 'suspended'.")
+    bank_raw = payload.get("bank_details", existing.get("bank_details") or "{}")
+    bank_str = json.dumps(bank_raw) if isinstance(bank_raw, (dict, list)) else (str(bank_raw) if bank_raw else "{}")
+    tenant_db.execute(
+        """
+        UPDATE subcontractors
+        SET vendor_name = :name,
+            contact_person = :contact,
+            phone = :phone,
+            bank_details = :bank,
+            tax_id = :tax_id,
+            status = :status
+        WHERE subcontractor_id = :sid AND tenant_id = :tid
+        """,
+        {
+            "name": vendor_name,
+            "contact": payload.get("contact_person", existing.get("contact_person")),
+            "phone": payload.get("phone", existing.get("phone")),
+            "bank": bank_str,
+            "tax_id": payload.get("tax_id", existing.get("tax_id")),
+            "status": status,
+            "sid": subcontractor_id,
+            "tid": tenant_id,
+        },
+    )
+    tenant_db.commit()
+    return (
+        tenant_db.fetch_one("SELECT * FROM subcontractors WHERE subcontractor_id = :sid", {"sid": subcontractor_id})
+        or {}
+    )
+
+
+def deactivate_subcontractor(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    subcontractor_id: str,
+) -> dict[str, Any]:
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM subcontractors WHERE subcontractor_id = :sid AND tenant_id = :tid",
+        {"sid": subcontractor_id, "tid": tenant_id},
+    )
+    if not existing:
+        raise ServiceError(404, f"Subcontractor '{subcontractor_id}' not found.")
+    try:
+        open_sub_inv = tenant_db.fetch_one(
+            "SELECT COUNT(*) AS c FROM subcontractor_invoices WHERE subcontractor_id = :sid AND status IN ('approved', 'partially_paid')",
+            {"sid": subcontractor_id},
+        )
+        if int((open_sub_inv or {}).get("c") or 0) > 0:
+            raise ServiceError(
+                409,
+                "Cannot deactivate subcontractor while approved/unpaid payment certificates exist.",
+            )
+    except ServiceError:
+        raise
+    except Exception:
+        pass
+    tenant_db.execute(
+        "UPDATE subcontractors SET status = 'inactive' WHERE subcontractor_id = :sid AND tenant_id = :tid",
+        {"sid": subcontractor_id, "tid": tenant_id},
+    )
+    tenant_db.commit()
+    return (
+        tenant_db.fetch_one("SELECT * FROM subcontractors WHERE subcontractor_id = :sid", {"sid": subcontractor_id})
         or {}
     )
 

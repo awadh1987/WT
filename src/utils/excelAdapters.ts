@@ -62,9 +62,9 @@ export const WORKBOOK_ADAPTER_PROFILES: WorkbookAdapterMeta[] = [
   },
   {
     id: 'client_budget_v9_2',
-    label: 'Client Budget (v9_2)',
-    shortLabel: 'Client v9_2',
-    referenceTemplate: 'WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx',
+    label: 'Client Budget (Canonical v9_3)',
+    shortLabel: 'Client v9_3',
+    referenceTemplate: 'tenant_clint_Water_Trucking_template.xlsx',
     sheets: [
       'Executive Dashboard',
       'Budget Breakdown',
@@ -80,9 +80,9 @@ export const WORKBOOK_ADAPTER_PROFILES: WorkbookAdapterMeta[] = [
   },
   {
     id: 'subcontractor_template_v1_2',
-    label: 'Subcontractor Template (v1_2)',
+    label: 'Subcontractor Template (Canonical v1_2)',
     shortLabel: 'Vendor v1_2',
-    referenceTemplate: 'WAC_Subcontractor_Water_Trucking_Template-v1_2.xlsx',
+    referenceTemplate: 'tenant_subcontractor_Water_Trucking_Template.xlsx',
     sheets: [
       'Executive Dashboard',
       'Subcontractor Rate Card',

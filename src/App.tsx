@@ -56,7 +56,13 @@ import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { OperationalFormsHub } from './components/OperationalFormsHub';
 import { PeriodicReports } from './components/PeriodicReports';
 import { SubcontractorPortal } from './components/SubcontractorPortal';
-import { VendorControlPlane } from './components/VendorControlPlane';
+import {
+  BeneficiaryHfCrudPayload,
+  ClientCrudPayload,
+  SubcontractorCrudPayload,
+  VendorControlPlane,
+  WaterSourceCrudPayload,
+} from './components/VendorControlPlane';
 
 // Code-split platform Super Admin Control Plane so tenant hosts never download
 // or bundle operator, provisioner, or schema explorer code.
@@ -3768,6 +3774,509 @@ export default function App() {
         s.id === sourceId ? { ...s, approvalStatus: 'pending_test' } : s,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/water-sources/${encodeURIComponent(sourceId)}`,
+        'PATCH',
+        { approval_status: 'pending_test' },
+      ).catch(() => {});
+    }
+  }
+
+  async function handleCreateClient(payload: ClientCrudPayload): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/clients', 'POST', {
+          client_code: payload.clientCode,
+          client_name: payload.clientName,
+          currency: payload.currency,
+          default_frc_min_ppm: payload.defaultFrcMinPpm,
+          default_frc_max_ppm: payload.defaultFrcMaxPpm,
+          status: payload.status ?? 'active',
+        });
+        if (saved) {
+          const nextClient = {
+            clientId: String(saved.client_id ?? saved.id ?? `cl-${Date.now()}`),
+            tenantId: String(saved.tenant_id ?? activeTenant!.info.tenantId ?? 'tenant'),
+            clientCode: String(saved.client_code ?? payload.clientCode),
+            clientName: String(saved.client_name ?? payload.clientName),
+            currency: String(saved.currency ?? payload.currency),
+            defaultFrcMinPpm: Number(saved.default_frc_min_ppm ?? payload.defaultFrcMinPpm),
+            defaultFrcMaxPpm: Number(saved.default_frc_max_ppm ?? payload.defaultFrcMaxPpm),
+            status: (String(saved.status ?? 'active') as 'active' | 'inactive' | 'archived'),
+          };
+          updateActiveTenant((cur) => ({ ...cur, clients: [...cur.clients, nextClient] }));
+          return { ok: true };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    const newId = `cl-${Date.now()}`;
+    updateActiveTenant((cur) => ({
+      ...cur,
+      clients: [
+        ...cur.clients,
+        {
+          clientId: newId,
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          clientCode: payload.clientCode,
+          clientName: payload.clientName,
+          currency: payload.currency,
+          defaultFrcMinPpm: payload.defaultFrcMinPpm,
+          defaultFrcMaxPpm: payload.defaultFrcMaxPpm,
+          status: 'active',
+        },
+      ],
+    }));
+    return { ok: true };
+  }
+
+  async function handleUpdateClient(
+    clientId: string,
+    payload: Partial<ClientCrudPayload>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/clients/${encodeURIComponent(clientId)}`, 'PATCH', {
+          client_code: payload.clientCode,
+          client_name: payload.clientName,
+          currency: payload.currency,
+          default_frc_min_ppm: payload.defaultFrcMinPpm,
+          default_frc_max_ppm: payload.defaultFrcMaxPpm,
+          status: payload.status,
+        });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      clients: cur.clients.map((c) =>
+        c.clientId === clientId
+          ? {
+              ...c,
+              clientCode: payload.clientCode ?? c.clientCode,
+              clientName: payload.clientName ?? c.clientName,
+              currency: payload.currency ?? c.currency,
+              defaultFrcMinPpm: payload.defaultFrcMinPpm ?? c.defaultFrcMinPpm,
+              defaultFrcMaxPpm: payload.defaultFrcMaxPpm ?? c.defaultFrcMaxPpm,
+              status: payload.status ?? c.status,
+            }
+          : c,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleDeactivateClient(clientId: string): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/clients/${encodeURIComponent(clientId)}`, 'DELETE', {});
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(409, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      clients: cur.clients.map((c) => (c.clientId === clientId ? { ...c, status: 'inactive' } : c)),
+    }));
+    return { ok: true };
+  }
+
+  async function handleCreateSubcontractor(
+    payload: SubcontractorCrudPayload,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/subcontractors', 'POST', {
+          vendor_code: payload.vendorCode,
+          vendor_name: payload.vendorName,
+          contact_person: payload.contactPerson,
+          phone: payload.phone,
+          tax_id: payload.taxId,
+          status: payload.status ?? 'active',
+        });
+        if (saved) {
+          const nextSub = {
+            subcontractorId: String(saved.subcontractor_id ?? saved.id ?? `sub-${Date.now()}`),
+            tenantId: String(saved.tenant_id ?? activeTenant!.info.tenantId ?? 'tenant'),
+            vendorCode: String(saved.vendor_code ?? payload.vendorCode),
+            vendorName: String(saved.vendor_name ?? payload.vendorName),
+            contactPerson: String(saved.contact_person ?? payload.contactPerson),
+            phone: String(saved.phone ?? payload.phone),
+            taxId: String(saved.tax_id ?? payload.taxId ?? ''),
+            bankDetails: {
+              bankName: '',
+              accountName: payload.vendorName,
+              accountNumber: '',
+              ibanOrSwift: '',
+              currency: 'USD',
+            },
+            status: (String(saved.status ?? 'active') as 'active' | 'inactive' | 'suspended'),
+          };
+          updateActiveTenant((cur) => ({ ...cur, subcontractors: [...cur.subcontractors, nextSub] }));
+          return { ok: true };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      subcontractors: [
+        ...cur.subcontractors,
+        {
+          subcontractorId: `sub-${Date.now()}`,
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          vendorCode: payload.vendorCode,
+          vendorName: payload.vendorName,
+          contactPerson: payload.contactPerson,
+          phone: payload.phone,
+          taxId: payload.taxId ?? '',
+          bankDetails: { bankName: '', accountName: payload.vendorName, accountNumber: '', ibanOrSwift: '', currency: 'USD' },
+          status: 'active',
+        },
+      ],
+    }));
+    return { ok: true };
+  }
+
+  async function handleUpdateSubcontractor(
+    subcontractorId: string,
+    payload: Partial<SubcontractorCrudPayload>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/subcontractors/${encodeURIComponent(subcontractorId)}`, 'PATCH', {
+          vendor_code: payload.vendorCode,
+          vendor_name: payload.vendorName,
+          contact_person: payload.contactPerson,
+          phone: payload.phone,
+          tax_id: payload.taxId,
+          status: payload.status,
+        });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      subcontractors: cur.subcontractors.map((s) =>
+        s.subcontractorId === subcontractorId
+          ? {
+              ...s,
+              vendorCode: payload.vendorCode ?? s.vendorCode,
+              vendorName: payload.vendorName ?? s.vendorName,
+              contactPerson: payload.contactPerson ?? s.contactPerson,
+              phone: payload.phone ?? s.phone,
+              taxId: payload.taxId ?? s.taxId,
+              status: payload.status ?? s.status,
+            }
+          : s,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleDeactivateSubcontractor(subcontractorId: string): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/subcontractors/${encodeURIComponent(subcontractorId)}`, 'DELETE', {});
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(409, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      subcontractors: cur.subcontractors.map((s) =>
+        s.subcontractorId === subcontractorId ? { ...s, status: 'inactive' } : s,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleCreateBeneficiaryHf(
+    payload: BeneficiaryHfCrudPayload,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const parts = (payload.hubDestination || 'Aden FO | Aden').split('|');
+    const hubFo = (parts[0] || 'Aden FO').trim();
+    const destination = (parts[1] || payload.governorate || 'Aden').trim();
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/beneficiaries', 'POST', {
+          client_id: payload.clientId || undefined,
+          hf_code: payload.hfCode,
+          hf_name: payload.hfName,
+          governorate: payload.governorate,
+          district: payload.district,
+          hub_destination: payload.hubDestination,
+          focal_point_name: payload.focalPointName,
+          focal_point_phone: payload.focalPointPhone,
+          focal_point_email: payload.focalPointEmail,
+          target_monthly_liters: payload.targetMonthlyLiters,
+          duration_months: payload.durationMonths,
+          storage_tank_capacity_l: payload.storageTankCapacityL ?? 20000,
+        });
+        if (saved) {
+          const newFid = Number(saved.facility_id ?? Date.now());
+          const matchedLta = LTA_RATES_28.find(
+            (r) => `${r.hubFo} | ${r.destination}`.toLowerCase() === `${hubFo} | ${destination}`.toLowerCase(),
+          );
+          updateActiveTenant((cur) => ({
+            ...cur,
+            facilities: [
+              ...cur.facilities,
+              {
+                id: newFid,
+                clientId: String(saved.client_id ?? payload.clientId ?? ''),
+                facilityCode: String(saved.hf_code ?? payload.hfCode),
+                name: String(saved.hf_name ?? payload.hfName),
+                hubFo,
+                governorate: String(saved.governorate ?? payload.governorate),
+                district: String(saved.district ?? payload.district ?? ''),
+                destination,
+                ltaRateId: matchedLta?.id ?? LTA_RATES_28[0]?.id ?? 1,
+                monthlyLiters: Number(saved.target_monthly_liters ?? payload.targetMonthlyLiters),
+                durationMonths: Number(saved.duration_months ?? payload.durationMonths),
+                kmAsphalt: 0,
+                kmNonAsphalt: 0,
+                kmPumpy: 0,
+                isActive: true,
+              },
+            ],
+          }));
+          return { ok: true };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    const nextId = Math.max(0, ...activeTenant!.facilities.map((f) => f.id)) + 1;
+    const matchedLta = LTA_RATES_28.find(
+      (r) => `${r.hubFo} | ${r.destination}`.toLowerCase() === `${hubFo} | ${destination}`.toLowerCase(),
+    );
+    updateActiveTenant((cur) => ({
+      ...cur,
+      facilities: [
+        ...cur.facilities,
+        {
+          id: nextId,
+          clientId: payload.clientId,
+          facilityCode: payload.hfCode,
+          name: payload.hfName,
+          hubFo,
+          governorate: payload.governorate,
+          district: payload.district,
+          destination,
+          ltaRateId: matchedLta?.id ?? LTA_RATES_28[0]?.id ?? 1,
+          monthlyLiters: payload.targetMonthlyLiters,
+          durationMonths: payload.durationMonths,
+          kmAsphalt: 0,
+          kmNonAsphalt: 0,
+          kmPumpy: 0,
+          isActive: true,
+        },
+      ],
+    }));
+    return { ok: true };
+  }
+
+  async function handleUpdateBeneficiaryHf(
+    facilityId: number,
+    payload: Partial<BeneficiaryHfCrudPayload>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/beneficiaries/${encodeURIComponent(String(facilityId))}`, 'PATCH', {
+          client_id: payload.clientId,
+          hf_code: payload.hfCode,
+          hf_name: payload.hfName,
+          governorate: payload.governorate,
+          district: payload.district,
+          hub_destination: payload.hubDestination,
+          focal_point_name: payload.focalPointName,
+          focal_point_phone: payload.focalPointPhone,
+          focal_point_email: payload.focalPointEmail,
+          target_monthly_liters: payload.targetMonthlyLiters,
+          duration_months: payload.durationMonths,
+          storage_tank_capacity_l: payload.storageTankCapacityL,
+          status: payload.status,
+        });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    const parts = payload.hubDestination ? payload.hubDestination.split('|') : null;
+    updateActiveTenant((cur) => ({
+      ...cur,
+      facilities: cur.facilities.map((f) =>
+        f.id === facilityId
+          ? {
+              ...f,
+              clientId: payload.clientId ?? f.clientId,
+              facilityCode: payload.hfCode ?? f.facilityCode,
+              name: payload.hfName ?? f.name,
+              governorate: payload.governorate ?? f.governorate,
+              district: payload.district ?? f.district,
+              hubFo: parts ? parts[0].trim() : f.hubFo,
+              destination: parts && parts[1] ? parts[1].trim() : f.destination,
+              monthlyLiters: payload.targetMonthlyLiters ?? f.monthlyLiters,
+              durationMonths: payload.durationMonths ?? f.durationMonths,
+              isActive: payload.status ? payload.status === 'active' : f.isActive,
+            }
+          : f,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleDeactivateBeneficiaryHf(facilityId: number): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/beneficiaries/${encodeURIComponent(String(facilityId))}`, 'DELETE', {});
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(409, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      facilities: cur.facilities.map((f) => (f.id === facilityId ? { ...f, isActive: false } : f)),
+    }));
+    return { ok: true };
+  }
+
+  async function handleCreateWaterSource(
+    payload: WaterSourceCrudPayload,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/water-sources', 'POST', {
+          code: payload.code,
+          name: payload.name,
+          governorate: payload.governorate,
+          district: payload.district,
+          authority_approval_no: payload.authorityApprovalNo,
+          daily_capacity_m3: payload.dailyCapacityM3,
+          cost_per_m3_usd: payload.costPerM3Usd,
+          owner_name: payload.ownerName,
+          owner_phone: payload.ownerPhone,
+          is_backup: payload.isBackup,
+        });
+        if (saved) {
+          const nextSrc = {
+            id: String(saved.id ?? `ws-${Date.now()}`),
+            tenantId: String(saved.tenant_id ?? activeTenant!.info.tenantId ?? 'tenant'),
+            vendorId: String(saved.vendor_id ?? 'vendor'),
+            code: String(saved.code ?? payload.code),
+            name: String(saved.name ?? payload.name),
+            governorate: String(saved.governorate ?? payload.governorate),
+            district: String(saved.district ?? payload.district ?? ''),
+            authorityApprovalNo: String(saved.authority_approval_no ?? payload.authorityApprovalNo ?? ''),
+            dailyCapacityM3: Number(saved.daily_capacity_m3 ?? payload.dailyCapacityM3),
+            costPerM3Usd: Number(saved.cost_per_m3_usd ?? payload.costPerM3Usd),
+            ownerName: String(saved.owner_name ?? payload.ownerName ?? ''),
+            ownerPhone: String(saved.owner_phone ?? payload.ownerPhone ?? ''),
+            approvalStatus: 'pending_test' as const,
+            isBackup: Boolean(saved.is_backup ?? payload.isBackup),
+            createdAt: String(saved.created_at ?? new Date().toISOString()),
+          };
+          updateActiveTenant((cur) => ({
+            ...cur,
+            waterSources: [...(cur.waterSources ?? []), nextSrc],
+          }));
+          return { ok: true };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterSources: [
+        ...(cur.waterSources ?? []),
+        {
+          id: `ws-${Date.now()}`,
+          tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
+          vendorId: 'vendor',
+          code: payload.code,
+          name: payload.name,
+          governorate: payload.governorate,
+          district: payload.district,
+          authorityApprovalNo: payload.authorityApprovalNo,
+          dailyCapacityM3: payload.dailyCapacityM3,
+          costPerM3Usd: payload.costPerM3Usd,
+          ownerName: payload.ownerName,
+          ownerPhone: payload.ownerPhone,
+          approvalStatus: 'pending_test',
+          isBackup: payload.isBackup,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }));
+    return { ok: true };
+  }
+
+  async function handleUpdateWaterSource(
+    sourceId: string,
+    payload: Partial<WaterSourceCrudPayload>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/water-sources/${encodeURIComponent(sourceId)}`, 'PATCH', {
+          code: payload.code,
+          name: payload.name,
+          governorate: payload.governorate,
+          district: payload.district,
+          authority_approval_no: payload.authorityApprovalNo,
+          daily_capacity_m3: payload.dailyCapacityM3,
+          cost_per_m3_usd: payload.costPerM3Usd,
+          owner_name: payload.ownerName,
+          owner_phone: payload.ownerPhone,
+          is_backup: payload.isBackup,
+        });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterSources: (cur.waterSources ?? []).map((s) =>
+        s.id === sourceId
+          ? {
+              ...s,
+              code: payload.code ?? s.code,
+              name: payload.name ?? s.name,
+              governorate: payload.governorate ?? s.governorate,
+              district: payload.district ?? s.district,
+              authorityApprovalNo: payload.authorityApprovalNo ?? s.authorityApprovalNo,
+              dailyCapacityM3: payload.dailyCapacityM3 ?? s.dailyCapacityM3,
+              costPerM3Usd: payload.costPerM3Usd ?? s.costPerM3Usd,
+              ownerName: payload.ownerName ?? s.ownerName,
+              ownerPhone: payload.ownerPhone ?? s.ownerPhone,
+              isBackup: payload.isBackup ?? s.isBackup,
+            }
+          : s,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleDeactivateWaterSource(sourceId: string): Promise<{ ok: boolean; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        await persistTenantMutation(`/api/water-sources/${encodeURIComponent(sourceId)}`, 'DELETE', {});
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : localizeAuthError(409, undefined, locale) };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      waterSources: (cur.waterSources ?? []).map((s) =>
+        s.id === sourceId ? { ...s, approvalStatus: 'suspended' } : s,
+      ),
+    }));
+    return { ok: true };
   }
 
   function handleSettleEntry(entryId: string, action: 'mark_client_paid' | 'mark_sub_paid') {
@@ -4537,6 +5046,18 @@ export default function App() {
               workspace={activeTenant}
               isWriteBlocked={isWriteBlocked}
               onOpenExcelAdapter={handleOpenExcelAdapter}
+              onCreateClient={handleCreateClient}
+              onUpdateClient={handleUpdateClient}
+              onDeactivateClient={handleDeactivateClient}
+              onCreateSubcontractor={handleCreateSubcontractor}
+              onUpdateSubcontractor={handleUpdateSubcontractor}
+              onDeactivateSubcontractor={handleDeactivateSubcontractor}
+              onCreateBeneficiaryHf={handleCreateBeneficiaryHf}
+              onUpdateBeneficiaryHf={handleUpdateBeneficiaryHf}
+              onDeactivateBeneficiaryHf={handleDeactivateBeneficiaryHf}
+              onCreateWaterSource={handleCreateWaterSource}
+              onUpdateWaterSource={handleUpdateWaterSource}
+              onDeactivateWaterSource={handleDeactivateWaterSource}
               onCreateUser={handleCreatePortalUser}
               onToggleUserActive={handleToggleUserActive}
               onUpdateUserRoleScope={handleUpdatePortalUserRoleScope}

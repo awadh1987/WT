@@ -1455,6 +1455,150 @@ def disable_user_totp_mfa(
 # 5. Water Sources & Water Quality Lab Tests (Client Approval Gate)
 # ---------------------------------------------------------------------------
 
+def update_water_source(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    source_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    if role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_source.update",
+            resource_type="water_source",
+            resource_id=source_id,
+            reason="Only vendor_admin can update water sources.",
+        )
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM water_sources WHERE id = :id AND tenant_id = :tid",
+        {"id": source_id, "tid": str(tenant_id)},
+    )
+    if not existing:
+        raise ServiceError(404, f"Water source '{source_id}' not found.")
+
+    # Enforce Client-Approval Gate: vendor_admin CANNOT bypass client lab-test approval to set 'approved'
+    req_status = str(payload.get("approval_status") or existing.get("approval_status") or "pending_test").strip().lower()
+    if req_status == "approved" and str(existing.get("approval_status") or "") != "approved":
+        approved_test = tenant_db.fetch_one(
+            "SELECT id FROM water_quality_tests WHERE source_id = :sid AND client_approval_status = 'approved' LIMIT 1",
+            {"sid": source_id},
+        )
+        if not approved_test:
+            raise ServiceError(
+                409,
+                "Client-Approval Gate: water source cannot be marked 'approved' without a client-approved water quality lab certificate.",
+            )
+    if req_status not in ("pending_test", "pending_client_approval", "approved", "suspended", "rejected"):
+        raise ServiceError(400, f"Invalid approval_status '{req_status}'.")
+
+    name = str(payload.get("name", existing["name"])).strip()
+    governorate = str(payload.get("governorate", existing["governorate"])).strip()
+    if not name or not governorate:
+        raise ServiceError(400, "name and governorate are required.")
+    cap_d = Decimal(str(payload.get("daily_capacity_m3", existing.get("daily_capacity_m3") or 0)))
+    cost_d = Decimal(str(payload.get("cost_per_m3_usd", existing.get("cost_per_m3_usd") or 0)))
+    if cap_d < 0 or cost_d < 0:
+        raise ServiceError(400, "daily_capacity_m3 and cost_per_m3_usd must be >= 0.")
+
+    tenant_db.execute(
+        """
+        UPDATE water_sources
+        SET name = :name,
+            governorate = :gov,
+            district = :dist,
+            owner_name = :owner_name,
+            owner_phone = :owner_phone,
+            authority_approval_no = :permit,
+            daily_capacity_m3 = :cap,
+            cost_per_m3_usd = :cost,
+            approval_status = :status,
+            is_backup = :is_backup
+        WHERE id = :id AND tenant_id = :tid
+        """,
+        {
+            "name": name,
+            "gov": governorate,
+            "dist": payload.get("district", existing.get("district")),
+            "owner_name": payload.get("owner_name", existing.get("owner_name")),
+            "owner_phone": payload.get("owner_phone", existing.get("owner_phone")),
+            "permit": payload.get("authority_approval_no", existing.get("authority_approval_no")),
+            "cap": float(cap_d),
+            "cost": float(cost_d),
+            "status": req_status,
+            "is_backup": bool(payload.get("is_backup", existing.get("is_backup"))) if tenant_db.is_sqlalchemy else (1 if payload.get("is_backup", existing.get("is_backup")) else 0),
+            "id": source_id,
+            "tid": str(tenant_id),
+        },
+    )
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="water_source.updated",
+        resource_type="water_source",
+        resource_id=source_id,
+        outcome="allowed",
+        reason=f"Updated water source '{name}' (status={req_status})",
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM water_sources WHERE id = :id", {"id": source_id}) or {}
+    return project_water_source_for_role(updated, role)
+
+
+def deactivate_water_source(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    source_id: str,
+) -> dict[str, Any]:
+    role = _actor_role(actor)
+    if role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="water_source.deactivate",
+            resource_type="water_source",
+            resource_id=source_id,
+            reason="Only vendor_admin can deactivate water sources.",
+        )
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM water_sources WHERE id = :id AND tenant_id = :tid",
+        {"id": source_id, "tid": str(tenant_id)},
+    )
+    if not existing:
+        raise ServiceError(404, f"Water source '{source_id}' not found.")
+    active_trips = tenant_db.fetch_one(
+        "SELECT COUNT(*) AS c FROM dispatch_trips WHERE source_id = :sid AND status IN ('loading', 'in_transit')",
+        {"sid": source_id},
+    )
+    if int((active_trips or {}).get("c") or 0) > 0:
+        raise ServiceError(409, "Cannot suspend water source while active loading/in-transit dispatch trips reference it.")
+    tenant_db.execute(
+        "UPDATE water_sources SET approval_status = 'suspended' WHERE id = :id AND tenant_id = :tid",
+        {"id": source_id, "tid": str(tenant_id)},
+    )
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="water_source.suspended",
+        resource_type="water_source",
+        resource_id=source_id,
+        outcome="allowed",
+        reason=f"Suspended water source '{existing.get('name')}'",
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM water_sources WHERE id = :id", {"id": source_id}) or {}
+    return project_water_source_for_role(updated, role)
+
+
 def create_water_source(
     tenant_db: DBAdapter,
     *,
@@ -3061,11 +3205,34 @@ def settle_trip_ar_ap(
         raise ServiceError(404, "Dispatch trip not found.")
 
     ref = str(payload.get("reference_no") or "").strip() or None
+    gl_journal: Optional[dict[str, Any]] = None
     if action == "mark_client_invoiced":
         if trip.get("client_invoice_green_light") != "green_lit":
             raise ServiceError(
                 409,
                 "Client Invoice Gate blocked: trip must be 'green_lit' before invoicing.",
+            )
+        # Enforce POD & FRC compliance + Client-Approved Water Source before invoicing
+        if str(trip.get("beneficiary_status") or "").lower() != "confirmed":
+            raise ServiceError(
+                409,
+                "POD Verification Gate blocked: Beneficiary receipt must be 'confirmed' before invoicing.",
+            )
+        if trip.get("source_id"):
+            src_row = tenant_db.fetch_one(
+                "SELECT approval_status FROM water_sources WHERE id = :sid",
+                {"sid": str(trip["source_id"])},
+            )
+            if src_row and str(src_row.get("approval_status") or "").lower() != "approved":
+                raise ServiceError(
+                    409,
+                    "Water Source Approval Gate blocked: water source is not client-approved.",
+                )
+        frc_val = trip.get("delivery_frc_mg_l")
+        if frc_val is not None and (float(frc_val) < 0.2 or float(frc_val) > 0.5):
+            raise ServiceError(
+                409,
+                f"FRC Verification Gate blocked: delivery FRC ({frc_val} mg/L) is outside 0.2–0.5 mg/L.",
             )
         tenant_db.execute(
             "UPDATE dispatch_trips SET client_invoice_green_light = 'invoiced' WHERE id = :id",
@@ -3079,6 +3246,26 @@ def settle_trip_ar_ap(
             green_light="invoiced",
             reference_no=ref,
         )
+        amt_d = Decimal(str(entry.get("client_amount_usd") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if amt_d > Decimal("0.00"):
+            try:
+                import accounting_engine as acct_svc
+
+                gl_journal = acct_svc.post_journal_entry(
+                    tenant_db,
+                    actor=actor,
+                    entry_date=date.today().isoformat(),
+                    description=f"Trip AR Invoice {trip.get('waybill_no') or trip_id}",
+                    entry_type="ar_invoice",
+                    reference_type="trip_ar_invoice",
+                    reference_id=str(trip_id),
+                    lines=[
+                        {"account_code": "1100", "description": f"AR {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
+                        {"account_code": "4000", "description": f"Water Trucking Revenue {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                    ],
+                )
+            except Exception:
+                gl_journal = None
     elif action == "mark_client_paid":
         if trip.get("client_invoice_green_light") != "invoiced":
             raise ServiceError(409, "Client payment requires trip status 'invoiced'.")
@@ -3100,6 +3287,26 @@ def settle_trip_ar_ap(
             green_light="paid",
             reference_no=ref,
         )
+        amt_d = Decimal(str(entry.get("client_amount_usd") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if amt_d > Decimal("0.00"):
+            try:
+                import accounting_engine as acct_svc
+
+                gl_journal = acct_svc.post_journal_entry(
+                    tenant_db,
+                    actor=actor,
+                    entry_date=date.today().isoformat(),
+                    description=f"Trip AR Settlement Receipt {ref or trip_id}",
+                    entry_type="ar_payment",
+                    reference_type="trip_ar_paid",
+                    reference_id=str(trip_id),
+                    lines=[
+                        {"account_code": "1010", "description": f"Bank Receipt {ref or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
+                        {"account_code": "1100", "description": f"AR Cleared {trip.get('waybill_no') or trip_id}", "party_type": "client", "party_id": str(trip.get("client_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                    ],
+                )
+            except Exception:
+                gl_journal = None
     else:  # mark_sub_paid
         if trip.get("subcontractor_payout_status") != "verified":
             raise ServiceError(409, "Subcontractor payout requires 'verified' status first.")
@@ -3121,8 +3328,32 @@ def settle_trip_ar_ap(
             sub_payout="paid",
             reference_no=ref,
         )
+        amt_d = Decimal(str(entry.get("subcontractor_amount_usd") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if amt_d > Decimal("0.00"):
+            try:
+                import accounting_engine as acct_svc
+
+                gl_journal = acct_svc.post_journal_entry(
+                    tenant_db,
+                    actor=actor,
+                    entry_date=date.today().isoformat(),
+                    description=f"Trip AP Subcontractor Payout {ref or trip_id}",
+                    entry_type="ap_payment",
+                    reference_type="trip_ap_paid",
+                    reference_id=str(trip_id),
+                    lines=[
+                        {"account_code": "5000", "description": f"Haulage Cost {trip.get('sub_job_ref') or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": amt_d, "credit_usd": Decimal("0.00")},
+                        {"account_code": "1010", "description": f"Bank Payout {ref or trip_id}", "party_type": "subcontractor", "party_id": str(trip.get("subcontractor_id") or ""), "debit_usd": Decimal("0.00"), "credit_usd": amt_d},
+                    ],
+                )
+            except Exception:
+                gl_journal = None
 
     tenant_db.commit()
+    if gl_journal:
+        entry = dict(entry)
+        entry["gl_journal_id"] = gl_journal.get("id")
+        entry["gl_journal_no"] = gl_journal.get("journal_no")
     return entry
 
 

@@ -2273,12 +2273,14 @@ ALLOWED_WORKBOOK_ADAPTERS: dict[str, set[str]] = {
     "vendor_admin": {
         "client_budget_v9_2",
         "client_budget_v9_3",
+        "tenant_client_expanded",
         "subcontractor_template_v1_2",
         "subcontractor_v1_2_exact",
+        "tenant_subcontractor_expanded",
         "beneficiary_portal",
     },
-    "client_portal": {"client_budget_v9_2", "client_budget_v9_3"},
-    "subcontractor_portal": {"subcontractor_template_v1_2", "subcontractor_v1_2_exact"},
+    "client_portal": {"client_budget_v9_2", "client_budget_v9_3", "tenant_client_expanded"},
+    "subcontractor_portal": {"subcontractor_template_v1_2", "subcontractor_v1_2_exact", "tenant_subcontractor_expanded"},
     "beneficiary_portal": {"beneficiary_portal"},
     "water_source_portal": set(),
 }
@@ -2389,22 +2391,24 @@ def export_adapter_workbook(
         )
         raise ServiceError(403, f"Role '{role}' cannot export workbook profile '{profile}'.")
 
-    if profile == "client_budget_v9_3":
+    if profile in ("client_budget_v9_3", "tenant_client_expanded"):
         return export_who_v9_exact_workbook(
             tenant_db,
             tenant,
             actor=actor,
             year=year,
             client_id=client_id,
+            include_extended_sheets=(profile == "tenant_client_expanded"),
         )
 
-    if profile == "subcontractor_v1_2_exact":
+    if profile in ("subcontractor_v1_2_exact", "tenant_subcontractor_expanded"):
         return export_subcontractor_v1_exact_workbook(
             tenant_db,
             tenant,
             actor=actor,
             year=year,
             subcontractor_id=subcontractor_id,
+            include_extended_sheets=(profile == "tenant_subcontractor_expanded"),
         )
 
     sheets: list[_SheetSpec] = []
@@ -3049,6 +3053,8 @@ def import_adapter_workbook(
 MULTISHEET_ROUTING_SPEC: dict[str, dict[str, Any]] = {
     "unicef lta rates (ref)": {"target_module": "lta_rates (Read-Only Verify)", "writable": False, "order": 1},
     "reference lta rates": {"target_module": "lta_rates (Read-Only Verify)", "writable": False, "order": 1},
+    "beneficiaries & hfs": {"target_module": "beneficiaries_hf -> health_facilities + budget_lines", "writable": True, "order": 2},
+    "water sources": {"target_module": "water_sources (Client Lab Approval Gated)", "writable": True, "order": 2},
     "budget breakdown": {"target_module": "health_facilities + budget_lines", "writable": True, "order": 2},
     "subcontractor rate card": {"target_module": "subcontractor_contracts + subcontractor_rate_lines", "writable": True, "order": 3},
     "waybill & trip log": {"target_module": "waybill_trip_logs -> daily_deliveries + earned_usd", "writable": True, "order": 4},
@@ -3489,10 +3495,121 @@ def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[
                 except (TypeError, ValueError):
                     pass
 
+    # 6b. Beneficiaries & HFs (canonical extended entity sheet)
+    ben_sheet_name, ben_raw = _get("Beneficiaries & HFs")
+    beneficiaries_parsed: list[dict[str, Any]] = []
+    if ben_raw:
+        hdr_idx = None
+        hdr_map: dict[str, int] = {}
+        for r_idx, row in enumerate(ben_raw[:10]):
+            norms = [normalize_header_key(c) for c in row]
+            if any(k in norms for k in ("hf_code", "hf_name", "facility_name", "health_facility")):
+                hdr_idx = r_idx
+                hdr_map = {k: i for i, k in enumerate(norms) if k}
+                break
+        if hdr_idx is not None:
+            def _bget(r: list[Any], *keys: str) -> str:
+                for k in keys:
+                    ci = hdr_map.get(k)
+                    if ci is not None and ci < len(r) and r[ci] is not None:
+                        s = str(r[ci]).strip()
+                        if s:
+                            return s
+                return ""
+            for r_off, r in enumerate(ben_raw[hdr_idx + 1:], start=hdr_idx + 2):
+                hf_name = _bget(r, "hf_name", "facility_name", "health_facility", "name")
+                hf_code = _bget(r, "hf_code", "facility_code", "code")
+                if not hf_name and not hf_code:
+                    continue
+                if hf_name.lower().startswith("total"):
+                    continue
+                try:
+                    t_liters = int(round(float(_bget(r, "target_monthly_liters", "monthly_liters", "liters_mo") or "100000")))
+                except ValueError:
+                    t_liters = 100000
+                try:
+                    dur = int(round(float(_bget(r, "duration_months", "months") or "3")))
+                except ValueError:
+                    dur = 3
+                try:
+                    tank = int(round(float(_bget(r, "storage_tank_capacity_l", "tank_capacity_l") or "20000")))
+                except ValueError:
+                    tank = 20000
+                beneficiaries_parsed.append({
+                    "row": r_off,
+                    "hf_code": hf_code,
+                    "hf_name": hf_name or hf_code,
+                    "governorate": _bget(r, "governorate", "gov", "destination") or "Aden",
+                    "district": _bget(r, "district"),
+                    "hub_destination": _bget(r, "hub_destination", "hub_dest", "lookup_key"),
+                    "focal_point_name": _bget(r, "focal_point_name", "focal_point"),
+                    "focal_point_phone": _bget(r, "focal_point_phone", "phone"),
+                    "focal_point_email": _bget(r, "focal_point_email", "email"),
+                    "target_monthly_liters": max(0, t_liters),
+                    "duration_months": max(1, dur),
+                    "storage_tank_capacity_l": max(0, tank),
+                    "status": (_bget(r, "status") or "active").lower(),
+                })
+
+    # 6c. Water Sources (canonical extended entity sheet)
+    ws_sheet_name, ws_raw = _get("Water Sources")
+    sources_parsed: list[dict[str, Any]] = []
+    if ws_raw:
+        hdr_idx = None
+        hdr_map_s: dict[str, int] = {}
+        for r_idx, row in enumerate(ws_raw[:10]):
+            norms = [normalize_header_key(c) for c in row]
+            if any(k in norms for k in ("source_code", "code", "source_name", "name")):
+                hdr_idx = r_idx
+                hdr_map_s = {k: i for i, k in enumerate(norms) if k}
+                break
+        if hdr_idx is not None:
+            def _sget(r: list[Any], *keys: str) -> str:
+                for k in keys:
+                    ci = hdr_map_s.get(k)
+                    if ci is not None and ci < len(r) and r[ci] is not None:
+                        s = str(r[ci]).strip()
+                        if s:
+                            return s
+                return ""
+            for r_off, r in enumerate(ws_raw[hdr_idx + 1:], start=hdr_idx + 2):
+                sname = _sget(r, "source_name", "name")
+                scode = _sget(r, "source_code", "code")
+                if not sname and not scode:
+                    continue
+                if sname.lower().startswith("total"):
+                    continue
+                try:
+                    cap = float(_sget(r, "daily_capacity_m3", "capacity_m3") or "250")
+                except ValueError:
+                    cap = 250.0
+                try:
+                    cost = float(_sget(r, "cost_per_m3_usd", "water_cost_m3", "cost_usd_m3") or "0.45")
+                except ValueError:
+                    cost = 0.45
+                sources_parsed.append({
+                    "row": r_off,
+                    "code": scode or f"WS-{r_off:03d}",
+                    "name": sname or scode,
+                    "governorate": _sget(r, "governorate", "gov") or "Aden",
+                    "district": _sget(r, "district") or "Sheikh Othman",
+                    "authority_approval_no": _sget(r, "authority_approval_no", "permit_no", "approval_no") or "NWRA-PENDING",
+                    "daily_capacity_m3": cap,
+                    "cost_per_m3_usd": cost,
+                    "is_backup": _parse_yes_no_flag(_sget(r, "is_backup", "backup"), default=False),
+                    "owner_name": _sget(r, "owner_name", "owner") or "Source Operator",
+                    "owner_phone": _sget(r, "owner_phone", "phone"),
+                    "requested_approval_status": _sget(r, "approval_status", "status").lower(),
+                })
+
     return {
         "workbook_year": wb_year,
         "lta_sheet_name": lta_sheet_name,
         "lta_rows": lta_parsed,
+        "beneficiaries_sheet_name": ben_sheet_name,
+        "beneficiaries_rows": beneficiaries_parsed,
+        "sources_sheet_name": ws_sheet_name,
+        "sources_rows": sources_parsed,
         "budget_sheet_name": b_sheet_name,
         "budget_rows": budget_parsed,
         "sub_sheet_name": s_sheet_name,
@@ -3583,6 +3700,20 @@ def preview_multisheet_workbook(
             detected = len(extracted["lta_rows"])
             warnings_s.extend(lta_warnings)
             status = "Read-Only Check"
+        elif norm == "beneficiaries & hfs":
+            detected = len(extracted["beneficiaries_rows"])
+            if role not in ("vendor_admin", "client_portal"):
+                writable = False
+                warnings_s.append(f"Role '{role}' cannot write Beneficiaries & HFs")
+            status = "Ready" if (detected > 0 and writable) else ("Read-Only Check" if not writable else "Empty")
+        elif norm == "water sources":
+            detected = len(extracted["sources_rows"])
+            if role != "vendor_admin":
+                writable = False
+                warnings_s.append("Only Vendor Admin can register Water Sources")
+            if any(s.get("requested_approval_status") == "approved" for s in extracted["sources_rows"]):
+                warnings_s.append("Client-Approval Gate enforced: imported water sources start as 'pending_test' until client lab approval")
+            status = "Ready" if (detected > 0 and writable) else ("Read-Only Check" if not writable else "Empty")
         elif norm == "budget breakdown":
             detected = len(extracted["budget_rows"])
             if role not in ("vendor_admin", "client_portal"):
@@ -3636,6 +3767,8 @@ def preview_multisheet_workbook(
         "derived_warnings": derived_warnings,
         "budget_rows_preview": extracted["budget_rows"][:10],
         "sub_rows_preview": extracted["sub_rows"][:10],
+        "beneficiaries_rows_preview": extracted["beneficiaries_rows"][:10],
+        "sources_rows_preview": extracted["sources_rows"][:10],
     }
 
 
@@ -3709,6 +3842,153 @@ def import_multisheet_workbook(
                 "quarantined": 0,
                 "variance_flags": list(lta_warnings),
                 "status": "Tamper Warning" if lta_warnings else "Verified Read-Only",
+            })
+
+        # 1b. Beneficiaries & HFs -> beneficiaries_hf + health_facilities + budget_lines
+        if extracted["beneficiaries_sheet_name"] and extracted["beneficiaries_sheet_name"].strip().lower() in selected_lower:
+            if role not in ("vendor_admin", "client_portal"):
+                raise ServiceError(403, f"Role '{role}' is not allowed to import Beneficiaries & HFs.")
+            ben_imp = 0
+            ben_upd = 0
+            for b_row in extracted["beneficiaries_rows"]:
+                existing_ben = None
+                if b_row.get("hf_code"):
+                    existing_ben = tenant_db.fetch_one(
+                        "SELECT id FROM beneficiaries_hf WHERE LOWER(hf_code) = LOWER(:code) AND deleted_at IS NULL LIMIT 1",
+                        {"code": b_row["hf_code"]},
+                    )
+                if not existing_ben:
+                    existing_ben = tenant_db.fetch_one(
+                        "SELECT id FROM beneficiaries_hf WHERE LOWER(hf_name) = LOWER(:nm) AND deleted_at IS NULL LIMIT 1",
+                        {"nm": b_row["hf_name"]},
+                    )
+                ben_payload = {
+                    "client_id": client_id,
+                    "hf_code": b_row.get("hf_code"),
+                    "hf_name": b_row["hf_name"],
+                    "governorate": b_row["governorate"],
+                    "district": b_row.get("district") or "",
+                    "hub_destination": b_row.get("hub_destination") or "",
+                    "focal_point_name": b_row.get("focal_point_name") or "",
+                    "focal_point_phone": b_row.get("focal_point_phone") or "",
+                    "focal_point_email": b_row.get("focal_point_email") or "",
+                    "target_monthly_liters": b_row["target_monthly_liters"],
+                    "duration_months": b_row["duration_months"],
+                    "storage_tank_capacity_l": b_row["storage_tank_capacity_l"],
+                    "status": "inactive" if b_row.get("status") == "inactive" else "active",
+                }
+                if existing_ben:
+                    wb_svc.update_beneficiary_hf(
+                        tenant_db,
+                        tenant_id=tenant_id,
+                        actor=actor,
+                        beneficiary_hf_id=str(existing_ben["id"]),
+                        payload=ben_payload,
+                        autocommit=False,
+                    )
+                    ben_upd += 1
+                else:
+                    wb_svc.create_beneficiary_hf(
+                        tenant_db,
+                        tenant_id=tenant_id,
+                        actor=actor,
+                        payload=ben_payload,
+                        autocommit=False,
+                    )
+                    ben_imp += 1
+            per_sheet.append({
+                "sheet_name": extracted["beneficiaries_sheet_name"],
+                "target_module": "beneficiaries_hf -> health_facilities + budget_lines",
+                "imported": ben_imp,
+                "updated": ben_upd,
+                "skipped_readonly": 0,
+                "quarantined": 0,
+                "variance_flags": [],
+                "status": "Applied",
+            })
+
+        # 1c. Water Sources -> water_sources (strictly gated: never bypasses client lab approval)
+        if extracted["sources_sheet_name"] and extracted["sources_sheet_name"].strip().lower() in selected_lower:
+            if role != "vendor_admin":
+                raise ServiceError(403, "Only Vendor Admin can import Water Sources.")
+            ws_imp = 0
+            ws_upd = 0
+            ws_flags: list[str] = []
+            for s_row in extracted["sources_rows"]:
+                if float(s_row["daily_capacity_m3"]) <= 0 or float(s_row["cost_per_m3_usd"]) < 0:
+                    raise ServiceError(400, f"Water Sources row {s_row['row']}: capacity must be > 0 and cost >= 0.")
+                if s_row.get("requested_approval_status") == "approved":
+                    ws_flags.append(
+                        f"Water source '{s_row['code']}' requested 'approved' status on import; forced to 'pending_test' pending Client Lab Approval Gate."
+                    )
+                existing_ws = tenant_db.fetch_one(
+                    "SELECT id, approval_status FROM water_sources WHERE LOWER(code) = LOWER(:code) AND deleted_at IS NULL LIMIT 1",
+                    {"code": s_row["code"]},
+                )
+                if existing_ws:
+                    tenant_db.execute(
+                        """
+                        UPDATE water_sources
+                        SET name = :name, governorate = :gov, district = :dist,
+                            authority_approval_no = :permit, daily_capacity_m3 = :cap,
+                            cost_per_m3_usd = :cost, is_backup = :bak,
+                            owner_name = :owner, owner_phone = :phone,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = :id
+                        """,
+                        {
+                            "id": existing_ws["id"],
+                            "name": s_row["name"],
+                            "gov": s_row["governorate"],
+                            "dist": s_row["district"],
+                            "permit": s_row["authority_approval_no"],
+                            "cap": s_row["daily_capacity_m3"],
+                            "cost": s_row["cost_per_m3_usd"],
+                            "bak": bool(s_row["is_backup"]) if tenant_db.is_sqlalchemy else (1 if s_row["is_backup"] else 0),
+                            "owner": s_row["owner_name"],
+                            "phone": s_row["owner_phone"],
+                        },
+                    )
+                    ws_upd += 1
+                else:
+                    tenant_db.execute(
+                        """
+                        INSERT INTO water_sources (
+                            id, tenant_id, vendor_id, code, name, governorate, district, authority_approval_no,
+                            daily_capacity_m3, cost_per_m3_usd, approval_status, is_backup,
+                            owner_name, owner_phone
+                        ) VALUES (
+                            :id, :tid, :vid, :code, :name, :gov, :dist, :permit,
+                            :cap, :cost, 'pending_test', :bak,
+                            :owner, :phone
+                        )
+                        """,
+                        {
+                            "id": str(uuid.uuid4()),
+                            "tid": tenant_id,
+                            "vid": tenant_id,
+                            "code": s_row["code"],
+                            "name": s_row["name"],
+                            "gov": s_row["governorate"],
+                            "dist": s_row["district"],
+                            "permit": s_row["authority_approval_no"],
+                            "cap": s_row["daily_capacity_m3"],
+                            "cost": s_row["cost_per_m3_usd"],
+                            "bak": bool(s_row["is_backup"]) if tenant_db.is_sqlalchemy else (1 if s_row["is_backup"] else 0),
+                            "owner": s_row["owner_name"],
+                            "phone": s_row["owner_phone"],
+                        },
+                    )
+                    ws_imp += 1
+            per_sheet.append({
+                "sheet_name": extracted["sources_sheet_name"],
+                "target_module": "water_sources (Client Lab Approval Gated)",
+                "imported": ws_imp,
+                "updated": ws_upd,
+                "skipped_readonly": 0,
+                "quarantined": 0,
+                "variance_flags": ws_flags,
+                "status": "Applied with Gate Notices" if ws_flags else "Applied",
             })
 
         # 2. Budget Breakdown -> health_facilities + budget_lines
@@ -4205,6 +4485,142 @@ def _write_yemen_year_calendar_sheet(wb: openpyxl.Workbook, year: int, daily_log
                     dc.fill = wknd_cell_fill
 
 
+def _append_extended_entity_sheets(
+    wb: openpyxl.Workbook,
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    role: str,
+    client_id: Optional[str],
+    brand_hex: str,
+) -> None:
+    """
+    Appends canonical 'Beneficiaries & HFs' and 'Water Sources' sheets to an exact
+    tenant workbook export while enforcing zero-knowledge RBAC redaction.
+    """
+    import workbooks_service as wb_svc
+
+    is_admin = role == "vendor_admin"
+    is_sub = role == "subcontractor_portal"
+
+    # 1. Beneficiaries & HFs sheet
+    ws_ben = wb.create_sheet("Beneficiaries & HFs")
+    _apply_v9_banner(
+        ws_ben,
+        "BENEFICIARIES / HEALTH FACILITIES MASTER REGISTRY",
+        "Auto-linked to Budget Breakdown, Subcontractor Rate Card, and 365-Day Daily Delivery Log",
+        11 if not is_sub else 7,
+        brand_hex,
+    )
+    ben_rows = wb_svc.list_beneficiaries_hf(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        client_id=client_id if is_admin else None,
+        include_inactive=False,
+    )
+    if is_sub:
+        ben_headers = [
+            "hf_code", "hf_name", "governorate", "district",
+            "target_monthly_liters", "duration_months", "storage_tank_capacity_l",
+        ]
+    else:
+        ben_headers = [
+            "hf_code", "hf_name", "governorate", "district", "hub_destination",
+            "focal_point_name", "focal_point_phone", "focal_point_email",
+            "target_monthly_liters", "duration_months", "storage_tank_capacity_l", "status",
+        ]
+    for ci, h in enumerate(ben_headers, start=1):
+        c = ws_ben.cell(4, ci, h)
+        c.fill = PatternFill("solid", fgColor="1E6C9E")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+    for idx, br in enumerate(ben_rows, start=5):
+        if is_sub:
+            vals = [
+                br.get("hf_code") or "",
+                br.get("hf_name") or "",
+                br.get("governorate") or "",
+                br.get("district") or "",
+                int(br.get("target_monthly_liters") or 0),
+                int(br.get("duration_months") or 3),
+                int(br.get("storage_tank_capacity_l") or 0),
+            ]
+        else:
+            vals = [
+                br.get("hf_code") or "",
+                br.get("hf_name") or "",
+                br.get("governorate") or "",
+                br.get("district") or "",
+                br.get("hub_destination") or "",
+                br.get("focal_point_name") or "",
+                br.get("focal_point_phone") or "",
+                br.get("focal_point_email") or "",
+                int(br.get("target_monthly_liters") or 0),
+                int(br.get("duration_months") or 3),
+                int(br.get("storage_tank_capacity_l") or 0),
+                br.get("status") or "active",
+            ]
+        for ci, v in enumerate(vals, start=1):
+            ws_ben.cell(idx, ci, v)
+
+    # 2. Water Sources sheet (strictly redacted for non-admin roles)
+    ws_src = wb.create_sheet("Water Sources")
+    _apply_v9_banner(
+        ws_src,
+        "WATER SOURCES REGISTRY (CLIENT LAB APPROVAL GATED)",
+        "Approved boreholes & desalination plants | Source approval requires verified client water-quality lab test",
+        11 if is_admin else 7,
+        brand_hex,
+    )
+    src_rows = tenant_db.fetch_all(
+        "SELECT * FROM water_sources WHERE deleted_at IS NULL ORDER BY code, name"
+    )
+    if is_admin:
+        src_headers = [
+            "source_code", "source_name", "governorate", "district",
+            "authority_approval_no", "daily_capacity_m3", "cost_per_m3_usd",
+            "approval_status", "is_backup", "owner_name", "owner_phone",
+        ]
+    else:
+        src_headers = [
+            "source_code", "source_name", "governorate", "district",
+            "authority_approval_no", "daily_capacity_m3", "approval_status", "is_backup",
+        ]
+    for ci, h in enumerate(src_headers, start=1):
+        c = ws_src.cell(4, ci, h)
+        c.fill = PatternFill("solid", fgColor="17698F")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+    for idx, sr in enumerate(src_rows, start=5):
+        if is_admin:
+            vals = [
+                sr.get("code") or "",
+                sr.get("name") or "",
+                sr.get("governorate") or "",
+                sr.get("district") or "",
+                sr.get("authority_approval_no") or "",
+                float(sr.get("daily_capacity_m3") or 0),
+                float(sr.get("cost_per_m3_usd") or 0),
+                sr.get("approval_status") or "pending_test",
+                "Yes" if sr.get("is_backup") else "No",
+                sr.get("owner_name") or "",
+                sr.get("owner_phone") or "",
+            ]
+        else:
+            vals = [
+                sr.get("code") or "",
+                sr.get("name") or "",
+                sr.get("governorate") or "",
+                sr.get("district") or "",
+                sr.get("authority_approval_no") or "",
+                float(sr.get("daily_capacity_m3") or 0),
+                sr.get("approval_status") or "pending_test",
+                "Yes" if sr.get("is_backup") else "No",
+            ]
+        for ci, v in enumerate(vals, start=1):
+            ws_src.cell(idx, ci, v)
+
+
 def export_who_v9_exact_workbook(
     tenant_db: DBAdapter,
     tenant: Mapping[str, Any],
@@ -4212,6 +4628,7 @@ def export_who_v9_exact_workbook(
     actor: Mapping[str, Any],
     year: int = 2026,
     client_id: Optional[str] = None,
+    include_extended_sheets: bool = False,
 ) -> tuple[str, bytes]:
     """
     Exports an exact WHO v9/v9_3 6-sheet .xlsx workbook preserving exact sheet names,
@@ -4561,10 +4978,22 @@ def export_who_v9_exact_workbook(
         ws_lta.cell(r, 8, f'=A{r}&" | "&C{r}')
     ws_lta.protection.sheet = True
 
+    if include_extended_sheets:
+        _append_extended_entity_sheets(
+            wb,
+            tenant_db,
+            tenant_id=str(tenant.get("tenant_id") or tenant.get("id") or "tenant"),
+            actor=actor,
+            role=role,
+            client_id=bound_cid,
+            brand_hex=brand_hex,
+        )
+
     buf = io.BytesIO()
     wb.save(buf)
     slug = str(tenant.get("slug") or "tenant").replace("-", "_")
-    return f"{slug}_WHO_Water_Trucking_Budget_Breakdown_v9_3_{year}.xlsx", buf.getvalue()
+    suffix = "Client_Expanded" if include_extended_sheets else "WHO_Water_Trucking_Budget_Breakdown_v9_3"
+    return f"{slug}_{suffix}_{year}.xlsx", buf.getvalue()
 
 
 def export_subcontractor_v1_exact_workbook(
@@ -4574,6 +5003,7 @@ def export_subcontractor_v1_exact_workbook(
     actor: Mapping[str, Any],
     year: int = 2026,
     subcontractor_id: Optional[str] = None,
+    include_extended_sheets: bool = False,
 ) -> tuple[str, bytes]:
     """
     Exports an exact WAC Subcontractor v1/v1_2 6-sheet .xlsx workbook preserving exact
@@ -4813,10 +5243,22 @@ def export_subcontractor_v1_exact_workbook(
     # 6. Year Calendar
     _write_yemen_year_calendar_sheet(wb, year, "'Daily Delivery Log'!$B$3")
 
+    if include_extended_sheets:
+        _append_extended_entity_sheets(
+            wb,
+            tenant_db,
+            tenant_id=str(tenant.get("tenant_id") or tenant.get("id") or "tenant"),
+            actor=actor,
+            role=role,
+            client_id=None,
+            brand_hex=brand_hex,
+        )
+
     buf = io.BytesIO()
     wb.save(buf)
     slug = str(tenant.get("slug") or "tenant").replace("-", "_")
-    return f"{slug}_Subcontractor_Water_Trucking_Template_v1_2_{year}.xlsx", buf.getvalue()
+    suffix = "Subcontractor_Expanded" if include_extended_sheets else "Subcontractor_Water_Trucking_Template_v1_2"
+    return f"{slug}_{suffix}_{year}.xlsx", buf.getvalue()
 
 
 

@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from auth import normalize_role
@@ -95,6 +97,112 @@ V9_CANONICAL_LTA_LOOKUP: dict[str, tuple[str, str, float, float, float, float]] 
     "Hodaida Hub | Hajjah": ("Hodaida Hub", "Hajjah", 1.0, 0.55, 0.65, 0.90),
     "Hodaida Hub | Hodiedah": ("Hodaida Hub", "Hodiedah", 1.0, 0.40, 0.55, 0.85),
 }
+
+# Canonical Tenant Workbook Schema Registry
+CANONICAL_WORKBOOK_TEMPLATES: dict[str, dict[str, Any]] = {
+    "client": {
+        "layer": "client",
+        "filename": "tenant_clint_Water_Trucking_template.xlsx",
+        "legacy_aliases": [
+            "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx",
+            "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx",
+            "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_3.xlsx",
+        ],
+        "adapter_profile": "client_budget_v9_3",
+        "expanded_profile": "tenant_client_expanded",
+        "core_sheets": [
+            "Executive Dashboard",
+            "Budget Breakdown",
+            "Daily Delivery Log",
+            "Year Calendar",
+            "Periodic Reports",
+            "UNICEF LTA Rates (Ref)",
+        ],
+        "expanded_sheets": [
+            "Beneficiaries & HFs",
+            "Water Sources",
+        ],
+        "locked_sheets": ["UNICEF LTA Rates (Ref)"],
+        "lta_ref": "LRPS-9176019",
+        "yemen_weekend_days": ["Fri", "Sat"],
+        "formula_parity_checks": {
+            "Executive Dashboard!A5": "=SUM('Budget Breakdown'!V7:V25)",
+            "Executive Dashboard!D5": "=SUM('Daily Delivery Log'!G8:G26)",
+            "Executive Dashboard!G5": "=A5-D5",
+            "Executive Dashboard!J5": "=IF(A5=0,0,D5/A5)",
+            "Budget Breakdown!S7": '=IF(C7="","",R7+K7+N7+Q7)',
+            "Daily Delivery Log!E8": "=SUM(I8:NI8)",
+            "Daily Delivery Log!H8": '=COUNTIF(I8:NI8,">0")',
+            "UNICEF LTA Rates (Ref)!H5": '=A5&" | "&C5',
+        },
+    },
+    "subcontractor": {
+        "layer": "subcontractor",
+        "filename": "tenant_subcontractor_Water_Trucking_Template.xlsx",
+        "legacy_aliases": [
+            "WAC_Subcontractor_Water_Trucking_Template-v1.xlsx",
+            "WAC_Subcontractor_Water_Trucking_Template-v1_2.xlsx",
+        ],
+        "adapter_profile": "subcontractor_v1_2_exact",
+        "expanded_profile": "tenant_subcontractor_expanded",
+        "core_sheets": [
+            "Executive Dashboard",
+            "Subcontractor Rate Card",
+            "Daily Delivery Log",
+            "Periodic Reports",
+            "Waybill & Trip Log",
+            "Year Calendar",
+        ],
+        "expanded_sheets": [
+            "Beneficiaries & HFs",
+            "Water Sources",
+        ],
+        "locked_sheets": [],
+        "redacted_fields": [
+            "client_id",
+            "client_name",
+            "client_unit_rate_usd",
+            "lta_water_rate",
+            "gross_margin_usd",
+            "cost_per_m3_usd",
+        ],
+        "yemen_weekend_days": ["Fri", "Sat"],
+        "formula_parity_checks": {
+            "Executive Dashboard!A5": "=SUM('Subcontractor Rate Card'!Q7:Q25)",
+            "Executive Dashboard!D5": "=SUM('Daily Delivery Log'!G8:G26)",
+            "Subcontractor Rate Card!N7": '=IF(B7="","",H7+(L7*I7)+(M7*J7))',
+            "Daily Delivery Log!E8": "=SUM(I8:NI8)",
+        },
+    },
+}
+
+
+def resolve_canonical_template_path(layer: str) -> Path:
+    """Resolve the canonical .xlsx file path for 'client' or 'subcontractor' layer."""
+    spec = CANONICAL_WORKBOOK_TEMPLATES.get(layer)
+    if not spec:
+        raise ServiceError(400, f"Unknown canonical template layer '{layer}'.")
+    repo_root = Path(__file__).resolve().parents[1]
+    primary = repo_root / spec["filename"]
+    if primary.exists():
+        return primary
+    for alias in spec.get("legacy_aliases", []):
+        cand = repo_root / alias
+        if cand.exists():
+            return cand
+    return primary
+
+
+def get_canonical_template_registry() -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for layer, spec in CANONICAL_WORKBOOK_TEMPLATES.items():
+        p = resolve_canonical_template_path(layer)
+        out[layer] = {
+            **spec,
+            "template_present": p.exists(),
+            "resolved_filename": p.name,
+        }
+    return out
 
 
 def _now_iso() -> str:
@@ -285,6 +393,34 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS beneficiaries_hf (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                client_id UUID REFERENCES clients(client_id) ON DELETE RESTRICT,
+                facility_id INT UNIQUE REFERENCES health_facilities(id) ON DELETE SET NULL,
+                hf_code VARCHAR(64) NOT NULL,
+                hf_name VARCHAR(255) NOT NULL,
+                governorate VARCHAR(128) NOT NULL DEFAULT '',
+                district VARCHAR(128),
+                hub_destination VARCHAR(200) NOT NULL DEFAULT '',
+                focal_point_name VARCHAR(150),
+                focal_point_phone VARCHAR(64),
+                focal_point_email VARCHAR(255),
+                target_monthly_liters INT NOT NULL DEFAULT 100000 CHECK (target_monthly_liters > 0),
+                duration_months INT NOT NULL DEFAULT 3 CHECK (duration_months > 0),
+                storage_tank_capacity_l INT DEFAULT 20000 CHECK (storage_tank_capacity_l IS NULL OR storage_tank_capacity_l >= 0),
+                status VARCHAR(24) NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'inactive', 'suspended')),
+                deleted_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (tenant_id, hf_code)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status)",
+            "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
         ]
     else:
         statements = [
@@ -414,6 +550,32 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS beneficiaries_hf (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                client_id TEXT,
+                facility_id INTEGER UNIQUE,
+                hf_code TEXT NOT NULL,
+                hf_name TEXT NOT NULL,
+                governorate TEXT NOT NULL DEFAULT '',
+                district TEXT,
+                hub_destination TEXT NOT NULL DEFAULT '',
+                focal_point_name TEXT,
+                focal_point_phone TEXT,
+                focal_point_email TEXT,
+                target_monthly_liters INTEGER NOT NULL DEFAULT 100000 CHECK (target_monthly_liters > 0),
+                duration_months INTEGER NOT NULL DEFAULT 3 CHECK (duration_months > 0),
+                storage_tank_capacity_l INTEGER DEFAULT 20000,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'inactive', 'suspended')),
+                deleted_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (tenant_id, hf_code)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status)",
             """
             CREATE TABLE IF NOT EXISTS amendments (
                 id TEXT PRIMARY KEY,
@@ -3054,3 +3216,473 @@ def get_cross_sheet_reconciliation(
         },
         "rows": rows,
     }
+
+
+# ---------------------------------------------------------------------------
+# First-Class Beneficiaries / Health Facilities CRUD (Auto-Hydrates Matrix & Rates)
+# ---------------------------------------------------------------------------
+
+def _project_beneficiary_hf(row: Mapping[str, Any], role: str) -> dict[str, Any]:
+    out = dict(row)
+    if role == "subcontractor_portal":
+        out.pop("client_id", None)
+        out.pop("focal_point_email", None)
+        out.pop("focal_point_phone", None)
+    return out
+
+
+def list_beneficiaries_hf(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    client_id: Optional[str] = None,
+    include_inactive: bool = False,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role == "water_source_portal":
+        raise ServiceError(403, "Water source portal cannot access the beneficiaries/HF registry.")
+
+    try:
+        unlinked = tenant_db.fetch_all(
+            """
+            SELECT hf.id, hf.client_id, hf.facility_code, hf.name, hf.hub_fo, hf.governorate,
+                   hf.district, hf.destination, hf.monthly_liters, hf.duration_months, hf.is_active
+            FROM health_facilities hf
+            LEFT JOIN beneficiaries_hf b ON b.facility_id = hf.id
+            WHERE b.id IS NULL AND hf.deleted_at IS NULL
+            ORDER BY hf.id ASC
+            """
+        )
+        for hf in unlinked:
+            code = str(hf.get("facility_code") or f"HF-{int(hf['id']):03d}").strip().upper()
+            hub_dest = f"{hf.get('hub_fo') or ''} | {hf.get('destination') or ''}".strip(" |")
+            st = "active" if bool(hf.get("is_active", True)) else "inactive"
+            tenant_db.execute(
+                """
+                INSERT INTO beneficiaries_hf (
+                    id, tenant_id, client_id, facility_id, hf_code, hf_name,
+                    governorate, district, hub_destination,
+                    target_monthly_liters, duration_months, status, created_at, updated_at
+                ) VALUES (
+                    :id, :tid, :cid, :fid, :code, :name,
+                    :gov, :dist, :hub_dest,
+                    :ml, :dm, :st, :now, :now
+                )
+                """,
+                {
+                    "id": str(uuid.uuid4()),
+                    "tid": str(tenant_id),
+                    "cid": hf.get("client_id"),
+                    "fid": int(hf["id"]),
+                    "code": code,
+                    "name": str(hf["name"]),
+                    "gov": str(hf.get("governorate") or hf.get("destination") or ""),
+                    "dist": hf.get("district"),
+                    "hub_dest": hub_dest,
+                    "ml": max(1000, _to_int(hf.get("monthly_liters"), 100000)),
+                    "dm": max(1, _to_int(hf.get("duration_months"), 3)),
+                    "st": st,
+                    "now": _now_iso(),
+                },
+            )
+        if unlinked:
+            tenant_db.commit()
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+
+    clauses = ["tenant_id = :tid", "deleted_at IS NULL"]
+    params: dict[str, Any] = {"tid": str(tenant_id)}
+    if not include_inactive:
+        clauses.append("status = 'active'")
+    if role == "vendor_admin" and client_id:
+        clauses.append("client_id = :cid")
+        params["cid"] = str(client_id).strip()
+    elif role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        if not cid:
+            return []
+        clauses.append("client_id = :cid")
+        params["cid"] = cid
+    elif role == "beneficiary_portal":
+        bid = actor.get("beneficiary_id")
+        if bid is None:
+            return []
+        clauses.append("facility_id = :bid")
+        params["bid"] = int(bid)
+    elif role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or actor.get("sub") or "").strip()
+        assigned = _subcontractor_assigned_facility_ids(tenant_db, sid)
+        if not assigned:
+            return []
+        clauses.append(f"facility_id IN ({','.join(str(int(x)) for x in sorted(assigned))})")
+
+    rows = tenant_db.fetch_all(
+        f"SELECT * FROM beneficiaries_hf WHERE {' AND '.join(clauses)} ORDER BY hf_code ASC, hf_name ASC",
+        params,
+    )
+    return [_project_beneficiary_hf(r, role) for r in rows]
+
+
+def create_beneficiary_hf(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot register Beneficiaries / Health Facilities.")
+
+    hf_name = str(payload.get("hf_name") or payload.get("name") or "").strip()
+    if not hf_name:
+        raise ServiceError(400, "hf_name is required.")
+
+    client_id = (
+        str(actor.get("client_id") or "").strip()
+        if role == "client_portal"
+        else (str(payload.get("client_id") or "").strip() or None)
+    )
+    if role == "client_portal" and payload.get("client_id") and str(payload["client_id"]).strip() != client_id:
+        raise ServiceError(403, "Client portal may only register facilities under its own client scope.")
+
+    hf_code = str(payload.get("hf_code") or "").strip().upper()
+    if not hf_code:
+        hf_code = f"HF-{uuid.uuid4().hex[:6].upper()}"
+
+    dup = tenant_db.fetch_one(
+        "SELECT id FROM beneficiaries_hf WHERE tenant_id = :tid AND upper(hf_code) = :code AND deleted_at IS NULL",
+        {"tid": str(tenant_id), "code": hf_code},
+    )
+    if dup:
+        raise ServiceError(409, f"Beneficiary HF code '{hf_code}' already exists in this tenant.")
+
+    hub_dest = str(payload.get("hub_destination") or "").strip()
+    governorate = str(payload.get("governorate") or "").strip()
+    district = str(payload.get("district") or "").strip() or None
+    if not hub_dest:
+        hub_dest = f"Aden FO | {governorate or 'Aden'}"
+    if "|" in hub_dest:
+        hub_fo, dest = [p.strip() for p in hub_dest.split("|", 1)]
+    else:
+        hub_fo, dest = "Aden FO", (governorate or hub_dest or "Aden")
+    if not governorate:
+        governorate = dest
+
+    monthly_liters = _to_int(payload.get("target_monthly_liters", payload.get("monthly_liters")), 100000)
+    duration_months = _to_int(payload.get("duration_months"), 3)
+    storage_cap = _to_int(payload.get("storage_tank_capacity_l"), 20000)
+    if monthly_liters <= 0 or duration_months <= 0:
+        raise ServiceError(400, "target_monthly_liters and duration_months must be > 0.")
+
+    try:
+        lta_row = _resolve_lta_rate(tenant_db, hub_destination=hub_dest)
+    except ServiceError:
+        lta_row = None
+    lta_id = int(lta_row["id"]) if lta_row and lta_row.get("id") is not None else None
+
+    existing_fac = tenant_db.fetch_one(
+        "SELECT id FROM health_facilities WHERE lower(name) = lower(:n) AND deleted_at IS NULL LIMIT 1",
+        {"n": hf_name},
+    )
+    if existing_fac:
+        facility_id = int(existing_fac["id"])
+    else:
+        tenant_db.execute(
+            """
+            INSERT INTO health_facilities (
+                client_id, facility_code, name, hub_fo, governorate, district, destination,
+                lta_rate_id, monthly_liters, duration_months,
+                km_asphalt, km_non_asphalt, km_pumpy, is_active
+            ) VALUES (
+                :cid, :code, :name, :hub_fo, :gov, :dist, :dest,
+                :lta_id, :ml, :dm, :kma, :kmna, :kmp, :active
+            )
+            """,
+            {
+                "cid": client_id,
+                "code": hf_code,
+                "name": hf_name,
+                "hub_fo": hub_fo,
+                "gov": governorate,
+                "dist": district,
+                "dest": dest,
+                "lta_id": lta_id,
+                "ml": monthly_liters,
+                "dm": duration_months,
+                "kma": float(Decimal(str(payload.get("km_asphalt") or 0))),
+                "kmna": float(Decimal(str(payload.get("km_non_asphalt") or 0))),
+                "kmp": float(Decimal(str(payload.get("km_pumpy") or 0))),
+                "active": True if tenant_db.is_sqlalchemy else 1,
+            },
+        )
+        created_fac = tenant_db.fetch_one(
+            "SELECT id FROM health_facilities WHERE facility_code = :code ORDER BY id DESC LIMIT 1",
+            {"code": hf_code},
+        )
+        facility_id = int(created_fac["id"]) if created_fac else None
+
+    ben_id = str(uuid.uuid4())
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        INSERT INTO beneficiaries_hf (
+            id, tenant_id, client_id, facility_id, hf_code, hf_name,
+            governorate, district, hub_destination,
+            focal_point_name, focal_point_phone, focal_point_email,
+            target_monthly_liters, duration_months, storage_tank_capacity_l,
+            status, created_at, updated_at
+        ) VALUES (
+            :id, :tid, :cid, :fid, :code, :name,
+            :gov, :dist, :hub_dest,
+            :fp_name, :fp_phone, :fp_email,
+            :ml, :dm, :cap, 'active', :now, :now
+        )
+        """,
+        {
+            "id": ben_id,
+            "tid": str(tenant_id),
+            "cid": client_id,
+            "fid": facility_id,
+            "code": hf_code,
+            "name": hf_name,
+            "gov": governorate,
+            "dist": district,
+            "hub_dest": hub_dest,
+            "fp_name": str(payload.get("focal_point_name") or "").strip() or None,
+            "fp_phone": str(payload.get("focal_point_phone") or "").strip() or None,
+            "fp_email": str(payload.get("focal_point_email") or "").strip().lower() or None,
+            "ml": monthly_liters,
+            "dm": duration_months,
+            "cap": storage_cap,
+            "now": now_iso,
+        },
+    )
+
+    if facility_id is not None and lta_row is not None:
+        existing_bl = tenant_db.fetch_one(
+            "SELECT id FROM budget_lines WHERE facility_id = :fid AND deleted_at IS NULL LIMIT 1",
+            {"fid": facility_id},
+        )
+        if not existing_bl:
+            calc = compute_v9_budget_line(
+                monthly_liters=monthly_liters,
+                duration_months=duration_months,
+                km_asphalt=float(payload.get("km_asphalt") or 0),
+                km_non_asphalt=float(payload.get("km_non_asphalt") or 0),
+                km_pumpy=float(payload.get("km_pumpy") or 0),
+                lta_water_rate=float(lta_row["water_cost_m3"]),
+                lta_asphalt_km_rate=float(lta_row["asphalt_km_rate"]),
+                lta_non_asphalt_km_rate=float(lta_row["non_asphalt_km_rate"]),
+                lta_pumpy_km_rate=float(lta_row["pumpy_km_rate"]),
+            )
+            tenant_db.execute(
+                """
+                INSERT INTO budget_lines (
+                    client_id, facility_id, facility_name, lta_rate_id, hub_destination,
+                    monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy,
+                    monthly_m3, total_liters, total_m3, lta_water_rate, road_rate_usd_m3,
+                    total_unit_rate_usd_m3, unit_rate_usd_liter, monthly_cost_usd, total_period_cost_usd,
+                    created_by, updated_by, created_at, updated_at
+                ) VALUES (
+                    :cid, :fid, :name, :lta_id, :hub_dest,
+                    :ml, :dm, :kma, :kmna, :kmp,
+                    :mm3, :tl, :tm3, :lw, :rr,
+                    :tur, :url, :mc, :tpc,
+                    :by, :by, :now, :now
+                )
+                """,
+                {
+                    "cid": client_id,
+                    "fid": facility_id,
+                    "name": hf_name,
+                    "lta_id": lta_id,
+                    "hub_dest": str(lta_row["lookup_key"]),
+                    "ml": monthly_liters,
+                    "dm": duration_months,
+                    "kma": float(payload.get("km_asphalt") or 0),
+                    "kmna": float(payload.get("km_non_asphalt") or 0),
+                    "kmp": float(payload.get("km_pumpy") or 0),
+                    "mm3": calc["monthly_m3"],
+                    "tl": calc["total_liters"],
+                    "tm3": calc["total_m3"],
+                    "lw": calc["lta_water_rate"],
+                    "rr": calc["road_rate_usd_m3"],
+                    "tur": calc["total_unit_rate_usd_m3"],
+                    "url": calc["unit_rate_usd_liter"],
+                    "mc": calc["monthly_cost_usd"],
+                    "tpc": calc["total_period_cost_usd"],
+                    "by": str(actor.get("email") or actor.get("sub") or role),
+                    "now": now_iso,
+                },
+            )
+
+    if autocommit:
+        tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": ben_id}) or {}
+    return _project_beneficiary_hf(row, role)
+
+
+def update_beneficiary_hf(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    beneficiary_hf_id: str,
+    payload: Mapping[str, Any],
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot edit Beneficiaries / Health Facilities.")
+
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM beneficiaries_hf WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL",
+        {"id": beneficiary_hf_id, "tid": str(tenant_id)},
+    )
+    if not existing and str(beneficiary_hf_id).isdigit():
+        existing = tenant_db.fetch_one(
+            "SELECT * FROM beneficiaries_hf WHERE facility_id = :fid AND tenant_id = :tid AND deleted_at IS NULL",
+            {"fid": int(beneficiary_hf_id), "tid": str(tenant_id)},
+        )
+    if not existing:
+        raise ServiceError(404, f"Beneficiary HF '{beneficiary_hf_id}' not found.")
+    beneficiary_hf_id = str(existing["id"])
+    if role == "client_portal" and str(existing.get("client_id") or "") != str(actor.get("client_id") or ""):
+        raise ServiceError(403, "Cannot edit another client's Beneficiary / HF record.")
+
+    hf_name = str(payload.get("hf_name", existing["hf_name"])).strip()
+    if not hf_name:
+        raise ServiceError(400, "hf_name cannot be empty.")
+    status = str(payload.get("status", existing.get("status") or "active")).strip().lower()
+    if status not in ("active", "inactive", "suspended"):
+        raise ServiceError(400, "status must be 'active', 'inactive', or 'suspended'.")
+    monthly_liters = _to_int(payload.get("target_monthly_liters", existing.get("target_monthly_liters")), 100000)
+    duration_months = _to_int(payload.get("duration_months", existing.get("duration_months")), 3)
+    storage_cap = _to_int(payload.get("storage_tank_capacity_l", existing.get("storage_tank_capacity_l")), 20000)
+    if monthly_liters <= 0 or duration_months <= 0:
+        raise ServiceError(400, "target_monthly_liters and duration_months must be > 0.")
+
+    hub_dest = str(payload.get("hub_destination", existing.get("hub_destination") or "")).strip()
+    governorate = str(payload.get("governorate", existing.get("governorate") or "")).strip()
+    district = payload.get("district", existing.get("district"))
+    now_iso = _now_iso()
+
+    tenant_db.execute(
+        """
+        UPDATE beneficiaries_hf
+        SET hf_name = :name,
+            governorate = :gov,
+            district = :dist,
+            hub_destination = :hub_dest,
+            focal_point_name = :fp_name,
+            focal_point_phone = :fp_phone,
+            focal_point_email = :fp_email,
+            target_monthly_liters = :ml,
+            duration_months = :dm,
+            storage_tank_capacity_l = :cap,
+            status = :st,
+            updated_at = :now
+        WHERE id = :id AND tenant_id = :tid
+        """,
+        {
+            "name": hf_name,
+            "gov": governorate,
+            "dist": district,
+            "hub_dest": hub_dest,
+            "fp_name": payload.get("focal_point_name", existing.get("focal_point_name")),
+            "fp_phone": payload.get("focal_point_phone", existing.get("focal_point_phone")),
+            "fp_email": payload.get("focal_point_email", existing.get("focal_point_email")),
+            "ml": monthly_liters,
+            "dm": duration_months,
+            "cap": storage_cap,
+            "st": status,
+            "now": now_iso,
+            "id": beneficiary_hf_id,
+            "tid": str(tenant_id),
+        },
+    )
+    if existing.get("facility_id") is not None:
+        is_act = status == "active"
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET name = :name, governorate = :gov, district = :dist,
+                monthly_liters = :ml, duration_months = :dm, is_active = :act
+            WHERE id = :fid
+            """,
+            {
+                "name": hf_name,
+                "gov": governorate,
+                "dist": district,
+                "ml": monthly_liters,
+                "dm": duration_months,
+                "act": is_act if tenant_db.is_sqlalchemy else (1 if is_act else 0),
+                "fid": int(existing["facility_id"]),
+            },
+        )
+    if autocommit:
+        tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": beneficiary_hf_id}) or {}
+    return _project_beneficiary_hf(updated, role)
+
+
+def deactivate_beneficiary_hf(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    beneficiary_hf_id: str,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can deactivate Beneficiaries / Health Facilities.")
+    existing = tenant_db.fetch_one(
+        "SELECT * FROM beneficiaries_hf WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL",
+        {"id": beneficiary_hf_id, "tid": str(tenant_id)},
+    )
+    if not existing and str(beneficiary_hf_id).isdigit():
+        existing = tenant_db.fetch_one(
+            "SELECT * FROM beneficiaries_hf WHERE facility_id = :fid AND tenant_id = :tid AND deleted_at IS NULL",
+            {"fid": int(beneficiary_hf_id), "tid": str(tenant_id)},
+        )
+    if not existing:
+        raise ServiceError(404, f"Beneficiary HF '{beneficiary_hf_id}' not found.")
+    beneficiary_hf_id = str(existing["id"])
+    if existing.get("facility_id") is not None:
+        try:
+            signed_wb = tenant_db.fetch_one(
+                "SELECT COUNT(*) AS c FROM waybill_trip_logs WHERE facility_id = :fid AND receiver_sign_status = 'Signed' AND deleted_at IS NULL",
+                {"fid": int(existing["facility_id"])},
+            )
+            if _to_int((signed_wb or {}).get("c"), 0) > 0:
+                raise ServiceError(
+                    409,
+                    "Cannot deactivate Beneficiary HF while signed waybill receipts reference it.",
+                )
+        except ServiceError:
+            raise
+        except Exception:
+            pass
+    now_iso = _now_iso()
+    tenant_db.execute(
+        "UPDATE beneficiaries_hf SET status = 'inactive', updated_at = :now WHERE id = :id AND tenant_id = :tid",
+        {"now": now_iso, "id": beneficiary_hf_id, "tid": str(tenant_id)},
+    )
+    if existing.get("facility_id") is not None:
+        tenant_db.execute(
+            "UPDATE health_facilities SET is_active = :act WHERE id = :fid",
+            {"act": False if tenant_db.is_sqlalchemy else 0, "fid": int(existing["facility_id"])},
+        )
+    tenant_db.commit()
+    updated = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": beneficiary_hf_id}) or {}
+    return _project_beneficiary_hf(updated, role)

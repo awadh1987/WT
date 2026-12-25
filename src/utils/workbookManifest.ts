@@ -1,7 +1,7 @@
 /**
  * Dry-Run Multi-Sheet Workbook Manifest Router for:
- * - WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_3.xlsx / v9_2 / v9
- * - WAC_Subcontractor_Water_Trucking_Template-v1.xlsx
+ * - tenant_clint_Water_Trucking_template.xlsx (canonical Client v9/v9_3 + Beneficiaries & Water Sources)
+ * - tenant_subcontractor_Water_Trucking_Template.xlsx (canonical Subcontractor v1/v1_2 + Beneficiaries & Water Sources)
  * - Legacy WTS 365-Day / Waybill workbooks
  */
 
@@ -41,6 +41,8 @@ interface RoutingSpec {
 const ROUTING_SPECS: Record<string, RoutingSpec> = {
   'unicef lta rates (ref)': { targetModule: 'lta_rates (Read-Only Verify)', writable: false, order: 1 },
   'reference lta rates': { targetModule: 'lta_rates (Read-Only Verify)', writable: false, order: 1 },
+  'beneficiaries & hfs': { targetModule: 'beneficiaries_hf -> health_facilities + budget_lines', writable: true, order: 2 },
+  'water sources': { targetModule: 'water_sources (Client Lab Approval Gated)', writable: true, order: 2 },
   'budget breakdown': { targetModule: 'health_facilities + budget_lines', writable: true, order: 2 },
   'subcontractor rate card': { targetModule: 'subcontractor_contracts + subcontractor_rate_lines', writable: true, order: 3 },
   'waybill & trip log': { targetModule: 'waybill_trip_logs -> daily_deliveries + earned_usd', writable: true, order: 4 },
@@ -102,6 +104,20 @@ export function buildWorkbookSheetManifest(params: {
       detectedRows = 28;
       writable = false;
       status = 'Read-Only Check';
+    } else if (norm === 'beneficiaries & hfs') {
+      detectedRows = budgetLines.length;
+      if (role !== 'vendor_admin' && role !== 'client_portal') {
+        writable = false;
+        warnings.push(`Role '${role}' cannot write Beneficiaries & HFs`);
+      }
+      status = detectedRows > 0 && writable ? 'Ready' : writable ? 'Empty' : 'Read-Only Check';
+    } else if (norm === 'water sources') {
+      detectedRows = 0;
+      if (role !== 'vendor_admin') {
+        writable = false;
+        warnings.push('Only Vendor Admin can register Water Sources');
+      }
+      status = writable ? 'Empty' : 'Read-Only Check';
     } else if (norm === 'budget breakdown') {
       detectedRows = budgetLines.length;
       if (role !== 'vendor_admin' && role !== 'client_portal') {

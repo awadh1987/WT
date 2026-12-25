@@ -289,6 +289,15 @@ class ClientCreateRequest(BaseModel):
     status: str = "active"
 
 
+class ClientUpdateRequest(BaseModel):
+    client_code: Optional[str] = None
+    client_name: Optional[str] = None
+    currency: Optional[str] = None
+    default_frc_min_ppm: Optional[float] = Field(None, ge=0, le=5.0)
+    default_frc_max_ppm: Optional[float] = Field(None, ge=0, le=5.0)
+    status: Optional[str] = None
+
+
 class ContractCreateRequest(BaseModel):
     client_id: str
     contract_ref: str
@@ -309,6 +318,16 @@ class SubcontractorCreateRequest(BaseModel):
     bank_details: Optional[dict[str, Any]] = None
     tax_id: Optional[str] = None
     status: str = "active"
+
+
+class SubcontractorUpdateRequest(BaseModel):
+    vendor_code: Optional[str] = None
+    vendor_name: Optional[str] = None
+    contact_person: Optional[str] = None
+    phone: Optional[str] = None
+    bank_details: Optional[dict[str, Any]] = None
+    tax_id: Optional[str] = None
+    status: Optional[str] = None
 
 
 class FacilityCreateRequest(BaseModel):
@@ -1913,6 +1932,57 @@ class WaterSourceCreatePayload(BaseModel):
     vendor_id: Optional[str] = None
 
 
+class WaterSourceUpdatePayload(BaseModel):
+    name: Optional[str] = None
+    code: Optional[str] = None
+    governorate: Optional[str] = None
+    district: Optional[str] = None
+    gps_lat: Optional[float] = None
+    gps_lng: Optional[float] = None
+    owner_name: Optional[str] = None
+    owner_phone: Optional[str] = None
+    authority_approval_no: Optional[str] = None
+    daily_capacity_m3: Optional[float] = Field(None, ge=0)
+    cost_per_m3_usd: Optional[float] = Field(None, ge=0)
+    is_backup: Optional[bool] = None
+    approval_status: Optional[str] = None
+
+
+class BeneficiaryHfCreatePayload(BaseModel):
+    client_id: Optional[str] = None
+    hf_code: Optional[str] = None
+    hf_name: str
+    governorate: str = "Aden"
+    district: Optional[str] = ""
+    hub_destination: Optional[str] = ""
+    focal_point_name: Optional[str] = ""
+    focal_point_phone: Optional[str] = ""
+    focal_point_email: Optional[str] = ""
+    target_monthly_liters: int = Field(100000, ge=0)
+    duration_months: int = Field(3, ge=1)
+    storage_tank_capacity_l: int = Field(20000, ge=0)
+    km_asphalt: float = Field(0.0, ge=0)
+    km_non_asphalt: float = Field(0.0, ge=0)
+    km_pumpy: float = Field(0.0, ge=0)
+    status: str = "active"
+
+
+class BeneficiaryHfUpdatePayload(BaseModel):
+    client_id: Optional[str] = None
+    hf_code: Optional[str] = None
+    hf_name: Optional[str] = None
+    governorate: Optional[str] = None
+    district: Optional[str] = None
+    hub_destination: Optional[str] = None
+    focal_point_name: Optional[str] = None
+    focal_point_phone: Optional[str] = None
+    focal_point_email: Optional[str] = None
+    target_monthly_liters: Optional[int] = Field(None, ge=0)
+    duration_months: Optional[int] = Field(None, ge=1)
+    storage_tank_capacity_l: Optional[int] = Field(None, ge=0)
+    status: Optional[str] = None
+
+
 class WaterQualityTestPayload(BaseModel):
     source_id: str
     client_id: str
@@ -2252,6 +2322,72 @@ def firewall_list_clients(
     raise HTTPException(status_code=403, detail="Access denied.")
 
 
+@app.post("/api/clients", status_code=201)
+def firewall_create_client(
+    payload: ClientCreateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    body["currency"] = svc.validate_currency_code(body.get("currency"))
+    created = svc.create_client(tenant_db, tenant_id=str(tenant["id"]), payload=body)
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="clients.create",
+        resource_type="clients",
+        resource_id=str(created.get("client_id") or ""),
+        outcome="allowed",
+    )
+    return created
+
+
+@app.patch("/api/clients/{client_id}")
+def firewall_update_client(
+    client_id: str,
+    payload: ClientUpdateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if "currency" in body:
+        body["currency"] = svc.validate_currency_code(body.get("currency"))
+    updated = svc.update_client(tenant_db, tenant_id=str(tenant["id"]), client_id=client_id, payload=body)
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="clients.update",
+        resource_type="clients",
+        resource_id=client_id,
+        outcome="allowed",
+    )
+    return updated
+
+
+@app.delete("/api/clients/{client_id}")
+def firewall_deactivate_client(
+    client_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    deactivated = svc.deactivate_client(tenant_db, tenant_id=str(tenant["id"]), client_id=client_id)
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="clients.deactivate",
+        resource_type="clients",
+        resource_id=client_id,
+        outcome="allowed",
+    )
+    return deactivated
+
+
 @app.get("/api/subcontractors")
 def firewall_list_subcontractors(
     request: Request,
@@ -2275,6 +2411,167 @@ def firewall_list_subcontractors(
         reason=f"Role '{role}' is blocked from accessing subcontractor directory.",
     )
     raise HTTPException(status_code=403, detail="Access denied.")
+
+
+@app.post("/api/subcontractors", status_code=201)
+def firewall_create_subcontractor(
+    payload: SubcontractorCreateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    svc.enforce_tenant_quota(master_db, tenant, tenant_db, "subcontractors")
+    created = svc.create_subcontractor(tenant_db, tenant_id=str(tenant["id"]), payload=payload.model_dump())
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="subcontractors.create",
+        resource_type="subcontractors",
+        resource_id=str(created.get("subcontractor_id") or ""),
+        outcome="allowed",
+    )
+    return created
+
+
+@app.patch("/api/subcontractors/{subcontractor_id}")
+def firewall_update_subcontractor(
+    subcontractor_id: str,
+    payload: SubcontractorUpdateRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = {k: v for k, v in payload.model_dump().items() if v is not None}
+    updated = svc.update_subcontractor(tenant_db, tenant_id=str(tenant["id"]), subcontractor_id=subcontractor_id, payload=body)
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="subcontractors.update",
+        resource_type="subcontractors",
+        resource_id=subcontractor_id,
+        outcome="allowed",
+    )
+    return updated
+
+
+@app.delete("/api/subcontractors/{subcontractor_id}")
+def firewall_deactivate_subcontractor(
+    subcontractor_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    deactivated = svc.deactivate_subcontractor(tenant_db, tenant_id=str(tenant["id"]), subcontractor_id=subcontractor_id)
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="subcontractors.deactivate",
+        resource_type="subcontractors",
+        resource_id=subcontractor_id,
+        outcome="allowed",
+    )
+    return deactivated
+
+
+@app.get("/api/beneficiaries")
+def portal_list_beneficiaries_hf(
+    request: Request,
+    client_id: Optional[str] = Query(default=None),
+    include_inactive: bool = Query(default=False),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "beneficiaries": wb_svc.list_beneficiaries_hf(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            client_id=client_id,
+            include_inactive=include_inactive,
+        )
+    }
+
+
+@app.post("/api/beneficiaries", status_code=201)
+def portal_create_beneficiary_hf(
+    payload: BeneficiaryHfCreatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    created = wb_svc.create_beneficiary_hf(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        payload=payload.model_dump(),
+    )
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="beneficiaries.create",
+        resource_type="beneficiaries_hf",
+        resource_id=str(created.get("id") or ""),
+        outcome="allowed",
+    )
+    return created
+
+
+@app.patch("/api/beneficiaries/{beneficiary_hf_id}")
+def portal_update_beneficiary_hf(
+    beneficiary_hf_id: str,
+    payload: BeneficiaryHfUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = {k: v for k, v in payload.model_dump().items() if v is not None}
+    updated = wb_svc.update_beneficiary_hf(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        beneficiary_hf_id=beneficiary_hf_id,
+        payload=body,
+    )
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="beneficiaries.update",
+        resource_type="beneficiaries_hf",
+        resource_id=beneficiary_hf_id,
+        outcome="allowed",
+    )
+    return updated
+
+
+@app.delete("/api/beneficiaries/{beneficiary_hf_id}")
+def portal_deactivate_beneficiary_hf(
+    beneficiary_hf_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    deactivated = wb_svc.deactivate_beneficiary_hf(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        beneficiary_hf_id=beneficiary_hf_id,
+    )
+    wts.log_access_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        action="beneficiaries.deactivate",
+        resource_type="beneficiaries_hf",
+        resource_id=beneficiary_hf_id,
+        outcome="allowed",
+    )
+    return deactivated
 
 
 @app.post("/api/water-sources")
@@ -2305,6 +2602,39 @@ def portal_list_water_sources(
             actor=actor,
         )
     }
+
+
+@app.patch("/api/water-sources/{source_id}")
+def portal_update_water_source(
+    source_id: str,
+    payload: WaterSourceUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = {k: v for k, v in payload.model_dump().items() if v is not None}
+    return wts.update_water_source(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        source_id=source_id,
+        payload=body,
+    )
+
+
+@app.delete("/api/water-sources/{source_id}")
+def portal_deactivate_water_source(
+    source_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.deactivate_water_source(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        source_id=source_id,
+    )
 
 
 @app.post("/api/water-quality-tests")
@@ -5679,6 +6009,13 @@ class V1WaybillSourceConfirmPayload(BaseModel):
     source_confirmed_liters: int
     source_frc_mg_l: Optional[float] = None
     remarks: Optional[str] = None
+
+
+@app.get("/api/workbooks/templates/registry")
+def workbook_canonical_template_registry(
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    return wb_svc.get_canonical_template_registry()
 
 
 @app.get("/api/workbooks/v9/lta-rates")

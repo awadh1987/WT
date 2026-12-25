@@ -1,0 +1,511 @@
+"""
+Canonical Workbook Templates, Expanded Beneficiaries/Water Sources Import-Export,
+Tenant Control Panel CRUD, Client-Approval & POD/FRC Gates, Double-Entry GL Posting,
+and Cross-Party 403/409 Isolation Suite.
+"""
+
+from __future__ import annotations
+
+import io
+import sys
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+import openpyxl
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import excel_service as excel_svc
+import main as fastapi_main
+import tenant_manager as tm_module
+import workbooks_service as wb_svc
+import wts_five_portal_service as wts
+from fastapi.testclient import TestClient
+from test_phase2_backend import IsolatedERPTestHarness
+
+
+class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
+    def setUp(self):
+        self.env = IsolatedERPTestHarness()
+        tm_module.tenant_manager = self.env.manager
+        fastapi_main.tenant_manager = self.env.manager
+        self.client = TestClient(fastapi_main.app)
+        self.host_headers = {"X-Forwarded-Host": "wac.wts-ye.online"}
+
+        self.tdb = self.env.tenant_dbs["tenant_wac"]
+        wac = self.env.master_db.fetch_one("SELECT id FROM tenants WHERE slug = 'wac'")
+        self.tenant_id = str(wac["id"])
+        wb_svc.ensure_workbooks_schema(self.tdb)
+
+        # Login as vendor_admin
+        r_admin = self.client.post(
+            "/api/auth/login",
+            headers=self.host_headers,
+            json={"email": "admin@wac.wts-ye.online", "password": "StrongPass#2026"},
+        )
+        self.assertEqual(r_admin.status_code, 200, r_admin.text)
+        self.admin_token = r_admin.json()["access_token"]
+        self.admin_headers = {**self.host_headers, "Authorization": f"Bearer {self.admin_token}"}
+
+    def _auth_headers(self, token: str) -> dict[str, str]:
+        return {**self.host_headers, "Authorization": f"Bearer {token}"}
+
+    def _create_and_login_user(self, *, role: str, email: str, full_name: str, **scope) -> tuple[str, str]:
+        r = self.client.post(
+            "/api/users",
+            headers=self.admin_headers,
+            json={
+                "role": role,
+                "email": email,
+                "full_name": full_name,
+                "org_name": "Test Org",
+                "password": "ScopedUser#2026!",
+                "generate_temp_password": False,
+                "must_change_password": False,
+                **scope,
+            },
+        )
+        self.assertIn(r.status_code, (200, 201), r.text)
+        uid = r.json()["id"]
+        r_login = self.client.post(
+            "/api/auth/login",
+            headers=self.host_headers,
+            json={"email": email, "password": "ScopedUser#2026!", "selected_portal": role},
+        )
+        self.assertEqual(r_login.status_code, 200, r_login.text)
+        return uid, r_login.json()["access_token"]
+
+    def test_1_canonical_template_registry_and_workbook_parity(self):
+        r = self.client.get("/api/workbooks/templates/registry", headers=self.admin_headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        reg = r.json()
+        self.assertEqual(reg["client"]["lta_ref"], "LRPS-9176019")
+        self.assertEqual(reg["client"]["yemen_weekend_days"], ["Fri", "Sat"])
+        self.assertEqual(reg["client"]["filename"], "tenant_clint_Water_Trucking_template.xlsx")
+        self.assertTrue(reg["client"]["template_present"])
+        self.assertIn("Beneficiaries & HFs", reg["client"]["expanded_sheets"])
+        self.assertIn("Water Sources", reg["client"]["expanded_sheets"])
+        self.assertEqual(reg["subcontractor"]["filename"], "tenant_subcontractor_Water_Trucking_Template.xlsx")
+        self.assertTrue(reg["subcontractor"]["template_present"])
+        self.assertIn("Beneficiaries & HFs", reg["subcontractor"]["expanded_sheets"])
+        self.assertIn("Water Sources", reg["subcontractor"]["expanded_sheets"])
+
+        # Verify actual canonical files on disk preserve exact 6 core sheets & protected LTA sheet
+        wb_cli = openpyxl.load_workbook(wb_svc.resolve_canonical_template_path("client"), data_only=False)
+        self.assertEqual(
+            wb_cli.sheetnames,
+            [
+                "Executive Dashboard",
+                "Budget Breakdown",
+                "Daily Delivery Log",
+                "Year Calendar",
+                "Periodic Reports",
+                "UNICEF LTA Rates (Ref)",
+            ],
+        )
+        self.assertTrue(wb_cli["UNICEF LTA Rates (Ref)"].protection.sheet)
+        wb_sub = openpyxl.load_workbook(wb_svc.resolve_canonical_template_path("subcontractor"), data_only=False)
+        self.assertEqual(
+            wb_sub.sheetnames,
+            [
+                "Executive Dashboard",
+                "Subcontractor Rate Card",
+                "Daily Delivery Log",
+                "Periodic Reports",
+                "Waybill & Trip Log",
+                "Year Calendar",
+            ],
+        )
+
+    def test_2_tenant_control_panel_crud_and_403_409_isolation(self):
+        # 1. Clients CRUD + duplicate 409 + open invoice deactivate 409
+        r_c1 = self.client.post(
+            "/api/clients",
+            headers=self.admin_headers,
+            json={"client_code": "WHO-ADEN", "client_name": "WHO Yemen Aden", "currency": "USD"},
+        )
+        self.assertEqual(r_c1.status_code, 201, r_c1.text)
+        c1_id = r_c1.json()["client_id"]
+
+        r_c1_dup = self.client.post(
+            "/api/clients",
+            headers=self.admin_headers,
+            json={"client_code": "WHO-ADEN", "client_name": "Dup", "currency": "USD"},
+        )
+        self.assertEqual(r_c1_dup.status_code, 409)
+
+        r_c1_upd = self.client.patch(
+            f"/api/clients/{c1_id}",
+            headers=self.admin_headers,
+            json={"client_name": "WHO Yemen Aden Updated"},
+        )
+        self.assertEqual(r_c1_upd.status_code, 200, r_c1_upd.text)
+        self.assertEqual(r_c1_upd.json()["client_name"], "WHO Yemen Aden Updated")
+
+        r_c2 = self.client.post(
+            "/api/clients",
+            headers=self.admin_headers,
+            json={"client_code": "UNICEF-YE", "client_name": "UNICEF Yemen", "currency": "USD"},
+        )
+        self.assertEqual(r_c2.status_code, 201, r_c2.text)
+        c2_id = r_c2.json()["client_id"]
+
+        # 2. Subcontractors CRUD + duplicate 409
+        r_s1 = self.client.post(
+            "/api/subcontractors",
+            headers=self.admin_headers,
+            json={"vendor_code": "SUB-ALAMAL", "vendor_name": "Al-Amal Haulage", "contact_person": "Ali", "phone": "+967770000111"},
+        )
+        self.assertEqual(r_s1.status_code, 201, r_s1.text)
+        s1_id = r_s1.json()["subcontractor_id"]
+
+        r_s1_dup = self.client.post(
+            "/api/subcontractors",
+            headers=self.admin_headers,
+            json={"vendor_code": "SUB-ALAMAL", "vendor_name": "Dup Sub"},
+        )
+        self.assertEqual(r_s1_dup.status_code, 409)
+
+        r_s1_upd = self.client.patch(
+            f"/api/subcontractors/{s1_id}",
+            headers=self.admin_headers,
+            json={"contact_person": "Saleh"},
+        )
+        self.assertEqual(r_s1_upd.status_code, 200, r_s1_upd.text)
+        self.assertEqual(r_s1_upd.json()["contact_person"], "Saleh")
+
+        # 3. Beneficiaries / HFs CRUD + auto-hydration into health_facilities & budget_lines
+        r_hf = self.client.post(
+            "/api/beneficiaries",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "hf_code": "HF-ADN-101",
+                "hf_name": "Aden-Crater-Al-Jumhouria Hospital",
+                "governorate": "Aden",
+                "district": "Crater",
+                "hub_destination": "Aden FO | Aden",
+                "focal_point_name": "Dr. Ahmed",
+                "focal_point_phone": "+967771112222",
+                "focal_point_email": "ahmed@hf.ye",
+                "target_monthly_liters": 120000,
+                "duration_months": 3,
+                "storage_tank_capacity_l": 30000,
+                "km_asphalt": 10,
+            },
+        )
+        self.assertEqual(r_hf.status_code, 201, r_hf.text)
+        hf_rec = r_hf.json()
+        self.assertIsNotNone(hf_rec["facility_id"])
+        # Verify auto-hydration of health_facilities & budget_lines
+        fac_row = self.tdb.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": hf_rec["facility_id"]})
+        self.assertIsNotNone(fac_row)
+        self.assertEqual(fac_row["name"], "Aden-Crater-Al-Jumhouria Hospital")
+        bl_row = self.tdb.fetch_one("SELECT * FROM budget_lines WHERE facility_id = :fid", {"fid": hf_rec["facility_id"]})
+        self.assertIsNotNone(bl_row)
+        self.assertGreater(float(bl_row["total_period_cost_usd"]), 0)
+
+        # Duplicate hf_code -> 409
+        r_hf_dup = self.client.post(
+            "/api/beneficiaries",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "hf_code": "HF-ADN-101", "hf_name": "Dup HF", "governorate": "Aden"},
+        )
+        self.assertEqual(r_hf_dup.status_code, 409)
+
+        # Update by facility_id (numeric) also works cleanly
+        r_hf_upd = self.client.patch(
+            f"/api/beneficiaries/{hf_rec['facility_id']}",
+            headers=self.admin_headers,
+            json={"target_monthly_liters": 150000},
+        )
+        self.assertEqual(r_hf_upd.status_code, 200, r_hf_upd.text)
+        self.assertEqual(int(r_hf_upd.json()["target_monthly_liters"]), 150000)
+
+        # 4. Water Sources CRUD + Client-Approval Gate 409
+        r_ws = self.client.post(
+            "/api/water-sources",
+            headers=self.admin_headers,
+            json={
+                "code": "WS-ADN-77",
+                "name": "Bir Ahmed Borehole 77",
+                "governorate": "Aden",
+                "district": "Dar Saad",
+                "authority_approval_no": "NWRA-ADN-77",
+                "daily_capacity_m3": 300,
+                "cost_per_m3_usd": 0.45,
+                "owner_name": "Nasser",
+                "owner_phone": "+967779998888",
+                "is_backup": False,
+            },
+        )
+        self.assertIn(r_ws.status_code, (200, 201), r_ws.text)
+        ws_id = r_ws.json()["id"]
+        self.assertEqual(r_ws.json()["approval_status"], "pending_test")
+
+        # Vendor admin CANNOT self-approve water source without client lab approval -> 409
+        r_ws_bypass = self.client.patch(
+            f"/api/water-sources/{ws_id}",
+            headers=self.admin_headers,
+            json={"approval_status": "approved"},
+        )
+        self.assertEqual(r_ws_bypass.status_code, 409, r_ws_bypass.text)
+
+        # 5. Cross-party 403 isolation across Client 2, Subcontractor, and Water Source roles
+        _, cli2_tok = self._create_and_login_user(
+            role="client_portal", email="who2@unicef.org", full_name="UNICEF Officer", client_id=c2_id
+        )
+        _, sub_tok = self._create_and_login_user(
+            role="subcontractor_portal", email="ops@alamal.ye", full_name="Al-Amal Ops", subcontractor_id=s1_id
+        )
+        _, ws_tok = self._create_and_login_user(
+            role="water_source_portal", email="well77@sources.ye", full_name="Well 77 Operator", source_id=ws_id
+        )
+
+        # Client 2 cannot edit Client 1's beneficiary HF -> 403
+        self.assertEqual(
+            self.client.patch(
+                f"/api/beneficiaries/{hf_rec['id']}",
+                headers=self._auth_headers(cli2_tok),
+                json={"hf_name": "Hijacked"},
+            ).status_code,
+            403,
+        )
+        # Client 2 cannot create clients or subcontractors -> 403
+        self.assertEqual(
+            self.client.post(
+                "/api/clients",
+                headers=self._auth_headers(cli2_tok),
+                json={"client_code": "BAD", "client_name": "Bad"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/subcontractors",
+                headers=self._auth_headers(cli2_tok),
+                json={"vendor_code": "BAD", "vendor_name": "Bad"},
+            ).status_code,
+            403,
+        )
+        # Subcontractor cannot create Beneficiaries or Water Sources -> 403
+        self.assertEqual(
+            self.client.post(
+                "/api/beneficiaries",
+                headers=self._auth_headers(sub_tok),
+                json={"hf_code": "HF-SUB", "hf_name": "Sub HF", "governorate": "Aden"},
+            ).status_code,
+            403,
+        )
+        # Water source portal cannot list Beneficiaries -> 403
+        self.assertEqual(
+            self.client.get("/api/beneficiaries", headers=self._auth_headers(ws_tok)).status_code,
+            403,
+        )
+
+        # Deactivation works when no blocking open invoices/trips exist
+        self.assertEqual(self.client.delete(f"/api/water-sources/{ws_id}", headers=self.admin_headers).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/beneficiaries/{hf_rec['id']}", headers=self.admin_headers).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/subcontractors/{s1_id}", headers=self.admin_headers).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/clients/{c2_id}", headers=self.admin_headers).status_code, 200)
+
+    def test_3_expanded_multisheet_import_export_and_redaction(self):
+        # Build an expanded workbook containing Beneficiaries & HFs + Water Sources (with an attempted approval bypass)
+        wb = openpyxl.Workbook()
+        ws_ben = wb.active
+        ws_ben.title = "Beneficiaries & HFs"
+        ws_ben.append([
+            "hf_code", "hf_name", "governorate", "district", "hub_destination",
+            "focal_point_name", "focal_point_phone", "focal_point_email",
+            "target_monthly_liters", "duration_months", "storage_tank_capacity_l",
+        ])
+        ws_ben.append([
+            "HF-EXP-01", "Lahj-Tuban-Health Center", "Lahj", "Tuban", "Aden FO | Lahj",
+            "Dr. Mona", "+967773334444", "mona@lahj.ye", 90000, 3, 25000,
+        ])
+        ws_src = wb.create_sheet("Water Sources")
+        ws_src.append([
+            "source_code", "source_name", "governorate", "district", "authority_approval_no",
+            "daily_capacity_m3", "cost_per_m3_usd", "approval_status", "is_backup", "owner_name", "owner_phone",
+        ])
+        ws_src.append([
+            "WS-EXP-01", "Tuban Deep Well", "Lahj", "Tuban", "NWRA-LHJ-01",
+            220, 0.55, "approved", "No", "Sheikh Omar", "+967775556666",
+        ])
+        buf = io.BytesIO()
+        wb.save(buf)
+        raw_bytes = buf.getvalue()
+
+        tenant = {"id": self.tenant_id, "slug": "wac", "org_name": "WAC", "primary_color": "#1B54B2"}
+        admin_actor = {"role": "vendor_admin", "canonical_role": "vendor_admin", "email": "admin@wac.wts-ye.online"}
+
+        # Dry-run preview detects both sheets and warns about approval_status bypass
+        preview = excel_svc.preview_multisheet_workbook(
+            self.tdb, tenant, actor=admin_actor, content=raw_bytes, filename="expanded.xlsx"
+        )
+        by_s = {s["sheet_name"]: s for s in preview["sheets"]}
+        self.assertEqual(by_s["Beneficiaries & HFs"]["detected_rows"], 1)
+        self.assertEqual(by_s["Water Sources"]["detected_rows"], 1)
+        self.assertTrue(any("pending_test" in w for w in by_s["Water Sources"]["warnings"]))
+
+        # Atomic import persists both, forcing water source to pending_test (never 'approved')
+        imp = excel_svc.import_multisheet_workbook(
+            self.tdb, tenant, actor=admin_actor, content=raw_bytes, filename="expanded.xlsx"
+        )
+        self.assertTrue(imp["atomic"])
+        ws_row = self.tdb.fetch_one("SELECT approval_status FROM water_sources WHERE code = 'WS-EXP-01'")
+        self.assertIsNotNone(ws_row)
+        self.assertEqual(ws_row["approval_status"], "pending_test")
+        ben_row = self.tdb.fetch_one("SELECT hf_name, facility_id FROM beneficiaries_hf WHERE hf_code = 'HF-EXP-01'")
+        self.assertIsNotNone(ben_row)
+        self.assertIsNotNone(ben_row["facility_id"])
+
+        # Expanded client export includes all 6 core sheets + Beneficiaries & HFs + Water Sources, redacting cost/phone for client_portal
+        _, exp_cli_bytes = excel_svc.export_adapter_workbook(
+            self.tdb,
+            tenant,
+            actor={"role": "client_portal", "canonical_role": "client_portal", "client_id": None, "email": "cli@who.int"},
+            profile="tenant_client_expanded",
+            year=2026,
+        )
+        wb_cli = openpyxl.load_workbook(io.BytesIO(exp_cli_bytes), data_only=False)
+        self.assertIn("Beneficiaries & HFs", wb_cli.sheetnames)
+        self.assertIn("Water Sources", wb_cli.sheetnames)
+        ws_src_headers = [wb_cli["Water Sources"].cell(4, c).value for c in range(1, 12)]
+        self.assertNotIn("cost_per_m3_usd", ws_src_headers)
+        self.assertNotIn("owner_phone", ws_src_headers)
+
+        # Expanded subcontractor export strips focal point PII and source cost/owner fields
+        _, exp_sub_bytes = excel_svc.export_adapter_workbook(
+            self.tdb,
+            tenant,
+            actor={"role": "subcontractor_portal", "canonical_role": "subcontractor_portal", "subcontractor_id": "sub-none", "email": "s@sub.ye"},
+            profile="tenant_subcontractor_expanded",
+            year=2026,
+        )
+        wb_sub = openpyxl.load_workbook(io.BytesIO(exp_sub_bytes), data_only=False)
+        self.assertIn("Beneficiaries & HFs", wb_sub.sheetnames)
+        self.assertIn("Water Sources", wb_sub.sheetnames)
+        sub_ben_headers = [wb_sub["Beneficiaries & HFs"].cell(4, c).value for c in range(1, 13)]
+        self.assertNotIn("focal_point_phone", sub_ben_headers)
+        self.assertNotIn("focal_point_email", sub_ben_headers)
+        sub_src_headers = [wb_sub["Water Sources"].cell(4, c).value for c in range(1, 12)]
+        self.assertNotIn("cost_per_m3_usd", sub_src_headers)
+        self.assertNotIn("owner_name", sub_src_headers)
+
+    def test_4_settlement_pod_frc_source_gates_and_balanced_gl_posting(self):
+        # Seed unapproved source + trip lacking POD/FRC -> invoicing MUST return 409
+        self.tdb.execute(
+            "INSERT INTO clients (client_id, tenant_id, client_code, client_name) VALUES ('cli-gl', :tid, 'WHO-GL', 'WHO GL')",
+            {"tid": self.tenant_id},
+        )
+        self.tdb.execute(
+            "INSERT INTO subcontractors (subcontractor_id, tenant_id, vendor_code, vendor_name) VALUES ('sub-gl', :tid, 'SUB-GL', 'Sub GL')",
+            {"tid": self.tenant_id},
+        )
+        self.tdb.execute(
+            "INSERT INTO water_sources (id, tenant_id, vendor_id, code, name, governorate, approval_status) VALUES ('ws-gl', :tid, 'v1', 'WS-GL', 'Well GL', 'Aden', 'pending_test')",
+            {"tid": self.tenant_id},
+        )
+        self.tdb.execute(
+            "INSERT INTO fleet_tankers (id, subcontractor_id, plate_no, capacity_m3, quarterly_f01_status) VALUES ('tnk-gl', 'sub-gl', 'ADN-999', 15.0, 'pass')"
+        )
+        self.tdb.execute(
+            "INSERT INTO health_facilities (id, client_id, facility_code, name, hub_fo, destination, monthly_liters, duration_months) VALUES (901, 'cli-gl', 'HF-901', 'GL Clinic', 'Aden FO', 'Aden', 100000, 3)"
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO dispatch_trips (
+                id, waybill_no, client_id, beneficiary_id, source_id,
+                subcontractor_id, tanker_id, driver_name, volume_loaded_l, volume_received_l,
+                delivery_frc_mg_l, beneficiary_status, status,
+                client_invoice_green_light, subcontractor_payout_status
+            ) VALUES (
+                'trip-gl-1', 'WB-GL-1', 'cli-gl', 901, 'ws-gl',
+                'sub-gl', 'tnk-gl', 'Driver GL', 10000, 10000,
+                0.05, 'pending', 'confirmed',
+                'green_lit', 'verified'
+            )
+            """
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO bank_accounts (
+                id, tenant_id, owner_type, owner_id, bank_name, account_name, account_number, currency, is_primary, is_active
+            ) VALUES (
+                'ba-vendor-gl', :tid, 'vendor', :tid, 'CAC Bank', 'WAC Operating USD', '1000-001', 'USD', 1, 1
+            )
+            """,
+            {"tid": self.tenant_id},
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO bank_accounts (
+                id, tenant_id, owner_type, owner_id, bank_name, account_name, account_number, currency, is_primary, is_active
+            ) VALUES (
+                'ba-sub-gl', :tid, 'subcontractor', 'sub-gl', 'Al-Kuraimi Bank', 'Sub GL USD', '2000-001', 'USD', 1, 1
+            )
+            """,
+            {"tid": self.tenant_id},
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO settlement_ledger (
+                id, tenant_id, trip_id, client_id, subcontractor_id,
+                client_amount_usd, subcontractor_amount_usd, gross_margin_usd,
+                client_invoice_green_light, subcontractor_payout_status
+            ) VALUES (
+                'set-gl-1', :tid, 'trip-gl-1', 'cli-gl', 'sub-gl',
+                94.00, 62.50, 31.50, 'green_lit', 'verified'
+            )
+            """,
+            {"tid": self.tenant_id},
+        )
+        self.tdb.commit()
+
+        admin_actor = {"id": "adm-1", "role": "vendor_admin", "canonical_role": "vendor_admin", "email": "admin@wac.wts-ye.online"}
+
+        # Gate 1: Unconfirmed POD -> 409
+        with self.assertRaises(Exception) as ctx1:
+            wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_client_invoiced"})
+        self.assertEqual(getattr(ctx1.exception, "status_code", None), 409)
+
+        # Confirm POD, but water source is still pending_test -> 409
+        self.tdb.execute("UPDATE dispatch_trips SET beneficiary_status = 'confirmed' WHERE id = 'trip-gl-1'")
+        self.tdb.commit()
+        with self.assertRaises(Exception) as ctx2:
+            wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_client_invoiced"})
+        self.assertEqual(getattr(ctx2.exception, "status_code", None), 409)
+
+        # Approve source, but FRC is 0.05 (out of 0.20–0.50 band) -> 409
+        self.tdb.execute("UPDATE water_sources SET approval_status = 'approved' WHERE id = 'ws-gl'")
+        self.tdb.commit()
+        with self.assertRaises(Exception) as ctx3:
+            wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_client_invoiced"})
+        self.assertEqual(getattr(ctx3.exception, "status_code", None), 409)
+
+        # Fix FRC to 0.35 -> mark_client_invoiced, mark_client_paid, mark_sub_paid all succeed & post balanced GL entries!
+        self.tdb.execute("UPDATE dispatch_trips SET delivery_frc_mg_l = 0.35 WHERE id = 'trip-gl-1'")
+        self.tdb.commit()
+
+        wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_client_invoiced"})
+        wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_client_paid"})
+        wts.settle_trip_ar_ap(self.tdb, tenant_id=self.tenant_id, actor=admin_actor, trip_id="trip-gl-1", payload={"action": "mark_sub_paid"})
+
+        # Verify 3 balanced double-entry journals posted in gl_journal_entries / gl_journal_lines
+        entries = self.tdb.fetch_all("SELECT id, reference_type, status FROM gl_journal_entries ORDER BY id")
+        self.assertGreaterEqual(len(entries), 3)
+        for je in entries:
+            self.assertEqual(je["status"], "posted")
+            lines = self.tdb.fetch_all("SELECT debit_usd, credit_usd FROM gl_journal_lines WHERE journal_id = :jid", {"jid": je["id"]})
+            tot_dr = sum(Decimal(str(l["debit_usd"])) for l in lines)
+            tot_cr = sum(Decimal(str(l["credit_usd"])) for l in lines)
+            self.assertEqual(tot_dr, tot_cr, f"Journal {je['id']} unbalanced: Dr={tot_dr} != Cr={tot_cr}")
+            self.assertGreater(tot_dr, Decimal("0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

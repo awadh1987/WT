@@ -430,9 +430,36 @@ CREATE TABLE IF NOT EXISTS water_sources (
             'pending_test', 'pending_client_approval', 'approved', 'suspended', 'rejected'
         )),
     is_backup BOOLEAN NOT NULL DEFAULT FALSE,
+    deleted_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, code)
 );
+
+CREATE TABLE IF NOT EXISTS beneficiaries_hf (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL,
+    client_id UUID REFERENCES clients(client_id) ON DELETE RESTRICT,
+    facility_id INT UNIQUE REFERENCES health_facilities(id) ON DELETE SET NULL,
+    hf_code VARCHAR(64) NOT NULL,
+    hf_name VARCHAR(255) NOT NULL,
+    governorate VARCHAR(128) NOT NULL DEFAULT '',
+    district VARCHAR(128),
+    hub_destination VARCHAR(200) NOT NULL DEFAULT '',
+    focal_point_name VARCHAR(150),
+    focal_point_phone VARCHAR(64),
+    focal_point_email VARCHAR(255),
+    target_monthly_liters INT NOT NULL DEFAULT 100000 CHECK (target_monthly_liters > 0),
+    duration_months INT NOT NULL DEFAULT 3 CHECK (duration_months > 0),
+    storage_tank_capacity_l INT DEFAULT 20000 CHECK (storage_tank_capacity_l IS NULL OR storage_tank_capacity_l >= 0),
+    status VARCHAR(24) NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'inactive', 'suspended')),
+    deleted_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, hf_code)
+);
+CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status);
 
 CREATE TABLE IF NOT EXISTS water_quality_tests (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

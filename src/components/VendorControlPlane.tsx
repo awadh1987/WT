@@ -28,12 +28,16 @@ import {
   AccessAuditLog,
   BankAccount,
   CapaIncident,
+  Client,
   DispatchTrip,
+  HealthFacility,
   PortalInviteLink,
   SettlementLedgerEntry,
+  Subcontractor,
   TenantUser,
   TenantUserStatus,
   TenantWorkspaceData,
+  WaterSource,
   WtsPortalRole,
 } from '../types/erp';
 import {
@@ -56,21 +60,84 @@ import { ActionButton } from './ActionButton';
 
 type ControlTab =
   | 'pipeline'
+  | 'clients'
+  | 'subcontractors'
+  | 'beneficiaries'
+  | 'sources'
   | 'users'
   | 'invites'
   | 'media'
-  | 'sources'
   | 'dispatch'
   | 'capa'
   | 'settlements'
   | 'audit';
 
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
+import { LTA_RATES_28 } from '../data/phase1Schema';
+
+export interface ClientCrudPayload {
+  clientCode: string;
+  clientName: string;
+  currency: string;
+  defaultFrcMinPpm: number;
+  defaultFrcMaxPpm: number;
+  status?: 'active' | 'inactive';
+}
+
+export interface SubcontractorCrudPayload {
+  vendorCode: string;
+  vendorName: string;
+  contactPerson: string;
+  phone: string;
+  taxId?: string;
+  status?: 'active' | 'inactive' | 'suspended';
+}
+
+export interface BeneficiaryHfCrudPayload {
+  clientId?: string;
+  hfCode: string;
+  hfName: string;
+  governorate: string;
+  district?: string;
+  hubDestination?: string;
+  focalPointName?: string;
+  focalPointPhone?: string;
+  focalPointEmail?: string;
+  targetMonthlyLiters: number;
+  durationMonths: number;
+  storageTankCapacityL?: number;
+  status?: 'active' | 'inactive';
+}
+
+export interface WaterSourceCrudPayload {
+  code: string;
+  name: string;
+  governorate: string;
+  district?: string;
+  authorityApprovalNo?: string;
+  dailyCapacityM3: number;
+  costPerM3Usd: number;
+  ownerName?: string;
+  ownerPhone?: string;
+  isBackup: boolean;
+}
 
 interface VendorControlPlaneProps {
   workspace: TenantWorkspaceData;
   isWriteBlocked: boolean;
   onOpenExcelAdapter?: (profile: WorkbookAdapterProfile) => void;
+  onCreateClient?: (payload: ClientCrudPayload) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateClient?: (clientId: string, payload: Partial<ClientCrudPayload>) => Promise<{ ok: boolean; error?: string }>;
+  onDeactivateClient?: (clientId: string) => Promise<{ ok: boolean; error?: string }>;
+  onCreateSubcontractor?: (payload: SubcontractorCrudPayload) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateSubcontractor?: (subcontractorId: string, payload: Partial<SubcontractorCrudPayload>) => Promise<{ ok: boolean; error?: string }>;
+  onDeactivateSubcontractor?: (subcontractorId: string) => Promise<{ ok: boolean; error?: string }>;
+  onCreateBeneficiaryHf?: (payload: BeneficiaryHfCrudPayload) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateBeneficiaryHf?: (facilityId: number, payload: Partial<BeneficiaryHfCrudPayload>) => Promise<{ ok: boolean; error?: string }>;
+  onDeactivateBeneficiaryHf?: (facilityId: number) => Promise<{ ok: boolean; error?: string }>;
+  onCreateWaterSource?: (payload: WaterSourceCrudPayload) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateWaterSource?: (sourceId: string, payload: Partial<WaterSourceCrudPayload>) => Promise<{ ok: boolean; error?: string }>;
+  onDeactivateWaterSource?: (sourceId: string) => Promise<{ ok: boolean; error?: string }>;
   onCreateUser: (payload: {
     role: WtsPortalRole;
     fullName: string;
@@ -158,6 +225,18 @@ export function VendorControlPlane({
   workspace,
   isWriteBlocked,
   onOpenExcelAdapter,
+  onCreateClient,
+  onUpdateClient,
+  onDeactivateClient,
+  onCreateSubcontractor,
+  onUpdateSubcontractor,
+  onDeactivateSubcontractor,
+  onCreateBeneficiaryHf,
+  onUpdateBeneficiaryHf,
+  onDeactivateBeneficiaryHf,
+  onCreateWaterSource,
+  onUpdateWaterSource,
+  onDeactivateWaterSource,
   onCreateUser,
   onToggleUserActive,
   onUpdateUserRoleScope,
@@ -209,6 +288,50 @@ export function VendorControlPlane({
   const [auditModalUser, setAuditModalUser] = useState<TenantUser | null>(null);
   const [userAuditLogs, setUserAuditLogs] = useState<AccessAuditLog[]>([]);
   const [userAuditLoading, setUserAuditLoading] = useState(false);
+
+  // Client CRUD form state
+  const [editingClient, setEditingClient] = useState<Client | null>(null);
+  const [clCode, setClCode] = useState('');
+  const [clName, setClName] = useState('');
+  const [clCurrency, setClCurrency] = useState('USD');
+  const [clFrcMin, setClFrcMin] = useState('0.20');
+  const [clFrcMax, setClFrcMax] = useState('0.50');
+
+  // Subcontractor CRUD form state
+  const [editingSub, setEditingSub] = useState<Subcontractor | null>(null);
+  const [subCode, setSubCode] = useState('');
+  const [subName, setSubName] = useState('');
+  const [subContact, setSubContact] = useState('');
+  const [subPhone, setSubPhone] = useState('');
+  const [subTaxId, setSubTaxId] = useState('');
+
+  // Beneficiary / HF CRUD form state
+  const [editingHf, setEditingHf] = useState<HealthFacility | null>(null);
+  const [hfCode, setHfCode] = useState('');
+  const [hfName, setHfName] = useState('');
+  const [hfClientId, setHfClientId] = useState(workspace.clients[0]?.clientId ?? '');
+  const [hfGov, setHfGov] = useState('Aden');
+  const [hfDistrict, setHfDistrict] = useState('');
+  const [hfHubDest, setHfHubDest] = useState('Aden FO | Aden');
+  const [hfFocalName, setHfFocalName] = useState('');
+  const [hfFocalPhone, setHfFocalPhone] = useState('');
+  const [hfFocalEmail, setHfFocalEmail] = useState('');
+  const [hfMonthlyLiters, setHfMonthlyLiters] = useState('100000');
+  const [hfDurationMonths, setHfDurationMonths] = useState('3');
+  const [hfTankCapacity, setHfTankCapacity] = useState('20000');
+
+  // Water Source CRUD form state
+  const [editingSource, setEditingSource] = useState<WaterSource | null>(null);
+  const [wsCode, setWsCode] = useState('');
+  const [wsName, setWsName] = useState('');
+  const [wsGov, setWsGov] = useState('Aden');
+  const [wsDistrict, setWsDistrict] = useState('');
+  const [wsPermit, setWsPermit] = useState('');
+  const [wsCapacity, setWsCapacity] = useState('250');
+  const [wsCost, setWsCost] = useState('0.45');
+  const [wsOwner, setWsOwner] = useState('');
+  const [wsOwnerPhone, setWsOwnerPhone] = useState('');
+  const [wsIsBackup, setWsIsBackup] = useState(false);
 
   // Quick Dispatch state
   const sources = workspace.waterSources ?? [];
@@ -511,24 +634,236 @@ export function VendorControlPlane({
     });
   }
 
+  async function handleClientSubmit(e: FormEvent) {
+    e.preventDefault();
+    await runLocked('crud-client', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
+        return;
+      }
+      const payload: ClientCrudPayload = {
+        clientCode: clCode.trim().toUpperCase(),
+        clientName: clName.trim(),
+        currency: clCurrency,
+        defaultFrcMinPpm: Number(clFrcMin) || 0.2,
+        defaultFrcMaxPpm: Number(clFrcMax) || 0.5,
+      };
+      const res = editingClient
+        ? await onUpdateClient?.(editingClient.clientId, payload)
+        : await onCreateClient?.(payload);
+      if (res?.ok) {
+        setFeedback({
+          kind: 'ok',
+          text: t(editingClient ? 'vcp.clients.updated' : 'vcp.clients.created', { code: payload.clientCode }),
+        });
+        setEditingClient(null);
+        setClCode('');
+        setClName('');
+        setClCurrency('USD');
+        setClFrcMin('0.20');
+        setClFrcMax('0.50');
+      } else {
+        setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleToggleClientStatus(c: Client) {
+    await runLocked(`client-status:${c.clientId}`, async () => {
+      setFeedback(null);
+      if (c.status === 'active') {
+        const res = await onDeactivateClient?.(c.clientId);
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.clients.deactivated', { code: c.clientCode }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      } else {
+        const res = await onUpdateClient?.(c.clientId, { status: 'active' });
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.clients.activated', { code: c.clientCode }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleSubcontractorSubmit(e: FormEvent) {
+    e.preventDefault();
+    await runLocked('crud-subcontractor', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
+        return;
+      }
+      const payload: SubcontractorCrudPayload = {
+        vendorCode: subCode.trim().toUpperCase(),
+        vendorName: subName.trim(),
+        contactPerson: subContact.trim(),
+        phone: subPhone.trim(),
+        taxId: subTaxId.trim(),
+      };
+      const res = editingSub
+        ? await onUpdateSubcontractor?.(editingSub.subcontractorId, payload)
+        : await onCreateSubcontractor?.(payload);
+      if (res?.ok) {
+        setFeedback({
+          kind: 'ok',
+          text: t(editingSub ? 'vcp.subs.updated' : 'vcp.subs.created', { code: payload.vendorCode }),
+        });
+        setEditingSub(null);
+        setSubCode('');
+        setSubName('');
+        setSubContact('');
+        setSubPhone('');
+        setSubTaxId('');
+      } else {
+        setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleToggleSubStatus(s: Subcontractor) {
+    await runLocked(`sub-status:${s.subcontractorId}`, async () => {
+      setFeedback(null);
+      if (s.status === 'active') {
+        const res = await onDeactivateSubcontractor?.(s.subcontractorId);
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.subs.deactivated', { code: s.vendorCode }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      } else {
+        const res = await onUpdateSubcontractor?.(s.subcontractorId, { status: 'active' });
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.subs.activated', { code: s.vendorCode }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleBeneficiarySubmit(e: FormEvent) {
+    e.preventDefault();
+    await runLocked('crud-beneficiary', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
+        return;
+      }
+      const payload: BeneficiaryHfCrudPayload = {
+        clientId: hfClientId || workspace.clients[0]?.clientId,
+        hfCode: hfCode.trim().toUpperCase(),
+        hfName: hfName.trim(),
+        governorate: hfGov.trim() || 'Aden',
+        district: hfDistrict.trim(),
+        hubDestination: hfHubDest,
+        focalPointName: hfFocalName.trim(),
+        focalPointPhone: hfFocalPhone.trim(),
+        focalPointEmail: hfFocalEmail.trim(),
+        targetMonthlyLiters: Math.max(0, Number(hfMonthlyLiters) || 100000),
+        durationMonths: Math.max(1, Number(hfDurationMonths) || 3),
+        storageTankCapacityL: Math.max(0, Number(hfTankCapacity) || 20000),
+      };
+      const res = editingHf
+        ? await onUpdateBeneficiaryHf?.(editingHf.id, payload)
+        : await onCreateBeneficiaryHf?.(payload);
+      if (res?.ok) {
+        setFeedback({
+          kind: 'ok',
+          text: t(editingHf ? 'vcp.beneficiaries.updated' : 'vcp.beneficiaries.created', { name: payload.hfName }),
+        });
+        setEditingHf(null);
+        setHfCode('');
+        setHfName('');
+        setHfDistrict('');
+        setHfFocalName('');
+        setHfFocalPhone('');
+        setHfFocalEmail('');
+      } else {
+        setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleToggleHfStatus(f: HealthFacility) {
+    await runLocked(`hf-status:${f.id}`, async () => {
+      setFeedback(null);
+      if (f.isActive) {
+        const res = await onDeactivateBeneficiaryHf?.(f.id);
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.beneficiaries.deactivated', { name: f.name }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      } else {
+        const res = await onUpdateBeneficiaryHf?.(f.id, { status: 'active' });
+        if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.beneficiaries.updated', { name: f.name }) });
+        else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleWaterSourceSubmit(e: FormEvent) {
+    e.preventDefault();
+    await runLocked('crud-water-source', async () => {
+      setFeedback(null);
+      if (isWriteBlocked) {
+        setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
+        return;
+      }
+      const payload: WaterSourceCrudPayload = {
+        code: wsCode.trim().toUpperCase(),
+        name: wsName.trim(),
+        governorate: wsGov.trim() || 'Aden',
+        district: wsDistrict.trim(),
+        authorityApprovalNo: wsPermit.trim(),
+        dailyCapacityM3: Math.max(0, Number(wsCapacity) || 0),
+        costPerM3Usd: Math.max(0, Number(wsCost) || 0),
+        ownerName: wsOwner.trim(),
+        ownerPhone: wsOwnerPhone.trim(),
+        isBackup: wsIsBackup,
+      };
+      const res = editingSource
+        ? await onUpdateWaterSource?.(editingSource.id, payload)
+        : await onCreateWaterSource?.(payload);
+      if (res?.ok) {
+        setFeedback({
+          kind: 'ok',
+          text: t(editingSource ? 'vcp.sources.updated' : 'vcp.sources.created', { code: payload.code }),
+        });
+        setEditingSource(null);
+        setWsCode('');
+        setWsName('');
+        setWsDistrict('');
+        setWsPermit('');
+        setWsOwner('');
+        setWsOwnerPhone('');
+        setWsIsBackup(false);
+      } else {
+        setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleSuspendSource(s: WaterSource) {
+    await runLocked(`suspend-source:${s.id}`, async () => {
+      setFeedback(null);
+      const res = await onDeactivateWaterSource?.(s.id);
+      if (res?.ok) setFeedback({ kind: 'ok', text: t('vcp.sources.deactivated', { code: s.code }) });
+      else setFeedback({ kind: 'err', text: res?.error ?? t('feedback.error') });
+    });
+  }
+
   const pipelineStages = [
-    { label: 'Client LTAs', count: workspace.contracts.length, sub: `${workspace.clients.length} clients`, icon: Building2 },
-    { label: 'Approved Sources', count: approvedSources.length, sub: `of ${sources.length} wells`, icon: Droplets },
-    { label: 'Ready Tankers', count: fleetStats.total - fleetStats.expiredF01, sub: `${fleetStats.backupRatioPct}% backup`, icon: Truck },
-    { label: 'Active Dispatches', count: trips.length, sub: `${trips.filter((t) => t.beneficiaryStatus === 'pending').length} pending`, icon: FlaskConical },
-    { label: 'Green-Lit AR', count: greenLitTrips.length, sub: `$${totalArUsd.toFixed(0)}`, icon: CheckCircle2 },
-    { label: 'Bank Settlements', count: settlements.length, sub: `Margin $${totalMarginUsd.toFixed(0)}`, icon: Banknote },
+    { label: t('vcp.pipeline.clientLtas'), count: workspace.contracts.length, sub: `${workspace.clients.length}`, icon: Building2 },
+    { label: t('vcp.pipeline.approvedSources'), count: approvedSources.length, sub: `${approvedSources.length} / ${sources.length}`, icon: Droplets },
+    { label: t('vcp.pipeline.readyTankers'), count: fleetStats.total - fleetStats.expiredF01, sub: `${fleetStats.backupRatioPct}%`, icon: Truck },
+    { label: t('vcp.pipeline.activeDispatches'), count: trips.length, sub: `${trips.filter((tr) => tr.beneficiaryStatus === 'pending').length}`, icon: FlaskConical },
+    { label: t('vcp.pipeline.greenLitAr'), count: greenLitTrips.length, sub: `$${totalArUsd.toFixed(0)}`, icon: CheckCircle2 },
+    { label: t('vcp.pipeline.bankSettlements'), count: settlements.length, sub: `$${totalMarginUsd.toFixed(0)}`, icon: Banknote },
   ];
 
   const tabs: { id: ControlTab; label: string }[] = [
     { id: 'pipeline', label: t('vcp.tab.pipeline') },
+    { id: 'clients', label: `${t('vcp.tab.clients')} (${workspace.clients.length})` },
+    { id: 'subcontractors', label: `${t('vcp.tab.subcontractors')} (${workspace.subcontractors.length})` },
+    { id: 'beneficiaries', label: `${t('vcp.tab.beneficiaries')} (${workspace.facilities.length})` },
+    { id: 'sources', label: `${t('vcp.tab.sources')} (${sources.length})` },
     { id: 'users', label: `${t('vcp.tab.users')} (${users.length})` },
     { id: 'invites', label: `${t('vcp.tab.invites')} (${portalInvites.length})` },
-    { id: 'media', label: `${t('vcp.tab.media')} (${mediaAssets.length})` },
-    { id: 'sources', label: `${t('vcp.tab.sources')} (${sources.length})` },
     { id: 'dispatch', label: `${t('vcp.tab.dispatch')} (${trips.length})` },
     { id: 'capa', label: `${t('vcp.tab.capa')} (${openCapas.length})` },
     { id: 'settlements', label: `${t('vcp.tab.settlements')} (${settlements.length})` },
+    { id: 'media', label: `${t('vcp.tab.media')} (${mediaAssets.length})` },
     { id: 'audit', label: `${t('vcp.tab.audit')} (${auditLogs.length})` },
   ];
 
@@ -554,7 +889,7 @@ export function VendorControlPlane({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-[#0F172A] hover:border-slate-500 text-xs text-slate-200 whitespace-nowrap"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-              Excel Adapters (v9_2 / v1_2)
+              {t('vcp.btn.excelAdapters')}
             </button>
           )}
           {openCapas.length > 0 && (
@@ -564,7 +899,7 @@ export function VendorControlPlane({
               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-red-800/80 bg-red-950/50 text-xs text-red-200 whitespace-nowrap"
             >
               <ShieldAlert className="w-4 h-4" aria-hidden="true" />
-              {openCapas.length} Open CAPA (48h SLA)
+              {t('vcp.btn.openCapaBadge', { count: String(openCapas.length) })}
             </button>
           )}
         </div>
@@ -639,34 +974,613 @@ export function VendorControlPlane({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1">
-              <div className="text-xs text-slate-400">Prime Vendor Gross Margin</div>
-              <div className="text-3xl font-semibold text-emerald-300 tabular-nums">
+            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1 text-start">
+              <div className="text-xs text-slate-400">{t('vcp.pipeline.grossMarginTitle')}</div>
+              <div className="text-3xl font-semibold text-emerald-300 tabular-nums dir-ltr text-start">
                 ${totalMarginUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
-              <div className="text-[11px] text-slate-500">
+              <div className="text-[11px] text-slate-500 dir-ltr text-start">
                 AR ${totalArUsd.toFixed(2)} − AP ${totalApUsd.toFixed(2)}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1">
-              <div className="text-xs text-slate-400">Backup Fleet Compliance</div>
+            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1 text-start">
+              <div className="text-xs text-slate-400">{t('vcp.pipeline.backupFleetTitle')}</div>
               <div className="text-3xl font-semibold text-slate-50 tabular-nums">
                 {fleetStats.backupRatioPct}%
               </div>
               <div className="text-[11px] text-slate-500">
-                {fleetStats.backup} backup of {fleetStats.total} tankers (Target ≥ 25%)
+                {t('vcp.pipeline.backupFleetSub', { backup: String(fleetStats.backup), total: String(fleetStats.total) })}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1">
-              <div className="text-xs text-slate-400">Firewall Denials Logged</div>
+            <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-1 text-start">
+              <div className="text-xs text-slate-400">{t('vcp.pipeline.firewallDenialsTitle')}</div>
               <div className="text-3xl font-semibold text-amber-300 tabular-nums">
                 {deniedAuditCount}
               </div>
               <div className="text-[11px] text-slate-500">
-                Zero-knowledge IDOR attempts blocked in audit log
+                {t('vcp.pipeline.firewallDenialsSub')}
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TAB: Clients Directory CRUD */}
+      {tab === 'clients' && (
+        <div className="space-y-6">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {editingClient ? t('vcp.clients.editTitle') : t('vcp.clients.addTitle')}
+                </h3>
+                <p className="text-xs text-slate-400">{t('vcp.clients.subtitle')}</p>
+              </div>
+              {editingClient && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingClient(null);
+                    setClCode('');
+                    setClName('');
+                  }}
+                  className="px-2.5 py-1 rounded border border-slate-700 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+              )}
+            </div>
+            <form onSubmit={handleClientSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.clients.code')}</label>
+                <input
+                  required
+                  dir="ltr"
+                  value={clCode}
+                  onChange={(e) => setClCode(e.target.value)}
+                  placeholder="WHO-YE"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-4 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.clients.name')}</label>
+                <input
+                  required
+                  value={clName}
+                  onChange={(e) => setClName(e.target.value)}
+                  placeholder="World Health Organization Yemen"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.clients.currency')}</label>
+                <select
+                  value={clCurrency}
+                  onChange={(e) => setClCurrency(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                >
+                  <option value="USD">USD</option>
+                  <option value="YER">YER</option>
+                  <option value="SAR">SAR</option>
+                </select>
+              </div>
+              <div className="md:col-span-1 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.clients.frcMin')}</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="5"
+                  value={clFrcMin}
+                  onChange={(e) => setClFrcMin(e.target.value)}
+                  className="w-full px-2 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-1 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.clients.frcMax')}</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="5"
+                  value={clFrcMax}
+                  onChange={(e) => setClFrcMax(e.target.value)}
+                  className="w-full px-2 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 flex items-end">
+                <ActionButton
+                  type="submit"
+                  disabled={isWriteBlocked}
+                  loading={isLocked('crud-client')}
+                  className="w-full py-2 px-3 rounded font-medium text-white"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  {editingClient ? t('common.save') : t('vcp.clients.addBtn')}
+                </ActionButton>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 text-start">
+              <h3 className="text-sm font-semibold text-slate-100">
+                {t('vcp.clients.title')} ({workspace.clients.length})
+              </h3>
+            </div>
+            {workspace.clients.length === 0 ? (
+              <div className="p-6 text-xs text-slate-400 text-start">{t('vcp.clients.empty')}</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-start text-xs">
+                  <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.clients.code')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.clients.name')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.clients.currency')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.clients.frcMin')} / {t('vcp.clients.frcMax')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.common.status')}</th>
+                      <th className="py-2.5 px-4 font-medium text-end">{t('vcp.common.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {workspace.clients.map((c) => (
+                      <tr key={c.clientId} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-mono text-sky-300 dir-ltr text-start">{c.clientCode}</td>
+                        <td className="py-2.5 px-4 text-slate-100 font-medium">{c.clientName}</td>
+                        <td className="py-2.5 px-4 font-mono text-slate-300">{c.currency}</td>
+                        <td className="py-2.5 px-4 tabular-nums text-slate-300 dir-ltr text-start">
+                          {c.defaultFrcMinPpm.toFixed(2)} – {c.defaultFrcMaxPpm.toFixed(2)} mg/L
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <span className={`px-2 py-0.5 rounded text-[10px] border ${c.status === 'active' ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70' : 'bg-slate-800 text-slate-400 border-slate-700'}`}>
+                            {c.status === 'active' ? t('vcp.common.active') : t('vcp.common.inactive')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-end">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked}
+                              onClick={() => {
+                                setEditingClient(c);
+                                setClCode(c.clientCode);
+                                setClName(c.clientName);
+                                setClCurrency(c.currency);
+                                setClFrcMin(String(c.defaultFrcMinPpm));
+                                setClFrcMax(String(c.defaultFrcMaxPpm));
+                              }}
+                              className="px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[11px]"
+                            >
+                              {t('vcp.common.edit')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked || isLocked(`client-status:${c.clientId}`)}
+                              onClick={() => void handleToggleClientStatus(c)}
+                              className={`px-2 py-1 rounded border text-[11px] ${c.status === 'active' ? 'border-amber-700/80 text-amber-200 hover:bg-amber-950/40' : 'border-emerald-700/80 text-emerald-200 hover:bg-emerald-950/40'}`}
+                            >
+                              {c.status === 'active' ? t('vcp.common.deactivate') : t('vcp.common.activate')}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB: Subcontractors Directory CRUD */}
+      {tab === 'subcontractors' && (
+        <div className="space-y-6">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {editingSub ? t('vcp.subs.editTitle') : t('vcp.subs.addTitle')}
+                </h3>
+                <p className="text-xs text-slate-400">{t('vcp.subs.subtitle')}</p>
+              </div>
+              {editingSub && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingSub(null);
+                    setSubCode('');
+                    setSubName('');
+                    setSubContact('');
+                    setSubPhone('');
+                    setSubTaxId('');
+                  }}
+                  className="px-2.5 py-1 rounded border border-slate-700 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+              )}
+            </div>
+            <form onSubmit={handleSubcontractorSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.subs.code')}</label>
+                <input
+                  required
+                  dir="ltr"
+                  value={subCode}
+                  onChange={(e) => setSubCode(e.target.value)}
+                  placeholder="SUB-ADEN-02"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.subs.name')}</label>
+                <input
+                  required
+                  value={subName}
+                  onChange={(e) => setSubName(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.subs.contact')}</label>
+                <input
+                  value={subContact}
+                  onChange={(e) => setSubContact(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.subs.phone')}</label>
+                <input
+                  dir="ltr"
+                  value={subPhone}
+                  onChange={(e) => setSubPhone(e.target.value)}
+                  placeholder="+967-770-000000"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-1 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.subs.taxId')}</label>
+                <input
+                  dir="ltr"
+                  value={subTaxId}
+                  onChange={(e) => setSubTaxId(e.target.value)}
+                  className="w-full px-2 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-2 flex items-end">
+                <ActionButton
+                  type="submit"
+                  disabled={isWriteBlocked}
+                  loading={isLocked('crud-subcontractor')}
+                  className="w-full py-2 px-3 rounded font-medium text-white"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  {editingSub ? t('common.save') : t('vcp.subs.addBtn')}
+                </ActionButton>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 text-start">
+              <h3 className="text-sm font-semibold text-slate-100">
+                {t('vcp.subs.title')} ({workspace.subcontractors.length})
+              </h3>
+            </div>
+            {workspace.subcontractors.length === 0 ? (
+              <div className="p-6 text-xs text-slate-400 text-start">{t('vcp.subs.empty')}</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-start text-xs">
+                  <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.subs.code')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.subs.name')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.subs.contact')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.subs.phone')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.common.status')}</th>
+                      <th className="py-2.5 px-4 font-medium text-end">{t('vcp.common.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {workspace.subcontractors.map((s) => (
+                      <tr key={s.subcontractorId} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-mono text-amber-300 dir-ltr text-start">{s.vendorCode}</td>
+                        <td className="py-2.5 px-4 text-slate-100 font-medium">{s.vendorName}</td>
+                        <td className="py-2.5 px-4 text-slate-300">{s.contactPerson || '—'}</td>
+                        <td className="py-2.5 px-4 font-mono text-slate-400 dir-ltr text-start">{s.phone || '—'}</td>
+                        <td className="py-2.5 px-4">
+                          <span className={`px-2 py-0.5 rounded text-[10px] border ${s.status === 'active' ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70' : 'bg-slate-800 text-slate-400 border-slate-700'}`}>
+                            {s.status === 'active' ? t('vcp.common.active') : t('vcp.common.inactive')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-end">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked}
+                              onClick={() => {
+                                setEditingSub(s);
+                                setSubCode(s.vendorCode);
+                                setSubName(s.vendorName);
+                                setSubContact(s.contactPerson || '');
+                                setSubPhone(s.phone || '');
+                                setSubTaxId(s.taxId || '');
+                              }}
+                              className="px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[11px]"
+                            >
+                              {t('vcp.common.edit')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked || isLocked(`sub-status:${s.subcontractorId}`)}
+                              onClick={() => void handleToggleSubStatus(s)}
+                              className={`px-2 py-1 rounded border text-[11px] ${s.status === 'active' ? 'border-amber-700/80 text-amber-200 hover:bg-amber-950/40' : 'border-emerald-700/80 text-emerald-200 hover:bg-emerald-950/40'}`}
+                            >
+                              {s.status === 'active' ? t('vcp.common.deactivate') : t('vcp.common.activate')}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB: Beneficiaries / Health Facilities CRUD (Auto-Hydrates 365-Day Matrix & Rate Cards) */}
+      {tab === 'beneficiaries' && (
+        <div className="space-y-6">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {editingHf ? t('vcp.beneficiaries.editTitle') : t('vcp.beneficiaries.addTitle')}
+                </h3>
+                <p className="text-xs text-slate-400">{t('vcp.beneficiaries.subtitle')}</p>
+              </div>
+              {editingHf && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingHf(null);
+                    setHfCode('');
+                    setHfName('');
+                  }}
+                  className="px-2.5 py-1 rounded border border-slate-700 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+              )}
+            </div>
+            <form onSubmit={handleBeneficiarySubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.hfCode')}</label>
+                <input
+                  required
+                  dir="ltr"
+                  value={hfCode}
+                  onChange={(e) => setHfCode(e.target.value)}
+                  placeholder="HF-ADEN-05"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-4 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.hfName')}</label>
+                <input
+                  required
+                  value={hfName}
+                  onChange={(e) => setHfName(e.target.value)}
+                  placeholder="Aden-Crater-Al-Jumhouria Hospital"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.client')}</label>
+                <select
+                  value={hfClientId}
+                  onChange={(e) => setHfClientId(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                >
+                  {workspace.clients.map((c) => (
+                    <option key={c.clientId} value={c.clientId}>
+                      {c.clientCode} — {c.clientName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.hubDest')}</label>
+                <select
+                  value={hfHubDest}
+                  onChange={(e) => {
+                    setHfHubDest(e.target.value);
+                    const parts = e.target.value.split('|');
+                    if (parts[1]) setHfGov(parts[1].trim());
+                  }}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                >
+                  {LTA_RATES_28.map((r) => {
+                    const key = `${r.hubFo} | ${r.destination}`;
+                    return (
+                      <option key={r.id} value={key}>
+                        {key}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.governorate')}</label>
+                <input
+                  value={hfGov}
+                  onChange={(e) => setHfGov(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.district')}</label>
+                <input
+                  value={hfDistrict}
+                  onChange={(e) => setHfDistrict(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.monthlyLiters')}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1000"
+                  value={hfMonthlyLiters}
+                  onChange={(e) => setHfMonthlyLiters(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.durationMonths')}</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="36"
+                  value={hfDurationMonths}
+                  onChange={(e) => setHfDurationMonths(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.tankCapacity')}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1000"
+                  value={hfTankCapacity}
+                  onChange={(e) => setHfTankCapacity(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.focalName')}</label>
+                <input
+                  value={hfFocalName}
+                  onChange={(e) => setHfFocalName(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.focalPhone')}</label>
+                <input
+                  dir="ltr"
+                  value={hfFocalPhone}
+                  onChange={(e) => setHfFocalPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-4 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.beneficiaries.focalEmail')}</label>
+                <input
+                  type="email"
+                  dir="ltr"
+                  value={hfFocalEmail}
+                  onChange={(e) => setHfFocalEmail(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-5 flex items-end justify-end">
+                <ActionButton
+                  type="submit"
+                  disabled={isWriteBlocked}
+                  loading={isLocked('crud-beneficiary')}
+                  className="py-2 px-4 rounded font-medium text-white"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  {editingHf ? t('common.save') : t('vcp.beneficiaries.addBtn')}
+                </ActionButton>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 text-start">
+              <h3 className="text-sm font-semibold text-slate-100">
+                {t('vcp.beneficiaries.title')} ({workspace.facilities.length})
+              </h3>
+            </div>
+            {workspace.facilities.length === 0 ? (
+              <div className="p-6 text-xs text-slate-400 text-start">{t('vcp.beneficiaries.empty')}</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-start text-xs">
+                  <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.beneficiaries.hfCode')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.beneficiaries.hfName')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.beneficiaries.hubDest')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.beneficiaries.monthlyLiters')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('vcp.common.status')}</th>
+                      <th className="py-2.5 px-4 font-medium text-end">{t('vcp.common.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {workspace.facilities.map((f) => (
+                      <tr key={f.id} className="hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-mono text-sky-300 dir-ltr text-start">{f.facilityCode ?? `HF-${f.id}`}</td>
+                        <td className="py-2.5 px-4 text-slate-100 font-medium">{f.name}</td>
+                        <td className="py-2.5 px-4 text-slate-300">{f.hubFo} | {f.destination}</td>
+                        <td className="py-2.5 px-4 tabular-nums text-slate-200">
+                          {f.monthlyLiters.toLocaleString()} L × {f.durationMonths}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <span className={`px-2 py-0.5 rounded text-[10px] border ${f.isActive ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70' : 'bg-slate-800 text-slate-400 border-slate-700'}`}>
+                            {f.isActive ? t('vcp.common.active') : t('vcp.common.inactive')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-end">
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked}
+                              onClick={() => {
+                                setEditingHf(f);
+                                setHfCode(f.facilityCode ?? `HF-${f.id}`);
+                                setHfName(f.name);
+                                setHfClientId(f.clientId ?? workspace.clients[0]?.clientId ?? '');
+                                setHfGov(f.governorate ?? f.destination);
+                                setHfDistrict(f.district ?? '');
+                                setHfHubDest(`${f.hubFo} | ${f.destination}`);
+                                setHfMonthlyLiters(String(f.monthlyLiters));
+                                setHfDurationMonths(String(f.durationMonths));
+                              }}
+                              className="px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[11px]"
+                            >
+                              {t('vcp.common.edit')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked || isLocked(`hf-status:${f.id}`)}
+                              onClick={() => void handleToggleHfStatus(f)}
+                              className={`px-2 py-1 rounded border text-[11px] ${f.isActive ? 'border-amber-700/80 text-amber-200 hover:bg-amber-950/40' : 'border-emerald-700/80 text-emerald-200 hover:bg-emerald-950/40'}`}
+                            >
+                              {f.isActive ? t('vcp.common.deactivate') : t('vcp.common.activate')}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -1301,77 +2215,252 @@ export function VendorControlPlane({
         </div>
       )}
 
-      {/* TAB: Sources & Lab Tests */}
+      {/* TAB: Sources & Lab Tests (Full CRUD + Client-Approval Gate) */}
       {tab === 'sources' && (
-        <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800">
-            <h3 className="text-sm font-semibold text-slate-100">Water Sources &amp; Approval Status</h3>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
-                <tr>
-                  <th className="py-2.5 px-4 font-medium">Source</th>
-                  <th className="py-2.5 px-4 font-medium">Governorate</th>
-                  <th className="py-2.5 px-4 font-medium">Permit</th>
-                  <th className="py-2.5 px-4 font-medium">Capacity</th>
-                  <th className="py-2.5 px-4 font-medium">Well Cost</th>
-                  <th className="py-2.5 px-4 font-medium">Status</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/80">
-                {sources.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-4">
-                      <div className="font-medium text-slate-100">{s.name}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{s.code}</div>
-                    </td>
-                    <td className="py-2.5 px-4 text-slate-300">{s.governorate}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-400">{s.authorityApprovalNo ?? '—'}</td>
-                    <td className="py-2.5 px-4 tabular-nums text-slate-200">{s.dailyCapacityM3} m³/d</td>
-                    <td className="py-2.5 px-4 tabular-nums text-slate-200">${s.costPerM3Usd.toFixed(2)}/m³</td>
-                    <td className="py-2.5 px-4">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] border uppercase ${
-                          s.approvalStatus === 'approved'
-                            ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
-                            : s.approvalStatus === 'suspended'
-                              ? 'bg-red-950/60 text-red-300 border-red-800/70'
-                              : 'bg-amber-950/60 text-amber-300 border-amber-800/70'
-                        }`}
-                      >
-                        {s.approvalStatus.replace(/_/g, ' ')}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-right">
-                      {s.approvalStatus === 'suspended' && (
-                        <button
-                          type="button"
-                          onClick={() => onReactivateSource(s.id)}
-                          className="px-2.5 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[11px]"
-                        >
-                          Request Retest
-                        </button>
-                      )}
-                    </td>
+        <div className="space-y-6">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {editingSource ? t('vcp.sources.editTitle') : t('vcp.sources.addTitle')}
+                </h3>
+                <p className="text-xs text-slate-400">{t('vcp.sources.subtitle')}</p>
+              </div>
+              {editingSource && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingSource(null);
+                    setWsCode('');
+                    setWsName('');
+                  }}
+                  className="px-2.5 py-1 rounded border border-slate-700 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  {t('common.cancel')}
+                </button>
+              )}
+            </div>
+            <form onSubmit={handleWaterSourceSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.code')}</label>
+                <input
+                  required
+                  dir="ltr"
+                  value={wsCode}
+                  onChange={(e) => setWsCode(e.target.value)}
+                  placeholder="WS-ADN-03"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.name')}</label>
+                <input
+                  required
+                  value={wsName}
+                  onChange={(e) => setWsName(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.governorate')}</label>
+                <input
+                  required
+                  value={wsGov}
+                  onChange={(e) => setWsGov(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.district')}</label>
+                <input
+                  value={wsDistrict}
+                  onChange={(e) => setWsDistrict(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.permit')}</label>
+                <input
+                  dir="ltr"
+                  value={wsPermit}
+                  onChange={(e) => setWsPermit(e.target.value)}
+                  placeholder="NWRA-ADN-2026-09"
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.capacity')}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="10"
+                  value={wsCapacity}
+                  onChange={(e) => setWsCapacity(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.cost')}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.05"
+                  value={wsCost}
+                  onChange={(e) => setWsCost(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.owner')}</label>
+                <input
+                  value={wsOwner}
+                  onChange={(e) => setWsOwner(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-slate-300 font-medium">{t('vcp.sources.ownerPhone')}</label>
+                <input
+                  dir="ltr"
+                  value={wsOwnerPhone}
+                  onChange={(e) => setWsOwnerPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="md:col-span-2 flex items-end pb-2">
+                <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={wsIsBackup}
+                    onChange={(e) => setWsIsBackup(e.target.checked)}
+                    className="rounded border-slate-600 bg-[#0B1120]"
+                  />
+                  <span>{t('vcp.sources.isBackup')}</span>
+                </label>
+              </div>
+              <div className="md:col-span-2 flex items-end">
+                <ActionButton
+                  type="submit"
+                  disabled={isWriteBlocked}
+                  loading={isLocked('crud-water-source')}
+                  className="w-full py-2 px-3 rounded font-medium text-white"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  {editingSource ? t('common.save') : t('vcp.sources.addBtn')}
+                </ActionButton>
+              </div>
+            </form>
+            <div className="rounded-md border border-sky-800/60 bg-sky-950/30 px-3 py-2 text-[11px] text-sky-200 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 shrink-0 text-sky-400" aria-hidden="true" />
+              <span>{t('vcp.sources.gateNote')}</span>
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 text-start">
+              <h3 className="text-sm font-semibold text-slate-100">{t('vcp.sources.title')}</h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-start text-xs">
+                <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.sources.name')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.sources.governorate')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.sources.permit')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.sources.capacity')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.sources.cost')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.common.status')}</th>
+                    <th className="py-2.5 px-4 font-medium text-end">{t('vcp.common.actions')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {sources.map((s) => (
+                    <tr key={s.id} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium text-slate-100">{s.name}</div>
+                        <div className="font-mono text-[11px] text-slate-500 dir-ltr text-start">{s.code}</div>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-300">{s.governorate}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-400 dir-ltr text-start">{s.authorityApprovalNo ?? '—'}</td>
+                      <td className="py-2.5 px-4 tabular-nums text-slate-200">{s.dailyCapacityM3}</td>
+                      <td className="py-2.5 px-4 tabular-nums text-slate-200 dir-ltr text-start">${s.costPerM3Usd.toFixed(2)}</td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] border ${
+                            s.approvalStatus === 'approved'
+                              ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                              : s.approvalStatus === 'suspended'
+                                ? 'bg-red-950/60 text-red-300 border-red-800/70'
+                                : 'bg-amber-950/60 text-amber-300 border-amber-800/70'
+                          }`}
+                        >
+                          {s.approvalStatus === 'approved'
+                            ? t('vcp.common.approved')
+                            : s.approvalStatus === 'suspended'
+                              ? t('vcp.common.suspended')
+                              : t('vcp.common.pendingTest')}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-end">
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isWriteBlocked}
+                            onClick={() => {
+                              setEditingSource(s);
+                              setWsCode(s.code);
+                              setWsName(s.name);
+                              setWsGov(s.governorate);
+                              setWsDistrict(s.district ?? '');
+                              setWsPermit(s.authorityApprovalNo ?? '');
+                              setWsCapacity(String(s.dailyCapacityM3));
+                              setWsCost(String(s.costPerM3Usd));
+                              setWsOwner(s.ownerName ?? '');
+                              setWsOwnerPhone(s.ownerPhone ?? '');
+                              setWsIsBackup(Boolean(s.isBackup));
+                            }}
+                            className="px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[11px]"
+                          >
+                            {t('vcp.common.edit')}
+                          </button>
+                          {s.approvalStatus === 'suspended' ? (
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked}
+                              onClick={() => onReactivateSource(s.id)}
+                              className="px-2 py-1 rounded border border-emerald-700/80 text-emerald-200 hover:bg-emerald-950/40 text-[11px]"
+                            >
+                              {t('vcp.sources.retestBtn')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isWriteBlocked || isLocked(`suspend-source:${s.id}`)}
+                              onClick={() => void handleSuspendSource(s)}
+                              className="px-2 py-1 rounded border border-amber-700/80 text-amber-200 hover:bg-amber-950/40 text-[11px]"
+                            >
+                              {t('vcp.sources.suspendBtn')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       )}
 
       {/* TAB: Dispatch & Fleet */}
       {tab === 'dispatch' && (
         <div className="space-y-6">
-          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4">
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4 text-start">
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">Create Compliant Dispatch Trip</h3>
-              <p className="text-xs text-slate-400">
-                Enforces client-approved Water Source + unexpired Lab Certificate + Tanker F-01 Pass Gate.
-              </p>
+              <h3 className="text-sm font-semibold text-slate-100">{t('vcp.dispatch.title')}</h3>
+              <p className="text-xs text-slate-400">{t('vcp.dispatch.subtitle')}</p>
             </div>
             <form onSubmit={handleDispatchSubmit} className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
               <select
@@ -1406,12 +2495,12 @@ export function VendorControlPlane({
                 onChange={(e) => setDispTankerId(e.target.value)}
                 className="px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
               >
-                {tankers.map((t) => (
-                  <option key={t.id} value={t.id}>{t.plateNo} (F-01: {t.quarterlyF01Status})</option>
+                {tankers.map((tnk) => (
+                  <option key={tnk.id} value={tnk.id}>{tnk.plateNo} (F-01: {tnk.quarterlyF01Status})</option>
                 ))}
               </select>
               <input
-                placeholder="Driver Name"
+                placeholder={t('vcp.dispatch.driverPlaceholder')}
                 value={dispDriverName}
                 onChange={(e) => setDispDriverName(e.target.value)}
                 className="px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
@@ -1420,44 +2509,44 @@ export function VendorControlPlane({
                 type="submit"
                 disabled={isWriteBlocked}
                 loading={isLocked('dispatch-trip')}
-                loadingLabel="Dispatching..."
+                loadingLabel={t('vcp.dispatch.dispatching')}
                 className="py-2 px-3 rounded font-medium text-white"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" /> Dispatch ({Number(dispVolumeL) / 1000}m³)
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" /> {t('vcp.dispatch.btn', { m3: String(Number(dispVolumeL) / 1000) })}
               </ActionButton>
             </form>
           </section>
 
           <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full text-start text-xs">
                 <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="py-2.5 px-4 font-medium">Master Waybill</th>
-                    <th className="py-2.5 px-4 font-medium">Client Ref</th>
-                    <th className="py-2.5 px-4 font-medium">Sub Job</th>
-                    <th className="py-2.5 px-4 font-medium">Source</th>
-                    <th className="py-2.5 px-4 font-medium">Tanker</th>
-                    <th className="py-2.5 px-4 font-medium">Status</th>
-                    <th className="py-2.5 px-4 font-medium">AR / AP</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.waybill')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.clientRef')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.subJob')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.source')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.tanker')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.status')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.dispatch.col.arap')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
-                  {trips.map((t: DispatchTrip) => (
-                    <tr key={t.id} className="hover:bg-slate-800/30">
-                      <td className="py-2.5 px-4 font-mono text-slate-100">{t.waybillNo}</td>
-                      <td className="py-2.5 px-4 font-mono text-sky-300">{t.clientWaybillRef ?? '—'}</td>
-                      <td className="py-2.5 px-4 font-mono text-amber-300">{t.subJobRef ?? '—'}</td>
+                  {trips.map((tr: DispatchTrip) => (
+                    <tr key={tr.id} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 px-4 font-mono text-slate-100 dir-ltr text-start">{tr.waybillNo}</td>
+                      <td className="py-2.5 px-4 font-mono text-sky-300 dir-ltr text-start">{tr.clientWaybillRef ?? '—'}</td>
+                      <td className="py-2.5 px-4 font-mono text-amber-300 dir-ltr text-start">{tr.subJobRef ?? '—'}</td>
                       <td className="py-2.5 px-4 text-slate-300">
-                        {sources.find((s) => s.id === t.sourceId)?.code ?? t.sourceId}
+                        {sources.find((s) => s.id === tr.sourceId)?.code ?? tr.sourceId}
                       </td>
-                      <td className="py-2.5 px-4 font-mono text-slate-300">
-                        {tankers.find((k) => k.id === t.tankerId)?.plateNo ?? t.tankerId}
+                      <td className="py-2.5 px-4 font-mono text-slate-300 dir-ltr text-start">
+                        {tankers.find((k) => k.id === tr.tankerId)?.plateNo ?? tr.tankerId}
                       </td>
-                      <td className="py-2.5 px-4 text-slate-300">{t.status.replace(/_/g, ' ')}</td>
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400">
-                        {t.clientInvoiceGreenLight ?? 'locked'} / {t.subcontractorPayoutStatus ?? 'pending'}
+                      <td className="py-2.5 px-4 text-slate-300">{tr.status.replace(/_/g, ' ')}</td>
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 dir-ltr text-start">
+                        {tr.clientInvoiceGreenLight ?? 'locked'} / {tr.subcontractorPayoutStatus ?? 'pending'}
                       </td>
                     </tr>
                   ))}
@@ -1470,19 +2559,19 @@ export function VendorControlPlane({
 
       {/* TAB: CAPA & Isolation Queue */}
       {tab === 'capa' && (
-        <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+        <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden text-start">
           <div className="px-5 py-4 border-b border-slate-800">
-            <h3 className="text-sm font-semibold text-slate-100">CAPA &amp; Asset Isolation Queue (48h SLA)</h3>
+            <h3 className="text-sm font-semibold text-slate-100">{t('vcp.capa.title')}</h3>
           </div>
           <div className="divide-y divide-slate-800/80">
             {capas.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">No CAPA incidents logged.</div>
+              <div className="p-8 text-center text-xs text-slate-500">{t('vcp.capa.empty')}</div>
             ) : (
               capas.map((c: CapaIncident) => (
                 <div key={c.id} className="p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
                   <div className="space-y-1 max-w-2xl">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-slate-200">{c.id}</span>
+                      <span className="font-mono text-slate-200 dir-ltr">{c.id}</span>
                       <span className="px-2 py-0.5 rounded bg-red-950/60 text-red-300 border border-red-800/70 uppercase text-[10px]">
                         {c.severity} · {c.slaHours}h SLA
                       </span>
@@ -1500,7 +2589,7 @@ export function VendorControlPlane({
                       onClick={() => onCloseCapa(c.id)}
                       className="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-xs"
                     >
-                      Close CAPA
+                      {t('vcp.capa.closeBtn')}
                     </button>
                   )}
                 </div>
@@ -1514,50 +2603,53 @@ export function VendorControlPlane({
       {tab === 'settlements' && (
         <div className="space-y-6">
           <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-800">
-              <h3 className="text-sm font-semibold text-slate-100">AR / AP Dual-Side Settlement Ledger</h3>
+            <div className="px-5 py-4 border-b border-slate-800 text-start space-y-1">
+              <h3 className="text-sm font-semibold text-slate-100">{t('vcp.settlements.title')}</h3>
+              <p className="text-[11px] text-slate-400">{t('vcp.settlements.glNote')}</p>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full text-start text-xs">
                 <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="py-2.5 px-4 font-medium">Ref</th>
-                    <th className="py-2.5 px-4 font-medium">Client AR</th>
-                    <th className="py-2.5 px-4 font-medium">Sub AP</th>
-                    <th className="py-2.5 px-4 font-medium">Gross Margin</th>
-                    <th className="py-2.5 px-4 font-medium">Client Status</th>
-                    <th className="py-2.5 px-4 font-medium">Sub Payout</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.ref')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.ar')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.ap')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.margin')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.clientStatus')}</th>
+                    <th className="py-2.5 px-4 font-medium text-start">{t('vcp.settlements.col.subPayout')}</th>
+                    <th className="py-2.5 px-4 font-medium text-end">{t('vcp.common.actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
                   {settlements.map((s: SettlementLedgerEntry) => (
                     <tr key={s.id} className="hover:bg-slate-800/30">
-                      <td className="py-2.5 px-4 font-mono text-slate-100">{s.referenceNo ?? s.id}</td>
-                      <td className="py-2.5 px-4 tabular-nums text-sky-300">${s.clientAmountUsd.toFixed(2)}</td>
-                      <td className="py-2.5 px-4 tabular-nums text-amber-300">${s.subcontractorAmountUsd.toFixed(2)}</td>
-                      <td className="py-2.5 px-4 tabular-nums text-emerald-300 font-semibold">${s.grossMarginUsd.toFixed(2)}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-100 dir-ltr text-start">{s.referenceNo ?? s.id}</td>
+                      <td className="py-2.5 px-4 tabular-nums text-sky-300 dir-ltr text-start">${s.clientAmountUsd.toFixed(2)}</td>
+                      <td className="py-2.5 px-4 tabular-nums text-amber-300 dir-ltr text-start">${s.subcontractorAmountUsd.toFixed(2)}</td>
+                      <td className="py-2.5 px-4 tabular-nums text-emerald-300 font-semibold dir-ltr text-start">${s.grossMarginUsd.toFixed(2)}</td>
                       <td className="py-2.5 px-4 uppercase text-[10px] text-slate-300">{s.clientInvoiceGreenLight}</td>
                       <td className="py-2.5 px-4 uppercase text-[10px] text-slate-300">{s.subcontractorPayoutStatus}</td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
-                        {s.clientInvoiceGreenLight !== 'paid' && (
-                          <button
-                            type="button"
-                            onClick={() => onSettleEntry(s.id, 'mark_client_paid')}
-                            className="px-2 py-1 rounded border border-sky-700 text-sky-200 text-[10px]"
-                          >
-                            Mark AR Paid
-                          </button>
-                        )}
-                        {s.subcontractorPayoutStatus !== 'paid' && (
-                          <button
-                            type="button"
-                            onClick={() => onSettleEntry(s.id, 'mark_sub_paid')}
-                            className="px-2 py-1 rounded border border-emerald-700 text-emerald-200 text-[10px]"
-                          >
-                            Mark AP Paid
-                          </button>
-                        )}
+                      <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                        <div className="flex justify-end gap-1.5">
+                          {s.clientInvoiceGreenLight !== 'paid' && (
+                            <button
+                              type="button"
+                              onClick={() => onSettleEntry(s.id, 'mark_client_paid')}
+                              className="px-2 py-1 rounded border border-sky-700 text-sky-200 text-[10px]"
+                            >
+                              {t('vcp.settlements.markArPaid')}
+                            </button>
+                          )}
+                          {s.subcontractorPayoutStatus !== 'paid' && (
+                            <button
+                              type="button"
+                              onClick={() => onSettleEntry(s.id, 'mark_sub_paid')}
+                              className="px-2 py-1 rounded border border-emerald-700 text-emerald-200 text-[10px]"
+                            >
+                              {t('vcp.settlements.markApPaid')}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1568,11 +2660,11 @@ export function VendorControlPlane({
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {bankAccounts.map((b: BankAccount) => (
-              <div key={b.id} className="rounded-lg border border-slate-800 bg-[#0F172A] p-4 space-y-1 text-xs">
-                <div className="text-[10px] uppercase tracking-wide text-slate-500">{b.ownerType} account</div>
+              <div key={b.id} className="rounded-lg border border-slate-800 bg-[#0F172A] p-4 space-y-1 text-xs text-start">
+                <div className="text-[10px] uppercase tracking-wide text-slate-500">{b.ownerType}</div>
                 <div className="font-semibold text-slate-100">{b.bankName}</div>
                 <div className="text-slate-300">{b.accountName}</div>
-                <div className="font-mono text-slate-400">{b.accountNumber} · {b.currency}</div>
+                <div className="font-mono text-slate-400 dir-ltr text-start">{b.accountNumber} · {b.currency}</div>
               </div>
             ))}
           </div>
@@ -1582,31 +2674,31 @@ export function VendorControlPlane({
       {/* TAB: Security Audit Log */}
       {tab === 'audit' && (
         <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-2">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-2 text-start">
             <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-100">Zero-Knowledge Access Audit Logs</h3>
+            <h3 className="text-sm font-semibold text-slate-100">{t('vcp.audit.title')}</h3>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-start text-xs">
               <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
                 <tr>
-                  <th className="py-2.5 px-4 font-medium">Timestamp</th>
-                  <th className="py-2.5 px-4 font-medium">Role</th>
-                  <th className="py-2.5 px-4 font-medium">Action</th>
-                  <th className="py-2.5 px-4 font-medium">Resource</th>
-                  <th className="py-2.5 px-4 font-medium">Outcome</th>
-                  <th className="py-2.5 px-4 font-medium">Reason</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.time')}</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.role')}</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.action')}</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.resource')}</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.outcome')}</th>
+                  <th className="py-2.5 px-4 font-medium text-start">{t('vcp.audit.col.reason')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
                 {auditLogs.map((log: AccessAuditLog) => (
                   <tr key={log.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap dir-ltr text-start">
                       {log.createdAt.slice(0, 16).replace('T', ' ')}
                     </td>
                     <td className="py-2.5 px-4 text-slate-300 whitespace-nowrap">{log.actorRole}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-100 whitespace-nowrap">{log.action}</td>
-                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                    <td className="py-2.5 px-4 font-mono text-slate-100 whitespace-nowrap dir-ltr text-start">{log.action}</td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap dir-ltr text-start">
                       {log.resourceType}:{log.resourceId ?? '—'}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
