@@ -576,7 +576,7 @@ export function DeliveryMatrix365({
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
               <Plus className="w-4 h-4" aria-hidden="true" />
-              Log Delivery &amp; Waybill
+              {t('matrix.logDeliveryBtn')}
             </button>
           )}
         </div>
@@ -618,7 +618,7 @@ export function DeliveryMatrix365({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-200 border border-amber-700/60 bg-amber-950/35 hover:bg-amber-900/45 rounded-md whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              Reset Filters
+              {t('matrix.resetFilters')}
             </button>
           )}
         </div>
@@ -626,19 +626,19 @@ export function DeliveryMatrix365({
         <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-sm bg-emerald-900/90 border border-emerald-600/70 inline-block" />
-            Delivered
+            {t('matrix.legendDelivered')}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-red-400 inline-block" />
-            FRC out of spec ({frcAlertsCount})
+            {t('matrix.legendFrcAlert', { count: String(frcAlertsCount) })}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block" />
-            Unsigned PoD ({unsignedPodCount})
+            {t('matrix.legendUnsignedPod', { count: String(unsignedPodCount) })}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-sm bg-amber-950/60 border border-amber-700/50 inline-block" />
-            Fri–Sat Weekend
+            {t('matrix.legendWeekend')}
           </span>
         </div>
       </div>
@@ -646,9 +646,9 @@ export function DeliveryMatrix365({
       {/* Horizontal Scrollable 365-Day Grid wrapped with ChartActionShell */}
       <ChartActionShell
         id="delivery-matrix-365-shell"
-        title="365-Day Daily Delivery Matrix"
+        title={t('matrix.title365')}
         subtitle={t('chart.clickPointHint')}
-        badge={`${scopedFacilities.length} facilities · ${visibleDays.length} days`}
+        badge={t('matrix.scopeBadge', { facilities: String(scopedFacilities.length), days: String(visibleDays.length) })}
         canEdit={canEditDeliveries}
         canAmend={canAmendDeliveries}
         canDelete={canDeleteDeliveries}
@@ -820,15 +820,15 @@ export function DeliveryMatrix365({
                 <tr className="bg-slate-900/80 border-b border-slate-800 text-slate-300">
                   <th
                     rowSpan={4}
-                    className="sticky left-0 z-10 bg-slate-900 px-4 py-2 text-left font-semibold border-r border-slate-800 min-w-[220px]"
+                    className="sticky start-0 z-10 bg-slate-900 px-4 py-2 text-start font-semibold border-e border-slate-800 min-w-[220px]"
                   >
-                    Health Facility
+                    {t('matrix.healthFacility')}
                   </th>
                   <th
                     rowSpan={4}
-                    className="sticky left-[220px] z-10 bg-slate-900 px-3 py-2 text-right font-semibold border-r border-slate-800 min-w-[115px]"
+                    className="sticky start-[220px] z-10 bg-slate-900 px-3 py-2 text-end font-semibold border-e border-slate-800 min-w-[115px]"
                   >
-                    {matrixUnit === 'L' ? 'Visible L' : 'Visible m³'}
+                    {matrixUnit === 'L' ? t('matrix.visibleLiters') : t('matrix.visibleM3')}
                   </th>
                 {visibleMonths.map((span) => (
                   <th
@@ -894,10 +894,10 @@ export function DeliveryMatrix365({
                     {facilityScope.isWorkspaceEmpty ? (
                       <div className="max-w-md mx-auto space-y-3">
                         <p className="text-slate-200 font-medium">
-                          No health facilities are registered in this workspace yet
+                          {t('matrix.emptyTitle')}
                         </p>
                         <p className="text-slate-400">
-                          Add your first facility in the WHO v9_2 Budget Breakdown or import an existing Excel workbook to populate the 365-day Daily Delivery Log
+                          {t('matrix.emptyHint')}
                         </p>
                         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                           {onNavigateToFacilities && (

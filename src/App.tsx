@@ -75,6 +75,7 @@ import { OfflineQueueBanner } from './components/OfflineQueueBanner';
 import { ProfileSecurityDrawer } from './components/ProfileSecurityDrawer';
 import { ScopedChatHub } from './components/ScopedChatHub';
 import { CommsAndWebhooksHub } from './components/CommsAndWebhooksHub';
+import { PortalGuidanceBar } from './components/PortalGuidanceBar';
 import { WaterSourcePortal } from './components/WaterSourcePortal';
 import { WaybillTripLog } from './components/WaybillTripLog';
 import { WorkbookWorkspace } from './components/WorkbookWorkspace';
@@ -5055,6 +5056,14 @@ export default function App() {
             </div>
           )}
 
+          {/* Self-Guiding Setup & Workflow Checklist (Role-Aware, Collapsible) */}
+          <PortalGuidanceBar
+            workspace={activeTenant}
+            activeRole={activeRole}
+            onNavigateTab={(tab) => setActiveTab(tab as PortalTab)}
+            onOpenSyncHub={() => setExcelModalOpen(true)}
+          />
+
           {/* 5 ISOLATED PORTAL VIEWS */}
           {activeRole === 'vendor_admin' && activeTab === 'control-plane' && (
             <VendorControlPlane
@@ -5206,6 +5215,7 @@ export default function App() {
                   : selectedSubcontractorId
               }
               isWriteBlocked={isWriteBlocked}
+              onAddFacility={handleAddFacility}
               onUpdateFacility={handleUpdateFacility}
               onUpsertDelivery={handleUpsertDelivery}
               onUpdateSubRate={(rateId, patch) => {
@@ -5221,6 +5231,7 @@ export default function App() {
                   ? () => setActiveTab('control-plane')
                   : undefined
               }
+              onOpenSyncHub={() => setExcelModalOpen(true)}
             />
           )}
 

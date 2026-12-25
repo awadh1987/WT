@@ -25,6 +25,7 @@ import accounting_engine as acct_svc
 import document_vault_service as doc_svc
 import erp_service as svc
 import excel_service as excel_svc
+import universal_workbook_io as uni_wb
 import idempotency as idem
 import media_and_profile_service as media_svc
 import onboarding_service as onboarding_svc
@@ -6342,6 +6343,218 @@ def canonical_workbook_export(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/workbook/universal-preview")
+async def universal_workbook_preview_endpoint(
+    request: Request,
+    file: UploadFile = File(...),
+    column_overrides: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
+    ovr = json.loads(column_overrides) if column_overrides else None
+    return uni_wb.universal_preview_file(
+        tenant_db,
+        tenant,
+        actor=actor,
+        content=content,
+        filename=file.filename or "upload.xlsx",
+        column_overrides=ovr,
+    )
+
+
+@app.post("/api/workbook/universal-import")
+async def universal_workbook_import_endpoint(
+    request: Request,
+    response: Response,
+    file: UploadFile = File(...),
+    selected_sheets: Optional[str] = Query(default=None),
+    column_overrides: Optional[str] = Query(default=None),
+    client_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
+    sheet_list = [s.strip() for s in selected_sheets.split(",") if s.strip()] if selected_sheets else None
+    ovr = json.loads(column_overrides) if column_overrides else None
+    idem_payload = {
+        "filename": file.filename or "upload.xlsx",
+        "size": len(content),
+        "selected_sheets": sheet_list,
+        "client_id": client_id,
+        "subcontractor_id": subcontractor_id,
+    }
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbook/universal-import",
+        payload=idem_payload,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: uni_wb.universal_import_file(
+            tenant_db,
+            tenant,
+            actor=actor,
+            content=content,
+            filename=file.filename or "upload.xlsx",
+            selected_sheets=sheet_list,
+            column_overrides=ovr,
+            client_id=client_id,
+            subcontractor_id=subcontractor_id,
+        ),
+    )
+
+
+@app.get("/api/workbook/export-csv")
+def canonical_workbook_export_csv(
+    request: Request,
+    sheet: str = Query(default="budget_breakdown"),
+    year: int = Query(default=2026, ge=2020, le=2100),
+    client_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = uni_wb.export_sheet_csv(
+        tenant_db,
+        tenant,
+        actor=actor,
+        sheet=sheet,
+        year=year,
+        client_id=client_id,
+        subcontractor_id=subcontractor_id,
+    )
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/workbook/export-pdf")
+def canonical_workbook_export_pdf(
+    request: Request,
+    sheet: str = Query(default="executive_dashboard"),
+    lang: str = Query(default="en"),
+    year: int = Query(default=2026, ge=2020, le=2100),
+    client_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = uni_wb.export_sheet_pdf(
+        tenant_db,
+        tenant,
+        actor=actor,
+        sheet=sheet,
+        lang=lang,
+        year=year,
+        client_id=client_id,
+        subcontractor_id=subcontractor_id,
+    )
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class CustomColumnCreatePayload(BaseModel):
+    sheet_key: str
+    label: str
+    column_key: Optional[str] = None
+    data_type: str = "text"
+
+
+class CustomColumnUpdatePayload(BaseModel):
+    label: Optional[str] = None
+    visible: Optional[bool] = None
+
+
+class RowCustomFieldsPayload(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/api/workbook/custom-columns")
+def workbook_list_custom_columns(
+    request: Request,
+    sheet_key: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"columns": wb_svc.list_custom_columns(tenant_db, actor, sheet_key=sheet_key)}
+
+
+@app.post("/api/workbook/custom-columns", status_code=201)
+def workbook_create_custom_column(
+    payload: CustomColumnCreatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.create_custom_column(tenant_db, actor, payload.model_dump())
+
+
+@app.patch("/api/workbook/custom-columns/{col_id}")
+def workbook_update_custom_column(
+    col_id: str,
+    payload: CustomColumnUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    body = {k: v for k, v in payload.model_dump().items() if v is not None}
+    return wb_svc.update_custom_column(tenant_db, actor, col_id, body)
+
+
+@app.delete("/api/workbook/custom-columns/{col_id}")
+def workbook_delete_custom_column(
+    col_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.delete_custom_column(tenant_db, actor, col_id)
+
+
+@app.patch("/api/workbook/rows/{sheet_key}/{row_id}/custom-fields")
+def workbook_update_row_custom_fields(
+    sheet_key: str,
+    row_id: str,
+    payload: RowCustomFieldsPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.update_row_custom_fields(
+        tenant_db,
+        actor,
+        sheet_key=sheet_key,
+        row_id=row_id,
+        values=payload.values,
+    )
+
+
+@app.post("/api/workbook/rows/{sheet_key}/duplicate/{row_id}", status_code=201)
+def workbook_duplicate_row_endpoint(
+    sheet_key: str,
+    row_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wb_svc.duplicate_workbook_row(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        sheet_key=sheet_key,
+        row_id=row_id,
     )
 
 

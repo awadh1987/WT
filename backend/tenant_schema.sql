@@ -430,6 +430,7 @@ CREATE TABLE IF NOT EXISTS water_sources (
             'pending_test', 'pending_client_approval', 'approved', 'suspended', 'rejected'
         )),
     is_backup BOOLEAN NOT NULL DEFAULT FALSE,
+    custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     deleted_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -454,12 +455,27 @@ CREATE TABLE IF NOT EXISTS beneficiaries_hf (
     storage_tank_capacity_l INT DEFAULT 20000 CHECK (storage_tank_capacity_l IS NULL OR storage_tank_capacity_l >= 0),
     status VARCHAR(24) NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'inactive', 'suspended')),
+    custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     deleted_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, hf_code)
 );
 CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status);
+
+CREATE TABLE IF NOT EXISTS workbook_custom_columns (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sheet_key VARCHAR(64) NOT NULL,
+    column_key VARCHAR(64) NOT NULL,
+    label VARCHAR(120) NOT NULL,
+    data_type VARCHAR(24) NOT NULL DEFAULT 'text'
+        CHECK (data_type IN ('text', 'number', 'date', 'boolean')),
+    visible BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order INT NOT NULL DEFAULT 0,
+    created_by VARCHAR(255),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (sheet_key, column_key)
+);
 
 CREATE TABLE IF NOT EXISTS water_quality_tests (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -833,6 +849,7 @@ CREATE TABLE IF NOT EXISTS budget_lines (
     monthly_cost_usd NUMERIC(14,2) NOT NULL DEFAULT 0,
     total_period_cost_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
     remarks TEXT,
+    custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     version INT NOT NULL DEFAULT 1,
     deleted_at TIMESTAMPTZ,
     deleted_by VARCHAR(255),
@@ -884,6 +901,7 @@ CREATE TABLE IF NOT EXISTS subcontractor_rate_lines (
     delivered_liters BIGINT NOT NULL DEFAULT 0,
     earned_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
     remaining_balance_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     version INT NOT NULL DEFAULT 1,
     deleted_at TIMESTAMPTZ,
     deleted_by VARCHAR(255),
@@ -916,6 +934,7 @@ CREATE TABLE IF NOT EXISTS waybill_trip_logs (
     daily_delivery_id BIGINT,
     remarks TEXT,
     entered_by VARCHAR(255),
+    custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
     version INT NOT NULL DEFAULT 1,
     deleted_at TIMESTAMPTZ,
     deleted_by VARCHAR(255),

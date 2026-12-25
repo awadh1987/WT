@@ -25,8 +25,8 @@ interface RolePermissionSummary {
 const DEFAULT_RBAC_MATRIX: RolePermissionSummary[] = [
   {
     role: 'client',
-    label: 'Client (WHO / Donor)',
-    label_ar: 'العميل (منظمة الصحة العالمية / المانح)',
+    label: 'Client / Partner Organization',
+    label_ar: 'الجهة العميلة أو المانحة',
     can_edit: [
       'Health Facility Name (Items Description)',
       'Hub / Destination (28 locked LTA destinations)',
@@ -34,8 +34,8 @@ const DEFAULT_RBAC_MATRIX: RolePermissionSummary[] = [
       'Review & Approve Daily Delivery Log, Lab Tests & Green-Light',
     ],
     cannot_edit: [
-      'KM Asphalt, KM Non-Asphalt, KM Pumpy (WAC Input)',
-      'UNICEF LTA Rates (LRPS-9176019) & Auto-Calculated Totals',
+      'KM Asphalt, KM Non-Asphalt, KM Pumpy (Vendor Input)',
+      'Locked Reference Rates & Auto-Calculated Totals',
       'Subcontractor Rates & Vendor Gross Margins (HTTP 403)',
     ],
   },

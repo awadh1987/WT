@@ -169,4 +169,28 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(wbWsSrc.includes("id: 'budget', labelKey: 'wb.sheet.budget', roles: ['vendor_admin', 'client_portal']"));
   assert.ok(wbWsSrc.includes("id: 'rate_card', labelKey: 'wb.sheet.rateCard', roles: ['vendor_admin', 'subcontractor_portal']"));
   assert.ok(wbWsSrc.includes("id: 'lta', labelKey: 'wb.sheet.lta', roles: ['vendor_admin', 'client_portal'], locked: true"));
+  assert.ok(wbWsSrc.includes('handleMultiCellPaste'), 'WorkbookWorkspace must support Ctrl+V multi-cell paste');
+  assert.ok(wbWsSrc.includes('handleFillDownSelected'), 'WorkbookWorkspace must support Fill Down');
+
+  // Verify Universal Data Hub has ZERO legacy adapter pills or Template Profile clutter
+  for (const legacyLabel of ['Generic WTS', 'Template Profile', 'Day Deliveries-365', 'Client v9_3', 'Vendor v1_2']) {
+    assert.ok(!modalSrc.includes(legacyLabel), `ExcelRoundTripModal must not contain legacy label '${legacyLabel}'`);
+  }
+  assert.ok(modalSrc.includes('/api/workbook/universal-preview'));
+  assert.ok(modalSrc.includes('/api/workbook/export-csv'));
+  assert.ok(modalSrc.includes('/api/workbook/export-pdf'));
+
+  // Verify ZERO hardcoded WHO Input / WAC Input placeholders remain in active translations & UI
+  const transSrc = fs.readFileSync(path.join(srcRoot, 'i18n/translations.ts'), 'utf8');
+  assert.ok(!transSrc.includes("'WHO Input'"), 'translations.ts must not contain hardcoded WHO Input');
+  assert.ok(!transSrc.includes("'WAC Input'"), 'translations.ts must not contain hardcoded WAC Input');
+  assert.ok(!facSrc.includes('WAC Input'), 'FacilitiesAndRates must not contain hardcoded WAC Input');
+
+  // Verify PortalGuidanceBar is mounted in App.tsx and localized in EN/AR
+  const appSrc = fs.readFileSync(path.join(srcRoot, 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('PortalGuidanceBar'), 'App.tsx must mount PortalGuidanceBar');
+  for (const key of ['hub.title', 'hub.tabImport', 'hub.tabExport', 'guide.title', 'wb.tool.addRow', 'wb.tool.customColumns', 'matrix.logDeliveryBtn'] as const) {
+    assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
+    assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
+  }
 });

@@ -597,6 +597,156 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(self.client.get("/api/workbook/export?scope=client", headers=self._auth_headers(sub_tok)).status_code, 403)
         self.assertEqual(self.client.get("/api/workbook/export?scope=full", headers=self._auth_headers(sub_tok)).status_code, 403)
 
+    def test_6_universal_xlsx_and_csv_import_skips_extra_sheets_and_columns(self):
+        # 1. Messy .xlsx with matched sheets + extra ignored columns + unrecognized Scratchpad sheet
+        wb = openpyxl.Workbook()
+        ws_b = wb.active
+        ws_b.title = "Beneficiaries & HFs"
+        ws_b.append(["hf_code", "hf_name", "governorate", "target_monthly_liters", "Internal Random Memo"])
+        ws_b.append(["HF-UNI-01", "Al-Mansoora Health Center", "Aden", 85000, "ignore me safely"])
+        ws_s = wb.create_sheet("Water Sources")
+        ws_s.append(["source_code", "source_name", "governorate", "daily_capacity_m3", "approval_status", "Extra Junk Col"])
+        ws_s.append(["WS-UNI-01", "Mansoora Well 1", "Aden", 180, "approved", "skip me"])
+        ws_junk = wb.create_sheet("Scratchpad Notes")
+        ws_junk.append(["Notes", "Owner"])
+        ws_junk.append(["Call driver tomorrow", "Ops"])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        r_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self.admin_headers,
+            files={"file": ("messy.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev.status_code, 200, r_prev.text)
+        prev = r_prev.json()
+        self.assertEqual(len(prev["matched_sheets"]), 2)
+        self.assertEqual(len(prev["ignored_sheets"]), 1)
+        self.assertEqual(prev["ignored_sheets"][0]["sheet_name"], "Scratchpad Notes")
+        ben_m = next(s for s in prev["matched_sheets"] if s["target_entity"] == "beneficiaries_hf")
+        self.assertIn("Internal Random Memo", ben_m["ignored_columns"])
+
+        r_imp = self.client.post(
+            "/api/workbook/universal-import",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-uni-xlsx-1"},
+            files={"file": ("messy.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp.status_code, 200, r_imp.text)
+        self.assertEqual(
+            self.tdb.fetch_one("SELECT approval_status FROM water_sources WHERE code = 'WS-UNI-01'")["approval_status"],
+            "pending_test",
+        )
+        self.assertIsNotNone(
+            self.tdb.fetch_one("SELECT id FROM beneficiaries_hf WHERE hf_code = 'HF-UNI-01'")
+        )
+
+        # 2. Arabic UTF-8 CSV with an extra unmatched Arabic column
+        ar_csv = (
+            "\ufeffالمرفق الصحي,المحافظة,لتر شهرياً,الأشهر,ملاحظة إضافية غير مطابقة\n"
+            "مركز خورمكسر الصحي,Aden,95000,3,تجاهل هذا العمود\n"
+        ).encode("utf-8")
+        r_csv_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self.admin_headers,
+            files={"file": ("budget_ar.csv", ar_csv, "text/csv")},
+        )
+        self.assertEqual(r_csv_prev.status_code, 200, r_csv_prev.text)
+        csv_prev = r_csv_prev.json()
+        self.assertEqual(csv_prev["format"], "csv")
+        self.assertEqual(len(csv_prev["matched_sheets"]), 1)
+        self.assertIn("ملاحظة إضافية غير مطابقة", csv_prev["matched_sheets"][0]["ignored_columns"])
+
+        r_csv_imp = self.client.post(
+            "/api/workbook/universal-import",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-uni-csv-ar-1"},
+            files={"file": ("budget_ar.csv", ar_csv, "text/csv")},
+        )
+        self.assertEqual(r_csv_imp.status_code, 200, r_csv_imp.text)
+        self.assertIsNotNone(r_csv_imp.json()["resolved_client_id"])
+
+    def test_7_custom_columns_jsonb_crud_and_row_duplication(self):
+        # Create a budget line first
+        r_bl = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"facility_name": "Custom Col Clinic", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 8},
+        )
+        self.assertEqual(r_bl.status_code, 201, r_bl.text)
+        bl_id = r_bl.json()["id"]
+
+        # Create, rename/hide, and persist JSONB custom_fields value
+        r_cc = self.client.post(
+            "/api/workbook/custom-columns",
+            headers=self.admin_headers,
+            json={"sheet_key": "budget_breakdown", "label": "Donor Grant Code", "data_type": "text"},
+        )
+        self.assertEqual(r_cc.status_code, 201, r_cc.text)
+        col = r_cc.json()
+        self.assertEqual(col["column_key"], "donor_grant_code")
+
+        r_cc_upd = self.client.patch(
+            f"/api/workbook/custom-columns/{col['id']}",
+            headers=self.admin_headers,
+            json={"label": "Grant Ref", "visible": True},
+        )
+        self.assertEqual(r_cc_upd.status_code, 200, r_cc_upd.text)
+        self.assertEqual(r_cc_upd.json()["label"], "Grant Ref")
+
+        r_cf = self.client.patch(
+            f"/api/workbook/rows/budget_breakdown/{bl_id}/custom-fields",
+            headers=self.admin_headers,
+            json={"values": {"donor_grant_code": "GR-2026-88"}},
+        )
+        self.assertEqual(r_cf.status_code, 200, r_cf.text)
+        self.assertEqual(r_cf.json()["custom_fields"]["donor_grant_code"], "GR-2026-88")
+
+        # Duplicate row
+        r_dup = self.client.post(
+            f"/api/workbook/rows/budget_breakdown/duplicate/{bl_id}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(r_dup.status_code, 201, r_dup.text)
+        self.assertIn("(Copy)", r_dup.json()["facility_name"])
+
+        # Delete custom column
+        self.assertEqual(self.client.delete(f"/api/workbook/custom-columns/{col['id']}", headers=self.admin_headers).status_code, 200)
+
+    def test_8_csv_bom_and_branded_pdf_export_with_portal_403_isolation(self):
+        # Seed a client, subcontractor, and budget line
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-EXP", "client_name": "Export Client"}
+        ).json()["client_id"]
+        s1_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-EXP", "vendor_name": "Export Sub"}
+        ).json()["subcontractor_id"]
+        self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "مستشفى عدن العام", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 10},
+        )
+
+        # Admin CSV (UTF-8 BOM) & Arabic RTL Branded PDF
+        r_csv = self.client.get("/api/workbook/export-csv?sheet=budget_breakdown", headers=self.admin_headers)
+        self.assertEqual(r_csv.status_code, 200)
+        self.assertTrue(r_csv.content.startswith(b"\xef\xbb\xbf"), "CSV must start with UTF-8 BOM for Excel Arabic support")
+        self.assertIn("مستشفى عدن العام", r_csv.content.decode("utf-8-sig"))
+
+        r_pdf = self.client.get("/api/workbook/export-pdf?sheet=budget_breakdown&lang=ar", headers=self.admin_headers)
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertTrue(r_pdf.content.startswith(b"%PDF-"), "PDF export must return valid PDF bytes")
+
+        # Strict per-portal 403 isolation on CSV & PDF
+        _, cli_tok = self._create_and_login_user(role="client_portal", email="cli_exp@org.ye", full_name="Cli Exp", client_id=c1_id)
+        _, sub_tok = self._create_and_login_user(role="subcontractor_portal", email="sub_exp@org.ye", full_name="Sub Exp", subcontractor_id=s1_id)
+
+        self.assertEqual(self.client.get("/api/workbook/export-csv?sheet=budget_breakdown", headers=self._auth_headers(cli_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/workbook/export-csv?sheet=subcontractor_rate_card", headers=self._auth_headers(cli_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/workbook/export-pdf?sheet=subcontractor_rate_card", headers=self._auth_headers(cli_tok)).status_code, 403)
+
+        self.assertEqual(self.client.get("/api/workbook/export-csv?sheet=subcontractor_rate_card", headers=self._auth_headers(sub_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/workbook/export-csv?sheet=budget_breakdown", headers=self._auth_headers(sub_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/workbook/export-pdf?sheet=budget_breakdown", headers=self._auth_headers(sub_tok)).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

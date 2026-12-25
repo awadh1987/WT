@@ -1028,7 +1028,7 @@ export function VendorControlPlane({
                   dir="ltr"
                   value={clCode}
                   onChange={(e) => setClCode(e.target.value)}
-                  placeholder="WHO-YE"
+                  placeholder="ORG-01"
                   className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
                 />
               </div>
@@ -1038,7 +1038,7 @@ export function VendorControlPlane({
                   required
                   value={clName}
                   onChange={(e) => setClName(e.target.value)}
-                  placeholder="World Health Organization Yemen"
+                  placeholder="Client Organization Name"
                   className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
                 />
               </div>
@@ -1201,7 +1201,7 @@ export function VendorControlPlane({
                   dir="ltr"
                   value={subCode}
                   onChange={(e) => setSubCode(e.target.value)}
-                  placeholder="SUB-ADEN-02"
+                  placeholder="SUB-01"
                   className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
                 />
               </div>

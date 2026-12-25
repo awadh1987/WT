@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -621,8 +622,27 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status)",
+            """
+            CREATE TABLE IF NOT EXISTS workbook_custom_columns (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                sheet_key VARCHAR(64) NOT NULL,
+                column_key VARCHAR(64) NOT NULL,
+                label VARCHAR(120) NOT NULL,
+                data_type VARCHAR(24) NOT NULL DEFAULT 'text',
+                visible BOOLEAN NOT NULL DEFAULT TRUE,
+                sort_order INT NOT NULL DEFAULT 0,
+                created_by VARCHAR(255),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (sheet_key, column_key)
+            )
+            """,
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE budget_lines ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE subcontractor_rate_lines ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE beneficiaries_hf ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
         ]
     else:
         statements = [
@@ -779,6 +799,20 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             """,
             "CREATE INDEX IF NOT EXISTS idx_beneficiaries_hf_client_status ON beneficiaries_hf(tenant_id, client_id, status)",
             """
+            CREATE TABLE IF NOT EXISTS workbook_custom_columns (
+                id TEXT PRIMARY KEY,
+                sheet_key TEXT NOT NULL,
+                column_key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                data_type TEXT NOT NULL DEFAULT 'text',
+                visible INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (sheet_key, column_key)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS amendments (
                 id TEXT PRIMARY KEY,
                 entity_type TEXT NOT NULL,
@@ -813,6 +847,11 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
         for col_sql in (
             "ALTER TABLE daily_deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE daily_deliveries ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE budget_lines ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE subcontractor_rate_lines ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE beneficiaries_hf ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE water_sources ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE daily_deliveries ADD COLUMN deleted_by TEXT",
             "ALTER TABLE daily_deliveries ADD COLUMN delete_reason TEXT",
         ):
@@ -3847,7 +3886,6 @@ def update_beneficiary_hf(
     updated = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": beneficiary_hf_id}) or {}
     return _project_beneficiary_hf(updated, role)
 
-
 def deactivate_beneficiary_hf(
     tenant_db: DBAdapter,
     *,
@@ -3899,3 +3937,304 @@ def deactivate_beneficiary_hf(
     tenant_db.commit()
     updated = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": beneficiary_hf_id}) or {}
     return _project_beneficiary_hf(updated, role)
+
+
+# ---------------------------------------------------------------------------
+# Custom Columns (JSONB custom_fields) & Spreadsheet Row Duplication Controls
+# ---------------------------------------------------------------------------
+
+CUSTOM_FIELD_SHEETS: dict[str, tuple[str, str, set[str]]] = {
+    "budget_breakdown": ("budget_lines", "id", {"vendor_admin", "client_portal"}),
+    "subcontractor_rate_card": ("subcontractor_rate_lines", "id", {"vendor_admin"}),
+    "beneficiaries_hf": ("beneficiaries_hf", "id", {"vendor_admin", "client_portal"}),
+    "water_sources": ("water_sources", "id", {"vendor_admin"}),
+    "waybill_trip_log": ("waybill_trip_logs", "id", {"vendor_admin", "subcontractor_portal"}),
+}
+
+
+def _slug_col_key(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw or "").strip().lower()).strip("_")
+    if not cleaned:
+        cleaned = f"col_{uuid.uuid4().hex[:6]}"
+    return cleaned[:48]
+
+
+def _parse_json_obj(val: Any) -> dict[str, Any]:
+    if isinstance(val, dict):
+        return dict(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def list_custom_columns(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    sheet_key: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if sheet_key:
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM workbook_custom_columns WHERE sheet_key = :sk ORDER BY sort_order ASC, created_at ASC",
+            {"sk": str(sheet_key).strip().lower()},
+        )
+    else:
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM workbook_custom_columns ORDER BY sheet_key ASC, sort_order ASC, created_at ASC"
+        )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        sk = str(r.get("sheet_key") or "")
+        if sk == "budget_breakdown" and role not in ("vendor_admin", "client_portal"):
+            continue
+        if sk == "subcontractor_rate_card" and role not in ("vendor_admin", "subcontractor_portal"):
+            continue
+        out.append({**dict(r), "visible": bool(r.get("visible", True))})
+    return out
+
+
+def create_custom_column(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    sheet_key = str(payload.get("sheet_key") or "").strip().lower()
+    if sheet_key not in CUSTOM_FIELD_SHEETS:
+        raise ServiceError(400, f"Unsupported sheet_key '{sheet_key}' for custom columns.")
+    _, _, allowed_roles = CUSTOM_FIELD_SHEETS[sheet_key]
+    if role not in allowed_roles:
+        raise ServiceError(403, f"Role '{role}' cannot add custom columns to '{sheet_key}'.")
+
+    label = str(payload.get("label") or "").strip()
+    if not label:
+        raise ServiceError(400, "Column label is required.")
+    col_key = _slug_col_key(str(payload.get("column_key") or label))
+    data_type = str(payload.get("data_type") or "text").strip().lower()
+    if data_type not in ("text", "number", "date", "boolean"):
+        raise ServiceError(400, "data_type must be text, number, date, or boolean.")
+
+    dup = tenant_db.fetch_one(
+        "SELECT id FROM workbook_custom_columns WHERE sheet_key = :sk AND column_key = :ck",
+        {"sk": sheet_key, "ck": col_key},
+    )
+    if dup:
+        raise ServiceError(409, f"Custom column '{col_key}' already exists on '{sheet_key}'.")
+
+    col_id = str(uuid.uuid4())
+    cnt = _to_int(
+        (tenant_db.fetch_one("SELECT COUNT(*) AS c FROM workbook_custom_columns WHERE sheet_key = :sk", {"sk": sheet_key}) or {}).get("c"),
+        0,
+    )
+    tenant_db.execute(
+        """
+        INSERT INTO workbook_custom_columns (id, sheet_key, column_key, label, data_type, visible, sort_order, created_by)
+        VALUES (:id, :sk, :ck, :lbl, :dt, :vis, :ord, :by)
+        """,
+        {
+            "id": col_id,
+            "sk": sheet_key,
+            "ck": col_key,
+            "lbl": label[:120],
+            "dt": data_type,
+            "vis": True if tenant_db.is_sqlalchemy else 1,
+            "ord": cnt + 1,
+            "by": str(actor.get("email") or actor.get("sub") or role),
+        },
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM workbook_custom_columns WHERE id = :id", {"id": col_id}) or {}
+    return {**dict(row), "visible": bool(row.get("visible", True))}
+
+
+def update_custom_column(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    col_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    existing = tenant_db.fetch_one("SELECT * FROM workbook_custom_columns WHERE id = :id", {"id": col_id})
+    if not existing:
+        raise ServiceError(404, f"Custom column '{col_id}' not found.")
+    sheet_key = str(existing["sheet_key"])
+    _, _, allowed_roles = CUSTOM_FIELD_SHEETS.get(sheet_key, ("", "", {"vendor_admin"}))
+    if role not in allowed_roles:
+        raise ServiceError(403, f"Role '{role}' cannot modify custom columns on '{sheet_key}'.")
+
+    label = str(payload.get("label", existing["label"])).strip()[:120]
+    if not label:
+        raise ServiceError(400, "Column label cannot be empty.")
+    visible = bool(payload["visible"]) if "visible" in payload else bool(existing.get("visible", True))
+    tenant_db.execute(
+        "UPDATE workbook_custom_columns SET label = :lbl, visible = :vis WHERE id = :id",
+        {"lbl": label, "vis": visible if tenant_db.is_sqlalchemy else (1 if visible else 0), "id": col_id},
+    )
+    tenant_db.commit()
+    row = tenant_db.fetch_one("SELECT * FROM workbook_custom_columns WHERE id = :id", {"id": col_id}) or {}
+    return {**dict(row), "visible": bool(row.get("visible", True))}
+
+
+def delete_custom_column(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    col_id: str,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    existing = tenant_db.fetch_one("SELECT * FROM workbook_custom_columns WHERE id = :id", {"id": col_id})
+    if not existing:
+        raise ServiceError(404, f"Custom column '{col_id}' not found.")
+    sheet_key = str(existing["sheet_key"])
+    _, _, allowed_roles = CUSTOM_FIELD_SHEETS.get(sheet_key, ("", "", {"vendor_admin"}))
+    if role not in allowed_roles:
+        raise ServiceError(403, f"Role '{role}' cannot delete custom columns on '{sheet_key}'.")
+    tenant_db.execute("DELETE FROM workbook_custom_columns WHERE id = :id", {"id": col_id})
+    tenant_db.commit()
+    return {"deleted": True, "id": col_id, "sheet_key": sheet_key, "column_key": existing["column_key"]}
+
+
+def update_row_custom_fields(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    sheet_key: str,
+    row_id: str,
+    values: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    sk = str(sheet_key or "").strip().lower()
+    if sk not in CUSTOM_FIELD_SHEETS:
+        raise ServiceError(400, f"Unsupported sheet_key '{sk}'.")
+    table, pk_col, allowed_roles = CUSTOM_FIELD_SHEETS[sk]
+    if role not in allowed_roles:
+        raise ServiceError(403, f"Role '{role}' cannot edit custom fields on '{sk}'.")
+
+    pk_val: Any = int(row_id) if table in ("budget_lines", "subcontractor_rate_lines", "waybill_trip_logs") and str(row_id).isdigit() else str(row_id)
+    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE {pk_col} = :pk", {"pk": pk_val})
+    if not existing and table == "beneficiaries_hf" and str(row_id).isdigit():
+        existing = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE facility_id = :fid", {"fid": int(row_id)})
+        if existing:
+            pk_val = existing["id"]
+    if not existing:
+        raise ServiceError(404, f"Row '{row_id}' not found in '{sk}'.")
+    if role == "client_portal" and existing.get("client_id") and str(existing["client_id"]) != str(actor.get("client_id") or ""):
+        raise ServiceError(403, "Cannot modify another client's custom fields.")
+
+    merged = _parse_json_obj(existing.get("custom_fields"))
+    for k, v in values.items():
+        clean_k = _slug_col_key(k)
+        if v is None:
+            merged.pop(clean_k, None)
+        else:
+            merged[clean_k] = v
+
+    serialized = json.dumps(merged)
+    if tenant_db.is_sqlalchemy:
+        tenant_db.execute(
+            f"UPDATE {table} SET custom_fields = CAST(:cf AS jsonb) WHERE {pk_col} = :pk",
+            {"cf": serialized, "pk": pk_val},
+        )
+    else:
+        tenant_db.execute(
+            f"UPDATE {table} SET custom_fields = :cf WHERE {pk_col} = :pk",
+            {"cf": serialized, "pk": pk_val},
+        )
+    tenant_db.commit()
+    return {"sheet_key": sk, "row_id": str(pk_val), "custom_fields": merged}
+
+
+def duplicate_workbook_row(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    sheet_key: str,
+    row_id: str,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    sk = str(sheet_key or "").strip().lower()
+    if sk == "budget_breakdown":
+        if role not in ("vendor_admin", "client_portal"):
+            raise ServiceError(403, f"Role '{role}' cannot duplicate Budget Breakdown rows.")
+        src = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = :id AND deleted_at IS NULL", {"id": int(row_id)})
+        if not src:
+            raise ServiceError(404, f"Budget line #{row_id} not found.")
+        return create_v9_budget_line(
+            tenant_db,
+            actor,
+            {
+                "tenant_id": tenant_id,
+                "client_id": src.get("client_id"),
+                "facility_name": f"{src['facility_name']} (Copy)",
+                "lta_rate_id": src.get("lta_rate_id"),
+                "hub_destination": src.get("hub_destination"),
+                "monthly_liters": src.get("monthly_liters"),
+                "duration_months": src.get("duration_months"),
+                "km_asphalt": src.get("km_asphalt") if role == "vendor_admin" else 0,
+                "km_non_asphalt": src.get("km_non_asphalt") if role == "vendor_admin" else 0,
+                "km_pumpy": src.get("km_pumpy") if role == "vendor_admin" else 0,
+            },
+        )
+    if sk == "subcontractor_rate_card":
+        if role != "vendor_admin":
+            raise ServiceError(403, "Only vendor_admin can duplicate Subcontractor Rate Card rows.")
+        src = tenant_db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE id = :id AND deleted_at IS NULL", {"id": int(row_id)})
+        if not src:
+            raise ServiceError(404, f"Rate line #{row_id} not found.")
+        return upsert_v1_rate_line(
+            tenant_db,
+            actor,
+            {
+                "tenant_id": tenant_id,
+                "subcontractor_contract_id": src.get("subcontractor_contract_id"),
+                "subcontractor_id": src.get("subcontractor_id"),
+                "facility_id": src.get("facility_id"),
+                "facility_name": f"{src['facility_name']} (Copy)",
+                "governorate_area": src.get("governorate_area"),
+                "assigned_monthly_liters": src.get("assigned_monthly_liters"),
+                "duration_months": src.get("duration_months"),
+                "water_rate_usd_m3": src.get("water_rate_usd_m3"),
+                "asphalt_rate_usd_km": src.get("asphalt_rate_usd_km"),
+                "non_asphalt_rate_usd_km": src.get("non_asphalt_rate_usd_km"),
+                "pumpy_rate_usd_km": src.get("pumpy_rate_usd_km"),
+                "km_asphalt": src.get("km_asphalt"),
+                "km_non_asphalt": src.get("km_non_asphalt"),
+                "km_pumpy": src.get("km_pumpy"),
+            },
+        )
+    if sk == "beneficiaries_hf":
+        src = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id AND deleted_at IS NULL", {"id": row_id})
+        if not src:
+            raise ServiceError(404, f"Beneficiary HF '{row_id}' not found.")
+        return create_beneficiary_hf(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            payload={
+                "client_id": src.get("client_id"),
+                "hf_code": f"{src['hf_code']}-C{uuid.uuid4().hex[:3].upper()}",
+                "hf_name": f"{src['hf_name']} (Copy)",
+                "governorate": src.get("governorate"),
+                "district": src.get("district"),
+                "hub_destination": src.get("hub_destination"),
+                "focal_point_name": src.get("focal_point_name"),
+                "focal_point_phone": src.get("focal_point_phone"),
+                "focal_point_email": src.get("focal_point_email"),
+                "target_monthly_liters": src.get("target_monthly_liters"),
+                "duration_months": src.get("duration_months"),
+                "storage_tank_capacity_l": src.get("storage_tank_capacity_l"),
+            },
+        )
+    raise ServiceError(400, f"Row duplication is not supported for sheet '{sk}'.")

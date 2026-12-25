@@ -48,7 +48,7 @@ export function ProvisionerConsole({
 
   const liveCliCommand = buildProvisionerCliCommand({
     slug: slugCheck.valid ? slugCheck.normalized : 'wac',
-    orgName: orgName.trim() || 'Alwehda Alarabia Oil Services Co Ltd',
+    orgName: orgName.trim() || 'Water Trucking Operations Co',
     subdomain: slugCheck.valid ? `${slugCheck.normalized}.${ROOT_DOMAIN}` : `wac.${ROOT_DOMAIN}`,
     planCode,
     billingCycle,
@@ -316,7 +316,7 @@ export function ProvisionerConsole({
               type="text"
               value={orgName}
               onChange={(e) => setOrgName(e.target.value)}
-              placeholder="e.g. Alwehda Alarabia Oil Services Co Ltd"
+              placeholder="e.g. Acme Water Logistics Ltd"
               className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
             />
           </div>

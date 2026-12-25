@@ -683,7 +683,7 @@ export function FacilitiesAndRates({
                                 style={{ backgroundColor: 'var(--brand-primary)' }}
                               >
                                 <RotateCcw className="w-3.5 h-3.5" />
-                                Reset Filters
+                                {t('matrix.resetFilters')}
                               </button>
                             )}
                             {canEditWhoFields && (
@@ -858,7 +858,7 @@ export function FacilitiesAndRates({
                                   value={fac.kmAsphalt}
                                   onChange={(e) => stageEdit({ kmAsphalt: Math.max(0, Number(e.target.value) || 0) })}
                                   className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
-                                  title="Asphalt KM (WAC Input)"
+                                  title={t('wb.col.kmAsphalt')}
                                 />
                                 <input
                                   type="number"
@@ -868,7 +868,7 @@ export function FacilitiesAndRates({
                                   value={fac.kmNonAsphalt}
                                   onChange={(e) => stageEdit({ kmNonAsphalt: Math.max(0, Number(e.target.value) || 0) })}
                                   className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
-                                  title="Non-Asphalt KM (WAC Input)"
+                                  title={t('wb.col.kmNonAsphalt')}
                                 />
                                 <input
                                   type="number"
@@ -878,7 +878,7 @@ export function FacilitiesAndRates({
                                   value={fac.kmPumpy}
                                   onChange={(e) => stageEdit({ kmPumpy: Math.max(0, Number(e.target.value) || 0) })}
                                   className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
-                                  title="Pumpy KM (WAC Input)"
+                                  title={t('wb.col.kmPumpy')}
                                 />
                               </div>
                             ) : (
