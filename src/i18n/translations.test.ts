@@ -86,4 +86,63 @@ describe('Bilingual EN/AR i18n dictionary and RTL utilities', () => {
       assert.notEqual(arMap[key], key, `Raw AR sidebar key rendered: ${key}`);
     }
   });
+
+  it('covers all Executive Dashboard EN/AR translation keys and eliminates hardcoded English UI strings', () => {
+    const requiredExecKeys = [
+      'exec.generateClientInvoice',
+      'exec.viewClientInvoices',
+      'exec.activeFacilities',
+      'exec.verified',
+      'exec.pending',
+      'exec.destinations28',
+      'exec.totalClientRevenue',
+      'exec.totalSubcontractorCost',
+      'exec.netGrossMargin',
+      'exec.budgetCapAlerts',
+      'exec.noCap',
+      'exec.configureAnnualCap',
+      'exec.invoiced',
+      'exec.paid',
+      'exec.paymentCerts',
+      'exec.allVendors',
+      'exec.monthlyDeliveryVolume',
+      'exec.monthlyBudgetVsDelivered',
+      'exec.facilitiesUnit',
+      'exec.monthsUnit',
+      'exec.breakdownByClient',
+      'exec.breakdownBySubcontractor',
+      'exec.capModalTitle',
+      'exec.capModalSave',
+    ];
+    const enMap = TRANSLATIONS.en as Record<string, string>;
+    const arMap = TRANSLATIONS.ar as Record<string, string>;
+    for (const key of requiredExecKeys) {
+      assert.ok(enMap[key] && enMap[key].trim().length > 0, `Missing EN exec key: ${key}`);
+      assert.ok(arMap[key] && arMap[key].trim().length > 0, `Missing AR exec key: ${key}`);
+      assert.notEqual(arMap[key], key, `Raw AR exec key rendered: ${key}`);
+      assert.notEqual(arMap[key], enMap[key], `Untranslated AR exec key (identical to EN): ${key}`);
+    }
+
+    const dashSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/ExecutiveDashboard.tsx'),
+      'utf8',
+    );
+    const forbiddenHardcodedLiterals = [
+      "'Generate Client Invoice'",
+      '>Total Client Revenue<',
+      '>Total Subcontractor Cost<',
+      '>Net Gross Margin<',
+      '>Budget Cap Alerts<',
+      "'Configure annual contract cap'",
+      '"Monthly Budget vs. Delivered & Invoiced (USD)"',
+      "'Monthly Delivery Volume'",
+      'payment cert(s) ·',
+    ];
+    for (const literal of forbiddenHardcodedLiterals) {
+      assert.ok(
+        !dashSrc.includes(literal),
+        `Found forbidden hardcoded English string in ExecutiveDashboard.tsx: ${literal}`,
+      );
+    }
+  });
 });

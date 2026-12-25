@@ -167,6 +167,7 @@ export interface TenantErpSettings {
   reconciliation_tolerance_pct: number;
   reconciliation_tolerance_m3: number;
   dual_approval_threshold_usd: number;
+  annual_budget_cap_usd?: number | null;
   updated_at?: string;
 }
 

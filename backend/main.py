@@ -1295,6 +1295,26 @@ def admin_upsert_subcontractor_rate(
     return svc.upsert_subcontractor_rate(tenant_db, payload.model_dump())
 
 
+@app.get("/api/admin/dashboard")
+def admin_executive_dashboard(
+    request: Request,
+    client_id: Optional[str] = Query(None),
+    contract_id: Optional[str] = Query(None),
+    subcontractor_id: Optional[str] = Query(None),
+    year: Optional[int] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return svc.get_canonical_executive_kpis(
+        tenant_db,
+        client_id=client_id,
+        contract_id=contract_id,
+        subcontractor_id=subcontractor_id,
+        year=year,
+    )
+
+
+@app.get("/api/admin/gross-margin")
 @app.get("/api/admin/margins")
 def admin_margins(
     request: Request,
@@ -5537,6 +5557,7 @@ class TenantErpSettingsUpdatePayload(BaseModel):
     reconciliation_tolerance_pct: Optional[float] = Field(default=None, ge=0, le=100)
     reconciliation_tolerance_m3: Optional[float] = Field(default=None, ge=0)
     dual_approval_threshold_usd: Optional[float] = Field(default=None, ge=0)
+    annual_budget_cap_usd: Optional[float] = Field(default=None, ge=0)
 
 
 class OperationalItemCreatePayload(BaseModel):
@@ -5715,7 +5736,7 @@ def admin_update_erp_settings(
 ):
     _, tenant_db = require_tenant_context(request)
     return dc_svc.update_tenant_erp_settings(
-        tenant_db, payload=payload.model_dump(exclude_none=True)
+        tenant_db, payload=payload.model_dump(exclude_unset=True)
     )
 
 
@@ -6251,6 +6272,26 @@ def workbook_v9_lta_rates_locked(
             f"UNICEF LTA Rate #{rate_id} (LRPS-9176019) is protected and read-only. "
             "Direct mutations are blocked; use an audited platform/contract versioned update."
         ),
+    )
+
+
+@app.get("/api/workbooks/v9/executive-dashboard")
+def workbook_v9_executive_dashboard(
+    request: Request,
+    client_id: Optional[str] = Query(default=None),
+    contract_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    year: Optional[int] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.get_v9_executive_dashboard(
+        tenant_db,
+        actor,
+        client_id=client_id,
+        contract_id=contract_id,
+        subcontractor_id=subcontractor_id,
+        year=year,
     )
 
 

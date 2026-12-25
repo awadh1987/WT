@@ -766,6 +766,7 @@ CREATE TABLE IF NOT EXISTS tenant_erp_settings (
     reconciliation_tolerance_pct NUMERIC(5,2) NOT NULL DEFAULT 2.00 CHECK (reconciliation_tolerance_pct >= 0),
     reconciliation_tolerance_m3 NUMERIC(8,3) NOT NULL DEFAULT 0.500 CHECK (reconciliation_tolerance_m3 >= 0),
     dual_approval_threshold_usd NUMERIC(14,2) NOT NULL DEFAULT 5000.00 CHECK (dual_approval_threshold_usd >= 0),
+    annual_budget_cap_usd NUMERIC(16,2) CHECK (annual_budget_cap_usd IS NULL OR annual_budget_cap_usd >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

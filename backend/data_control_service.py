@@ -295,6 +295,7 @@ def ensure_tenant_schema_upgrades(tenant_db: DBAdapter) -> None:
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS payment_wallets_json JSONB NOT NULL DEFAULT '{}'::jsonb",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS active_workbook_year INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS annual_budget_cap_usd NUMERIC(16,2)",
         """
         CREATE TABLE IF NOT EXISTS operational_items (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -586,8 +587,11 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
             "reconciliation_tolerance_pct": 2.0,
             "reconciliation_tolerance_m3": 0.5,
             "dual_approval_threshold_usd": 5000.0,
+            "annual_budget_cap_usd": None,
             "updated_at": _now_iso(),
         }
+    cap_raw = row.get("annual_budget_cap_usd")
+    cap_val = _round_money(cap_raw) if cap_raw is not None and float(cap_raw) > 0 else None
     return {
         "default_language": str(row.get("default_language") or "en"),
         "default_currency": str(row.get("default_currency") or "USD"),
@@ -604,6 +608,7 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
         "reconciliation_tolerance_pct": float(row.get("reconciliation_tolerance_pct") or 2.0),
         "reconciliation_tolerance_m3": float(row.get("reconciliation_tolerance_m3") or 0.5),
         "dual_approval_threshold_usd": float(row.get("dual_approval_threshold_usd") or 5000.0),
+        "annual_budget_cap_usd": cap_val,
         "updated_at": str(row.get("updated_at") or _now_iso()),
     }
 
@@ -653,6 +658,32 @@ def update_tenant_erp_settings(
     if tol_m3 < 0 or dual_thresh < 0:
         raise ServiceError(400, "Tolerance m3 and dual_approval_threshold_usd must be >= 0.")
 
+    if "annual_budget_cap_usd" in payload:
+        raw_cap = payload.get("annual_budget_cap_usd")
+        if raw_cap is None or raw_cap == "":
+            annual_cap: Optional[float] = None
+        else:
+            cap_num = float(raw_cap)
+            if cap_num < 0:
+                raise ServiceError(400, "annual_budget_cap_usd must be >= 0.")
+            annual_cap = _round_money(cap_num) if cap_num > 0 else None
+    else:
+        annual_cap = current.get("annual_budget_cap_usd")
+
+    # Ensure annual_budget_cap_usd column exists on both PostgreSQL & SQLite test DBs
+    try:
+        if tenant_db.is_sqlalchemy:
+            tenant_db.execute("ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS annual_budget_cap_usd NUMERIC(16,2)")
+        else:
+            cols = [r["name"] for r in tenant_db.fetch_all("PRAGMA table_info(tenant_erp_settings)")]
+            if cols and "annual_budget_cap_usd" not in cols:
+                tenant_db.execute("ALTER TABLE tenant_erp_settings ADD COLUMN annual_budget_cap_usd REAL")
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+
     fx_overrides_raw = payload.get("fx_overrides", current["fx_overrides"])
     clean_overrides: dict[str, float] = {}
     if isinstance(fx_overrides_raw, Mapping):
@@ -686,6 +717,7 @@ def update_tenant_erp_settings(
         "tpct": round(tol_pct, 2),
         "tm3": _round_qty(tol_m3),
         "thresh": _round_money(dual_thresh),
+        "acap": annual_cap,
         "now": now_iso,
     }
     if existing:
@@ -707,6 +739,7 @@ def update_tenant_erp_settings(
                 reconciliation_tolerance_pct = :tpct,
                 reconciliation_tolerance_m3 = :tm3,
                 dual_approval_threshold_usd = :thresh,
+                annual_budget_cap_usd = :acap,
                 updated_at = :now
             WHERE id = 1
             """,
@@ -722,14 +755,14 @@ def update_tenant_erp_settings(
                 focal_point_email, focal_point_phone, whatsapp_alerts_enabled,
                 payment_wallets_json, fx_override_json,
                 reconciliation_tolerance_pct, reconciliation_tolerance_m3,
-                dual_approval_threshold_usd, updated_at
+                dual_approval_threshold_usd, annual_budget_cap_usd, updated_at
             ) VALUES (
                 1, :lang, :cur, :reg,
                 :wknd, :tcap, :alock,
                 :aapprove,
                 :femail, :fphone, :wa,
                 :wallets, :ovr,
-                :tpct, :tm3, :thresh, :now
+                :tpct, :tm3, :thresh, :acap, :now
             )
             """,
             params,

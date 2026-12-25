@@ -1330,15 +1330,39 @@ def list_v9_budget_lines(
         raise ServiceError(403, f"Role '{role}' cannot access WHO v9_2 Budget Breakdown.")
 
     bound_client = str(actor.get("client_id")) if role == "client_portal" and actor.get("client_id") else client_id
-    del_clause = "" if include_deleted else " AND deleted_at IS NULL"
+    active_flag = "TRUE" if tenant_db.is_sqlalchemy else "1"
+    bl_clauses: list[str] = []
+    bl_params: dict[str, Any] = {}
     if bound_client:
-        rows = tenant_db.fetch_all(
-            f"SELECT * FROM budget_lines WHERE client_id = :cid{del_clause} ORDER BY id ASC",
-            {"cid": bound_client},
+        bl_clauses.append("bl.client_id = :cid")
+        bl_params["cid"] = bound_client
+    if not include_deleted:
+        bl_clauses.append("bl.deleted_at IS NULL")
+        bl_clauses.append(
+            f"(bl.facility_id IS NULL OR (hf.deleted_at IS NULL AND hf.is_active = {active_flag}))"
         )
-    else:
-        where_sql = "" if include_deleted else "WHERE deleted_at IS NULL "
-        rows = tenant_db.fetch_all(f"SELECT * FROM budget_lines {where_sql}ORDER BY id ASC")
+    where_sql = f"WHERE {' AND '.join(bl_clauses)} " if bl_clauses else ""
+    try:
+        rows = tenant_db.fetch_all(
+            f"""
+            SELECT bl.*
+            FROM budget_lines bl
+            LEFT JOIN health_facilities hf ON hf.id = bl.facility_id
+            {where_sql}ORDER BY bl.id ASC
+            """,
+            bl_params,
+        )
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        fb_clauses = [c.replace("bl.", "") for c in bl_clauses if "hf." not in c]
+        fb_where = f"WHERE {' AND '.join(fb_clauses)} " if fb_clauses else ""
+        rows = tenant_db.fetch_all(
+            f"SELECT * FROM budget_lines {fb_where}ORDER BY id ASC",
+            bl_params,
+        )
 
     items = []
     for r in rows:
@@ -1368,6 +1392,107 @@ def list_v9_budget_lines(
         "total_period_cost_usd": round(sum(_to_float(i.get("total_period_cost_usd")) for i in items), 2),
     }
     return {"items": items, "totals": totals, "workbook_version": "v9_2", "lta_ref": "LRPS-9176019"}
+
+
+def get_v9_executive_dashboard(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    client_id: Optional[str] = None,
+    contract_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    year: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Role-projected Executive Dashboard backed by the single canonical KPI & unit engine
+    (`erp_service.get_canonical_executive_kpis`). Guarantees exact Decimal parity with
+    `GET /api/admin/dashboard`, `GET /api/admin/gross-margin`, and `Accounting Hub`.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot access Executive Dashboard.")
+
+    import erp_service as erp_svc
+
+    scoped_client = str(actor.get("client_id")) if role == "client_portal" and actor.get("client_id") else client_id
+    scoped_sub = (
+        str(actor.get("subcontractor_id") or actor.get("sub"))
+        if role == "subcontractor_portal"
+        else subcontractor_id
+    )
+    if role == "client_portal":
+        scoped_sub = None
+    elif role == "subcontractor_portal":
+        scoped_client = None
+        contract_id = None
+
+    canonical = erp_svc.get_canonical_executive_kpis(
+        tenant_db,
+        client_id=scoped_client,
+        contract_id=contract_id,
+        subcontractor_id=scoped_sub,
+        year=year,
+    )
+    canonical["workbook_version"] = "v9_2"
+    canonical["lta_ref"] = "LRPS-9176019"
+
+    if role == "client_portal":
+        for secret_key in (
+            "accrued_subcontractor_cost_usd",
+            "total_subcontractor_cost_usd",
+            "certified_payable_usd",
+            "payment_certificate_count",
+            "paid_subcontractor_usd",
+            "gl_2100_ap_balance_usd",
+            "net_gross_margin_usd",
+            "gross_margin_usd",
+            "net_gross_margin_pct",
+            "margin_pct",
+            "negative_margin_count",
+            "negative_margin_alerts",
+        ):
+            canonical.pop(secret_key, None)
+        sanitized_facs = []
+        for f in canonical.get("facilities", []):
+            row = dict(f)
+            for k in (
+                "subcontractor_id",
+                "vendor_code",
+                "vendor_name",
+                "cost_rate_usd",
+                "sub_unit_rate_m3",
+                "subcontractor_cost_usd",
+                "accrued_subcontractor_cost_usd",
+                "gross_margin_usd",
+                "margin_pct",
+                "negative_margin",
+                "spread_per_m3",
+            ):
+                row.pop(k, None)
+            sanitized_facs.append(row)
+        canonical["facilities"] = sanitized_facs
+        return canonical
+
+    if role == "subcontractor_portal":
+        return {
+            "workbook_version": "v1_sub",
+            "active_facility_count": canonical["active_facility_count"],
+            "verified_liters": canonical["verified_liters"],
+            "verified_m3": canonical["verified_m3"],
+            "pending_liters": canonical["pending_liters"],
+            "pending_m3": canonical["pending_m3"],
+            "total_delivered_liters": canonical["total_delivered_liters"],
+            "total_delivered_m3": canonical["total_delivered_m3"],
+            "accrued_subcontractor_cost_usd": canonical["accrued_subcontractor_cost_usd"],
+            "certified_payable_usd": canonical["certified_payable_usd"],
+            "payment_certificate_count": canonical["payment_certificate_count"],
+            "paid_subcontractor_usd": canonical["paid_subcontractor_usd"],
+            "monthly_series": canonical["monthly_series"],
+            "filters": canonical["filters"],
+        }
+
+    return canonical
 
 
 def create_v9_budget_line(

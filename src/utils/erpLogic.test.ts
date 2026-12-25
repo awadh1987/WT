@@ -449,3 +449,89 @@ test('Phase 2 negative margin detection, multi-client FRC compliance, PoD Gate, 
   assert.equal(reconc.negativeMarginCount, 1);
   assert.equal(reconc.budgetCapAlert.status, 'warning'); // 399 / 460 = 86.74% >= 85%
 });
+
+test('Canonical KPI engine excludes soft-deleted/inactive facilities & deliveries and separates verified vs pending', () => {
+  const deletedFac: HealthFacility = {
+    ...SAMPLE_FACILITY,
+    id: 99,
+    name: 'Soft-Deleted Clinic',
+    isActive: false,
+    deletedAt: '2026-06-01T00:00:00Z',
+  };
+  const deliveries: DailyDelivery[] = [
+    {
+      id: 1,
+      facilityId: 1,
+      deliveryDate: '2026-06-01',
+      qtyLiters: 60000,
+      waybillNo: 'WB-ACT-V',
+      truckPlate: 'ADN-1',
+      driverName: 'Ali',
+      frcMgL: 0.4,
+      tankerClean: true,
+      podSigned: true,
+      status: 'Verified',
+    },
+    {
+      id: 2,
+      facilityId: 1,
+      deliveryDate: '2026-06-02',
+      qtyLiters: 25000,
+      waybillNo: 'WB-ACT-P',
+      truckPlate: 'ADN-1',
+      driverName: 'Ali',
+      frcMgL: 0.4,
+      tankerClean: true,
+      podSigned: false,
+      status: 'Pending',
+    },
+    {
+      id: 3,
+      facilityId: 99,
+      deliveryDate: '2026-06-03',
+      qtyLiters: 100000,
+      waybillNo: 'WB-DEL-FAC',
+      truckPlate: 'ADN-2',
+      driverName: 'Omar',
+      frcMgL: 0.4,
+      tankerClean: true,
+      podSigned: true,
+      status: 'Verified',
+    },
+    {
+      id: 4,
+      facilityId: 1,
+      deliveryDate: '2026-06-04',
+      qtyLiters: 10000,
+      waybillNo: 'WB-SOFT-DEL',
+      truckPlate: 'ADN-1',
+      driverName: 'Ali',
+      frcMgL: 0.4,
+      tankerClean: true,
+      podSigned: true,
+      status: 'Verified',
+      deletedAt: '2026-06-05T00:00:00Z',
+    },
+  ];
+
+  const kpis = calculateExecutiveKpis({
+    facilities: [SAMPLE_FACILITY, deletedFac],
+    deliveries,
+    subcontractorRates: [SAMPLE_SUB_RATE],
+    clientInvoices: [],
+    annualBudgetCapUsd: 1000,
+  });
+
+  assert.equal(kpis.activeFacilityCount, 1);
+  assert.equal(kpis.contractedLiters, 2400000);
+  assert.equal(kpis.verifiedLiters, 60000);
+  assert.equal(kpis.pendingLiters, 25000);
+  assert.equal(kpis.totalDeliveredLiters, 85000);
+  assert.equal(kpis.verifiedM3, 60);
+  assert.equal(kpis.pendingM3, 25);
+  assert.equal(kpis.deliveredUsd, 684); // 60 m3 * $11.40
+  assert.equal(kpis.accruedSubcontractorCostUsd, 486); // 60 m3 * $8.10
+  assert.equal(kpis.netGrossMarginUsd, 198); // 684 - 486
+  assert.equal(kpis.configuredAnnualBudgetCapUsd, 1000);
+  assert.equal(kpis.budgetCapSource, 'workspace_settings');
+});

@@ -963,16 +963,20 @@ export function WorkbookWorkspace({
   }, [workspace.facilities, workspace.clients, selectedClientId, draft.facDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, deletedFacilitiesOverlay, searchQuery]);
 
   // Fast map of deliveries keyed by `${facilityId}|${isoDate}` incorporating live cellDrafts & waybillDrafts
-  const deliveryMap = useMemo(() => {
+  const { deliveryMap, verifiedDeliveryMap } = useMemo(() => {
     const map = new Map<string, number>();
+    const vMap = new Map<string, number>();
     for (const d of workspace.deliveries) {
-      if (d.deletedAt) continue;
+      if (d.deletedAt || d.status === 'Rejected') continue;
       if (isEntityDeleted('waybill_trip_log', String(d.id), !d.deletedAt)) continue;
       const wbPatch = draft.waybillDrafts[String(d.id)];
       const dt = (wbPatch?.deliveryDate ?? d.deliveryDate).slice(0, 10);
       const qty = wbPatch?.qtyLiters ?? d.qtyLiters;
       const key = `${d.facilityId}|${dt}`;
       map.set(key, (map.get(key) ?? 0) + qty);
+      if (d.status === 'Verified') {
+        vMap.set(key, (vMap.get(key) ?? 0) + qty);
+      }
     }
     for (const add of draft.pendingAdds) {
       if (add.sheet !== 'waybills') continue;
@@ -987,7 +991,7 @@ export function WorkbookWorkspace({
     for (const [k, qty] of Object.entries(draft.cellDrafts)) {
       map.set(k, qty);
     }
-    return map;
+    return { deliveryMap: map, verifiedDeliveryMap: vMap };
   }, [workspace.deliveries, draft.cellDrafts, draft.waybillDrafts, draft.pendingAdds, isEntityDeleted]);
 
   const calendar = useMemo(() => build365DayCalendar(year), [year]);
@@ -1081,6 +1085,7 @@ export function WorkbookWorkspace({
       }
 
       let deliveredLiters = 0;
+      let verifiedLiters = 0;
       let activeDays = 0;
       if (!fac.isStagedNew) {
         for (const [k, qty] of deliveryMap.entries()) {
@@ -1089,9 +1094,15 @@ export function WorkbookWorkspace({
             activeDays += 1;
           }
         }
+        for (const [k, qty] of verifiedDeliveryMap.entries()) {
+          if (k.startsWith(`${fac.id}|`) && qty > 0) {
+            verifiedLiters += qty;
+          }
+        }
       }
       const deliveredM3 = deliveredLiters / 1000;
-      const deliveredUsd = deliveredM3 * effectiveUnitRateUsdM3;
+      const verifiedM3 = verifiedLiters / 1000;
+      const deliveredUsd = verifiedM3 * effectiveUnitRateUsdM3;
       const remainingLiters = Math.max(0, calc.totalLiters - deliveredLiters);
       const pct = calc.totalLiters > 0 ? (deliveredLiters / calc.totalLiters) * 100 : 0;
       const clientObj =
@@ -1128,7 +1139,7 @@ export function WorkbookWorkspace({
       return [...raw].sort((a, b) => b.pct - a.pct);
     }
     return raw;
-  }, [scopedFacilities, deliveryMap, workspace.clients, workspace.subcontractorRates, draft.subRateDrafts, workspace.branding.displayName, isSub, sortBy]);
+  }, [scopedFacilities, deliveryMap, verifiedDeliveryMap, workspace.clients, workspace.subcontractorRates, draft.subRateDrafts, workspace.branding.displayName, isSub, sortBy]);
 
   const activeBudgetRows = useMemo(() => budgetRows.filter((r) => !r.isDeleted), [budgetRows]);
 

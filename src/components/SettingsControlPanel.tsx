@@ -7,6 +7,7 @@ import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { formatCurrencyAmount } from '../utils/fxAndWallets';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { RequestIdErrorBanner } from './OfflineQueueBanner';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 
 interface SettingsControlPanelProps {
   role: WtsPortalRole;
@@ -112,6 +113,7 @@ const INITIAL_SETTINGS: TenantErpSettings = {
   reconciliation_tolerance_pct: 2.0,
   reconciliation_tolerance_m3: 0.5,
   dual_approval_threshold_usd: 5000.0,
+  annual_budget_cap_usd: null,
 };
 
 export function SettingsControlPanel({
@@ -180,6 +182,7 @@ export function SettingsControlPanel({
       'reconciliation_tolerance_pct',
       'reconciliation_tolerance_m3',
       'dual_approval_threshold_usd',
+      'annual_budget_cap_usd',
     ];
     for (const k of keys) {
       if (draft[k] !== saved[k]) count += 1;
@@ -224,6 +227,10 @@ export function SettingsControlPanel({
                 reconciliation_tolerance_pct: Number(draft.reconciliation_tolerance_pct) || 0,
                 reconciliation_tolerance_m3: Number(draft.reconciliation_tolerance_m3) || 0,
                 dual_approval_threshold_usd: Number(draft.dual_approval_threshold_usd) || 0,
+                annual_budget_cap_usd:
+                  draft.annual_budget_cap_usd && Number(draft.annual_budget_cap_usd) > 0
+                    ? Number(draft.annual_budget_cap_usd)
+                    : null,
               }),
             });
             if (!res.ok) {
@@ -247,6 +254,7 @@ export function SettingsControlPanel({
         };
         setSaved(merged);
         setDraft(merged);
+        notifyWorkspaceMutated(['all'], 'SettingsControlPanel');
         if (merged.default_language === 'ar' || merged.default_language === 'en') {
           setLocale(merged.default_language);
         }
@@ -438,6 +446,28 @@ export function SettingsControlPanel({
                 value={draft.dual_approval_threshold_usd}
                 onChange={(e) =>
                   setDraft((prev) => ({ ...prev, dual_approval_threshold_usd: Number(e.target.value) || 0 }))
+                }
+                className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-60"
+              />
+            </label>
+
+            <label className="space-y-1.5 sm:col-span-2">
+              <span className="text-slate-300 font-medium">
+                {isAr ? 'السقف السنوي لميزانية العقد (دولار — اختياري)' : 'Annual Contract Budget Cap (USD — optional)'}
+              </span>
+              <input
+                type="number"
+                dir="ltr"
+                min={0}
+                step={1000}
+                disabled={!canEditWorkspace}
+                placeholder={isAr ? 'اتركه فارغاً لاستخدام الميزانية المتعاقد عليها تلقائياً' : 'Leave blank to fall back to active Contracted Budget'}
+                value={draft.annual_budget_cap_usd ?? ''}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    annual_budget_cap_usd: e.target.value === '' ? null : Math.max(0, Number(e.target.value) || 0),
+                  }))
                 }
                 className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-60"
               />
