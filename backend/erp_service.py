@@ -1810,6 +1810,21 @@ def verify_delivery(
 # 6. Client Invoicing (Verified Deliveries Only + Duplicate Billing Guard)
 # ---------------------------------------------------------------------------
 
+def _iter_periods(period_start: str, period_end: str) -> list[str]:
+    """Enumerate every YYYY-MM month between period_start and period_end inclusive."""
+    y1, m1 = int(period_start[:4]), int(period_start[5:7])
+    y2, m2 = int(period_end[:4]), int(period_end[5:7])
+    out: list[str] = []
+    y, m = y1, m1
+    while (y, m) <= (y2, m2):
+        out.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
 def generate_client_invoice(
     tenant_db: DBAdapter,
     payload: Mapping[str, Any],
@@ -1819,8 +1834,8 @@ def generate_client_invoice(
     period_end = _iso_date(payload.get("period_end", ""))
     if not period_start or not period_end or period_end < period_start:
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
-    dc_svc.assert_period_open(tenant_db, period_start[:7])
-    dc_svc.assert_period_open(tenant_db, period_end[:7])
+    for p in _iter_periods(period_start, period_end):
+        dc_svc.assert_period_open(tenant_db, p)
 
     client_id = payload.get("client_id")
     contract_id = payload.get("contract_id")
@@ -1885,6 +1900,7 @@ def generate_client_invoice(
         JOIN health_facilities hf ON hf.id = d.facility_id
         JOIN lta_rates lr ON lr.id = hf.lta_rate_id
         WHERE d.status = 'Verified'
+          AND d.deleted_at IS NULL
           AND d.delivery_date >= :start
           AND d.delivery_date <= :end
           {fac_filter}
@@ -1918,6 +1934,7 @@ def generate_client_invoice(
             FROM client_invoices ci
             JOIN client_invoice_lines cil ON cil.invoice_id = ci.id
             WHERE ci.status <> 'void'
+              AND ci.deleted_at IS NULL
               AND ci.period_start <= :end
               AND ci.period_end >= :start
               AND cil.facility_id IN ({', '.join(fid_placeholders)})
@@ -2156,8 +2173,8 @@ def submit_subcontractor_invoice(
     period_end = _iso_date(payload.get("period_end", ""))
     if not period_start or not period_end or period_end < period_start:
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
-    dc_svc.assert_period_open(tenant_db, period_start[:7])
-    dc_svc.assert_period_open(tenant_db, period_end[:7])
+    for p in _iter_periods(period_start, period_end):
+        dc_svc.assert_period_open(tenant_db, p)
 
     waybill_bundle_url = validate_safe_url(payload.get("waybill_bundle_url"), "waybill_bundle_url")
     retention_usd = float(payload.get("retention_usd", 0.0))
@@ -2168,11 +2185,14 @@ def submit_subcontractor_invoice(
 
     client_id = payload.get("client_id")
     contract_id = payload.get("contract_id")
-    require_pod_signed = bool(payload.get("require_pod_signed", True))
+    # Server-enforced PoD gate: caller cannot disable PoD verification
+    require_pod_signed = True
 
     clauses = [
         "d.delivery_date >= :start",
         "d.delivery_date <= :end",
+        "d.deleted_at IS NULL",
+        "d.subcontractor_id = :sub_id",
         "d.status IN ('Pending', 'Verified')",
     ]
     params: dict[str, Any] = {"sub_id": subcontractor_id, "start": period_start, "end": period_end}
@@ -2189,6 +2209,7 @@ def submit_subcontractor_invoice(
         SELECT
             d.id AS delivery_id,
             d.delivery_date,
+            d.status AS delivery_status,
             d.qty_liters,
             COALESCE(d.trip_count, 1) AS trip_count,
             d.waybill_no,
@@ -2221,6 +2242,19 @@ def submit_subcontractor_invoice(
     quarantined_deliveries: list[dict[str, Any]] = []
     grouped: dict[int, dict[str, Any]] = {}
     for row in candidate_rows:
+        if str(row.get("delivery_status") or "") != "Verified":
+            q_reason = _pod_quarantine_reason(row) or "Delivery is not yet Verified (status=Pending)."
+            quarantined_deliveries.append(
+                {
+                    "delivery_id": row["delivery_id"],
+                    "facility_id": row["facility_id"],
+                    "delivery_date": _iso_date(row["delivery_date"]),
+                    "waybill_no": row.get("waybill_no"),
+                    "pod_signed": bool(row.get("pod_signed")),
+                    "reason": q_reason,
+                }
+            )
+            continue
         if require_pod_signed:
             q_reason = _pod_quarantine_reason(row)
             if q_reason:
@@ -2264,7 +2298,41 @@ def submit_subcontractor_invoice(
     if not grouped:
         raise ServiceError(
             400,
-            f"PoD Gate blocked all {len(quarantined_deliveries)} delivery row(s): signed PoD and waybill_no are required for subcontractor payment certificates.",
+            f"Verification / PoD Gate blocked all {len(quarantined_deliveries)} delivery row(s): Verified status, signed PoD, and waybill_no are required for subcontractor payment certificates.",
+        )
+
+    # Duplicate subcontractor certificate overlap guard (blocks re-billing identical periods/facilities)
+    sub_overlap_params: dict[str, Any] = {
+        "sub_id": subcontractor_id,
+        "start": period_start,
+        "end": period_end,
+    }
+    sub_fid_ph = []
+    for idx, fid in enumerate(grouped.keys()):
+        k = f"sfid_{idx}"
+        sub_fid_ph.append(f":{k}")
+        sub_overlap_params[k] = fid
+    sub_overlap = tenant_db.fetch_one(
+        f"""
+        SELECT si.invoice_no, si.period_start, si.period_end, sil.facility_id
+        FROM subcontractor_invoices si
+        JOIN subcontractor_invoice_lines sil ON sil.invoice_id = si.id
+        WHERE si.subcontractor_id = :sub_id
+          AND si.status <> 'rejected'
+          AND si.deleted_at IS NULL
+          AND si.period_start <= :end
+          AND si.period_end >= :start
+          AND sil.facility_id IN ({', '.join(sub_fid_ph)})
+        LIMIT 1
+        """,
+        sub_overlap_params,
+    )
+    if sub_overlap:
+        raise ServiceError(
+            409,
+            f"Duplicate subcontractor certificate blocked: overlapping certificate "
+            f"{sub_overlap['invoice_no']} already covers {sub_overlap['period_start']} to {sub_overlap['period_end']} "
+            f"for facility #{sub_overlap['facility_id']}.",
         )
 
     branding = tenant_db.fetch_one("SELECT invoice_prefix_sub FROM tenant_branding WHERE id = 1")
@@ -2473,20 +2541,33 @@ def review_subcontractor_invoice(
 ) -> dict[str, Any]:
     if decision not in VALID_SUB_REVIEW_DECISIONS:
         raise ServiceError(400, "Decision must be 'approved' or 'rejected'.")
+    for_update = " FOR UPDATE" if tenant_db.is_sqlalchemy else ""
     existing = tenant_db.fetch_one(
-        "SELECT * FROM subcontractor_invoices WHERE id = :id", {"id": invoice_id}
+        f"SELECT * FROM subcontractor_invoices WHERE id = :id{for_update}",
+        {"id": invoice_id},
     )
     if not existing:
         raise ServiceError(404, f"Subcontractor invoice {invoice_id} not found.")
-    tenant_db.execute(
+    cur_status = str(existing.get("status") or "").lower()
+    if cur_status not in ("draft", "submitted"):
+        raise ServiceError(
+            409,
+            f"Cannot review subcontractor certificate in status '{cur_status}'; only 'draft' or 'submitted' certificates can be approved or rejected.",
+        )
+    if existing.get("period_start"):
+        dc_svc.assert_period_open(tenant_db, _iso_date(existing["period_start"])[:7])
+    res = tenant_db.execute(
         """
         UPDATE subcontractor_invoices
         SET status = :status,
             notes = COALESCE(:notes, notes)
-        WHERE id = :id
+        WHERE id = :id AND status IN ('draft', 'submitted')
         """,
         {"id": invoice_id, "status": decision, "notes": notes},
     )
+    if getattr(res, "rowcount", 1) == 0:
+        tenant_db.rollback()
+        raise ServiceError(409, "Subcontractor certificate status changed concurrently.")
     tenant_db.commit()
     return tenant_db.fetch_one("SELECT * FROM subcontractor_invoices WHERE id = :id", {"id": invoice_id}) or {}
 
@@ -2591,8 +2672,9 @@ def record_invoice_payment(
     receipt_url = validate_safe_url(payload.get("receipt_url"), "receipt_url")
 
     table = "client_invoices" if invoice_type == "client" else "subcontractor_invoices"
+    for_update = " FOR UPDATE" if tenant_db.is_sqlalchemy else ""
     invoice = tenant_db.fetch_one(
-        f"SELECT id, status, total_usd, paid_usd FROM {table} WHERE id = :id",
+        f"SELECT id, status, total_usd, paid_usd, period_start FROM {table} WHERE id = :id{for_update}",
         {"id": invoice_id},
     )
     if not invoice:
@@ -2602,7 +2684,16 @@ def record_invoice_payment(
 
     total_usd = _round_money(invoice.get("total_usd", 0))
     paid_usd = _round_money(invoice.get("paid_usd", 0))
-    open_balance = _round_money(max(0.0, total_usd - paid_usd))
+    pend_row = tenant_db.fetch_one(
+        """
+        SELECT COALESCE(SUM(amount_usd), 0) AS pend
+        FROM invoice_payments
+        WHERE invoice_type = :invoice_type AND invoice_id = :invoice_id AND status = 'pending'
+        """,
+        {"invoice_type": invoice_type, "invoice_id": invoice_id},
+    )
+    pending_usd = _round_money((pend_row or {}).get("pend", 0))
+    open_balance = _round_money(max(0.0, total_usd - paid_usd - pending_usd))
     override_cap = bool(payload.get("override_balance_cap", False))
     override_reason = str(payload.get("override_reason") or "").strip()
 
@@ -2610,7 +2701,7 @@ def record_invoice_payment(
         if not (override_cap and override_reason and canonical_role == "vendor_admin"):
             raise ServiceError(
                 409,
-                f"Payment amount (${amount_usd:.2f}) exceeds open invoice balance (${open_balance:.2f}). "
+                f"Payment amount (${amount_usd:.2f}) exceeds open invoice balance (${open_balance:.2f}, incl. pending ${pending_usd:.2f}). "
                 "Provide override_balance_cap=true with an explicit override_reason to authorize overpayment.",
             )
 
@@ -2687,7 +2778,11 @@ def confirm_invoice_payment(
 ) -> dict[str, Any]:
     if decision not in ("confirmed", "rejected"):
         raise ServiceError(400, "Payment decision must be 'confirmed' or 'rejected'.")
-    payment = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id})
+    for_update = " FOR UPDATE" if tenant_db.is_sqlalchemy else ""
+    payment = tenant_db.fetch_one(
+        f"SELECT * FROM invoice_payments WHERE id = :id{for_update}",
+        {"id": payment_id},
+    )
     if not payment:
         raise ServiceError(404, f"Payment {payment_id} not found.")
     if str(payment.get("status") or "").lower() != "pending":
@@ -2695,14 +2790,46 @@ def confirm_invoice_payment(
             409,
             f"Payment is already '{payment.get('status')}' and cannot be decided again.",
         )
+
+    inv_type = str(payment["invoice_type"])
+    inv_id = str(payment["invoice_id"])
+    inv_table = "client_invoices" if inv_type == "client" else "subcontractor_invoices"
+    inv = tenant_db.fetch_one(
+        f"SELECT id, status, total_usd, paid_usd FROM {inv_table} WHERE id = :id{for_update}",
+        {"id": inv_id},
+    )
+    if not inv:
+        tenant_db.rollback()
+        raise ServiceError(404, f"Linked {inv_type} invoice {inv_id} not found.")
+
+    if decision == "confirmed":
+        if inv["status"] in ("void", "rejected"):
+            tenant_db.rollback()
+            raise ServiceError(409, f"Cannot confirm payment on a {inv['status']} invoice.")
+        total_usd = _round_money(inv.get("total_usd", 0))
+        paid_usd = _round_money(inv.get("paid_usd", 0))
+        pay_amt = _round_money(payment.get("amount_usd", 0))
+        has_override = "[OVERPAYMENT_OVERRIDE:" in str(payment.get("notes") or "")
+        if total_usd > 0 and (paid_usd + pay_amt) > total_usd + 0.005 and not has_override:
+            tenant_db.rollback()
+            raise ServiceError(
+                409,
+                f"Confirming payment (${pay_amt:.2f}) would overpay invoice (already paid ${paid_usd:.2f} of ${total_usd:.2f}).",
+            )
+
+    receipt_ref = payment.get("receipt_ref") or (
+        f"IRCP-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{str(payment_id)[:6].upper()}"
+        if decision == "confirmed"
+        else None
+    )
     res_upd = tenant_db.execute(
-        "UPDATE invoice_payments SET status = :status WHERE id = :id AND status = 'pending'",
-        {"id": payment_id, "status": decision},
+        "UPDATE invoice_payments SET status = :status, receipt_ref = COALESCE(receipt_ref, :rcp) WHERE id = :id AND status = 'pending'",
+        {"id": payment_id, "status": decision, "rcp": receipt_ref},
     )
     if getattr(res_upd, "rowcount", 1) == 0:
         tenant_db.rollback()
         raise ServiceError(409, "Payment was already decided concurrently.")
-    _sync_invoice_paid_totals(tenant_db, payment["invoice_type"], str(payment["invoice_id"]))
+    _sync_invoice_paid_totals(tenant_db, inv_type, inv_id)
     tenant_db.commit()
     return tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
 

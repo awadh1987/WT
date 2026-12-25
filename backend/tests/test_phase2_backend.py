@@ -620,15 +620,18 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
         self.assertEqual(inv_after_p2["status"], "paid")
 
         # 7. Subcontractor invoice submission, approval & payout tracking
+        # Phase 1 strict AP: ONLY Verified + signed PoD deliveries (d1 = 20,000L) are billed;
+        # unverified Pending d2 is quarantined and Rejected d3 is excluded.
         sub_inv = svc.submit_subcontractor_invoice(
             wac_db,
             subcontractor_id=sub_actor["sub"],
             payload={"period_start": "2026-05-01", "period_end": "2026-05-31"},
         )
-        # Eligible Pending + Verified = 30,000L = 30 m3 * $8.10 = $243.00 (Rejected d3 excluded)
-        self.assertEqual(sub_inv["total_liters"], 30000)
-        self.assertEqual(sub_inv["total_usd"], 243.0)
+        # Eligible Verified only = 20,000L = 20 m3 * $8.10 = $162.00 (Pending d2 quarantined, Rejected d3 excluded)
+        self.assertEqual(sub_inv["total_liters"], 20000)
+        self.assertEqual(sub_inv["total_usd"], 162.0)
         self.assertEqual(sub_inv["status"], "submitted")
+        self.assertEqual(len(sub_inv["quarantined_deliveries"]), 1)
 
         approved = svc.review_subcontractor_invoice(
             wac_db, invoice_id=sub_inv["id"], decision="approved"
@@ -641,7 +644,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
             payload={
                 "invoice_type": "subcontractor",
                 "invoice_id": sub_inv["id"],
-                "amount_usd": 243.0,
+                "amount_usd": 162.0,
                 "payment_method": "bank_transfer",
                 "reference_no": "PAYOUT-001",
                 "auto_confirm": True,
@@ -649,7 +652,7 @@ class TestPhase2MultiTenantBackend(unittest.TestCase):
         )
         payouts = svc.list_invoice_payments(wac_db, subcontractor_id=sub_actor["sub"])
         self.assertEqual(len(payouts), 1)
-        self.assertEqual(payouts[0]["amount_usd"], 243.0)
+        self.assertEqual(payouts[0]["amount_usd"], 162.0)
 
         # 8. Admin gross margin analytics (Verified 20m3: Revenue $228.00 - Cost $162.00 = Margin $66.00)
         margins = svc.get_gross_margin_analytics(wac_db)

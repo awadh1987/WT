@@ -1253,12 +1253,12 @@ def assert_period_open(tenant_db: DBAdapter, period_yyyy_mm: Optional[str]) -> N
         )
     except Exception as exc:
         msg = str(exc).lower()
+        if not tenant_db.is_sqlalchemy and "no such table" in msg:
+            return
         try:
             tenant_db.rollback()
         except Exception:
             pass
-        if not tenant_db.is_sqlalchemy and "no such table" in msg:
-            return
         raise ServiceError(
             503,
             f"Unable to verify accounting period lock state for {clean}; operation blocked (fail-closed).",

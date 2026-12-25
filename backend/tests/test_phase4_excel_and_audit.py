@@ -181,13 +181,16 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
         self.assertNotIn("Gross Margin (USD)", client_metrics)
         self.assertNotIn("Subcontractor Fleet Cost (USD)", client_metrics)
 
-        # 3. Round-trip import of exported workbook updates existing delivery cleanly
+        # 3. Round-trip import of exported workbook protects Verified deliveries from silent overwrite
         import_res = excel_svc.import_deliveries_workbook(
             self.wac_db, actor=self.admin_actor, content=xlsx_bytes, filename=filename
         )
         self.assertEqual(import_res["source_sheet"], "Waybill & FRC Log")
         self.assertEqual(import_res["processed_rows"], 1)
-        self.assertEqual(import_res["updated"], 1)
+        self.assertEqual(import_res["updated"], 0)
+        self.assertTrue(
+            any(q.get("error_code") == "VERIFIED_DELIVERY_LOCKED" for q in import_res.get("quarantined_rows", []))
+        )
         self.assertEqual(import_res["inserted"], 0)
 
         # 4. Round-trip import of a modified workbook with a NEW delivery row inserts it cleanly

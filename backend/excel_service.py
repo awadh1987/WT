@@ -1748,18 +1748,32 @@ def import_deliveries_workbook(
             "('Waybill & FRC Log', 'Waybill & FRC Compliance', '365-Day Delivery Matrix').",
         )
 
+    import data_control_service as dc_svc
+
     inserted = 0
     updated = 0
     for rec in records_to_upsert:
+        dc_svc.assert_period_open(tenant_db, str(rec["delivery_date"])[:7])
         existing = tenant_db.fetch_one(
             """
-            SELECT id, status FROM daily_deliveries
+            SELECT id, status, pod_signed FROM daily_deliveries
             WHERE facility_id = :facility_id AND delivery_date = :delivery_date
+              AND deleted_at IS NULL
             LIMIT 1
             """,
             {"facility_id": rec["facility_id"], "delivery_date": rec["delivery_date"]},
         )
         if existing:
+            if str(existing.get("status") or "") == "Verified":
+                quarantined_rows.append(
+                    {
+                        "row": rec.get("delivery_date"),
+                        "facility_id": rec["facility_id"],
+                        "reason": f"Protected Verified delivery #{existing['id']} on {rec['delivery_date']} cannot be overwritten by Excel import; use formal Amend workflow.",
+                        "error_code": "VERIFIED_DELIVERY_LOCKED",
+                    }
+                )
+                continue
             tenant_db.execute(
                 """
                 UPDATE daily_deliveries
@@ -3918,19 +3932,26 @@ def import_multisheet_workbook(
             if any(q["error_code"] == "NEGATIVE_QUANTITY" for q in extracted["matrix_quarantined"]):
                 first_bad = next(q for q in extracted["matrix_quarantined"] if q["error_code"] == "NEGATIVE_QUANTITY")
                 raise ServiceError(400, f"Daily Delivery Log row {first_bad['row']}: {first_bad['reason']}")
+            import data_control_service as dc_svc
+
             m_imp = 0
             m_upd = 0
             m_q = len(extracted["matrix_quarantined"])
+            m_skip_verified = 0
             for cell in extracted["matrix_cells"]:
                 fid = _resolve_facility_id(cell["raw_id"], cell["raw_name"], id_to_name, name_to_id)
                 if fid is None:
                     m_q += 1
                     continue
+                dc_svc.assert_period_open(tenant_db, str(cell["delivery_date"])[:7])
                 existing_d = tenant_db.fetch_one(
-                    "SELECT id FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt LIMIT 1",
+                    "SELECT id, status FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
                     {"fid": fid, "dt": cell["delivery_date"]},
                 )
                 if existing_d:
+                    if str(existing_d.get("status") or "") == "Verified":
+                        m_skip_verified += 1
+                        continue
                     tenant_db.execute(
                         "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3 WHERE id = :id",
                         {"q": cell["qty_liters"], "m3": round(cell["qty_liters"] / 1000.0, 3), "id": existing_d["id"]},

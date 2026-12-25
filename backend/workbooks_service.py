@@ -2476,17 +2476,67 @@ def amend_workbook_entity(
         )
         try:
             if new_qty > 0:
-                tenant_db.execute(
+                child_waybills = tenant_db.fetch_all(
                     """
-                    UPDATE waybill_trip_logs
-                    SET qty_delivered_liters = :qty,
-                        frc_chlorine_mg_l = COALESCE(:frc, frc_chlorine_mg_l),
-                        remarks = COALESCE(:remarks, remarks),
-                        updated_at = :ts
+                    SELECT id, qty_delivered_liters
+                    FROM waybill_trip_logs
                     WHERE daily_delivery_id = :did AND deleted_at IS NULL
+                    ORDER BY id ASC
                     """,
-                    {"qty": new_qty, "frc": new_frc, "remarks": new_remarks, "ts": _now_iso(), "did": int(entity_id)},
+                    {"did": int(entity_id)},
                 )
+                if len(child_waybills) == 1:
+                    tenant_db.execute(
+                        """
+                        UPDATE waybill_trip_logs
+                        SET qty_delivered_liters = :qty,
+                            frc_chlorine_mg_l = COALESCE(:frc, frc_chlorine_mg_l),
+                            remarks = COALESCE(:remarks, remarks),
+                            updated_at = :ts
+                        WHERE id = :wid
+                        """,
+                        {
+                            "qty": new_qty,
+                            "frc": new_frc,
+                            "remarks": new_remarks,
+                            "ts": _now_iso(),
+                            "wid": child_waybills[0]["id"],
+                        },
+                    )
+                elif len(child_waybills) > 1:
+                    # Distribute amended aggregate proportionally across child waybills
+                    # so SUM(qty_delivered_liters) == new_qty (prevents N-x inflation).
+                    old_sum = sum(int(w["qty_delivered_liters"] or 0) for w in child_waybills)
+                    allocated = 0
+                    ts_now = _now_iso()
+                    for idx, wb in enumerate(child_waybills):
+                        if idx == len(child_waybills) - 1:
+                            wb_new_qty = max(1, new_qty - allocated)
+                        else:
+                            if old_sum > 0:
+                                share = int(round((int(wb["qty_delivered_liters"] or 0) / old_sum) * new_qty))
+                            else:
+                                share = new_qty // len(child_waybills)
+                            remaining_min = len(child_waybills) - 1 - idx
+                            wb_new_qty = max(1, min(share, max(1, new_qty - allocated - remaining_min)))
+                            allocated += wb_new_qty
+                        tenant_db.execute(
+                            """
+                            UPDATE waybill_trip_logs
+                            SET qty_delivered_liters = :qty,
+                                frc_chlorine_mg_l = COALESCE(:frc, frc_chlorine_mg_l),
+                                remarks = COALESCE(:remarks, remarks),
+                                updated_at = :ts
+                            WHERE id = :wid
+                            """,
+                            {
+                                "qty": wb_new_qty,
+                                "frc": new_frc,
+                                "remarks": new_remarks,
+                                "ts": ts_now,
+                                "wid": wb["id"],
+                            },
+                        )
         except Exception:
             pass
         if existing.get("facility_id"):
