@@ -3362,7 +3362,8 @@ def batch_save_workbook_changes(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
     """
-    Atomically persists spreadsheet edits, soft-deletes, and restores in ONE DB transaction.
+    Atomically persists spreadsheet edits, additions, custom fields, soft-deletes,
+    and restores across ALL 6 editable sheets in ONE DB transaction.
     Rolls back completely if any edit violates RBAC, period locks, or 409 integrity guards.
     """
     ensure_workbooks_schema(tenant_db)
@@ -3371,10 +3372,15 @@ def batch_save_workbook_changes(
         "budget_updated": 0,
         "rates_updated": 0,
         "deliveries_upserted": 0,
+        "waybills_upserted": 0,
+        "beneficiaries_upserted": 0,
+        "water_sources_upserted": 0,
+        "custom_fields_updated": 0,
         "soft_deleted": 0,
         "restored": 0,
     }
     try:
+        # 1. Budget Breakdown (budget_lines + health_facilities)
         for bu in payload.get("budget_updates") or []:
             bl_id = bu.get("id")
             fac_id = bu.get("facility_id")
@@ -3391,17 +3397,20 @@ def batch_save_workbook_changes(
                 create_v9_budget_line(tenant_db, actor, {**dict(bu), "tenant_id": tenant_id}, autocommit=False)
             counts["budget_updated"] += 1
 
+        # 2. Subcontractor Rate Card (subcontractor_rate_lines)
         for ru in payload.get("rate_updates") or []:
             rl_id = ru.get("id")
             upsert_v1_rate_line(
                 tenant_db,
                 actor,
                 {**dict(ru), "tenant_id": tenant_id},
-                line_id=int(rl_id) if rl_id is not None else None,
+                line_id=int(rl_id) if rl_id is not None and str(rl_id).isdigit() else None,
                 autocommit=False,
             )
             counts["rates_updated"] += 1
 
+        # 3. Daily Delivery Log 365 (daily_deliveries) — includes clean zeroing/clearing & verified-row guard
+        touched_fac_ids: set[int] = set()
         for du in payload.get("delivery_updates") or []:
             if role not in ("vendor_admin", "subcontractor_portal"):
                 raise ServiceError(403, f"Role '{role}' cannot edit Daily Delivery Log cells.")
@@ -3414,13 +3423,24 @@ def batch_save_workbook_changes(
             if qty < 0:
                 raise ServiceError(400, "Delivery quantity cannot be negative.")
             existing_d = tenant_db.fetch_one(
-                "SELECT id FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+                "SELECT id, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
                 {"fid": fid, "dt": dt_str},
             )
             if existing_d:
+                is_verified = str(existing_d.get("status") or "").lower() in ("verified", "invoiced", "settled") or bool(existing_d.get("pod_signed"))
+                if is_verified and role != "vendor_admin" and not du.get("authorized_override"):
+                    raise ServiceError(
+                        409,
+                        f"Delivery on {dt_str} for facility #{fid} is verified/POD-signed and locked from direct overwrite.",
+                    )
                 tenant_db.execute(
-                    "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3 WHERE id = :id",
-                    {"q": qty, "m3": round(qty / 1000.0, 3), "id": existing_d["id"]},
+                    "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :trips WHERE id = :id",
+                    {
+                        "q": qty,
+                        "m3": round(qty / 1000.0, 3),
+                        "trips": 0 if qty == 0 else max(1, (qty + 9999) // 10000),
+                        "id": existing_d["id"],
+                    },
                 )
             else:
                 fac_row = tenant_db.fetch_one("SELECT client_id FROM health_facilities WHERE id = :fid", {"fid": fid}) or {}
@@ -3440,14 +3460,216 @@ def batch_save_workbook_changes(
                         "dt": dt_str,
                         "m3": round(qty / 1000.0, 3),
                         "q": qty,
-                        "trips": 1 if qty > 0 else 0,
+                        "trips": 0 if qty == 0 else max(1, (qty + 9999) // 10000),
                         "wb": f"WB-{dt_str.replace('-', '')}-F{fid}",
                         "cln": True if tenant_db.is_sqlalchemy else 1,
                         "pod": False if tenant_db.is_sqlalchemy else 0,
                     },
                 )
+            touched_fac_ids.add(fid)
             counts["deliveries_upserted"] += 1
 
+        for tfid in touched_fac_ids:
+            _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=tfid)
+
+        # 4. Waybill & Trip Log (waybill_trip_logs -> syncs daily_deliveries & earned_usd)
+        for wu in payload.get("waybill_updates") or []:
+            if role not in ("vendor_admin", "subcontractor_portal"):
+                raise ServiceError(403, f"Role '{role}' cannot edit Waybill & Trip Log entries.")
+            wb_id = wu.get("id")
+            if wb_id is not None and str(wb_id).isdigit():
+                existing_wb = tenant_db.fetch_one(
+                    "SELECT * FROM waybill_trip_logs WHERE id = :id AND deleted_at IS NULL",
+                    {"id": int(wb_id)},
+                )
+            else:
+                existing_wb = None
+
+            if existing_wb:
+                if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
+                    raise ServiceError(409, f"Waybill #{wb_id} is signed/locked and requires a formal Amendment.")
+                dt_str = str(wu.get("delivery_date") or existing_wb["delivery_date"])[:10]
+                dc_svc.assert_period_open(tenant_db, dt_str[:7])
+                qty_l = _to_int(wu.get("qty_delivered_liters", existing_wb["qty_delivered_liters"]), 0)
+                if qty_l <= 0:
+                    raise ServiceError(400, "Waybill qty_delivered_liters must be greater than 0.")
+                frc_raw = wu.get("frc_chlorine_mg_l", existing_wb.get("frc_chlorine_mg_l"))
+                frc_val = _to_float(frc_raw) if frc_raw is not None and str(frc_raw) != "" else None
+                if frc_val is not None and (frc_val < 0 or frc_val > 5.0):
+                    raise ServiceError(400, "frc_chlorine_mg_l must be between 0.0 and 5.0 mg/L.")
+                clean_b = _to_bool(wu.get("tanker_clean", existing_wb.get("tanker_clean")), True)
+                fac_id_wb = int(wu.get("facility_id") or existing_wb["facility_id"])
+                tenant_db.execute(
+                    """
+                    UPDATE waybill_trip_logs
+                    SET delivery_date = :dt,
+                        waybill_dn_no = :wb_no,
+                        facility_id = :fid,
+                        truck_plate = :plate,
+                        driver_name_phone = :drv,
+                        qty_delivered_liters = :qty,
+                        frc_chlorine_mg_l = :frc,
+                        tanker_clean = :cln,
+                        remarks = :rem
+                    WHERE id = :id
+                    """,
+                    {
+                        "dt": dt_str,
+                        "wb_no": str(wu.get("waybill_dn_no") or existing_wb["waybill_dn_no"]).strip(),
+                        "fid": fac_id_wb,
+                        "plate": str(wu.get("truck_plate", existing_wb.get("truck_plate") or "")).strip(),
+                        "drv": str(wu.get("driver_name_phone", existing_wb.get("driver_name_phone") or "")).strip(),
+                        "qty": qty_l,
+                        "frc": frc_val,
+                        "cln": clean_b if tenant_db.is_sqlalchemy else (1 if clean_b else 0),
+                        "rem": wu.get("remarks", existing_wb.get("remarks")),
+                        "id": int(wb_id),
+                    },
+                )
+                _sync_waybill_to_daily_delivery(tenant_db, fac_id_wb, dt_str)
+                _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id_wb)
+            else:
+                create_waybill_trip_log(tenant_db, actor, wu, autocommit=False)
+            counts["waybills_upserted"] += 1
+
+        # 5. Beneficiaries & HFs (beneficiaries_hf + health_facilities)
+        for ben in payload.get("beneficiary_updates") or []:
+            ben_id = ben.get("id") or ben.get("facility_id")
+            existing_ben = None
+            if ben_id is not None and not str(ben_id).startswith("new-"):
+                existing_ben = tenant_db.fetch_one(
+                    "SELECT id FROM beneficiaries_hf WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL",
+                    {"id": str(ben_id), "tid": str(tenant_id)},
+                )
+                if not existing_ben and str(ben_id).isdigit():
+                    existing_ben = tenant_db.fetch_one(
+                        "SELECT id FROM beneficiaries_hf WHERE facility_id = :fid AND tenant_id = :tid AND deleted_at IS NULL",
+                        {"fid": int(ben_id), "tid": str(tenant_id)},
+                    )
+            if existing_ben:
+                update_beneficiary_hf(
+                    tenant_db,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    beneficiary_hf_id=str(existing_ben["id"]),
+                    payload=ben,
+                    autocommit=False,
+                )
+            else:
+                create_beneficiary_hf(
+                    tenant_db,
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    payload=ben,
+                    autocommit=False,
+                )
+            counts["beneficiaries_upserted"] += 1
+
+        # 6. Water Sources (water_sources) — strict RBAC, never bypasses client approval gate
+        for ws in payload.get("water_source_updates") or []:
+            if role not in ("vendor_admin", "water_source_portal"):
+                raise ServiceError(403, f"Role '{role}' cannot modify Water Sources.")
+            ws_id = ws.get("id")
+            existing_ws = None
+            if ws_id is not None and not str(ws_id).startswith("new-"):
+                existing_ws = tenant_db.fetch_one(
+                    "SELECT * FROM water_sources WHERE id = :id AND deleted_at IS NULL",
+                    {"id": str(ws_id)},
+                )
+            if existing_ws:
+                if role == "water_source_portal":
+                    bound_ws = str(actor.get("water_source_id") or "")
+                    if bound_ws and bound_ws != str(existing_ws["id"]):
+                        raise ServiceError(403, "Water Source Portal may only edit its own assigned water source.")
+                    if "cost_per_m3_usd" in ws and ws["cost_per_m3_usd"] is not None:
+                        raise ServiceError(403, "Water Source Portal cannot modify commercial cost_per_m3_usd.")
+                cap = _to_float(ws.get("daily_capacity_m3", existing_ws.get("daily_capacity_m3")), 0.0)
+                cost = (
+                    _to_float(ws.get("cost_per_m3_usd", existing_ws.get("cost_per_m3_usd")), 0.0)
+                    if role == "vendor_admin"
+                    else _to_float(existing_ws.get("cost_per_m3_usd"), 0.0)
+                )
+                if cap < 0 or cost < 0:
+                    raise ServiceError(400, "Water source capacity and cost cannot be negative.")
+                tenant_db.execute(
+                    """
+                    UPDATE water_sources
+                    SET code = :code,
+                        name = :name,
+                        governorate = :gov,
+                        district = :dist,
+                        authority_approval_no = :permit,
+                        daily_capacity_m3 = :cap,
+                        cost_per_m3_usd = :cost,
+                        owner_name = :owner_name,
+                        owner_phone = :owner_phone
+                    WHERE id = :id
+                    """,
+                    {
+                        "code": str(ws.get("code") or existing_ws["code"]).strip(),
+                        "name": str(ws.get("name") or existing_ws["name"]).strip(),
+                        "gov": str(ws.get("governorate") or existing_ws["governorate"]).strip(),
+                        "dist": ws.get("district", existing_ws.get("district")),
+                        "permit": ws.get("authority_approval_no", existing_ws.get("authority_approval_no")),
+                        "cap": cap,
+                        "cost": cost,
+                        "owner_name": ws.get("owner_name", existing_ws.get("owner_name")),
+                        "owner_phone": ws.get("owner_phone", existing_ws.get("owner_phone")),
+                        "id": str(existing_ws["id"]),
+                    },
+                )
+            else:
+                if role != "vendor_admin":
+                    raise ServiceError(403, "Only vendor_admin may register new water sources.")
+                new_ws_id = str(uuid.uuid4())
+                code = str(ws.get("code") or f"WS-{new_ws_id[:6].upper()}").strip()
+                name = str(ws.get("name") or "").strip()
+                if not name:
+                    raise ServiceError(400, "Water source name is required.")
+                cap = max(0.0, _to_float(ws.get("daily_capacity_m3"), 0.0))
+                cost = max(0.0, _to_float(ws.get("cost_per_m3_usd"), 0.0))
+                tenant_db.execute(
+                    """
+                    INSERT INTO water_sources (
+                        id, tenant_id, vendor_id, code, name, governorate, district,
+                        authority_approval_no, daily_capacity_m3, cost_per_m3_usd,
+                        owner_name, owner_phone, approval_status
+                    ) VALUES (
+                        :id, :tid, :vid, :code, :name, :gov, :dist,
+                        :permit, :cap, :cost,
+                        :owner_name, :owner_phone, 'pending_test'
+                    )
+                    """,
+                    {
+                        "id": new_ws_id,
+                        "tid": str(tenant_id),
+                        "vid": str(tenant_id),
+                        "code": code,
+                        "name": name,
+                        "gov": str(ws.get("governorate") or "Aden").strip(),
+                        "dist": ws.get("district"),
+                        "permit": ws.get("authority_approval_no"),
+                        "cap": cap,
+                        "cost": cost,
+                        "owner_name": ws.get("owner_name"),
+                        "owner_phone": ws.get("owner_phone"),
+                    },
+                )
+            counts["water_sources_upserted"] += 1
+
+        # 7. Custom JSONB Fields
+        for cf in payload.get("custom_field_updates") or []:
+            update_row_custom_fields(
+                tenant_db,
+                actor,
+                sheet_key=str(cf.get("sheet_key") or ""),
+                row_id=str(cf.get("row_id") or ""),
+                values=cf.get("values") or {},
+                autocommit=False,
+            )
+            counts["custom_fields_updated"] += 1
+
+        # 8. Soft-Deletes
         for sd in payload.get("soft_deletes") or []:
             soft_delete_workbook_entity(
                 tenant_db,
@@ -3459,6 +3681,7 @@ def batch_save_workbook_changes(
             )
             counts["soft_deleted"] += 1
 
+        # 9. Restores
         for rs in payload.get("restores") or []:
             restore_workbook_entity(
                 tenant_db,
@@ -4394,6 +4617,7 @@ def update_row_custom_fields(
     sheet_key: str,
     row_id: str,
     values: Mapping[str, Any],
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -4406,6 +4630,10 @@ def update_row_custom_fields(
 
     pk_val: Any = int(row_id) if table in ("budget_lines", "subcontractor_rate_lines", "waybill_trip_logs") and str(row_id).isdigit() else str(row_id)
     existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE {pk_col} = :pk", {"pk": pk_val})
+    if not existing and table == "budget_lines" and str(row_id).isdigit():
+        existing = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE facility_id = :fid AND deleted_at IS NULL LIMIT 1", {"fid": int(row_id)})
+        if existing:
+            pk_val = existing["id"]
     if not existing and table == "beneficiaries_hf" and str(row_id).isdigit():
         existing = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE facility_id = :fid", {"fid": int(row_id)})
         if existing:
@@ -4434,7 +4662,8 @@ def update_row_custom_fields(
             f"UPDATE {table} SET custom_fields = :cf WHERE {pk_col} = :pk",
             {"cf": serialized, "pk": pk_val},
         )
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     return {"sheet_key": sk, "row_id": str(pk_val), "custom_fields": merged}
 
 

@@ -2,15 +2,26 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HealthFacility } from '../types/erp';
 import {
+  SheetEditPermissions,
+  applyClearCellsToDraft,
+  applyFillDownColumnToDraft,
   applyFillDownToDraft,
   applyFindAndReplaceToDraft,
+  applyReplaceMatchesToDraft,
+  applySetCellValueToDraft,
+  applyTsvPasteToDailyLog,
   applyTsvPasteToDraft,
+  applyTsvPasteToRateCard,
+  applyTsvPasteToWaterSources,
+  applyTsvPasteToWaybills,
   computeSelectionStats,
   countDirtyDraftOperations,
   createInitialHistory,
+  findMatchingCells,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
+  serializeSelectionToTsv,
   undoSpreadsheetHistory,
 } from './spreadsheetEngine';
 import {
@@ -19,6 +30,14 @@ import {
   resetWorkspaceSyncForTests,
   subscribeWorkspaceSync,
 } from './workspaceSync';
+
+const ADMIN_PERMS: SheetEditPermissions = {
+  canEditClient: true,
+  canEditVendor: true,
+  canEditDaily: true,
+  canEditWaybill: true,
+  canEditSource: true,
+};
 
 const SAMPLE_FACILITIES: HealthFacility[] = [
   {
@@ -72,53 +91,116 @@ test('workspaceSync delivers typed domain events, cleans up on unsubscribe, and 
   assert.equal(received.length, 1);
 });
 
-test('spreadsheetEngine supports multi-step Undo/Redo and counts pending soft-deletes & restores in dirty count', () => {
+test('spreadsheetEngine supports multi-step Undo/Redo, Discard, and dirtyCount across ALL 6 editable sheets + custom fields + staged adds/deletes', () => {
   let hist = createInitialHistory();
   assert.equal(countDirtyDraftOperations(hist.present), 0);
 
-  // Step 1: Edit cell
-  hist = pushSpreadsheetDraft(hist, (cur) => ({
-    ...cur,
-    facDrafts: { ...cur.facDrafts, 1: { monthlyLiters: 150000 } },
-  }));
+  // 1. Budget Breakdown edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(cur, { sheet: 'budget', rowId: '1', field: 'monthlyLiters' }, '150000', ADMIN_PERMS),
+  );
   assert.equal(countDirtyDraftOperations(hist.present), 1);
 
-  // Step 2: Soft-delete row 2 -> dirty count increments to 2
+  // 2. Daily Delivery Log 365 edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(cur, { sheet: 'daily_log', rowId: '1', field: '2026-12-05', isoDate: '2026-12-05' }, '25000', ADMIN_PERMS),
+  );
+  assert.equal(countDirtyDraftOperations(hist.present), 2);
+
+  // 3. Subcontractor Rate Card edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(cur, { sheet: 'rate_card', rowId: '10', field: 'waterCostM3' }, '0.95', ADMIN_PERMS),
+  );
+  assert.equal(countDirtyDraftOperations(hist.present), 3);
+
+  // 4. Waybill & Trip Log edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(cur, { sheet: 'waybills', rowId: '55', field: 'qtyLiters' }, '12000', ADMIN_PERMS),
+  );
+  assert.equal(countDirtyDraftOperations(hist.present), 4);
+
+  // 5. Water Sources edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(cur, { sheet: 'sources', rowId: 'ws-uuid-1', field: 'dailyCapacityM3' }, '600', ADMIN_PERMS),
+  );
+  assert.equal(countDirtyDraftOperations(hist.present), 5);
+
+  // 6. Custom JSONB column edit
+  hist = pushSpreadsheetDraft(hist, (cur) =>
+    applySetCellValueToDraft(
+      cur,
+      { sheet: 'budget', rowId: '1', field: 'grant_code', isCustom: true, sheetKey: 'budget_breakdown' },
+      'WHO-2026',
+      ADMIN_PERMS,
+    ),
+  );
+  assert.equal(countDirtyDraftOperations(hist.present), 6);
+
+  // 7. Staged Add Row + Soft-Delete
   hist = pushSpreadsheetDraft(hist, (cur) => ({
     ...cur,
+    pendingAdds: [
+      ...cur.pendingAdds,
+      { tempId: 'new-budget-1', sheet: 'budget', data: { name: 'Staged Clinic', monthlyLiters: 50000 } },
+    ],
     pendingSoftDeletes: [...cur.pendingSoftDeletes, 2],
   }));
-  assert.equal(countDirtyDraftOperations(hist.present), 2);
-  assert.deepEqual(hist.present.pendingSoftDeletes, [2]);
+  assert.equal(countDirtyDraftOperations(hist.present), 8);
 
-  // Undo restores row 2 from pendingSoftDeletes
+  // Undo reverts staged add + delete
   hist = undoSpreadsheetHistory(hist);
-  assert.equal(countDirtyDraftOperations(hist.present), 1);
+  assert.equal(countDirtyDraftOperations(hist.present), 6);
+  assert.equal(hist.present.pendingAdds.length, 0);
   assert.deepEqual(hist.present.pendingSoftDeletes, []);
 
-  // Redo re-stages soft-delete
+  // Redo restores staged add + delete
   hist = redoSpreadsheetHistory(hist);
-  assert.equal(countDirtyDraftOperations(hist.present), 2);
-  assert.deepEqual(hist.present.pendingSoftDeletes, [2]);
+  assert.equal(countDirtyDraftOperations(hist.present), 8);
 
-  // Reset clears everything cleanly
+  // Discard resets dirtyCount cleanly to 0
   hist = resetSpreadsheetHistory();
   assert.equal(countDirtyDraftOperations(hist.present), 0);
   assert.equal(hist.past.length, 0);
   assert.equal(hist.future.length, 0);
 });
 
-test('spreadsheetEngine Fill Down, TSV Paste (RBAC-aware), Find & Replace, and Selection Stats work accurately', () => {
+test('spreadsheetEngine Cut/Clear resets editable cells cleanly and NEVER clears locked/read-only cells', () => {
+  let draft = createInitialHistory().present;
+  draft = applySetCellValueToDraft(draft, { sheet: 'daily_log', rowId: '1', field: '2026-12-01', isoDate: '2026-12-01' }, '30000', ADMIN_PERMS);
+  draft = applySetCellValueToDraft(draft, { sheet: 'budget', rowId: '1', field: 'name' }, 'Aden Clinic', ADMIN_PERMS);
+  draft = applySetCellValueToDraft(draft, { sheet: 'budget', rowId: '1', field: 'durationMonths' }, '6', ADMIN_PERMS);
+
+  // Clear daily_log -> 0, text -> '', durationMonths -> 1, readOnly -> ignored!
+  const cleared = applyClearCellsToDraft(
+    draft,
+    [
+      { sheet: 'daily_log', rowId: '1', field: '2026-12-01', isoDate: '2026-12-01' },
+      { sheet: 'budget', rowId: '1', field: 'name' },
+      { sheet: 'budget', rowId: '1', field: 'durationMonths' },
+      { sheet: 'budget', rowId: '1', field: 'kmAsphalt', readOnly: true },
+    ],
+    ADMIN_PERMS,
+  );
+  assert.equal(cleared.cellDrafts['1|2026-12-01'], 0);
+  assert.equal(cleared.facDrafts[1]?.name, '');
+  assert.equal(cleared.facDrafts[1]?.durationMonths, 1);
+  assert.equal(cleared.facDrafts[1]?.kmAsphalt, undefined);
+});
+
+test('spreadsheetEngine multi-cell TSV Paste, Copy TSV, Fill Down, Find & Replace, and Selection Stats work across ALL editable sheets', () => {
   const base = createInitialHistory().present;
 
-  // Fill Down with vendor permission copies liters, duration, and km fields
-  const filled = applyFillDownToDraft(base, SAMPLE_FACILITIES, [1, 2], true);
-  assert.equal(filled.facDrafts[2]?.monthlyLiters, 100000);
-  assert.equal(filled.facDrafts[2]?.durationMonths, 3);
-  assert.equal(filled.facDrafts[2]?.kmAsphalt, 12);
+  // 1. Copy TSV serialization
+  assert.equal(
+    serializeSelectionToTsv([
+      ['10000', '20000'],
+      ['15000', '0'],
+    ]),
+    '10000\t20000\n15000\t0',
+  );
 
-  // TSV Paste without vendor permission updates client fields only (ignores km columns)
-  const pasted = applyTsvPasteToDraft(
+  // 2. Budget TSV Paste (Client-only RBAC ignores vendor km columns)
+  const pastedBudget = applyTsvPasteToDraft(
     base,
     SAMPLE_FACILITIES,
     0,
@@ -126,19 +208,98 @@ test('spreadsheetEngine Fill Down, TSV Paste (RBAC-aware), Find & Replace, and S
     '120000\t4\t99\t88\t77\n90000\t6\t55\t44\t33',
     { canEditClient: true, canEditVendor: false },
   );
-  assert.equal(pasted.facDrafts[1]?.monthlyLiters, 120000);
-  assert.equal(pasted.facDrafts[1]?.durationMonths, 4);
-  assert.equal(pasted.facDrafts[1]?.kmAsphalt, undefined);
-  assert.equal(pasted.facDrafts[2]?.monthlyLiters, 90000);
-  assert.equal(pasted.facDrafts[2]?.durationMonths, 6);
+  assert.equal(pastedBudget.facDrafts[1]?.monthlyLiters, 120000);
+  assert.equal(pastedBudget.facDrafts[1]?.durationMonths, 4);
+  assert.equal(pastedBudget.facDrafts[1]?.kmAsphalt, undefined);
+  assert.equal(pastedBudget.facDrafts[2]?.monthlyLiters, 90000);
 
-  // Find & Replace updates matching facility names
-  const replaced = applyFindAndReplaceToDraft(base, SAMPLE_FACILITIES, 'Hospital', 'Medical Center');
-  assert.equal(replaced.replacements, 2);
-  assert.equal(replaced.draft.facDrafts[1]?.name, 'Al-Sadaqa Medical Center');
-  assert.equal(replaced.draft.facDrafts[2]?.name, 'Zinjibar Medical Center');
+  // 3. Daily Delivery Log 365 multi-row × multi-date TSV Paste
+  const pastedDaily = applyTsvPasteToDailyLog(
+    base,
+    [1, 2],
+    ['2026-12-01', '2026-12-02', '2026-12-03'],
+    0,
+    0,
+    '10000\t20000\n15000\t0',
+    true,
+  );
+  assert.equal(pastedDaily.cellDrafts['1|2026-12-01'], 10000);
+  assert.equal(pastedDaily.cellDrafts['1|2026-12-02'], 20000);
+  assert.equal(pastedDaily.cellDrafts['2|2026-12-01'], 15000);
+  assert.equal(pastedDaily.cellDrafts['2|2026-12-02'], 0);
 
-  // Selection Stats (SUM / AVG / MIN / MAX / COUNT)
+  // 4. Rate Card TSV Paste
+  const pastedRates = applyTsvPasteToRateCard(base, [{ id: 10 }, { id: 11 }], 0, 'waterCostM3', '0.80\t0.55\n0.90\t0.65', true);
+  assert.equal(pastedRates.subRateDrafts[10]?.waterCostM3, 0.8);
+  assert.equal(pastedRates.subRateDrafts[10]?.asphaltKmRate, 0.55);
+  assert.equal(pastedRates.subRateDrafts[11]?.waterCostM3, 0.9);
+
+  // 5. Waybill TSV Paste skips signed/locked rows!
+  const pastedWb = applyTsvPasteToWaybills(
+    base,
+    [
+      { id: 101, podSigned: false },
+      { id: 102, podSigned: true },
+    ],
+    0,
+    'truckPlate',
+    'ADN-101\tAli\t18000\nADN-999\tBlocked\t99999',
+    true,
+  );
+  assert.equal(pastedWb.waybillDrafts['101']?.truckPlate, 'ADN-101');
+  assert.equal(pastedWb.waybillDrafts['101']?.qtyLiters, 18000);
+  assert.equal(pastedWb.waybillDrafts['102'], undefined);
+
+  // 6. Water Sources TSV Paste respects admin-only costPerM3Usd!
+  const pastedWs = applyTsvPasteToWaterSources(
+    base,
+    [{ id: 'ws-1' }],
+    0,
+    'dailyCapacityM3',
+    '450\t2.50',
+    { canEditSource: true, canEditVendor: false },
+  );
+  assert.equal(pastedWs.waterSourceDrafts['ws-1']?.dailyCapacityM3, 450);
+  assert.equal(pastedWs.waterSourceDrafts['ws-1']?.costPerM3Usd, undefined);
+
+  // 7. Column-aware Fill Down on Daily Delivery Log & Budget Breakdown
+  const filledDaily = applyFillDownColumnToDraft(
+    base,
+    { sheet: 'daily_log', rowId: '1', field: '2026-12-10', isoDate: '2026-12-10' },
+    '22000',
+    ['2', '3'],
+    ADMIN_PERMS,
+  );
+  assert.equal(filledDaily.cellDrafts['2|2026-12-10'], 22000);
+  assert.equal(filledDaily.cellDrafts['3|2026-12-10'], 22000);
+
+  const filledBudget = applyFillDownToDraft(base, SAMPLE_FACILITIES, [1, 2], true);
+  assert.equal(filledBudget.facDrafts[2]?.monthlyLiters, 100000);
+  assert.equal(filledBudget.facDrafts[2]?.kmAsphalt, 12);
+
+  // 8. Find & Replace (single match & replace all + backward-compat helper)
+  const cells = [
+    { address: 'B7', value: 'Al-Sadaqa Hospital', target: { sheet: 'budget' as const, rowId: '1', field: 'name' } },
+    { address: 'B8', value: 'Zinjibar Hospital', target: { sheet: 'budget' as const, rowId: '2', field: 'name' } },
+  ];
+  const matches = findMatchingCells(cells, 'Hospital');
+  assert.equal(matches.length, 2);
+  const singleRep = applyReplaceMatchesToDraft(base, matches, 'Hospital', 'Clinic', ADMIN_PERMS, 0);
+  assert.equal(singleRep.replacements, 1);
+  assert.equal(singleRep.draft.facDrafts[1]?.name, 'Al-Sadaqa Clinic');
+  assert.equal(singleRep.draft.facDrafts[2], undefined);
+
+  const allRep = applyFindAndReplaceToDraft(base, SAMPLE_FACILITIES, 'Hospital', 'Medical Center');
+  assert.equal(allRep.replacements, 2);
+  assert.equal(allRep.draft.facDrafts[2]?.name, 'Zinjibar Medical Center');
+
+  // 9. Filtered/Sorted row-ID integrity: reversed sort order still writes to exact row ID!
+  const reversed = [SAMPLE_FACILITIES[1], SAMPLE_FACILITIES[0]];
+  const pastedSorted = applyTsvPasteToDraft(base, reversed, 0, 'monthlyLiters', '77000', { canEditClient: true, canEditVendor: true });
+  assert.equal(pastedSorted.facDrafts[2]?.monthlyLiters, 77000);
+  assert.equal(pastedSorted.facDrafts[1], undefined);
+
+  // 10. Selection Stats (SUM / AVG / MIN / MAX / COUNT)
   const stats = computeSelectionStats([100, 200, 300, 'not-a-number', null]);
   assert.equal(stats.count, 5);
   assert.equal(stats.numericCount, 3);

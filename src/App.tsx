@@ -1141,9 +1141,10 @@ export default function App() {
                 status: (String(s.status ?? 'active') as 'active' | 'inactive' | 'suspended'),
               }))
             : cur.subcontractors,
-          facilities: Array.isArray(facRows) && facRows.length > 0
+          facilities: Array.isArray(facRows)
             ? facRows.map((f) => ({
                 id: Number(f.id ?? 0),
+                facilityCode: f.facility_code ? String(f.facility_code) : undefined,
                 name: String(f.name ?? ''),
                 hubFo: String(f.hub_fo ?? ''),
                 hubFoOther: f.hub_fo_other ? String(f.hub_fo_other) : undefined,
@@ -1160,7 +1161,7 @@ export default function App() {
                 isActive: Boolean(f.is_active ?? true),
               }))
             : cur.facilities,
-          subcontractorRates: Array.isArray(subRateRows) && subRateRows.length > 0
+          subcontractorRates: Array.isArray(subRateRows)
             ? subRateRows.map((sr) => ({
                 id: Number(sr.id ?? 0),
                 subcontractorId: String(sr.subcontractor_id ?? ''),
@@ -1178,7 +1179,7 @@ export default function App() {
                 pumpyKmRate: Number(sr.pumpy_km_rate ?? 0.72),
               }))
             : cur.subcontractorRates,
-          deliveries: Array.isArray(delRows) && delRows.length > 0
+          deliveries: Array.isArray(delRows)
             ? delRows.map((d) => ({
                 id: Number(d.id ?? 0),
                 facilityId: Number(d.facility_id ?? 0),

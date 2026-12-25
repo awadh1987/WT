@@ -21,6 +21,7 @@ import {
   Copy,
   Download,
   Droplets,
+  Edit3,
   Eraser,
   Eye,
   EyeOff,
@@ -51,6 +52,7 @@ import {
   HealthFacility,
   SubcontractorRate,
   TenantWorkspaceData,
+  WaterSource,
   WtsPortalRole,
 } from '../types/erp';
 import { build365DayCalendar } from '../utils/erpLogic';
@@ -58,15 +60,33 @@ import { computeV1SubRateLine, computeV9BudgetLine } from '../utils/workbookForm
 import { createIdempotencyKey } from '../hooks/useAsyncLock';
 import {
   EditableBudgetField,
+  EditableRateCardField,
+  EditableSheetKind,
+  EditableWaterSourceField,
+  EditableWaybillField,
+  EntityDeleteKind,
+  PendingRowAdd,
+  SearchableSheetCell,
+  SheetEditPermissions,
+  UniversalCellTarget,
+  applyClearCellsToDraft,
+  applyFillDownColumnToDraft,
   applyFillDownToDraft,
-  applyFindAndReplaceToDraft,
+  applyReplaceMatchesToDraft,
+  applySetCellValueToDraft,
+  applyTsvPasteToDailyLog,
   applyTsvPasteToDraft,
+  applyTsvPasteToRateCard,
+  applyTsvPasteToWaterSources,
+  applyTsvPasteToWaybills,
   computeSelectionStats,
   countDirtyDraftOperations,
   createInitialHistory,
+  findMatchingCells,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
+  serializeSelectionToTsv,
   undoSpreadsheetHistory,
 } from '../utils/spreadsheetEngine';
 import { notifyWorkspaceMutated } from '../utils/workspaceSync';
@@ -107,6 +127,8 @@ export function getAllowedWorkbookSheetsForRole(role: WtsPortalRole): WorkbookSh
   return WORKBOOK_SHEETS.filter((s) => s.roles.includes(role));
 }
 
+const READ_ONLY_SHEETS = new Set<WorkbookSheetId>(['exec', 'periodic', 'calendar', 'lta']);
+
 interface CustomColumnDef {
   id: string;
   sheet_key: string;
@@ -121,8 +143,19 @@ interface ActiveCellInfo {
   owner: 'client' | 'vendor' | 'auto' | 'locked';
   formula: string;
   displayValue: string;
-  rowId?: number;
-  field?: EditableBudgetField;
+  editable: boolean;
+  target?: UniversalCellTarget;
+  rowIdx?: number;
+  dateIdx?: number;
+}
+
+interface SelectedCellEntry {
+  key: string;
+  address: string;
+  value: string | number;
+  rowIdx: number;
+  colIdx: number;
+  target?: UniversalCellTarget;
 }
 
 interface AuditHistoryEntry {
@@ -136,11 +169,12 @@ interface AuditHistoryEntry {
 interface ContextMenuState {
   x: number;
   y: number;
-  rowId: number;
+  rowId: string;
   rowIndex: number;
   rowName: string;
-  field?: EditableBudgetField;
+  entityType: EntityDeleteKind;
   isDeleted: boolean;
+  target?: UniversalCellTarget;
 }
 
 type RowDensity = 'compact' | 'normal' | 'comfortable';
@@ -177,6 +211,14 @@ function sheetToBackendKey(sheet: WorkbookSheetId): string {
   if (sheet === 'sources') return 'water_sources';
   if (sheet === 'waybills') return 'waybill_trip_log';
   return sheet;
+}
+
+function sheetToDeleteKind(sheet: WorkbookSheetId): EntityDeleteKind {
+  if (sheet === 'rate_card') return 'subcontractor_rate_line';
+  if (sheet === 'waybills') return 'waybill_trip_log';
+  if (sheet === 'beneficiaries') return 'beneficiary_hf';
+  if (sheet === 'sources') return 'water_source';
+  return 'facility';
 }
 
 export function WorkbookWorkspace({
@@ -227,6 +269,7 @@ export function WorkbookWorkspace({
   const [showFindReplace, setShowFindReplace] = useState<boolean>(false);
   const [findText, setFindText] = useState<string>('');
   const [replaceText, setReplaceText] = useState<string>('');
+  const [findMatchIdx, setFindMatchIdx] = useState<number>(0);
 
   // Resizable primary columns to prevent clipping of Health Facility & Hub/Destination
   const [colWidths, setColWidths] = useState<{ facility: number; hub: number }>({
@@ -238,7 +281,8 @@ export function WorkbookWorkspace({
   const [monthFilter, setMonthFilter] = useState<string>('12');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'default' | 'name' | 'total_desc' | 'util_desc'>('default');
-  const [selectedRowIds, setSelectedRowIds] = useState<number[]>([]);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
+  const [selectedCells, setSelectedCells] = useState<SelectedCellEntry[]>([]);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -252,27 +296,30 @@ export function WorkbookWorkspace({
   const draft = history.present;
   const dirtyCount = countDirtyDraftOperations(draft);
 
-  // fx Formula Bar & Right-Click Context Menu
+  // Editable fx Formula Bar state + Escape snapshot
   const [activeCell, setActiveCell] = useState<ActiveCellInfo>({
     address: 'A1',
     owner: 'auto',
     formula: `=SUM('Budget Breakdown'!V7:V25)`,
     displayValue: workspace.branding.displayName,
+    editable: false,
   });
+  const [fxInputValue, setFxInputValue] = useState<string>('');
+  const fxSnapshotRef = useRef<typeof history | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  // Sheet tab bar horizontal scroll ref (replaces ugly native scrollbar)
+  // Sheet tab bar horizontal scroll ref
   const tabScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Custom columns (JSONB custom_fields persisted on backend)
   const [customCols, setCustomCols] = useState<CustomColumnDef[]>([]);
-  const [customFieldValues, setCustomFieldValues] = useState<Record<string, Record<string, string>>>({});
+  const [baseCustomFieldValues] = useState<Record<string, Record<string, string>>>({});
   const [showColManager, setShowColManager] = useState(false);
   const [newColLabel, setNewColLabel] = useState('');
   const [newColType, setNewColType] = useState<'text' | 'number' | 'date'>('text');
 
   // Row Audit History Drawer
-  const [historyRow, setHistoryRow] = useState<{ id: number; name: string } | null>(null);
+  const [historyRow, setHistoryRow] = useState<{ id: string; entityType: string; name: string } | null>(null);
   const [historyItems, setHistoryItems] = useState<AuditHistoryEntry[]>([]);
 
   const effectiveSheet: WorkbookSheetId = allowedSheets.some((s) => s.id === activeSheet)
@@ -282,10 +329,50 @@ export function WorkbookWorkspace({
   const isAdmin = activeRole === 'vendor_admin';
   const isClient = activeRole === 'client_portal';
   const isSub = activeRole === 'subcontractor_portal';
+  const isWaterSourcePortal = activeRole === 'water_source_portal';
 
   const canEditClientCells = !isWriteBlocked && (isAdmin || isClient);
   const canEditVendorCells = !isWriteBlocked && isAdmin;
   const canEditDailyCells = !isWriteBlocked && (isAdmin || isSub);
+  const canEditWaybillCells = !isWriteBlocked && (isAdmin || isSub);
+  const canEditSourceCells = !isWriteBlocked && (isAdmin || isWaterSourcePortal);
+
+  const editPerms: SheetEditPermissions = useMemo(
+    () => ({
+      canEditClient: canEditClientCells,
+      canEditVendor: canEditVendorCells,
+      canEditDaily: canEditDailyCells,
+      canEditWaybill: canEditWaybillCells,
+      canEditSource: canEditSourceCells,
+    }),
+    [canEditClientCells, canEditVendorCells, canEditDailyCells, canEditWaybillCells, canEditSourceCells],
+  );
+
+  const isReadOnlySheet = READ_ONLY_SHEETS.has(effectiveSheet);
+  const canEditActiveSheet =
+    !isReadOnlySheet &&
+    ((effectiveSheet === 'budget' && canEditClientCells) ||
+      (effectiveSheet === 'beneficiaries' && canEditClientCells) ||
+      (effectiveSheet === 'rate_card' && canEditVendorCells) ||
+      (effectiveSheet === 'daily_log' && canEditDailyCells) ||
+      (effectiveSheet === 'waybills' && canEditWaybillCells) ||
+      (effectiveSheet === 'sources' && canEditSourceCells));
+
+  const canAddRowsOnActiveSheet =
+    !isReadOnlySheet &&
+    ((effectiveSheet === 'budget' && canEditClientCells) ||
+      (effectiveSheet === 'beneficiaries' && canEditClientCells) ||
+      (effectiveSheet === 'rate_card' && canEditVendorCells) ||
+      (effectiveSheet === 'waybills' && canEditWaybillCells) ||
+      (effectiveSheet === 'sources' && canEditVendorCells));
+
+  const canDeleteRowsOnActiveSheet =
+    !isReadOnlySheet &&
+    ((effectiveSheet === 'budget' && canEditVendorCells) ||
+      (effectiveSheet === 'beneficiaries' && canEditVendorCells) ||
+      (effectiveSheet === 'rate_card' && canEditVendorCells) ||
+      (effectiveSheet === 'waybills' && canEditWaybillCells) ||
+      (effectiveSheet === 'sources' && canEditVendorCells));
 
   // Persist user preferences
   useEffect(() => {
@@ -297,7 +384,7 @@ export function WorkbookWorkspace({
     } catch { /* ignore */ }
   }, [prefsStorageKey, effectiveSheet, crispLight, hiddenColKeys]);
 
-  // Dismiss context menu on click outside or Escape
+  // Dismiss context menu on click outside
   useEffect(() => {
     if (!contextMenu) return;
     const dismiss = () => setContextMenu(null);
@@ -334,68 +421,155 @@ export function WorkbookWorkspace({
     return customCols.filter((c) => c.sheet_key === sk);
   }, [customCols, effectiveSheet]);
 
-  // Scoped facilities with live drafts + pendingSoftDeletes/Restores + Show Deleted toggle
+  const getCustomFieldValue = useCallback(
+    (sheetKey: string, rowId: string, colKey: string): string => {
+      const rk = `${sheetKey}:${rowId}`;
+      if (draft.customFieldDrafts[rk]?.[colKey] !== undefined) {
+        return draft.customFieldDrafts[rk][colKey];
+      }
+      return baseCustomFieldValues[rk]?.[colKey] ?? '';
+    },
+    [draft.customFieldDrafts, baseCustomFieldValues],
+  );
+
+  // Helpers to check entity soft-delete/restore state
+  const isEntityDeleted = useCallback(
+    (entityType: EntityDeleteKind, entityId: string, baseActive: boolean): boolean => {
+      if (entityType === 'facility' || entityType === 'beneficiary_hf') {
+        const numId = Number(entityId);
+        const pendingDel =
+          draft.pendingSoftDeletes.includes(numId) ||
+          draft.pendingEntityDeletes.some((d) => d.entityType === entityType && d.entityId === entityId);
+        const pendingRes =
+          draft.pendingRestores.includes(numId) ||
+          draft.pendingEntityRestores.some((r) => r.entityType === entityType && r.entityId === entityId);
+        return (pendingDel || !baseActive) && !pendingRes;
+      }
+      const pendingDel = draft.pendingEntityDeletes.some(
+        (d) => d.entityType === entityType && d.entityId === entityId,
+      );
+      const pendingRes = draft.pendingEntityRestores.some(
+        (r) => r.entityType === entityType && r.entityId === entityId,
+      );
+      return (pendingDel || !baseActive) && !pendingRes;
+    },
+    [draft.pendingSoftDeletes, draft.pendingRestores, draft.pendingEntityDeletes, draft.pendingEntityRestores],
+  );
+
+  // Scoped facilities with live drafts + staged pendingAdds + pendingSoftDeletes/Restores + Show Deleted
   const scopedFacilities = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return workspace.facilities
+    const baseList = workspace.facilities
       .filter((f) => {
-        const isPendingDeleted = draft.pendingSoftDeletes.includes(f.id);
-        const isPendingRestored = draft.pendingRestores.includes(f.id);
-        const effectivelyDeleted = (isPendingDeleted || !f.isActive) && !isPendingRestored;
+        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive);
         if (effectivelyDeleted && !showDeleted) return false;
         if (selectedClientId && selectedClientId !== 'all' && f.clientId && f.clientId !== selectedClientId) {
           return false;
         }
         if (q) {
-          const hay = `${f.name} ${f.facilityCode ?? ''} ${f.hubFo} ${f.destination}`.toLowerCase();
+          const merged = draft.facDrafts[f.id] ? { ...f, ...draft.facDrafts[f.id] } : f;
+          const hay = `${merged.name} ${merged.facilityCode ?? ''} ${merged.hubFo} ${merged.destination}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       })
       .map((f) => {
         const merged = draft.facDrafts[f.id] ? { ...f, ...draft.facDrafts[f.id] } : f;
-        const isPendingDeleted = draft.pendingSoftDeletes.includes(f.id);
-        const isPendingRestored = draft.pendingRestores.includes(f.id);
+        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive);
         return {
           ...merged,
-          isActive: isPendingRestored ? true : isPendingDeleted ? false : merged.isActive,
+          rowKey: String(f.id),
+          isStagedNew: false,
+          isDeleted: effectivelyDeleted,
         };
       });
-  }, [workspace.facilities, selectedClientId, draft, searchQuery, showDeleted]);
 
-  const scopedSubRates = useMemo(() => {
-    return workspace.subcontractorRates
-      .filter((r) => {
-        if (selectedSubcontractorId && selectedSubcontractorId !== 'all' && r.subcontractorId !== selectedSubcontractorId) {
-          return false;
+    // Inject staged new budget / beneficiary rows at their requested position (above / below / end)
+    const stagedAdds = draft.pendingAdds.filter(
+      (a) => a.sheet === 'budget' || a.sheet === 'beneficiaries',
+    );
+    const combined = [...baseList];
+    stagedAdds.forEach((add, idx) => {
+      const d = add.data;
+      const ltaId = Number(d.ltaRateId ?? LTA_RATES_28[0].id);
+      const lta = LTA_RATES_28.find((l) => l.id === ltaId) ?? LTA_RATES_28[0];
+      const item = {
+        id: -(idx + 1),
+        rowKey: add.tempId,
+        clientId: String(d.clientId ?? (selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId ?? '')),
+        facilityCode: String(d.facilityCode ?? `HF-NEW-${idx + 1}`),
+        name: String(d.name ?? ''),
+        hubFo: String(d.hubFo ?? lta.hubFo),
+        destination: String(d.destination ?? lta.destination),
+        ltaRateId: lta.id,
+        monthlyLiters: Number(d.monthlyLiters ?? 100000),
+        durationMonths: Number(d.durationMonths ?? 3),
+        kmAsphalt: Number(d.kmAsphalt ?? 0),
+        kmNonAsphalt: Number(d.kmNonAsphalt ?? 0),
+        kmPumpy: Number(d.kmPumpy ?? 0),
+        isActive: true,
+        isStagedNew: true,
+        isDeleted: false,
+      };
+      if (add.anchorRowId && add.position && add.position !== 'end') {
+        const aIdx = combined.findIndex((x) => x.rowKey === add.anchorRowId);
+        if (aIdx >= 0) {
+          combined.splice(add.position === 'above' ? aIdx : aIdx + 1, 0, item);
+          return;
         }
-        return true;
-      })
-      .map((r) => (draft.subRateDrafts[r.id] ? { ...r, ...draft.subRateDrafts[r.id] } : r));
-  }, [workspace.subcontractorRates, selectedSubcontractorId, draft.subRateDrafts]);
+      }
+      combined.push(item);
+    });
+    return combined;
+  }, [workspace.facilities, workspace.clients, selectedClientId, draft.facDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, searchQuery]);
 
-  // Delivery lookup map
+  // Fast map of deliveries keyed by `${facilityId}|${isoDate}` incorporating live cellDrafts & waybillDrafts
   const deliveryMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const d of workspace.deliveries) {
       if (d.deletedAt) continue;
-      if (selectedClientId && selectedClientId !== 'all' && d.clientId && d.clientId !== selectedClientId) continue;
-      if (selectedSubcontractorId && selectedSubcontractorId !== 'all' && d.subcontractorId && d.subcontractorId !== selectedSubcontractorId) continue;
-      const key = `${d.facilityId}|${d.deliveryDate.slice(0, 10)}`;
-      map.set(key, (map.get(key) ?? 0) + (d.qtyLiters || 0));
+      if (isEntityDeleted('waybill_trip_log', String(d.id), !d.deletedAt)) continue;
+      const wbPatch = draft.waybillDrafts[String(d.id)];
+      const dt = (wbPatch?.deliveryDate ?? d.deliveryDate).slice(0, 10);
+      const qty = wbPatch?.qtyLiters ?? d.qtyLiters;
+      const key = `${d.facilityId}|${dt}`;
+      map.set(key, (map.get(key) ?? 0) + qty);
     }
-    for (const [k, v] of Object.entries(draft.cellDrafts)) {
-      map.set(k, v);
+    for (const add of draft.pendingAdds) {
+      if (add.sheet !== 'waybills') continue;
+      const fid = Number(add.data.facilityId ?? 0);
+      const dt = String(add.data.deliveryDate ?? '').slice(0, 10);
+      const qty = Number(add.data.qtyLiters ?? 0);
+      if (fid && dt) {
+        const key = `${fid}|${dt}`;
+        map.set(key, (map.get(key) ?? 0) + qty);
+      }
+    }
+    for (const [k, qty] of Object.entries(draft.cellDrafts)) {
+      map.set(k, qty);
     }
     return map;
-  }, [workspace.deliveries, selectedClientId, selectedSubcontractorId, draft.cellDrafts]);
+  }, [workspace.deliveries, draft.cellDrafts, draft.waybillDrafts, draft.pendingAdds, isEntityDeleted]);
 
+  const calendar = useMemo(() => build365DayCalendar(year), [year]);
+  const visibleDays = useMemo(() => {
+    if (monthFilter === 'all') return calendar.days;
+    const mIdx = Number(monthFilter) - 1;
+    return calendar.days.filter((d) => d.monthIndex === mIdx);
+  }, [calendar.days, monthFilter]);
+
+  // Budget Breakdown rows with live v9 formulas & sorting
   const budgetRows = useMemo(() => {
-    const list = scopedFacilities.map((fac, idx) => {
+    const raw = scopedFacilities.map((fac, idx) => {
       const lta =
         LTA_RATES_28.find((r) => r.id === fac.ltaRateId) ??
-        LTA_RATES_28.find((r) => r.destination.toLowerCase() === (fac.destination || '').toLowerCase()) ??
+        LTA_RATES_28.find(
+          (r) =>
+            r.hubFo.toLowerCase() === fac.hubFo.toLowerCase() &&
+            r.destination.toLowerCase() === fac.destination.toLowerCase(),
+        ) ??
         LTA_RATES_28[0];
+
       const calc = computeV9BudgetLine({
         monthlyLiters: fac.monthlyLiters,
         durationMonths: fac.durationMonths,
@@ -407,108 +581,345 @@ export function WorkbookWorkspace({
         ltaNonAsphaltKmRate: lta.nonAsphaltKmRate,
         ltaPumpyKmRate: lta.pumpyKmRate,
       });
-      const clientObj =
-        workspace.clients.find((c) => c.clientId === fac.clientId) ?? workspace.clients[0];
 
       let deliveredLiters = 0;
       let activeDays = 0;
-      for (const [k, qty] of deliveryMap.entries()) {
-        if (k.startsWith(`${fac.id}|${year}-`) && qty > 0) {
-          deliveredLiters += qty;
-          activeDays += 1;
+      if (!fac.isStagedNew) {
+        for (const [k, qty] of deliveryMap.entries()) {
+          if (k.startsWith(`${fac.id}|`) && qty > 0) {
+            deliveredLiters += qty;
+            activeDays += 1;
+          }
         }
       }
       const deliveredM3 = deliveredLiters / 1000;
-      const deliveredUsd = Number((deliveredM3 * calc.totalUnitRateUsdM3).toFixed(2));
+      const deliveredUsd = deliveredM3 * calc.totalUnitRateUsdM3;
       const remainingLiters = Math.max(0, calc.totalLiters - deliveredLiters);
-      const remainingUsd = Number(Math.max(0, calc.totalPeriodCostUsd - deliveredUsd).toFixed(2));
       const pct = calc.totalLiters > 0 ? (deliveredLiters / calc.totalLiters) * 100 : 0;
+      const clientObj =
+        workspace.clients.find((c) => c.clientId === fac.clientId) ?? workspace.clients[0];
 
       return {
         rowNum: idx + 1,
         excelRow: idx + 7,
         fac,
+        isDeleted: fac.isDeleted,
         lta,
-        clientLabel: clientObj ? `${clientObj.clientCode} — ${clientObj.clientName}` : '—',
         calc,
+        clientLabel: clientObj
+          ? `${clientObj.clientCode} — ${clientObj.clientName}`
+          : workspace.branding.displayName,
         deliveredLiters,
         deliveredM3,
         deliveredUsd,
         remainingLiters,
-        remainingUsd,
         pct,
         activeDays,
         highUtilization: pct >= 90,
-        isDeleted: !fac.isActive,
       };
     });
 
-    if (sortBy === 'name') list.sort((a, b) => a.fac.name.localeCompare(b.fac.name));
-    else if (sortBy === 'total_desc') list.sort((a, b) => b.calc.totalPeriodCostUsd - a.calc.totalPeriodCostUsd);
-    else if (sortBy === 'util_desc') list.sort((a, b) => b.pct - a.pct);
-    return list;
-  }, [scopedFacilities, workspace.clients, deliveryMap, year, sortBy]);
+    if (sortBy === 'name') {
+      return [...raw].sort((a, b) => a.fac.name.localeCompare(b.fac.name));
+    }
+    if (sortBy === 'total_desc') {
+      return [...raw].sort((a, b) => b.calc.totalPeriodCostUsd - a.calc.totalPeriodCostUsd);
+    }
+    if (sortBy === 'util_desc') {
+      return [...raw].sort((a, b) => b.pct - a.pct);
+    }
+    return raw;
+  }, [scopedFacilities, deliveryMap, workspace.clients, workspace.branding.displayName, sortBy]);
 
   const activeBudgetRows = useMemo(() => budgetRows.filter((r) => !r.isDeleted), [budgetRows]);
 
+  // Subcontractor Rate Card rows (v1 formulas + staged adds + soft-delete/restore + search/sort)
   const subRateRows = useMemo(() => {
-    return scopedSubRates.map((sr, idx) => {
-      const fac = scopedFacilities.find((f) => f.id === sr.facilityId);
-      const sub = workspace.subcontractors.find((s) => s.subcontractorId === sr.subcontractorId);
-      const assignedMonthlyLiters = fac?.monthlyLiters ?? 100000;
-      const durationMonths = fac?.durationMonths ?? 3;
-      const calc = computeV1SubRateLine({
-        assignedMonthlyLiters,
-        durationMonths,
-        waterRateUsdM3: sr.waterCostM3,
-        asphaltRateUsdKm: sr.asphaltKmRate,
-        nonAsphaltRateUsdKm: sr.nonAsphaltKmRate,
-        pumpyRateUsdKm: sr.pumpyKmRate,
-        kmAsphalt: fac?.kmAsphalt ?? 0,
-        kmNonAsphalt: fac?.kmNonAsphalt ?? 0,
-        kmPumpy: fac?.kmPumpy ?? 0,
+    const q = searchQuery.trim().toLowerCase();
+    const scoped = workspace.subcontractorRates
+      .filter((sr) => {
+        const deleted = isEntityDeleted('subcontractor_rate_line', String(sr.id), true);
+        if (deleted && !showDeleted) return false;
+        if (selectedSubcontractorId && selectedSubcontractorId !== 'all' && sr.subcontractorId !== selectedSubcontractorId) {
+          return false;
+        }
+        return true;
+      })
+      .map((sr) => {
+        const merged = draft.subRateDrafts[sr.id] ? { ...sr, ...draft.subRateDrafts[sr.id] } : sr;
+        const fac = workspace.facilities.find((f) => f.id === merged.facilityId);
+        const subObj = workspace.subcontractors.find((s) => s.subcontractorId === merged.subcontractorId);
+        return {
+          rowKey: String(sr.id),
+          isStagedNew: false,
+          isDeleted: isEntityDeleted('subcontractor_rate_line', String(sr.id), true),
+          sr: merged,
+          fac,
+          subLabel: subObj?.vendorName ?? merged.subcontractorName ?? workspace.branding.displayName,
+        };
       });
-      let deliveredLiters = 0;
-      for (const [k, qty] of deliveryMap.entries()) {
-        if (k.startsWith(`${sr.facilityId}|${year}-`) && qty > 0) deliveredLiters += qty;
-      }
-      const earnedUsd = Number(((deliveredLiters / 1000) * calc.totalRateUsdM3).toFixed(2));
-      return {
-        rowNum: idx + 1,
-        excelRow: idx + 7,
-        sr,
-        fac,
-        subLabel: sub ? `${sub.vendorCode} — ${sub.vendorName}` : sr.subcontractorName,
-        assignedMonthlyLiters,
-        durationMonths,
-        calc,
-        deliveredLiters,
-        earnedUsd,
-      };
-    });
-  }, [scopedSubRates, scopedFacilities, workspace.subcontractors, deliveryMap, year]);
 
-  const execKpis = useMemo(() => {
-    if (isSub) {
-      const contractedUsd = subRateRows.reduce((s, r) => s + r.calc.contractedPayableUsd, 0);
-      const deliveredUsd = subRateRows.reduce((s, r) => s + r.earnedUsd, 0);
-      const contractedL = subRateRows.reduce((s, r) => s + r.calc.totalAssignedLiters, 0);
-      const deliveredL = subRateRows.reduce((s, r) => s + r.deliveredLiters, 0);
-      return {
-        contractedUsd,
-        deliveredUsd,
-        remainingUsd: Math.max(0, contractedUsd - deliveredUsd),
-        utilPct: contractedUsd > 0 ? (deliveredUsd / contractedUsd) * 100 : 0,
-        contractedL,
-        deliveredL,
-        remainingL: Math.max(0, contractedL - deliveredL),
-        fulfillPct: contractedL > 0 ? (deliveredL / contractedL) * 100 : 0,
+    const stagedAdds = draft.pendingAdds.filter((a) => a.sheet === 'rate_card');
+    const combined = [...scoped];
+    stagedAdds.forEach((add, idx) => {
+      const d = add.data;
+      const facId = Number(d.facilityId ?? workspace.facilities[0]?.id ?? 0);
+      const fac = workspace.facilities.find((f) => f.id === facId);
+      const subId = String(d.subcontractorId ?? (selectedSubcontractorId !== 'all' ? selectedSubcontractorId : workspace.subcontractors[0]?.subcontractorId ?? ''));
+      const subObj = workspace.subcontractors.find((s) => s.subcontractorId === subId);
+      const srObj: SubcontractorRate = {
+        id: -(idx + 1),
+        subcontractorId: subId,
+        subcontractorName: subObj?.vendorName ?? workspace.branding.displayName,
+        facilityId: facId,
+        costRateUsd: 0,
+        rateType: 'per_m3',
+        waterCostM3: Number(d.waterCostM3 ?? 0.75),
+        asphaltKmRate: Number(d.asphaltKmRate ?? 0.5),
+        nonAsphaltKmRate: Number(d.nonAsphaltKmRate ?? 0.6),
+        pumpyKmRate: Number(d.pumpyKmRate ?? 0.75),
       };
+      const entry = {
+        rowKey: add.tempId,
+        isStagedNew: true,
+        isDeleted: false,
+        sr: srObj,
+        fac,
+        subLabel: subObj?.vendorName ?? workspace.branding.displayName,
+      };
+      if (add.anchorRowId && add.position && add.position !== 'end') {
+        const aIdx = combined.findIndex((x) => x.rowKey === add.anchorRowId);
+        if (aIdx >= 0) {
+          combined.splice(add.position === 'above' ? aIdx : aIdx + 1, 0, entry);
+          return;
+        }
+      }
+      combined.push(entry);
+    });
+
+    const enriched = combined
+      .filter((item) => {
+        if (!q) return true;
+        const hay = `${item.subLabel} ${item.fac?.name ?? ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .map((item, idx) => {
+        const assignedMonthlyLiters = item.fac?.monthlyLiters ?? 100000;
+        const durationMonths = item.fac?.durationMonths ?? 3;
+        const calc = computeV1SubRateLine({
+          assignedMonthlyLiters,
+          durationMonths,
+          waterRateUsdM3: item.sr.waterCostM3,
+          asphaltRateUsdKm: item.sr.asphaltKmRate,
+          nonAsphaltRateUsdKm: item.sr.nonAsphaltKmRate,
+          pumpyRateUsdKm: item.sr.pumpyKmRate,
+          kmAsphalt: item.fac?.kmAsphalt ?? 0,
+          kmNonAsphalt: item.fac?.kmNonAsphalt ?? 0,
+          kmPumpy: item.fac?.kmPumpy ?? 0,
+        });
+        return {
+          ...item,
+          rowNum: idx + 1,
+          excelRow: idx + 7,
+          assignedMonthlyLiters,
+          durationMonths,
+          calc,
+          zeroRateAnomaly: calc.totalRateUsdM3 <= 0,
+        };
+      });
+
+    if (sortBy === 'name') {
+      return [...enriched].sort((a, b) => (a.fac?.name ?? '').localeCompare(b.fac?.name ?? ''));
     }
-    const contractedUsd = activeBudgetRows.reduce((s, r) => s + r.calc.totalPeriodCostUsd, 0);
-    const deliveredUsd = activeBudgetRows.reduce((s, r) => s + r.deliveredUsd, 0);
-    const contractedL = activeBudgetRows.reduce((s, r) => s + r.calc.totalLiters, 0);
+    if (sortBy === 'total_desc') {
+      return [...enriched].sort((a, b) => b.calc.contractedPayableUsd - a.calc.contractedPayableUsd);
+    }
+    return enriched;
+  }, [
+    workspace.subcontractorRates,
+    workspace.facilities,
+    workspace.subcontractors,
+    workspace.branding.displayName,
+    selectedSubcontractorId,
+    draft.subRateDrafts,
+    draft.pendingAdds,
+    isEntityDeleted,
+    showDeleted,
+    searchQuery,
+    sortBy,
+  ]);
+
+  // Waybill & Trip Log rows (editable + staged adds + soft-delete/restore + search/sort)
+  const waybillRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base = workspace.deliveries
+      .filter((d) => {
+        const deleted = isEntityDeleted('waybill_trip_log', String(d.id), !d.deletedAt);
+        if (deleted && !showDeleted) return false;
+        return true;
+      })
+      .slice(0, 80)
+      .map((d) => {
+        const patch = draft.waybillDrafts[String(d.id)] ?? {};
+        const merged = {
+          ...d,
+          deliveryDate: patch.deliveryDate ?? d.deliveryDate,
+          waybillNo: patch.waybillNo ?? d.waybillNo,
+          facilityId: patch.facilityId ?? d.facilityId,
+          truckPlate: patch.truckPlate ?? d.truckPlate,
+          driverName: patch.driverName ?? d.driverName,
+          qtyLiters: patch.qtyLiters ?? d.qtyLiters,
+          frcMgL: patch.frcMgL ?? d.frcChlorinePpm ?? d.frcMgL ?? 0.35,
+          tankerClean: patch.tankerClean ?? d.tankerClean ?? true,
+        };
+        const fac = workspace.facilities.find((f) => f.id === merged.facilityId);
+        return {
+          rowKey: String(d.id),
+          isStagedNew: false,
+          isDeleted: isEntityDeleted('waybill_trip_log', String(d.id), !d.deletedAt),
+          row: merged,
+          facilityName: fac?.name ?? `HF #${merged.facilityId}`,
+          isSignedLocked: Boolean(merged.podSigned),
+        };
+      });
+
+    const stagedAdds = draft.pendingAdds.filter((a) => a.sheet === 'waybills');
+    const combined = [...base];
+    stagedAdds.forEach((add, idx) => {
+      const d = add.data;
+      const facId = Number(d.facilityId ?? workspace.facilities[0]?.id ?? 0);
+      const fac = workspace.facilities.find((f) => f.id === facId);
+      const entry = {
+        rowKey: add.tempId,
+        isStagedNew: true,
+        isDeleted: false,
+        row: {
+          id: -(idx + 1),
+          facilityId: facId,
+          deliveryDate: String(d.deliveryDate ?? `${year}-12-01`),
+          qtyLiters: Number(d.qtyLiters ?? 10000),
+          waybillNo: String(d.waybillNo ?? `WB-${year}-${String(idx + 1).padStart(3, '0')}`),
+          truckPlate: String(d.truckPlate ?? ''),
+          driverName: String(d.driverName ?? ''),
+          frcMgL: Number(d.frcMgL ?? 0.35),
+          tankerClean: Boolean(d.tankerClean ?? true),
+          podSigned: false,
+          status: 'Pending' as const,
+        },
+        facilityName: fac?.name ?? `HF #${facId}`,
+        isSignedLocked: false,
+      };
+      if (add.anchorRowId && add.position && add.position !== 'end') {
+        const aIdx = combined.findIndex((x) => x.rowKey === add.anchorRowId);
+        if (aIdx >= 0) {
+          combined.splice(add.position === 'above' ? aIdx : aIdx + 1, 0, entry);
+          return;
+        }
+      }
+      combined.unshift(entry);
+    });
+
+    const filtered = combined.filter((item) => {
+      if (!q) return true;
+      const hay = `${item.row.waybillNo} ${item.facilityName} ${item.row.truckPlate} ${item.row.driverName} ${item.row.deliveryDate}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (sortBy === 'name') {
+      return [...filtered].sort((a, b) => a.facilityName.localeCompare(b.facilityName));
+    }
+    if (sortBy === 'total_desc') {
+      return [...filtered].sort((a, b) => b.row.qtyLiters - a.row.qtyLiters);
+    }
+    return filtered;
+  }, [workspace.deliveries, workspace.facilities, draft.waybillDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, searchQuery, sortBy, year]);
+
+  // Water Sources rows (editable + staged adds + soft-delete/restore + search/sort)
+  const waterSourceRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base = (workspace.waterSources ?? [])
+      .filter((ws) => {
+        const deleted = isEntityDeleted('water_source', ws.id, ws.approvalStatus !== 'suspended');
+        if (deleted && !showDeleted) return false;
+        return true;
+      })
+      .map((ws) => {
+        const patch = draft.waterSourceDrafts[ws.id] ?? {};
+        const merged: WaterSource = {
+          ...ws,
+          code: patch.code ?? ws.code,
+          name: patch.name ?? ws.name,
+          governorate: patch.governorate ?? ws.governorate,
+          district: patch.district ?? ws.district,
+          authorityApprovalNo: patch.authorityApprovalNo ?? ws.authorityApprovalNo,
+          dailyCapacityM3: patch.dailyCapacityM3 ?? ws.dailyCapacityM3,
+          costPerM3Usd: patch.costPerM3Usd ?? ws.costPerM3Usd,
+        };
+        return {
+          rowKey: ws.id,
+          isStagedNew: false,
+          isDeleted: isEntityDeleted('water_source', ws.id, ws.approvalStatus !== 'suspended'),
+          ws: merged,
+        };
+      });
+
+    const stagedAdds = draft.pendingAdds.filter((a) => a.sheet === 'sources');
+    const combined = [...base];
+    stagedAdds.forEach((add, idx) => {
+      const d = add.data;
+      const entry = {
+        rowKey: add.tempId,
+        isStagedNew: true,
+        isDeleted: false,
+        ws: {
+          id: add.tempId,
+          tenantId: workspace.info.tenantId ?? workspace.info.slug ?? '',
+          vendorId: workspace.info.tenantId ?? workspace.info.slug ?? '',
+          code: String(d.code ?? `WS-NEW-${idx + 1}`),
+          name: String(d.name ?? `${t('vcp.sources.name')} ${idx + 1}`),
+          governorate: String(d.governorate ?? 'Aden'),
+          authorityApprovalNo: String(d.authorityApprovalNo ?? ''),
+          dailyCapacityM3: Number(d.dailyCapacityM3 ?? 250),
+          costPerM3Usd: Number(d.costPerM3Usd ?? 0.85),
+          approvalStatus: 'pending_test' as const,
+          isBackup: false,
+          createdAt: new Date().toISOString(),
+        },
+      };
+      if (add.anchorRowId && add.position && add.position !== 'end') {
+        const aIdx = combined.findIndex((x) => x.rowKey === add.anchorRowId);
+        if (aIdx >= 0) {
+          combined.splice(add.position === 'above' ? aIdx : aIdx + 1, 0, entry);
+          return;
+        }
+      }
+      combined.push(entry);
+    });
+
+    const filtered = combined.filter((item) => {
+      if (!q) return true;
+      const hay = `${item.ws.code} ${item.ws.name} ${item.ws.governorate} ${item.ws.authorityApprovalNo ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (sortBy === 'name') {
+      return [...filtered].sort((a, b) => a.ws.name.localeCompare(b.ws.name));
+    }
+    if (sortBy === 'total_desc') {
+      return [...filtered].sort((a, b) => b.ws.dailyCapacityM3 - a.ws.dailyCapacityM3);
+    }
+    return filtered;
+  }, [workspace.waterSources, workspace.info, draft.waterSourceDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, searchQuery, sortBy, t]);
+
+  // Executive KPIs (auto-synced live from activeBudgetRows & subRateRows)
+  const execKpis = useMemo(() => {
+    const contractedUsd = isSub
+      ? subRateRows.filter((r) => !r.isDeleted).reduce((s, r) => s + r.calc.contractedPayableUsd, 0)
+      : activeBudgetRows.reduce((s, r) => s + r.calc.totalPeriodCostUsd, 0);
+    const contractedL = isSub
+      ? subRateRows.filter((r) => !r.isDeleted).reduce((s, r) => s + r.calc.totalAssignedLiters, 0)
+      : activeBudgetRows.reduce((s, r) => s + r.calc.totalLiters, 0);
     const deliveredL = activeBudgetRows.reduce((s, r) => s + r.deliveredLiters, 0);
+    const deliveredUsd = activeBudgetRows.reduce((s, r) => s + r.deliveredUsd, 0);
     return {
       contractedUsd,
       deliveredUsd,
@@ -519,59 +930,89 @@ export function WorkbookWorkspace({
       remainingL: Math.max(0, contractedL - deliveredL),
       fulfillPct: contractedL > 0 ? (deliveredL / contractedL) * 100 : 0,
     };
-  }, [isSub, activeBudgetRows, subRateRows]);
+  }, [activeBudgetRows, subRateRows, isSub]);
 
-  // Live Excel Bottom Status Bar stats for selected rows (or active cell)
-  const selectionStats = useMemo(() => {
-    if (selectedRowIds.length > 0) {
-      const selValues = budgetRows
-        .filter((r) => selectedRowIds.includes(r.fac.id))
-        .map((r) => r.calc.totalPeriodCostUsd);
-      return computeSelectionStats(selValues);
-    }
-    return computeSelectionStats([activeCell.displayValue]);
-  }, [selectedRowIds, budgetRows, activeCell.displayValue]);
-
-  const calendar = useMemo(() => build365DayCalendar(year), [year]);
-  const visibleDays = useMemo(() => {
-    if (monthFilter === 'all') return calendar.days;
-    const mNum = Number(monthFilter);
-    return calendar.days.filter((d) => d.monthIndex + 1 === mNum);
-  }, [calendar.days, monthFilter]);
-
+  // Periodic monthly rollups
   const monthlyRollups = useMemo(() => {
+    const names = locale === 'ar' ? MONTH_NAMES_AR : MONTH_NAMES_EN;
+    const facRateMap = new Map<number, number>();
+    for (const r of activeBudgetRows) {
+      facRateMap.set(r.fac.id, r.calc.totalUnitRateUsdM3);
+    }
     const targetMonthlyL = activeBudgetRows.reduce((s, r) => s + r.fac.monthlyLiters, 0);
-    const totalAnnualL = activeBudgetRows.reduce((s, r) => s + r.deliveredLiters, 0);
-    const totalAnnualUsd = isSub
-      ? subRateRows.reduce((s, r) => s + r.earnedUsd, 0)
-      : activeBudgetRows.reduce((s, r) => s + r.deliveredUsd, 0);
-    const blendedRatePerM3 = totalAnnualL > 0 ? totalAnnualUsd / (totalAnnualL / 1000) : 0;
+    const byMonth = Array.from({ length: 12 }, (_, mIdx) => ({
+      monthIndex: mIdx,
+      label: `${names[mIdx]} ${year}`,
+      activeDates: new Set<string>(),
+      liters: 0,
+      usd: 0,
+    }));
+    for (const [k, qty] of deliveryMap.entries()) {
+      if (qty <= 0) continue;
+      const [fidStr, iso] = k.split('|');
+      if (!iso || !iso.startsWith(`${year}-`)) continue;
+      const mIdx = Number(iso.slice(5, 7)) - 1;
+      if (mIdx < 0 || mIdx > 11) continue;
+      byMonth[mIdx].activeDates.add(iso);
+      byMonth[mIdx].liters += qty;
+      byMonth[mIdx].usd += (qty / 1000) * (facRateMap.get(Number(fidStr)) ?? 0);
+    }
+    const annualL = byMonth.reduce((s, m) => s + m.liters, 0);
+    return byMonth.map((m) => ({
+      monthIndex: m.monthIndex,
+      label: m.label,
+      activeDays: m.activeDates.size,
+      liters: m.liters,
+      m3: m.liters / 1000,
+      usd: m.usd,
+      share: annualL > 0 ? (m.liters / annualL) * 100 : 0,
+      targetMonthlyL,
+    }));
+  }, [activeBudgetRows, deliveryMap, year, locale]);
 
-    return Array.from({ length: 12 }, (_, mIdx) => {
-      const prefix = `${year}-${String(mIdx + 1).padStart(2, '0')}-`;
-      const activeDaySet = new Set<string>();
-      let liters = 0;
-      for (const [k, qty] of deliveryMap.entries()) {
-        if (qty > 0 && k.includes(`|${prefix}`)) {
-          liters += qty;
-          activeDaySet.add(k.split('|')[1]);
-        }
+  // Active-sheet row count & live selection stats (Bottom Status Bar across ALL 10 sheets!)
+  const activeSheetRowCount = useMemo(() => {
+    if (effectiveSheet === 'rate_card') return subRateRows.filter((r) => !r.isDeleted).length;
+    if (effectiveSheet === 'waybills') return waybillRows.filter((r) => !r.isDeleted).length;
+    if (effectiveSheet === 'sources') return waterSourceRows.filter((r) => !r.isDeleted).length;
+    if (effectiveSheet === 'periodic') return monthlyRollups.length;
+    if (effectiveSheet === 'lta') return LTA_RATES_28.length;
+    if (effectiveSheet === 'calendar') return 12;
+    return activeBudgetRows.length;
+  }, [effectiveSheet, subRateRows, waybillRows, waterSourceRows, monthlyRollups.length, activeBudgetRows.length]);
+
+  const selectionStats = useMemo(() => {
+    if (selectedCells.length > 0) {
+      return computeSelectionStats(selectedCells.map((c) => c.value));
+    }
+    if (selectedRowKeys.length > 0) {
+      if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries' || effectiveSheet === 'exec') {
+        const vals = budgetRows
+          .filter((r) => selectedRowKeys.includes(r.fac.rowKey))
+          .map((r) => r.calc.totalPeriodCostUsd);
+        return computeSelectionStats(vals);
       }
-      const m3 = liters / 1000;
-      const usd = Number((m3 * blendedRatePerM3).toFixed(2));
-      const share = totalAnnualL > 0 ? (liters / totalAnnualL) * 100 : 0;
-      return {
-        monthIndex: mIdx,
-        label: `${(locale === 'ar' ? MONTH_NAMES_AR : MONTH_NAMES_EN)[mIdx]} ${year}`,
-        activeDays: activeDaySet.size,
-        liters,
-        m3,
-        usd,
-        share,
-        targetMonthlyL,
-      };
-    });
-  }, [activeBudgetRows, subRateRows, deliveryMap, year, isSub, locale]);
+      if (effectiveSheet === 'rate_card') {
+        const vals = subRateRows
+          .filter((r) => selectedRowKeys.includes(r.rowKey))
+          .map((r) => r.calc.contractedPayableUsd);
+        return computeSelectionStats(vals);
+      }
+      if (effectiveSheet === 'waybills') {
+        const vals = waybillRows
+          .filter((r) => selectedRowKeys.includes(r.rowKey))
+          .map((r) => r.row.qtyLiters);
+        return computeSelectionStats(vals);
+      }
+      if (effectiveSheet === 'sources') {
+        const vals = waterSourceRows
+          .filter((r) => selectedRowKeys.includes(r.rowKey))
+          .map((r) => r.ws.dailyCapacityM3);
+        return computeSelectionStats(vals);
+      }
+    }
+    return computeSelectionStats(activeCell.displayValue ? [activeCell.displayValue] : []);
+  }, [selectedCells, selectedRowKeys, effectiveSheet, budgetRows, subRateRows, waybillRows, waterSourceRows, activeCell.displayValue]);
 
   const activeDatesSet = useMemo(() => {
     const s = new Set<string>();
@@ -584,7 +1025,62 @@ export function WorkbookWorkspace({
     return s;
   }, [deliveryMap, year]);
 
-  // Draft mutation helpers backed by multi-step Undo/Redo stack
+  // Multi-cell click/Shift+Click/Ctrl+Click selection helper (works across ALL 10 sheets!)
+  const selectCell = useCallback(
+    (
+      info: ActiveCellInfo,
+      cellMeta: { key: string; value: string | number; rowIdx: number; colIdx: number },
+      e?: ReactMouseEvent,
+    ) => {
+      setActiveCell(info);
+      setFxInputValue(info.editable ? info.displayValue : info.formula);
+      fxSnapshotRef.current = null;
+
+      const entry: SelectedCellEntry = {
+        key: cellMeta.key,
+        address: info.address,
+        value: cellMeta.value,
+        rowIdx: cellMeta.rowIdx,
+        colIdx: cellMeta.colIdx,
+        target: info.target,
+      };
+      if (e && (e.ctrlKey || e.metaKey)) {
+        setSelectedCells((prev) =>
+          prev.some((c) => c.key === entry.key)
+            ? prev.filter((c) => c.key !== entry.key)
+            : [...prev, entry],
+        );
+      } else if (e && e.shiftKey) {
+        setSelectedCells((prev) =>
+          prev.some((c) => c.key === entry.key) ? prev : [...prev, entry],
+        );
+      } else {
+        setSelectedCells([entry]);
+      }
+    },
+    [],
+  );
+
+  // Universal cell edit helper (updates history IMMEDIATELY onChange -> dirtyCount > 0 + syncs fx bar!)
+  const updateUniversalCell = useCallback(
+    (target: UniversalCellTarget, rawValue: string) => {
+      setSaveNotice(null);
+      setSaveError(null);
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) =>
+          applySetCellValueToDraft(cur, target, rawValue, editPerms),
+        ),
+      );
+      setActiveCell((prev) =>
+        prev.target?.rowId === target.rowId && prev.target?.field === target.field
+          ? { ...prev, displayValue: rawValue, formula: rawValue }
+          : prev,
+      );
+      setFxInputValue(rawValue);
+    },
+    [editPerms],
+  );
+
   const patchFacilityDraft = useCallback((facId: number, patch: Partial<HealthFacility>) => {
     setSaveNotice(null);
     setSaveError(null);
@@ -596,68 +1092,330 @@ export function WorkbookWorkspace({
     );
   }, []);
 
-  const patchSubRateDraft = useCallback((rateId: number, patch: Partial<SubcontractorRate>) => {
-    setSaveNotice(null);
-    setSaveError(null);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => ({
-        ...cur,
-        subRateDrafts: { ...cur.subRateDrafts, [rateId]: { ...(cur.subRateDrafts[rateId] ?? {}), ...patch } },
-      })),
-    );
-  }, []);
+  // Stage Soft-Delete on ANY editable row-based sheet (Undoable + Dirty-tracked!)
+  const stageSoftDeleteRows = useCallback(
+    (rowKeys: string[], entityTypeOverride?: EntityDeleteKind) => {
+      if (!canDeleteRowsOnActiveSheet || rowKeys.length === 0) return;
+      const et = entityTypeOverride ?? sheetToDeleteKind(effectiveSheet);
+      setSaveNotice(null);
+      setSaveError(null);
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => {
+          // Staged unsaved new rows are simply removed from pendingAdds
+          const nextAdds = cur.pendingAdds.filter((a) => !rowKeys.includes(a.tempId));
+          const persistedKeys = rowKeys.filter((k) => !k.startsWith('new-'));
+          if (et === 'facility' || et === 'beneficiary_hf') {
+            const numIds = persistedKeys.map(Number).filter(Number.isFinite);
+            return {
+              ...cur,
+              pendingAdds: nextAdds,
+              pendingSoftDeletes: [...new Set([...cur.pendingSoftDeletes, ...numIds])],
+              pendingRestores: cur.pendingRestores.filter((id) => !numIds.includes(id)),
+            };
+          }
+          const existingKeys = new Set(cur.pendingEntityDeletes.map((d) => `${d.entityType}:${d.entityId}`));
+          const addedDeletes = persistedKeys
+            .filter((k) => !existingKeys.has(`${et}:${k}`))
+            .map((k) => ({ entityType: et, entityId: k }));
+          return {
+            ...cur,
+            pendingAdds: nextAdds,
+            pendingEntityDeletes: [...cur.pendingEntityDeletes, ...addedDeletes],
+            pendingEntityRestores: cur.pendingEntityRestores.filter(
+              (r) => !(r.entityType === et && persistedKeys.includes(r.entityId)),
+            ),
+          };
+        }),
+      );
+      setSelectedRowKeys([]);
+    },
+    [canDeleteRowsOnActiveSheet, effectiveSheet],
+  );
 
-  const patchCellDraft = useCallback((facId: number, isoDate: string, qty: number) => {
-    setSaveNotice(null);
-    setSaveError(null);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => ({
-        ...cur,
-        cellDrafts: { ...cur.cellDrafts, [`${facId}|${isoDate}`]: Math.max(0, Math.round(qty)) },
-      })),
-    );
-  }, []);
+  // Stage Restore on ANY editable row-based sheet (Undoable + Dirty-tracked!)
+  const stageRestoreRow = useCallback(
+    (rowKey: string, entityTypeOverride?: EntityDeleteKind) => {
+      if (!canDeleteRowsOnActiveSheet) return;
+      const et = entityTypeOverride ?? sheetToDeleteKind(effectiveSheet);
+      setSaveNotice(null);
+      setSaveError(null);
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => {
+          if (et === 'facility' || et === 'beneficiary_hf') {
+            const id = Number(rowKey);
+            return {
+              ...cur,
+              pendingSoftDeletes: cur.pendingSoftDeletes.filter((x) => x !== id),
+              pendingRestores: [...new Set([...cur.pendingRestores, id])],
+            };
+          }
+          return {
+            ...cur,
+            pendingEntityDeletes: cur.pendingEntityDeletes.filter(
+              (d) => !(d.entityType === et && d.entityId === rowKey),
+            ),
+            pendingEntityRestores: cur.pendingEntityRestores.some(
+              (r) => r.entityType === et && r.entityId === rowKey,
+            )
+              ? cur.pendingEntityRestores
+              : [...cur.pendingEntityRestores, { entityType: et, entityId: rowKey }],
+          };
+        }),
+      );
+    },
+    [canDeleteRowsOnActiveSheet, effectiveSheet],
+  );
 
-  // Stage Soft-Delete into dirty state so Save (Ctrl+S) persists atomically to PostgreSQL!
-  const stageSoftDeleteIds = useCallback((ids: number[]) => {
-    if (!canEditVendorCells || ids.length === 0) return;
-    setSaveNotice(null);
-    setSaveError(null);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => ({
-        ...cur,
-        pendingSoftDeletes: [...new Set([...cur.pendingSoftDeletes, ...ids])],
-        pendingRestores: cur.pendingRestores.filter((id) => !ids.includes(id)),
-      })),
-    );
-    setSelectedRowIds([]);
-  }, [canEditVendorCells]);
+  // Stage Add / Insert Above / Insert Below Row across ALL 5 row-based editable sheets (Undoable + Dirty-tracked!)
+  const handleStageAddRow = useCallback(
+    (anchorRowId?: string, position: 'above' | 'below' | 'end' = 'end') => {
+      if (!canAddRowsOnActiveSheet) return;
+      setSaveNotice(null);
+      setSaveError(null);
+      const tempId = `new-${effectiveSheet}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      let addPayload: PendingRowAdd | null = null;
 
-  // Stage Restore into dirty state so Save (Ctrl+S) persists atomically to PostgreSQL!
-  const stageRestoreId = useCallback((id: number) => {
-    if (!canEditVendorCells) return;
-    setSaveNotice(null);
-    setSaveError(null);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => ({
-        ...cur,
-        pendingSoftDeletes: cur.pendingSoftDeletes.filter((x) => x !== id),
-        pendingRestores: [...new Set([...cur.pendingRestores, id])],
-      })),
-    );
-  }, [canEditVendorCells]);
+      if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
+        const defaultLta = LTA_RATES_28[0];
+        const nextIdx = scopedFacilities.length + 1;
+        addPayload = {
+          tempId,
+          sheet: effectiveSheet,
+          anchorRowId,
+          position,
+          data: {
+            clientId: selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId,
+            facilityCode: `HF-${String(nextIdx).padStart(3, '0')}`,
+            name: `${t('wb.newFacilityPrefix')} ${nextIdx}`,
+            hubFo: defaultLta.hubFo,
+            destination: defaultLta.destination,
+            ltaRateId: defaultLta.id,
+            monthlyLiters: 100000,
+            durationMonths: 3,
+            kmAsphalt: 0,
+            kmNonAsphalt: 0,
+            kmPumpy: 0,
+          },
+        };
+      } else if (effectiveSheet === 'rate_card') {
+        const defaultFac = workspace.facilities[0];
+        addPayload = {
+          tempId,
+          sheet: 'rate_card',
+          anchorRowId,
+          position,
+          data: {
+            subcontractorId:
+              selectedSubcontractorId !== 'all'
+                ? selectedSubcontractorId
+                : workspace.subcontractors[0]?.subcontractorId,
+            facilityId: defaultFac?.id,
+            facilityName: defaultFac?.name ?? `${t('wb.newFacilityPrefix')} 1`,
+            governorateArea: defaultFac?.destination ?? 'Aden',
+            assignedMonthlyLiters: defaultFac?.monthlyLiters ?? 100000,
+            durationMonths: defaultFac?.durationMonths ?? 3,
+            waterCostM3: 0.75,
+            asphaltKmRate: 0.5,
+            nonAsphaltKmRate: 0.6,
+            pumpyKmRate: 0.75,
+            kmAsphalt: defaultFac?.kmAsphalt ?? 0,
+            kmNonAsphalt: defaultFac?.kmNonAsphalt ?? 0,
+            kmPumpy: defaultFac?.kmPumpy ?? 0,
+          },
+        };
+      } else if (effectiveSheet === 'waybills') {
+        const defaultFac = workspace.facilities[0];
+        const todayIso = `${year}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+        addPayload = {
+          tempId,
+          sheet: 'waybills',
+          anchorRowId,
+          position,
+          data: {
+            deliveryDate: todayIso,
+            waybillNo: `WB-${todayIso.replace(/-/g, '')}-${String(waybillRows.length + 1).padStart(3, '0')}`,
+            facilityId: defaultFac?.id ?? 1,
+            facilityName: defaultFac?.name ?? 'Facility #1',
+            subcontractorId:
+              selectedSubcontractorId !== 'all'
+                ? selectedSubcontractorId
+                : workspace.subcontractors[0]?.subcontractorId,
+            truckPlate: '',
+            driverName: '',
+            qtyLiters: 10000,
+            frcMgL: 0.35,
+            tankerClean: true,
+          },
+        };
+      } else if (effectiveSheet === 'sources') {
+        const nextIdx = waterSourceRows.length + 1;
+        addPayload = {
+          tempId,
+          sheet: 'sources',
+          anchorRowId,
+          position,
+          data: {
+            code: `WS-${String(nextIdx).padStart(3, '0')}`,
+            name: `${t('vcp.sources.name')} ${nextIdx}`,
+            governorate: 'Aden',
+            authorityApprovalNo: '',
+            dailyCapacityM3: 250,
+            costPerM3Usd: 0.85,
+          },
+        };
+      }
 
-  // Atomic Save (Ctrl+S): persists edits, deletes & restores via POST /api/workbook/batch-save + broadcasts workspaceSync
+      if (!addPayload) return;
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => ({
+          ...cur,
+          pendingAdds: [...cur.pendingAdds, addPayload!],
+        })),
+      );
+      setSaveNotice(t('wb.rowAddedOk'));
+    },
+    [
+      canAddRowsOnActiveSheet,
+      effectiveSheet,
+      scopedFacilities.length,
+      selectedClientId,
+      selectedSubcontractorId,
+      workspace.clients,
+      workspace.facilities,
+      workspace.subcontractors,
+      waybillRows.length,
+      waterSourceRows.length,
+      year,
+      t,
+    ],
+  );
+
+  // Stage Duplicate Row(s) across ALL 5 row-based editable sheets (Undoable + Dirty-tracked!)
+  const handleDuplicateRows = useCallback(
+    (rowKeys: string[]) => {
+      if (!canAddRowsOnActiveSheet || rowKeys.length === 0) return;
+      const newAdds: PendingRowAdd[] = [];
+
+      if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
+        for (const r of budgetRows.filter((x) => rowKeys.includes(x.fac.rowKey))) {
+          newAdds.push({
+            tempId: `new-${effectiveSheet}-dup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            sheet: effectiveSheet,
+            anchorRowId: r.fac.rowKey,
+            position: 'below',
+            data: {
+              clientId: r.fac.clientId,
+              facilityCode: `${r.fac.facilityCode ?? `HF-${r.fac.id}`}-CPY`,
+              name: `${r.fac.name} (${t('wb.copyTag')})`,
+              hubFo: r.fac.hubFo,
+              destination: r.fac.destination,
+              ltaRateId: r.fac.ltaRateId,
+              monthlyLiters: r.fac.monthlyLiters,
+              durationMonths: r.fac.durationMonths,
+              kmAsphalt: r.fac.kmAsphalt,
+              kmNonAsphalt: r.fac.kmNonAsphalt,
+              kmPumpy: r.fac.kmPumpy,
+            },
+          });
+        }
+      } else if (effectiveSheet === 'rate_card') {
+        for (const r of subRateRows.filter((x) => rowKeys.includes(x.rowKey))) {
+          newAdds.push({
+            tempId: `new-rate_card-dup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            sheet: 'rate_card',
+            anchorRowId: r.rowKey,
+            position: 'below',
+            data: {
+              subcontractorId: r.sr.subcontractorId,
+              facilityId: r.sr.facilityId,
+              facilityName: `${r.fac?.name ?? `HF #${r.sr.facilityId}`} (${t('wb.copyTag')})`,
+              governorateArea: r.fac?.destination ?? 'Aden',
+              assignedMonthlyLiters: r.assignedMonthlyLiters,
+              durationMonths: r.durationMonths,
+              waterCostM3: r.sr.waterCostM3,
+              asphaltKmRate: r.sr.asphaltKmRate,
+              nonAsphaltKmRate: r.sr.nonAsphaltKmRate,
+              pumpyKmRate: r.sr.pumpyKmRate,
+              kmAsphalt: r.fac?.kmAsphalt ?? 0,
+              kmNonAsphalt: r.fac?.kmNonAsphalt ?? 0,
+              kmPumpy: r.fac?.kmPumpy ?? 0,
+            },
+          });
+        }
+      } else if (effectiveSheet === 'waybills') {
+        for (const r of waybillRows.filter((x) => rowKeys.includes(x.rowKey))) {
+          newAdds.push({
+            tempId: `new-waybills-dup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            sheet: 'waybills',
+            anchorRowId: r.rowKey,
+            position: 'below',
+            data: {
+              deliveryDate: r.row.deliveryDate,
+              waybillNo: `${r.row.waybillNo}-CPY`,
+              facilityId: r.row.facilityId,
+              facilityName: r.facilityName,
+              truckPlate: r.row.truckPlate,
+              driverName: r.row.driverName,
+              qtyLiters: r.row.qtyLiters,
+              frcMgL: r.row.frcMgL ?? 0.35,
+              tankerClean: r.row.tankerClean ?? true,
+            },
+          });
+        }
+      } else if (effectiveSheet === 'sources') {
+        for (const r of waterSourceRows.filter((x) => rowKeys.includes(x.rowKey))) {
+          newAdds.push({
+            tempId: `new-sources-dup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            sheet: 'sources',
+            anchorRowId: r.rowKey,
+            position: 'below',
+            data: {
+              code: `${r.ws.code}-CPY`,
+              name: `${r.ws.name} (${t('wb.copyTag')})`,
+              governorate: r.ws.governorate,
+              authorityApprovalNo: r.ws.authorityApprovalNo ?? '',
+              dailyCapacityM3: r.ws.dailyCapacityM3,
+              costPerM3Usd: r.ws.costPerM3Usd,
+            },
+          });
+        }
+      }
+
+      if (newAdds.length === 0) return;
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => ({
+          ...cur,
+          pendingAdds: [...cur.pendingAdds, ...newAdds],
+        })),
+      );
+      setSelectedRowKeys([]);
+      setSaveNotice(t('wb.rowsDuplicatedOk', { count: String(newAdds.length) }));
+    },
+    [canAddRowsOnActiveSheet, effectiveSheet, budgetRows, subRateRows, waybillRows, waterSourceRows, t],
+  );
+
+  // Atomic Save (Ctrl+S): flushes focus, persists ALL 6 editable sheets + custom fields + deletes/restores to PostgreSQL
   const handleSaveAll = useCallback(async () => {
     if (dirtyCount === 0 || isWriteBlocked || isSaving) return;
+    // Flush any focused input before reading draft state
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     setIsSaving(true);
     setSaveError(null);
     setSaveNotice(null);
     try {
-      const budgetUpdates = Object.entries(draft.facDrafts).map(([idStr, patch]) => {
+      const budgetUpdates: Array<Record<string, unknown>> = [];
+      const beneficiaryUpdates: Array<Record<string, unknown>> = [];
+      const rateUpdates: Array<Record<string, unknown>> = [];
+      const waybillUpdates: Array<Record<string, unknown>> = [];
+      const waterSourceUpdates: Array<Record<string, unknown>> = [];
+
+      // Existing Budget / Facility edits
+      for (const [idStr, patch] of Object.entries(draft.facDrafts)) {
         const orig = workspace.facilities.find((f) => f.id === Number(idStr));
         const merged = { ...(orig ?? {}), ...patch } as HealthFacility;
-        return {
+        budgetUpdates.push({
           facility_id: Number(idStr),
           facility_name: merged.name,
           hub_destination: `${merged.hubFo} | ${merged.destination}`,
@@ -670,17 +1428,31 @@ export function WorkbookWorkspace({
                 km_pumpy: merged.kmPumpy,
               }
             : {}),
-        };
-      });
+        });
+        if (patch.facilityCode !== undefined) {
+          beneficiaryUpdates.push({
+            facility_id: Number(idStr),
+            hf_code: merged.facilityCode,
+            hf_name: merged.name,
+            hub_destination: `${merged.hubFo} | ${merged.destination}`,
+            target_monthly_liters: merged.monthlyLiters,
+            duration_months: merged.durationMonths,
+          });
+        }
+      }
 
-      const rateUpdates = Object.entries(draft.subRateDrafts).map(([idStr, patch]) => ({
-        id: Number(idStr),
-        water_rate_usd_m3: patch.waterCostM3,
-        asphalt_rate_usd_km: patch.asphaltKmRate,
-        non_asphalt_rate_usd_km: patch.nonAsphaltKmRate,
-        pumpy_rate_usd_km: patch.pumpyKmRate,
-      }));
+      // Existing Rate Card edits
+      for (const [idStr, patch] of Object.entries(draft.subRateDrafts)) {
+        rateUpdates.push({
+          id: Number(idStr),
+          water_rate_usd_m3: patch.waterCostM3,
+          asphalt_rate_usd_km: patch.asphaltKmRate,
+          non_asphalt_rate_usd_km: patch.nonAsphaltKmRate,
+          pumpy_rate_usd_km: patch.pumpyKmRate,
+        });
+      }
 
+      // Daily Delivery Log 365 cell edits (including explicit 0 / clear!)
       const deliveryUpdates = Object.entries(draft.cellDrafts).map(([key, qty]) => {
         const [fidStr, isoDate] = key.split('|');
         return {
@@ -691,46 +1463,172 @@ export function WorkbookWorkspace({
         };
       });
 
-      const softDeletes = draft.pendingSoftDeletes.map((id) => ({
-        entity_type: 'facility',
-        entity_id: id,
-        reason: 'Soft-deleted from Workbook Control Panel',
-      }));
-
-      const restores = draft.pendingRestores.map((id) => ({
-        entity_type: 'facility',
-        entity_id: id,
-      }));
-
-      // Persist atomically to backend PostgreSQL when online
-      try {
-        const res = await fetch('/api/workbook/batch-save', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Idempotency-Key': createIdempotencyKey('/api/workbook/batch-save'),
-          },
-          body: JSON.stringify({
-            budget_updates: budgetUpdates,
-            rate_updates: rateUpdates,
-            delivery_updates: deliveryUpdates,
-            soft_deletes: softDeletes,
-            restores,
-          }),
+      // Existing Waybill edits
+      for (const [wbKey, patch] of Object.entries(draft.waybillDrafts)) {
+        if (wbKey.startsWith('new-')) continue;
+        const orig = workspace.deliveries.find((d) => String(d.id) === wbKey);
+        waybillUpdates.push({
+          id: Number(wbKey),
+          delivery_date: patch.deliveryDate ?? orig?.deliveryDate,
+          waybill_dn_no: patch.waybillNo ?? orig?.waybillNo,
+          facility_id: patch.facilityId ?? orig?.facilityId,
+          truck_plate: patch.truckPlate ?? orig?.truckPlate,
+          driver_name_phone: patch.driverName ?? orig?.driverName,
+          qty_delivered_liters: patch.qtyLiters ?? orig?.qtyLiters,
+          frc_chlorine_mg_l: patch.frcMgL ?? orig?.frcMgL ?? orig?.frcChlorinePpm,
+          tanker_clean: patch.tankerClean ?? orig?.tankerClean ?? true,
         });
-        if (!res.ok && res.status !== 401 && res.status !== 404) {
-          const errJson = await res.json().catch(() => ({}));
-          throw new Error(String((errJson as { detail?: string }).detail || `HTTP ${res.status}`));
-        }
-      } catch (apiErr) {
-        if (apiErr instanceof Error && !apiErr.message.includes('fetch')) {
-          throw apiErr;
+      }
+
+      // Existing Water Source edits
+      for (const [wsId, patch] of Object.entries(draft.waterSourceDrafts)) {
+        if (wsId.startsWith('new-')) continue;
+        const orig = (workspace.waterSources ?? []).find((w) => w.id === wsId);
+        waterSourceUpdates.push({
+          id: wsId,
+          code: patch.code ?? orig?.code,
+          name: patch.name ?? orig?.name,
+          governorate: patch.governorate ?? orig?.governorate,
+          authority_approval_no: patch.authorityApprovalNo ?? orig?.authorityApprovalNo,
+          daily_capacity_m3: patch.dailyCapacityM3 ?? orig?.dailyCapacityM3,
+          ...(canEditVendorCells ? { cost_per_m3_usd: patch.costPerM3Usd ?? orig?.costPerM3Usd } : {}),
+        });
+      }
+
+      // Staged New Rows across ALL 5 row-based editable sheets
+      for (const add of draft.pendingAdds) {
+        const d = add.data;
+        if (add.sheet === 'budget') {
+          budgetUpdates.push({
+            client_id: d.clientId,
+            facility_name: d.name,
+            hub_destination: `${d.hubFo ?? 'Aden FO'} | ${d.destination ?? 'Aden'}`,
+            lta_rate_id: d.ltaRateId,
+            monthly_liters: d.monthlyLiters,
+            duration_months: d.durationMonths,
+            ...(canEditVendorCells
+              ? {
+                  km_asphalt: d.kmAsphalt ?? 0,
+                  km_non_asphalt: d.kmNonAsphalt ?? 0,
+                  km_pumpy: d.kmPumpy ?? 0,
+                }
+              : {}),
+          });
+        } else if (add.sheet === 'beneficiaries') {
+          beneficiaryUpdates.push({
+            client_id: d.clientId,
+            hf_code: d.facilityCode,
+            hf_name: d.name,
+            governorate: d.destination ?? 'Aden',
+            hub_destination: `${d.hubFo ?? 'Aden FO'} | ${d.destination ?? 'Aden'}`,
+            target_monthly_liters: d.monthlyLiters,
+            duration_months: d.durationMonths,
+          });
+        } else if (add.sheet === 'rate_card') {
+          rateUpdates.push({
+            subcontractor_id: d.subcontractorId,
+            facility_id: d.facilityId,
+            facility_name: d.facilityName,
+            governorate_area: d.governorateArea ?? 'Aden',
+            assigned_monthly_liters: d.assignedMonthlyLiters ?? 100000,
+            duration_months: d.durationMonths ?? 3,
+            water_rate_usd_m3: d.waterCostM3 ?? 0.75,
+            asphalt_rate_usd_km: d.asphaltKmRate ?? 0.5,
+            non_asphalt_rate_usd_km: d.nonAsphaltKmRate ?? 0.6,
+            pumpy_rate_usd_km: d.pumpyKmRate ?? 0.75,
+            km_asphalt: d.kmAsphalt ?? 0,
+            km_non_asphalt: d.kmNonAsphalt ?? 0,
+            km_pumpy: d.kmPumpy ?? 0,
+          });
+        } else if (add.sheet === 'waybills') {
+          waybillUpdates.push({
+            delivery_date: d.deliveryDate,
+            waybill_dn_no: d.waybillNo,
+            facility_id: d.facilityId,
+            facility_name: d.facilityName,
+            subcontractor_id: d.subcontractorId,
+            truck_plate: d.truckPlate ?? '',
+            driver_name_phone: d.driverName ?? '',
+            qty_delivered_liters: d.qtyLiters ?? 10000,
+            frc_chlorine_mg_l: d.frcMgL ?? 0.35,
+            tanker_clean: d.tankerClean ?? true,
+          });
+        } else if (add.sheet === 'sources') {
+          waterSourceUpdates.push({
+            code: d.code,
+            name: d.name,
+            governorate: d.governorate ?? 'Aden',
+            authority_approval_no: d.authorityApprovalNo ?? '',
+            daily_capacity_m3: d.dailyCapacityM3 ?? 0,
+            cost_per_m3_usd: d.costPerM3Usd ?? 0,
+          });
         }
       }
 
-      // Apply immediately to local state slices
+      // Custom JSONB field updates (for persisted rows)
+      const customFieldUpdates = Object.entries(draft.customFieldDrafts)
+        .filter(([rk]) => !rk.includes(':new-'))
+        .map(([rk, values]) => {
+          const [sheet_key, row_id] = rk.split(':');
+          return { sheet_key, row_id, values };
+        });
+
+      // Soft-deletes & Restores across ALL entity types
+      const softDeletes = [
+        ...draft.pendingSoftDeletes.map((id) => ({
+          entity_type: 'facility',
+          entity_id: String(id),
+          reason: 'Soft-deleted from Workbook Control Panel',
+        })),
+        ...draft.pendingEntityDeletes.map((d) => ({
+          entity_type: d.entityType,
+          entity_id: d.entityId,
+          reason: 'Soft-deleted from Workbook Control Panel',
+        })),
+      ];
+
+      const restores = [
+        ...draft.pendingRestores.map((id) => ({
+          entity_type: 'facility',
+          entity_id: String(id),
+        })),
+        ...draft.pendingEntityRestores.map((r) => ({
+          entity_type: r.entityType,
+          entity_id: r.entityId,
+        })),
+      ];
+
+      // Persist atomically to backend PostgreSQL; NEVER silently swallow server validation/403/409/period-lock errors!
+      const res = await fetch('/api/workbook/batch-save', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          'Idempotency-Key': createIdempotencyKey('/api/workbook/batch-save'),
+        },
+        body: JSON.stringify({
+          budget_updates: budgetUpdates,
+          rate_updates: rateUpdates,
+          delivery_updates: deliveryUpdates,
+          waybill_updates: waybillUpdates,
+          beneficiary_updates: beneficiaryUpdates,
+          water_source_updates: waterSourceUpdates,
+          custom_field_updates: customFieldUpdates,
+          soft_deletes: softDeletes,
+          restores,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const detail = String((errJson as { detail?: string }).detail || `HTTP ${res.status}`);
+        // Allow offline/local preview mode only on 404/401 when no backend is running; always surface 400/403/409/422/500!
+        if (res.status !== 401 && res.status !== 404) {
+          throw new Error(detail);
+        }
+      }
+
+      // Apply immediate local state updates so UI reflects changes before next hydration completes
       for (const [idStr, patch] of Object.entries(draft.facDrafts)) {
         onUpdateFacility(Number(idStr), patch);
       }
@@ -739,6 +1637,27 @@ export function WorkbookWorkspace({
       }
       for (const id of draft.pendingRestores) {
         onUpdateFacility(id, { isActive: true });
+      }
+      if (onAddFacility) {
+        for (const add of draft.pendingAdds) {
+          if (add.sheet === 'budget' || add.sheet === 'beneficiaries') {
+            const d = add.data;
+            onAddFacility({
+              clientId: String(d.clientId ?? workspace.clients[0]?.clientId ?? ''),
+              facilityCode: String(d.facilityCode ?? ''),
+              name: String(d.name ?? ''),
+              hubFo: String(d.hubFo ?? 'Aden FO'),
+              destination: String(d.destination ?? 'Aden'),
+              ltaRateId: Number(d.ltaRateId ?? LTA_RATES_28[0].id),
+              monthlyLiters: Number(d.monthlyLiters ?? 100000),
+              durationMonths: Number(d.durationMonths ?? 3),
+              kmAsphalt: Number(d.kmAsphalt ?? 0),
+              kmNonAsphalt: Number(d.kmNonAsphalt ?? 0),
+              kmPumpy: Number(d.kmPumpy ?? 0),
+              isActive: true,
+            });
+          }
+        }
       }
       for (const [key, qty] of Object.entries(draft.cellDrafts)) {
         const [fidStr, isoDate] = key.split('|');
@@ -772,7 +1691,10 @@ export function WorkbookWorkspace({
       setHistory(resetSpreadsheetHistory());
       setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setSaveNotice(t('wb.savedOk'));
-      notifyWorkspaceMutated(['facilities', 'budget_lines', 'rate_lines', 'deliveries', 'beneficiaries'], 'WorkbookWorkspace');
+      notifyWorkspaceMutated(
+        ['all', 'facilities', 'budget_lines', 'rate_lines', 'deliveries', 'waybills', 'beneficiaries', 'water_sources'],
+        'WorkbookWorkspace',
+      );
       onRefreshWorkspace?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : t('feedback.error'));
@@ -787,8 +1709,11 @@ export function WorkbookWorkspace({
     workspace.facilities,
     workspace.clients,
     workspace.subcontractors,
+    workspace.deliveries,
+    workspace.waterSources,
     canEditVendorCells,
     selectedSubcontractorId,
+    onAddFacility,
     onUpdateFacility,
     onUpsertDelivery,
     onUpdateSubRate,
@@ -805,103 +1730,200 @@ export function WorkbookWorkspace({
     return () => window.clearTimeout(timer);
   }, [autoSave, dirtyCount, isSaving, isWriteBlocked, handleSaveAll]);
 
-  function handleQuickAddRow(labelSuffix?: string) {
-    if (!canEditClientCells || !onAddFacility) return;
-    const defaultLta = LTA_RATES_28[0];
-    const nextIdx = workspace.facilities.length + 1;
-    onAddFacility({
-      clientId: selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId,
-      facilityCode: `HF-${String(nextIdx).padStart(3, '0')}`,
-      name: labelSuffix ? `${t('wb.newFacilityPrefix')} ${nextIdx} (${labelSuffix})` : `${t('wb.newFacilityPrefix')} ${nextIdx}`,
-      hubFo: defaultLta.hubFo,
-      destination: defaultLta.destination,
-      ltaRateId: defaultLta.id,
-      monthlyLiters: 100000,
-      durationMonths: 3,
-      kmAsphalt: 0,
-      kmNonAsphalt: 0,
-      kmPumpy: 0,
-      isActive: true,
-    });
-    setSaveNotice(t('wb.rowAddedOk'));
-    notifyWorkspaceMutated(['facilities', 'budget_lines', 'beneficiaries'], 'WorkbookWorkspace');
-  }
-
-  const handleDuplicateRows = useCallback((ids: number[]) => {
-    if (!canEditClientCells || !onAddFacility || ids.length === 0) return;
-    const targets = scopedFacilities.filter((f) => ids.includes(f.id));
-    for (const src of targets) {
-      onAddFacility({
-        clientId: src.clientId,
-        facilityCode: `${src.facilityCode ?? `HF-${src.id}`}-CPY`,
-        name: `${src.name} (${t('wb.copyTag')})`,
-        hubFo: src.hubFo,
-        destination: src.destination,
-        ltaRateId: src.ltaRateId,
-        monthlyLiters: src.monthlyLiters,
-        durationMonths: src.durationMonths,
-        kmAsphalt: src.kmAsphalt,
-        kmNonAsphalt: src.kmNonAsphalt,
-        kmPumpy: src.kmPumpy,
-        isActive: true,
-      });
-    }
-    setSelectedRowIds([]);
-    setSaveNotice(t('wb.rowsDuplicatedOk', { count: String(targets.length) }));
-    notifyWorkspaceMutated(['facilities', 'budget_lines', 'beneficiaries'], 'WorkbookWorkspace');
-  }, [canEditClientCells, onAddFacility, scopedFacilities, t]);
-
+  // Universal Fill Down: works across selected rows OR all visible rows below active row on ALL 6 editable sheets!
   function handleFillDownSelected() {
-    if (selectedRowIds.length < 2) return;
-    const orderedFacs = budgetRows.map((r) => r.fac);
+    if (!canEditActiveSheet) return;
+    // If active cell has a target, fill down that exact column across selected rows or all rows below
+    if (activeCell.target && activeCell.editable) {
+      let orderedKeys: string[] = [];
+      if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
+        orderedKeys = budgetRows.filter((r) => !r.isDeleted).map((r) => r.fac.rowKey);
+      } else if (effectiveSheet === 'rate_card') {
+        orderedKeys = subRateRows.filter((r) => !r.isDeleted).map((r) => r.rowKey);
+      } else if (effectiveSheet === 'daily_log') {
+        orderedKeys = activeBudgetRows.map((r) => r.fac.rowKey);
+      } else if (effectiveSheet === 'waybills') {
+        orderedKeys = waybillRows.filter((r) => !r.isDeleted && !r.isSignedLocked).map((r) => r.rowKey);
+      } else if (effectiveSheet === 'sources') {
+        orderedKeys = waterSourceRows.filter((r) => !r.isDeleted).map((r) => r.rowKey);
+      }
+      const srcIdx = orderedKeys.indexOf(activeCell.target.rowId);
+      const targetRowIds =
+        selectedRowKeys.length >= 2
+          ? orderedKeys.filter((k) => selectedRowKeys.includes(k) && k !== activeCell.target!.rowId)
+          : srcIdx >= 0
+            ? orderedKeys.slice(srcIdx + 1)
+            : [];
+      if (targetRowIds.length > 0) {
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyFillDownColumnToDraft(cur, activeCell.target!, activeCell.displayValue, targetRowIds, editPerms),
+          ),
+        );
+        setSaveNotice(t('wb.fillDownOk', { count: String(targetRowIds.length) }));
+        return;
+      }
+    }
+    // Fallback multi-row facility Fill Down on Budget Breakdown
+    if ((effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') && selectedRowKeys.length >= 2) {
+      const orderedFacs = budgetRows.map((r) => r.fac);
+      const numIds = selectedRowKeys.map(Number).filter(Number.isFinite);
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) =>
+          applyFillDownToDraft(cur, orderedFacs, numIds, canEditVendorCells),
+        ),
+      );
+      setSaveNotice(t('wb.fillDownOk', { count: String(numIds.length - 1) }));
+    }
+  }
+
+  // Copy (Ctrl+C): Copies active cell OR multi-cell selection as Excel/Sheets-compatible TSV across ALL 10 sheets!
+  const handleCopyActive = useCallback(() => {
+    let text = activeCell.displayValue || '';
+    if (selectedCells.length > 1) {
+      const byRow = new Map<number, SelectedCellEntry[]>();
+      for (const c of selectedCells) {
+        const list = byRow.get(c.rowIdx) ?? [];
+        list.push(c);
+        byRow.set(c.rowIdx, list);
+      }
+      const sortedRows = Array.from(byRow.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, cells]) =>
+          cells.sort((a, b) => a.colIdx - b.colIdx).map((c) => String(c.value ?? '')),
+        );
+      text = serializeSelectionToTsv(sortedRows);
+    }
+    setInternalClipboard(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
+  }, [activeCell.displayValue, selectedCells]);
+
+  // Clear / Clean: Clears active editable cell(s) across ALL 6 editable sheets + custom columns (never clears locked/formula cells)
+  const handleClearActive = useCallback(() => {
+    if (!canEditActiveSheet) return;
+    const targets: UniversalCellTarget[] = [];
+    for (const c of selectedCells) {
+      if (c.target && !c.target.readOnly) targets.push(c.target);
+    }
+    if (targets.length === 0 && activeCell.target && activeCell.editable) {
+      targets.push(activeCell.target);
+    }
+    if (targets.length === 0) return;
+    setSaveNotice(null);
+    setSaveError(null);
     setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) =>
-        applyFillDownToDraft(cur, orderedFacs, selectedRowIds, canEditVendorCells),
-      ),
+      pushSpreadsheetDraft(prev, (cur) => applyClearCellsToDraft(cur, targets, editPerms)),
     );
-    setSaveNotice(t('wb.fillDownOk', { count: String(selectedRowIds.length - 1) }));
-  }
+    const clearedDisplay =
+      targets[0].sheet === 'daily_log' ? '0' : targets[0].field === 'durationMonths' ? '1' : '';
+    setFxInputValue(clearedDisplay);
+  }, [canEditActiveSheet, selectedCells, activeCell, editPerms]);
 
-  function handleCopyActive() {
-    const val = activeCell.displayValue || '';
-    setInternalClipboard(val);
-    navigator.clipboard?.writeText(val).catch(() => {});
-  }
-
-  function handleCutActive() {
+  // Cut (Ctrl+X): Copies + clears editable source cell(s) in 1 Undo step!
+  const handleCutActive = useCallback(() => {
     handleCopyActive();
     handleClearActive();
-  }
+  }, [handleCopyActive, handleClearActive]);
 
-  function handleClearActive() {
-    if (!activeCell.rowId || !activeCell.field) return;
-    if (activeCell.field === 'name' && canEditClientCells) {
-      patchFacilityDraft(activeCell.rowId, { name: '' });
-    } else if ((activeCell.field === 'monthlyLiters' || activeCell.field === 'durationMonths') && canEditClientCells) {
-      patchFacilityDraft(activeCell.rowId, { [activeCell.field]: activeCell.field === 'durationMonths' ? 1 : 0 });
-    } else if ((activeCell.field === 'kmAsphalt' || activeCell.field === 'kmNonAsphalt' || activeCell.field === 'kmPumpy') && canEditVendorCells) {
-      patchFacilityDraft(activeCell.rowId, { [activeCell.field]: 0 });
-    }
-  }
+  // Universal Paste helper (supports single cell AND multi-row × multi-column TSV across ALL 6 editable sheets!)
+  const applyPastedText = useCallback(
+    (txt: string, override?: { sheet: EditableSheetKind; rowIdx: number; field: string; dateIdx?: number; target?: UniversalCellTarget }) => {
+      if (!txt || !canEditActiveSheet) return;
+      const sheet = override?.sheet ?? (activeCell.target?.sheet as EditableSheetKind | undefined);
+      const rowIdx = override?.rowIdx ?? activeCell.rowIdx ?? 0;
+      const field = override?.field ?? activeCell.target?.field ?? '';
+      const target = override?.target ?? activeCell.target;
+      if (!sheet) return;
+
+      setSaveNotice(null);
+      setSaveError(null);
+
+      // Single-cell custom field or non-tabular single value paste
+      if (target?.isCustom || (!txt.includes('\t') && !txt.includes('\n') && target)) {
+        if (!target) return;
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applySetCellValueToDraft(cur, target, txt.trim(), editPerms),
+          ),
+        );
+        return;
+      }
+
+      if (sheet === 'budget' || sheet === 'beneficiaries') {
+        const orderedFacs = budgetRows.map((r) => r.fac);
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyTsvPasteToDraft(cur, orderedFacs, rowIdx, field as EditableBudgetField, txt, {
+              canEditClient: canEditClientCells,
+              canEditVendor: canEditVendorCells,
+            }),
+          ),
+        );
+      } else if (sheet === 'daily_log') {
+        const orderedFacIds = activeBudgetRows.map((r) => r.fac.id);
+        const visibleIsoDates = visibleDays.map((d) => d.isoDate);
+        const dIdx = override?.dateIdx ?? activeCell.dateIdx ?? 0;
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyTsvPasteToDailyLog(cur, orderedFacIds, visibleIsoDates, rowIdx, dIdx, txt, canEditDailyCells),
+          ),
+        );
+      } else if (sheet === 'rate_card') {
+        const orderedRates = subRateRows.map((r) => ({ id: r.sr.id }));
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyTsvPasteToRateCard(cur, orderedRates, rowIdx, field as EditableRateCardField, txt, canEditVendorCells),
+          ),
+        );
+      } else if (sheet === 'waybills') {
+        const orderedWb = waybillRows.map((r) => ({
+          id: r.row.id,
+          podSigned: r.isSignedLocked,
+          rowKey: r.rowKey,
+        }));
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyTsvPasteToWaybills(cur, orderedWb, rowIdx, field as EditableWaybillField, txt, canEditWaybillCells),
+          ),
+        );
+      } else if (sheet === 'sources') {
+        const orderedSrc = waterSourceRows.map((r) => ({ id: r.ws.id }));
+        setHistory((prev) =>
+          pushSpreadsheetDraft(prev, (cur) =>
+            applyTsvPasteToWaterSources(cur, orderedSrc, rowIdx, field as EditableWaterSourceField, txt, {
+              canEditSource: canEditSourceCells,
+              canEditVendor: canEditVendorCells,
+            }),
+          ),
+        );
+      }
+    },
+    [
+      canEditActiveSheet,
+      activeCell,
+      editPerms,
+      budgetRows,
+      activeBudgetRows,
+      visibleDays,
+      subRateRows,
+      waybillRows,
+      waterSourceRows,
+      canEditClientCells,
+      canEditVendorCells,
+      canEditDailyCells,
+      canEditWaybillCells,
+      canEditSourceCells,
+    ],
+  );
 
   async function handlePasteButton() {
+    if (!canEditActiveSheet) return;
     let txt = internalClipboard;
     try {
       const clip = await navigator.clipboard?.readText();
       if (clip) txt = clip;
     } catch { /* fallback to internalClipboard */ }
-    if (!txt || !activeCell.rowId || !activeCell.field) return;
-    const rIdx = budgetRows.findIndex((r) => r.fac.id === activeCell.rowId);
-    if (rIdx < 0) return;
-    const orderedFacs = budgetRows.map((r) => r.fac);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) =>
-        applyTsvPasteToDraft(cur, orderedFacs, rIdx, activeCell.field!, txt, {
-          canEditClient: canEditClientCells,
-          canEditVendor: canEditVendorCells,
-        }),
-      ),
-    );
+    applyPastedText(txt);
   }
 
   function handleMultiCellPaste(
@@ -912,23 +1934,125 @@ export function WorkbookWorkspace({
     const raw = e.clipboardData.getData('text/plain');
     if (!raw || (!raw.includes('\t') && !raw.includes('\n'))) return;
     e.preventDefault();
-    const orderedFacs = budgetRows.map((r) => r.fac);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) =>
-        applyTsvPasteToDraft(cur, orderedFacs, startRowIdx, startField, raw, {
-          canEditClient: canEditClientCells,
-          canEditVendor: canEditVendorCells,
-        }),
-      ),
-    );
+    applyPastedText(raw, {
+      sheet: effectiveSheet === 'beneficiaries' ? 'beneficiaries' : 'budget',
+      rowIdx: startRowIdx,
+      field: startField,
+    });
   }
 
-  function handleReplaceAll() {
-    if (!findText.trim() || !canEditClientCells) return;
+  // Searchable editable cells across the ACTIVE sheet (powers Find Next, Replace, Replace All on ALL 6 editable sheets!)
+  const searchableSheetCells = useMemo<SearchableSheetCell[]>(() => {
+    const cells: SearchableSheetCell[] = [];
+    const sk = sheetToBackendKey(effectiveSheet);
+    if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
+      for (const r of budgetRows) {
+        if (r.isDeleted) continue;
+        cells.push({
+          address: `B${r.excelRow}`,
+          value: r.fac.name,
+          target: { sheet: effectiveSheet, rowId: r.fac.rowKey, field: 'name' },
+        });
+        if (r.fac.facilityCode) {
+          cells.push({
+            address: `A${r.excelRow}`,
+            value: r.fac.facilityCode,
+            target: { sheet: effectiveSheet, rowId: r.fac.rowKey, field: 'facilityCode' },
+          });
+        }
+        for (const c of activeSheetCustomCols) {
+          cells.push({
+            address: `${c.label}@R${r.excelRow}`,
+            value: getCustomFieldValue(sk, r.fac.rowKey, c.column_key),
+            target: { sheet: effectiveSheet, rowId: r.fac.rowKey, field: c.column_key, isCustom: true, sheetKey: sk },
+          });
+        }
+      }
+    } else if (effectiveSheet === 'rate_card') {
+      for (const r of subRateRows) {
+        if (r.isDeleted) continue;
+        for (const fld of ['waterCostM3', 'asphaltKmRate', 'nonAsphaltKmRate', 'pumpyKmRate'] as EditableRateCardField[]) {
+          cells.push({
+            address: `${fld}@R${r.excelRow}`,
+            value: String(r.sr[fld]),
+            target: { sheet: 'rate_card', rowId: r.rowKey, field: fld },
+          });
+        }
+        for (const c of activeSheetCustomCols) {
+          cells.push({
+            address: `${c.label}@R${r.excelRow}`,
+            value: getCustomFieldValue(sk, r.rowKey, c.column_key),
+            target: { sheet: 'rate_card', rowId: r.rowKey, field: c.column_key, isCustom: true, sheetKey: sk },
+          });
+        }
+      }
+    } else if (effectiveSheet === 'daily_log') {
+      for (const r of activeBudgetRows) {
+        for (const d of visibleDays) {
+          const val = deliveryMap.get(`${r.fac.id}|${d.isoDate}`) ?? 0;
+          if (val > 0) {
+            cells.push({
+              address: `${d.isoDate}@R${r.excelRow}`,
+              value: String(val),
+              target: { sheet: 'daily_log', rowId: r.fac.rowKey, field: d.isoDate, isoDate: d.isoDate },
+            });
+          }
+        }
+      }
+    } else if (effectiveSheet === 'waybills') {
+      for (const r of waybillRows) {
+        if (r.isDeleted || r.isSignedLocked) continue;
+        for (const fld of ['waybillNo', 'truckPlate', 'driverName'] as EditableWaybillField[]) {
+          cells.push({
+            address: `${fld}@${r.rowKey}`,
+            value: String(r.row[fld] ?? ''),
+            target: { sheet: 'waybills', rowId: r.rowKey, field: fld },
+          });
+        }
+      }
+    } else if (effectiveSheet === 'sources') {
+      for (const r of waterSourceRows) {
+        if (r.isDeleted) continue;
+        for (const fld of ['code', 'name', 'governorate', 'authorityApprovalNo'] as EditableWaterSourceField[]) {
+          cells.push({
+            address: `${fld}@${r.ws.code}`,
+            value: String(r.ws[fld] ?? ''),
+            target: { sheet: 'sources', rowId: r.rowKey, field: fld },
+          });
+        }
+      }
+    }
+    return cells;
+  }, [effectiveSheet, budgetRows, subRateRows, activeBudgetRows, visibleDays, deliveryMap, waybillRows, waterSourceRows, activeSheetCustomCols, getCustomFieldValue]);
+
+  const findMatches = useMemo(
+    () => findMatchingCells(searchableSheetCells, findText),
+    [searchableSheetCells, findText],
+  );
+
+  function handleFindNext() {
+    if (findMatches.length === 0) return;
+    const nextIdx = (findMatchIdx + 1) % findMatches.length;
+    setFindMatchIdx(nextIdx);
+    const m = findMatches[nextIdx];
+    setActiveCell({
+      address: m.address,
+      owner: 'client',
+      formula: m.value,
+      displayValue: m.value,
+      editable: true,
+      target: m.target,
+    });
+    setFxInputValue(m.value);
+  }
+
+  function handleReplaceOne() {
+    if (!canEditActiveSheet || findMatches.length === 0) return;
+    const safeIdx = findMatchIdx % findMatches.length;
     let countReplaced = 0;
     setHistory((prev) =>
       pushSpreadsheetDraft(prev, (cur) => {
-        const res = applyFindAndReplaceToDraft(cur, scopedFacilities, findText, replaceText);
+        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms, safeIdx);
         countReplaced = res.replacements;
         return res.draft;
       }),
@@ -936,29 +2060,54 @@ export function WorkbookWorkspace({
     setSaveNotice(t('wb.ribbon.replacedOk', { count: String(countReplaced) }));
   }
 
-  // Global spreadsheet keyboard shortcuts: Ctrl+S, Ctrl+Z, Ctrl+Y, Ctrl+D, Ctrl+H, Escape
+  function handleReplaceAll() {
+    if (!canEditActiveSheet || !findText.trim()) return;
+    let countReplaced = 0;
+    setHistory((prev) =>
+      pushSpreadsheetDraft(prev, (cur) => {
+        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms);
+        countReplaced = res.replacements;
+        return res.draft;
+      }),
+    );
+    setSaveNotice(t('wb.ribbon.replacedOk', { count: String(countReplaced) }));
+  }
+
+  // Global spreadsheet keyboard shortcuts: Ctrl+S, Ctrl+Z, Ctrl+Y, Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+D, Ctrl+H, Delete, Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
+      const targetEl = e.target as HTMLElement | null;
+      const inInput = targetEl?.tagName === 'INPUT' || targetEl?.tagName === 'TEXTAREA' || targetEl?.tagName === 'SELECT';
+
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void handleSaveAll();
       } else if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
-        if ((e.target as HTMLElement)?.tagName !== 'INPUT') {
+        if (!inInput) {
           e.preventDefault();
           setHistory((prev) => undoSpreadsheetHistory(prev));
         }
       } else if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
-        if ((e.target as HTMLElement)?.tagName !== 'INPUT') {
+        if (!inInput) {
           e.preventDefault();
           setHistory((prev) => redoSpreadsheetHistory(prev));
         }
-      } else if (mod && e.key.toLowerCase() === 'd' && selectedRowIds.length > 0) {
+      } else if (mod && e.key.toLowerCase() === 'x' && !inInput) {
         e.preventDefault();
-        handleDuplicateRows(selectedRowIds);
-      } else if (mod && e.key.toLowerCase() === 'h') {
+        handleCutActive();
+      } else if (mod && e.key.toLowerCase() === 'c' && !inInput) {
+        e.preventDefault();
+        handleCopyActive();
+      } else if (mod && e.key.toLowerCase() === 'd' && selectedRowKeys.length > 0 && canAddRowsOnActiveSheet) {
+        e.preventDefault();
+        handleDuplicateRows(selectedRowKeys);
+      } else if (mod && e.key.toLowerCase() === 'h' && canEditActiveSheet) {
         e.preventDefault();
         setShowFindReplace((v) => !v);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && !inInput && canEditActiveSheet) {
+        e.preventDefault();
+        handleClearActive();
       } else if (e.key === 'Escape') {
         setContextMenu(null);
         setShowFindReplace(false);
@@ -967,7 +2116,17 @@ export function WorkbookWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSaveAll, handleDuplicateRows, selectedRowIds, isFullscreen]);
+  }, [
+    handleSaveAll,
+    handleCutActive,
+    handleCopyActive,
+    handleClearActive,
+    handleDuplicateRows,
+    selectedRowKeys,
+    canAddRowsOnActiveSheet,
+    canEditActiveSheet,
+    isFullscreen,
+  ]);
 
   // Column drag-to-resize handler
   function startResizeColumn(col: 'facility' | 'hub', e: ReactMouseEvent) {
@@ -1017,45 +2176,48 @@ export function WorkbookWorkspace({
     setNewColLabel('');
   }
 
-  function handleCustomFieldChange(rowId: number, colKey: string, val: string) {
-    const sk = sheetToBackendKey(effectiveSheet);
-    const rk = `${sk}:${rowId}`;
-    setCustomFieldValues((prev) => ({
-      ...prev,
-      [rk]: { ...(prev[rk] ?? {}), [colKey]: val },
-    }));
-    void fetch(`/api/workbook/rows/${encodeURIComponent(sk)}/${encodeURIComponent(String(rowId))}/custom-fields`, {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-      body: JSON.stringify({ values: { [colKey]: val } }),
-    }).catch(() => {});
+  async function handleRenameCustomColumn(col: CustomColumnDef) {
+    const nextLabel = window.prompt(t('wb.ribbon.renameCol'), col.label)?.trim();
+    if (!nextLabel || nextLabel === col.label) return;
+    setCustomCols((prev) => prev.map((c) => (c.id === col.id ? { ...c, label: nextLabel } : c)));
+    if (!col.id.startsWith('local-')) {
+      try {
+        await fetch(`/api/workbook/custom-columns/${encodeURIComponent(col.id)}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({ label: nextLabel }),
+        });
+      } catch { /* keep local update */ }
+    }
   }
 
-  async function openRowHistory(id: number, name: string) {
-    setHistoryRow({ id, name });
+  async function openRowHistory(id: string, name: string, entityType = 'budget_line') {
+    setHistoryRow({ id, entityType, name });
     setHistoryItems([]);
-    try {
-      const res = await fetch(`/api/workbooks/entities/budget_line/${id}/history`, {
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { amendments?: Array<Record<string, unknown>> };
-        if (Array.isArray(data.amendments) && data.amendments.length > 0) {
-          setHistoryItems(
-            data.amendments.map((a, idx) => ({
-              id: String(a.id ?? idx),
-              action: `v${a.version_before ?? 1} → v${a.version_after ?? 2}`,
-              actor: String(a.actor_email ?? 'system'),
-              timestamp: String(a.created_at ?? '').slice(0, 19).replace('T', ' '),
-              detail: String(a.reason ?? ''),
-            })),
-          );
-          return;
+    if (!id.startsWith('new-')) {
+      try {
+        const res = await fetch(`/api/workbooks/entities/${encodeURIComponent(entityType)}/${encodeURIComponent(id)}/history`, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { amendments?: Array<Record<string, unknown>> };
+          if (Array.isArray(data.amendments) && data.amendments.length > 0) {
+            setHistoryItems(
+              data.amendments.map((a, idx) => ({
+                id: String(a.id ?? idx),
+                action: `v${a.version_before ?? 1} → v${a.version_after ?? 2}`,
+                actor: String(a.actor_email ?? 'system'),
+                timestamp: String(a.created_at ?? '').slice(0, 19).replace('T', ' '),
+                detail: String(a.reason ?? ''),
+              })),
+            );
+            return;
+          }
         }
-      }
-    } catch { /* fallback */ }
+      } catch { /* fallback */ }
+    }
     const matching = (workspace.accessAuditLogs ?? [])
       .filter((l) => String(l.resourceId ?? '') === String(id))
       .slice(0, 10)
@@ -1083,8 +2245,10 @@ export function WorkbookWorkspace({
     }
   }
 
-  function toggleSelectRow(id: number) {
-    setSelectedRowIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  function toggleSelectRow(rowKey: string) {
+    setSelectedRowKeys((prev) =>
+      prev.includes(rowKey) ? prev.filter((x) => x !== rowKey) : [...prev, rowKey],
+    );
   }
 
   // Row density padding classes
@@ -1101,8 +2265,8 @@ export function WorkbookWorkspace({
   const stickyBg = crispLight ? 'bg-slate-50' : 'bg-slate-900';
   const ribbonBg = crispLight ? 'bg-slate-50 border-slate-300' : 'bg-slate-900/90 border-slate-800';
   const ribbonBtn = crispLight
-    ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40'
-    : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-40';
+    ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed'
+    : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed';
 
   const ownerBadgeLabel =
     activeCell.owner === 'client'
@@ -1112,6 +2276,9 @@ export function WorkbookWorkspace({
         : activeCell.owner === 'locked'
           ? t('wb.legendLocked')
           : t('wb.legendAuto');
+
+  const isCellSelected = (key: string) => selectedCells.some((c) => c.key === key);
+  const readOnlyTooltip = t('wb.ribbon.readOnlySheet');
 
   return (
     <div
@@ -1227,6 +2394,7 @@ export function WorkbookWorkspace({
               onClick={() => {
                 setHistory(resetSpreadsheetHistory());
                 setSaveError(null);
+                setSaveNotice(null);
               }}
               className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border text-xs ${ribbonBtn}`}
             >
@@ -1291,66 +2459,89 @@ export function WorkbookWorkspace({
           </button>
         </div>
 
-        {/* Group 3: Clipboard (Cut, Copy, Paste, Duplicate, Clear) */}
+        {/* Group 3: Clipboard (Cut, Copy, Paste, Clear) */}
         <div className={`flex items-center gap-1 pe-2 border-e ${gridBorder}`}>
-          <button type="button" onClick={handleCutActive} title={`${t('wb.ribbon.cut')} (Ctrl+X)`} className={`p-1.5 rounded border ${ribbonBtn}`}>
+          <button
+            type="button"
+            disabled={!canEditActiveSheet}
+            onClick={handleCutActive}
+            title={canEditActiveSheet ? `${t('wb.ribbon.cut')} (Ctrl+X)` : readOnlyTooltip}
+            className={`p-1.5 rounded border ${ribbonBtn}`}
+          >
             <Scissors className="w-3.5 h-3.5" />
           </button>
-          <button type="button" onClick={handleCopyActive} title={`${t('wb.ribbon.copy')} (Ctrl+C)`} className={`p-1.5 rounded border ${ribbonBtn}`}>
+          <button
+            type="button"
+            onClick={handleCopyActive}
+            title={`${t('wb.ribbon.copy')} (Ctrl+C)`}
+            className={`p-1.5 rounded border ${ribbonBtn}`}
+          >
             <Copy className="w-3.5 h-3.5" />
           </button>
-          <button type="button" onClick={() => void handlePasteButton()} title={`${t('wb.ribbon.paste')} (Ctrl+V)`} className={`p-1.5 rounded border ${ribbonBtn}`}>
+          <button
+            type="button"
+            disabled={!canEditActiveSheet}
+            onClick={() => void handlePasteButton()}
+            title={canEditActiveSheet ? `${t('wb.ribbon.paste')} (Ctrl+V)` : readOnlyTooltip}
+            className={`p-1.5 rounded border ${ribbonBtn}`}
+          >
             <ClipboardPaste className="w-3.5 h-3.5" />
           </button>
-          <button type="button" onClick={handleClearActive} title={t('wb.ribbon.clear')} className={`p-1.5 rounded border ${ribbonBtn}`}>
+          <button
+            type="button"
+            disabled={!canEditActiveSheet}
+            onClick={handleClearActive}
+            title={canEditActiveSheet ? `${t('wb.ribbon.clear')} (Delete)` : readOnlyTooltip}
+            className={`p-1.5 rounded border ${ribbonBtn}`}
+          >
             <Eraser className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {/* Group 4: Rows & Columns */}
         <div className={`flex flex-wrap items-center gap-1 pe-2 border-e ${gridBorder}`}>
-          {canEditClientCells && onAddFacility && (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') && (
+          <button
+            type="button"
+            disabled={!canAddRowsOnActiveSheet}
+            onClick={() => handleStageAddRow()}
+            title={canAddRowsOnActiveSheet ? t('wb.tool.addRow') : readOnlyTooltip}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#1B54B2] hover:bg-[#174899] text-white font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {t('wb.tool.addRow')}
+          </button>
+          {selectedRowKeys.length > 0 && canAddRowsOnActiveSheet && (
             <button
               type="button"
-              onClick={() => handleQuickAddRow()}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#1B54B2] hover:bg-[#174899] text-white font-medium"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              {t('wb.tool.addRow')}
-            </button>
-          )}
-          {selectedRowIds.length > 0 && canEditClientCells && onAddFacility && (
-            <button
-              type="button"
-              onClick={() => handleDuplicateRows(selectedRowIds)}
+              onClick={() => handleDuplicateRows(selectedRowKeys)}
               title="Ctrl+D"
               className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${ribbonBtn}`}
             >
               <Copy className="w-3.5 h-3.5" />
-              {t('wb.tool.duplicate')} ({selectedRowIds.length})
+              {t('wb.tool.duplicate')} ({selectedRowKeys.length})
             </button>
           )}
-          {selectedRowIds.length >= 2 && canEditClientCells && (
+          <button
+            type="button"
+            disabled={!canEditActiveSheet}
+            onClick={handleFillDownSelected}
+            title={canEditActiveSheet ? t('wb.tool.fillDown') : readOnlyTooltip}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${ribbonBtn}`}
+          >
+            <ArrowDownToLine className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">{t('wb.tool.fillDown')}</span>
+          </button>
+          {selectedRowKeys.length > 0 && canDeleteRowsOnActiveSheet && (
             <button
               type="button"
-              onClick={handleFillDownSelected}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${ribbonBtn}`}
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-              {t('wb.tool.fillDown')}
-            </button>
-          )}
-          {selectedRowIds.length > 0 && canEditVendorCells && (
-            <button
-              type="button"
-              onClick={() => stageSoftDeleteIds(selectedRowIds)}
+              onClick={() => stageSoftDeleteRows(selectedRowKeys)}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-red-400 bg-red-50 text-red-700 hover:bg-red-100 font-medium"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              {t('wb.tool.deleteRows')} ({selectedRowIds.length})
+              {t('wb.tool.deleteRows')} ({selectedRowKeys.length})
             </button>
           )}
-          {(effectiveSheet === 'budget' || effectiveSheet === 'rate_card' || effectiveSheet === 'beneficiaries' || effectiveSheet === 'sources') && (
+          {(effectiveSheet === 'budget' || effectiveSheet === 'rate_card' || effectiveSheet === 'waybills' || effectiveSheet === 'beneficiaries' || effectiveSheet === 'sources') && (
             <button
               type="button"
               onClick={() => setShowColManager((v) => !v)}
@@ -1360,16 +2551,18 @@ export function WorkbookWorkspace({
               <span className="hidden lg:inline">{t('wb.tool.customColumns')}</span> ({allActiveSheetCustomCols.length})
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowDeleted((v) => !v)}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-              showDeleted ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
-            }`}
-          >
-            {showDeleted ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span>{t('wb.ribbon.showDeleted')}</span>
-          </button>
+          {!isReadOnlySheet && effectiveSheet !== 'daily_log' && (
+            <button
+              type="button"
+              onClick={() => setShowDeleted((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
+                showDeleted ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
+              }`}
+            >
+              {showDeleted ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              <span>{t('wb.ribbon.showDeleted')}</span>
+            </button>
+          )}
           <select
             aria-label="Row density"
             value={density}
@@ -1386,8 +2579,9 @@ export function WorkbookWorkspace({
         <div className="flex flex-wrap items-center gap-1.5 ms-auto">
           <button
             type="button"
+            disabled={!canEditActiveSheet}
             onClick={() => setShowFindReplace((v) => !v)}
-            title="Ctrl+H"
+            title={canEditActiveSheet ? `${t('wb.ribbon.findReplace')} (Ctrl+H)` : readOnlyTooltip}
             className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
               showFindReplace ? 'border-sky-500 bg-sky-100 text-sky-900 font-semibold' : ribbonBtn
             }`}
@@ -1398,6 +2592,7 @@ export function WorkbookWorkspace({
           <button
             type="button"
             onClick={() => setShowFormulas((v) => !v)}
+            title={t('wb.ribbon.showFormulas')}
             className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
               showFormulas ? 'border-emerald-500 bg-emerald-100 text-emerald-900 font-semibold' : ribbonBtn
             }`}
@@ -1408,6 +2603,7 @@ export function WorkbookWorkspace({
           <button
             type="button"
             onClick={() => setHighlightAnomalies((v) => !v)}
+            title={t('wb.ribbon.anomalies')}
             className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
               highlightAnomalies ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
             }`}
@@ -1440,20 +2636,28 @@ export function WorkbookWorkspace({
         </div>
       </div>
 
-      {/* Save Error / Confirmation Banner */}
+      {/* Save Error Banner */}
       {saveError && (
-        <div className="px-4 py-2 bg-red-50 border-b border-red-300 text-red-800 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{saveError}</span>
+        <div role="alert" className="px-4 py-2 bg-red-50 border-b border-red-300 text-red-800 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{saveError}</span>
+          </div>
+          <button type="button" onClick={() => setSaveError(null)} className="text-red-700 hover:text-red-900">
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
-      {/* Find & Replace Strip (Ctrl+H) */}
+      {/* Find & Replace Strip (Ctrl+H) — Find Next / Replace / Replace All across ALL editable sheets */}
       {showFindReplace && (
         <div className={`px-4 py-2 border-b flex flex-wrap items-center gap-2 text-xs ${ribbonBg}`}>
           <input
             value={findText}
-            onChange={(e) => setFindText(e.target.value)}
+            onChange={(e) => {
+              setFindText(e.target.value);
+              setFindMatchIdx(0);
+            }}
             placeholder={t('wb.ribbon.findPlaceholder')}
             className={`px-2.5 py-1 rounded border w-44 ${gridBorder} ${cellBase}`}
           />
@@ -1463,9 +2667,31 @@ export function WorkbookWorkspace({
             placeholder={t('wb.ribbon.replacePlaceholder')}
             className={`px-2.5 py-1 rounded border w-44 ${gridBorder} ${cellBase}`}
           />
+          <span className="text-[11px] font-mono opacity-80">
+            {t('wb.ribbon.matchCount', {
+              current: String(findMatches.length > 0 ? (findMatchIdx % findMatches.length) + 1 : 0),
+              total: String(findMatches.length),
+            })}
+          </span>
           <button
             type="button"
-            disabled={!canEditClientCells || !findText.trim()}
+            disabled={findMatches.length === 0}
+            onClick={handleFindNext}
+            className={`px-2.5 py-1 rounded border ${ribbonBtn}`}
+          >
+            {t('wb.ribbon.findNext')}
+          </button>
+          <button
+            type="button"
+            disabled={!canEditActiveSheet || findMatches.length === 0}
+            onClick={handleReplaceOne}
+            className={`px-2.5 py-1 rounded border ${ribbonBtn}`}
+          >
+            {t('wb.ribbon.replaceOne')}
+          </button>
+          <button
+            type="button"
+            disabled={!canEditActiveSheet || findMatches.length === 0}
             onClick={handleReplaceAll}
             className="px-3 py-1 rounded bg-[#1B54B2] text-white font-medium disabled:opacity-40"
           >
@@ -1477,7 +2703,7 @@ export function WorkbookWorkspace({
         </div>
       )}
 
-      {/* Custom Columns Manager Popover Strip */}
+      {/* Custom Columns Manager Popover Strip (Add, Rename, Hide/Show) */}
       {showColManager && (
         <div
           className={`px-4 py-3 border-b text-xs space-y-2.5 text-start ${
@@ -1514,21 +2740,28 @@ export function WorkbookWorkspace({
               {allActiveSheetCustomCols.map((c) => {
                 const isHidden = hiddenColKeys.includes(c.column_key);
                 return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() =>
-                      setHiddenColKeys((prev) =>
-                        isHidden ? prev.filter((k) => k !== c.column_key) : [...prev, c.column_key],
-                      )
-                    }
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] ${
-                      isHidden ? 'opacity-50 line-through' : ''
-                    } ${gridBorder} ${cellBase}`}
-                  >
-                    {isHidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-emerald-600" />}
-                    <span>{c.label}</span>
-                  </button>
+                  <div key={c.id} className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] ${gridBorder} ${cellBase}`}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHiddenColKeys((prev) =>
+                          isHidden ? prev.filter((k) => k !== c.column_key) : [...prev, c.column_key],
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 ${isHidden ? 'opacity-50 line-through' : ''}`}
+                    >
+                      {isHidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-emerald-600" />}
+                      <span>{c.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRenameCustomColumn(c)}
+                      title={t('wb.ribbon.renameCol')}
+                      className="p-0.5 text-slate-400 hover:text-sky-600"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -1536,20 +2769,52 @@ export function WorkbookWorkspace({
         </div>
       )}
 
-      {/* Live fx Formula Bar */}
+      {/* LIVE EDITABLE fx FORMULA BAR */}
       <div
         className={`px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
           crispLight ? 'bg-white border-slate-300' : 'bg-[#0B1120] border-slate-800'
         }`}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
-          <span className={`px-2 py-0.5 rounded border font-mono font-bold text-[11px] dir-ltr ${gridBorder} ${stickyBg}`}>
+          <span className={`px-2 py-0.5 rounded border font-mono font-bold text-[11px] dir-ltr shrink-0 ${gridBorder} ${stickyBg}`}>
             {activeCell.address}
           </span>
-          <span className="font-serif italic font-bold text-sky-600 px-1">fx</span>
-          <code className="font-mono text-[11px] truncate dir-ltr flex-1 text-start opacity-90">
-            {activeCell.formula}
-          </code>
+          <span className="font-serif italic font-bold text-sky-600 px-1 shrink-0">fx</span>
+          {activeCell.editable && activeCell.target ? (
+            <input
+              aria-label="Formula bar input"
+              value={fxInputValue}
+              placeholder={t('wb.ribbon.fxEditPlaceholder')}
+              onFocus={() => {
+                if (!fxSnapshotRef.current) fxSnapshotRef.current = history;
+              }}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setFxInputValue(nextVal);
+                updateUniversalCell(activeCell.target!, nextVal);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  fxSnapshotRef.current = null;
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  if (fxSnapshotRef.current) {
+                    setHistory(fxSnapshotRef.current);
+                    fxSnapshotRef.current = null;
+                  }
+                  setFxInputValue(activeCell.displayValue);
+                  e.currentTarget.blur();
+                }
+              }}
+              className={`font-mono text-[11px] px-2 py-0.5 rounded border flex-1 min-w-[180px] outline-none focus:ring-1 focus:ring-sky-500 dir-ltr text-start ${gridBorder} ${cellBase}`}
+            />
+          ) : (
+            <code className="font-mono text-[11px] truncate dir-ltr flex-1 text-start opacity-90">
+              {activeCell.formula}
+            </code>
+          )}
           <span
             className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${
               activeCell.owner === 'client'
@@ -1572,7 +2837,7 @@ export function WorkbookWorkspace({
         )}
       </div>
 
-      {/* Sleek Excel Sheet Tab Bar with Scroll Arrows (Zero Ugly Native Scrollbar!) */}
+      {/* Sleek Excel Sheet Tab Bar with Scroll Arrows (Zero Native Scrollbar) */}
       <div
         className={`flex items-center border-b ${
           crispLight ? 'bg-slate-200/80 border-slate-300' : 'bg-[#0B1120] border-slate-800'
@@ -1602,7 +2867,9 @@ export function WorkbookWorkspace({
                 aria-selected={isActive}
                 onClick={() => {
                   setActiveSheet(sheet.id);
-                  setSelectedRowIds([]);
+                  setSelectedRowKeys([]);
+                  setSelectedCells([]);
+                  setFindMatchIdx(0);
                 }}
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-md border-t border-x whitespace-nowrap shrink-0 transition-colors ${
                   isActive
@@ -1632,26 +2899,32 @@ export function WorkbookWorkspace({
 
       {/* SHEET CANVAS */}
       <div className="p-4 sm:p-5 space-y-5 flex-1">
-        {/* SHEET 1: Executive Dashboard */}
+        {/* SHEET 1: Executive Dashboard (Read-Only Derived + Show Formulas + Multi-Cell Stats) */}
         {effectiveSheet === 'exec' && (
           <div className="space-y-5">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               {[
-                { addr: 'A5', label: t('wb.kpi.contractedBudget'), val: `$${execKpis.contractedUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#1B54B2', formula: isSub ? "=SUM('Subcontractor Rate Card'!Q7:Q25)" : "=SUM('Budget Breakdown'!V7:V25)" },
-                { addr: 'D5', label: t('wb.kpi.deliveredUsd'), val: `$${execKpis.deliveredUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#1E8FBC', formula: "=SUM('Daily Delivery Log'!G8:G26)" },
-                { addr: 'G5', label: t('wb.kpi.remainingUsd'), val: `$${execKpis.remainingUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#B88B00', formula: '=A5-D5' },
-                { addr: 'J5', label: t('wb.kpi.utilization'), val: `${execKpis.utilPct.toFixed(1)}%`, hdr: highlightAnomalies && execKpis.utilPct >= 90 ? '#B91C1C' : '#17698F', formula: '=IF(A5=0,0,D5/A5)' },
-                { addr: 'A9', label: t('wb.kpi.contractedVol'), val: execKpis.contractedL.toLocaleString(), hdr: '#1E6C9E', formula: isSub ? "=SUM('Subcontractor Rate Card'!F7:F25)" : "=SUM('Budget Breakdown'!G7:G25)" },
-                { addr: 'D9', label: t('wb.kpi.deliveredVol'), val: execKpis.deliveredL.toLocaleString(), hdr: '#1E8FBC', formula: "=SUM('Daily Delivery Log'!E8:E26)" },
-                { addr: 'G9', label: t('wb.kpi.remainingVol'), val: execKpis.remainingL.toLocaleString(), hdr: '#B88B00', formula: '=A9-D9' },
-                { addr: 'J9', label: t('wb.kpi.fulfillment'), val: `${execKpis.fulfillPct.toFixed(1)}%`, hdr: '#1B54B2', formula: '=IF(A9=0,0,D9/A9)' },
-              ].map((kpi) => (
+                { addr: 'A5', num: execKpis.contractedUsd, label: t('wb.kpi.contractedBudget'), val: `$${execKpis.contractedUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#1B54B2', formula: isSub ? "=SUM('Subcontractor Rate Card'!Q7:Q25)" : "=SUM('Budget Breakdown'!V7:V25)" },
+                { addr: 'D5', num: execKpis.deliveredUsd, label: t('wb.kpi.deliveredUsd'), val: `$${execKpis.deliveredUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#1E8FBC', formula: "=SUM('Daily Delivery Log'!G8:G26)" },
+                { addr: 'G5', num: execKpis.remainingUsd, label: t('wb.kpi.remainingUsd'), val: `$${execKpis.remainingUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, hdr: '#B88B00', formula: '=A5-D5' },
+                { addr: 'J5', num: execKpis.utilPct, label: t('wb.kpi.utilization'), val: `${execKpis.utilPct.toFixed(1)}%`, hdr: highlightAnomalies && execKpis.utilPct >= 90 ? '#B91C1C' : '#17698F', formula: '=IF(A5=0,0,D5/A5)' },
+                { addr: 'A9', num: execKpis.contractedL, label: t('wb.kpi.contractedVol'), val: execKpis.contractedL.toLocaleString(), hdr: '#1E6C9E', formula: isSub ? "=SUM('Subcontractor Rate Card'!F7:F25)" : "=SUM('Budget Breakdown'!G7:G25)" },
+                { addr: 'D9', num: execKpis.deliveredL, label: t('wb.kpi.deliveredVol'), val: execKpis.deliveredL.toLocaleString(), hdr: '#1E8FBC', formula: "=SUM('Daily Delivery Log'!E8:E26)" },
+                { addr: 'G9', num: execKpis.remainingL, label: t('wb.kpi.remainingVol'), val: execKpis.remainingL.toLocaleString(), hdr: '#B88B00', formula: '=A9-D9' },
+                { addr: 'J9', num: execKpis.fulfillPct, label: t('wb.kpi.fulfillment'), val: `${execKpis.fulfillPct.toFixed(1)}%`, hdr: '#1B54B2', formula: '=IF(A9=0,0,D9/A9)' },
+              ].map((kpi, kIdx) => (
                 <button
                   key={kpi.label}
                   type="button"
-                  onClick={() => setActiveCell({ address: kpi.addr, owner: 'auto', formula: kpi.formula, displayValue: kpi.val })}
+                  onClick={(e) =>
+                    selectCell(
+                      { address: kpi.addr, owner: 'auto', formula: kpi.formula, displayValue: kpi.val, editable: false },
+                      { key: `exec-kpi-${kpi.addr}`, value: kpi.num, rowIdx: Math.floor(kIdx / 4), colIdx: kIdx % 4 },
+                      e,
+                    )
+                  }
                   title={`${t('wb.formulaPrefix')}: ${kpi.formula}`}
-                  className={`rounded-md border overflow-hidden text-start ${gridBorder}`}
+                  className={`rounded-md border overflow-hidden text-start ${gridBorder} ${isCellSelected(`exec-kpi-${kpi.addr}`) ? 'ring-2 ring-sky-500' : ''}`}
                 >
                   <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide text-white" style={{ backgroundColor: kpi.hdr }}>
                     {kpi.label}
@@ -1685,32 +2958,51 @@ export function WorkbookWorkspace({
                       <td colSpan={10} className="p-8 text-center space-y-3">
                         <div className="text-slate-500">{t('wb.emptySheet')}</div>
                         {onOpenSyncHub && (
-                          <button
-                            type="button"
-                            onClick={onOpenSyncHub}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-[#1B54B2]"
-                          >
+                          <button type="button" onClick={onOpenSyncHub} className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-[#1B54B2]">
                             {t('wb.syncWorkbook')}
                           </button>
                         )}
                       </td>
                     </tr>
                   ) : (
-                    activeBudgetRows.map((r) => (
-                      <tr key={r.fac.id} className={`border-b ${gridBorder}`}>
+                    activeBudgetRows.map((r, rIdx) => (
+                      <tr key={r.fac.rowKey} className={`border-b ${gridBorder}`}>
                         <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono`}>{r.rowNum}</td>
                         <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`} title={r.fac.name}>{r.fac.name}</td>
                         {!isSub && <td className={`${cellPadY} px-3 border-e ${gridBorder} text-sky-700 font-medium`}>{r.clientLabel}</td>}
                         <td className={`${cellPadY} px-3 border-e ${gridBorder}`} title={`${r.lta.hubFo} | ${r.lta.destination}`}>{r.lta.hubFo} | {r.lta.destination}</td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{r.calc.totalLiters.toLocaleString()}</td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold`}>{r.deliveredLiters.toLocaleString()}</td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{r.remainingLiters.toLocaleString()}</td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold ${highlightAnomalies && r.highUtilization ? 'bg-red-100 text-red-800' : autoCell}`}>
-                          {highlightAnomalies && r.highUtilization && <AlertTriangle className="w-3 h-3 inline me-1" />}
-                          {r.pct.toFixed(1)}%
+                        <td
+                          onClick={(e) => selectCell({ address: `D${r.excelRow + 7}`, owner: 'auto', formula: `='Budget Breakdown'!G${r.excelRow}`, displayValue: String(r.calc.totalLiters), editable: false }, { key: `ex-tl-${r.fac.rowKey}`, value: r.calc.totalLiters, rowIdx: rIdx, colIdx: 4 }, e)}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums cursor-pointer ${isCellSelected(`ex-tl-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                        >
+                          {showFormulas ? `='Budget Breakdown'!G${r.excelRow}` : r.calc.totalLiters.toLocaleString()}
                         </td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>${r.calc.totalPeriodCostUsd.toFixed(2)}</td>
-                        <td className={`${cellPadY} px-3 text-end tabular-nums dir-ltr font-semibold ${autoCell}`}>${r.deliveredUsd.toFixed(2)}</td>
+                        <td
+                          onClick={(e) => selectCell({ address: `E${r.excelRow + 7}`, owner: 'auto', formula: `='Daily Delivery Log'!E${r.excelRow + 1}`, displayValue: String(r.deliveredLiters), editable: false }, { key: `ex-dl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 5 }, e)}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold cursor-pointer ${isCellSelected(`ex-dl-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                        >
+                          {showFormulas ? `='Daily Delivery Log'!E${r.excelRow + 1}` : r.deliveredLiters.toLocaleString()}
+                        </td>
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{showFormulas ? `=D${r.excelRow + 7}-E${r.excelRow + 7}` : r.remainingLiters.toLocaleString()}</td>
+                        <td
+                          title={r.highUtilization ? 'Utilization >= 90%' : undefined}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold ${highlightAnomalies && r.highUtilization ? 'bg-red-100 text-red-800' : autoCell}`}
+                        >
+                          {highlightAnomalies && r.highUtilization && <AlertTriangle className="w-3 h-3 inline me-1" />}
+                          {showFormulas ? `=IF(D${r.excelRow + 7}=0,0,E${r.excelRow + 7}/D${r.excelRow + 7})` : `${r.pct.toFixed(1)}%`}
+                        </td>
+                        <td
+                          onClick={(e) => selectCell({ address: `H${r.excelRow + 7}`, owner: 'auto', formula: `='Budget Breakdown'!V${r.excelRow}`, displayValue: r.calc.totalPeriodCostUsd.toFixed(2), editable: false }, { key: `ex-cu-${r.fac.rowKey}`, value: r.calc.totalPeriodCostUsd, rowIdx: rIdx, colIdx: 8 }, e)}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr cursor-pointer ${isCellSelected(`ex-cu-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                        >
+                          {showFormulas ? `='Budget Breakdown'!V${r.excelRow}` : `$${r.calc.totalPeriodCostUsd.toFixed(2)}`}
+                        </td>
+                        <td
+                          onClick={(e) => selectCell({ address: `I${r.excelRow + 7}`, owner: 'auto', formula: `='Daily Delivery Log'!G${r.excelRow + 1}`, displayValue: r.deliveredUsd.toFixed(2), editable: false }, { key: `ex-du-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 9 }, e)}
+                          className={`${cellPadY} px-3 text-end tabular-nums dir-ltr font-semibold cursor-pointer ${autoCell} ${isCellSelected(`ex-du-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                        >
+                          {showFormulas ? `='Daily Delivery Log'!G${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
+                        </td>
                       </tr>
                     ))
                   )}
@@ -1720,7 +3012,7 @@ export function WorkbookWorkspace({
           </div>
         )}
 
-        {/* SHEET 2: Budget Breakdown (Resizable Columns + Right-Click Menu + Show Deleted/Restore) */}
+        {/* SHEET 2: Budget Breakdown */}
         {effectiveSheet === 'budget' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
             <table className="w-full text-xs border-collapse text-start min-w-[1440px]">
@@ -1732,11 +3024,7 @@ export function WorkbookWorkspace({
                     className="py-2 px-3 border border-white/20 sticky start-8 bg-[#1B54B2] z-10 text-start relative select-none"
                   >
                     <span>{t('wb.col.facility')}</span>
-                    <span
-                      onMouseDown={(e) => startResizeColumn('facility', e)}
-                      title="Drag to resize"
-                      className="absolute top-0 end-0 w-1.5 h-full cursor-col-resize hover:bg-sky-300/60"
-                    />
+                    <span onMouseDown={(e) => startResizeColumn('facility', e)} title="Drag to resize" className="absolute top-0 end-0 w-1.5 h-full cursor-col-resize hover:bg-sky-300/60" />
                   </th>
                   <th className="py-2 px-2.5 border border-white/20 text-start min-w-[150px]">{t('wb.col.client')}</th>
                   <th
@@ -1744,11 +3032,7 @@ export function WorkbookWorkspace({
                     className="py-2 px-2.5 border border-white/20 bg-[#1E6C9E] text-start relative select-none"
                   >
                     <span>{t('wb.col.hubDest')}</span>
-                    <span
-                      onMouseDown={(e) => startResizeColumn('hub', e)}
-                      title="Drag to resize"
-                      className="absolute top-0 end-0 w-1.5 h-full cursor-col-resize hover:bg-sky-300/60"
-                    />
+                    <span onMouseDown={(e) => startResizeColumn('hub', e)} title="Drag to resize" className="absolute top-0 end-0 w-1.5 h-full cursor-col-resize hover:bg-sky-300/60" />
                   </th>
                   <th className="py-2 px-2 border border-white/20 bg-[#1E6C9E] text-end">{t('wb.col.litersMo')}</th>
                   <th className="py-2 px-2 border border-white/20 text-end">{t('wb.col.m3Mo')}</th>
@@ -1761,9 +3045,7 @@ export function WorkbookWorkspace({
                   <th className="py-2 px-2 border border-white/20 text-end">{t('wb.col.monthlyUsd')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.totalUsd')}</th>
                   {activeSheetCustomCols.map((c) => (
-                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">
-                      {c.label}
-                    </th>
+                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">{c.label}</th>
                   ))}
                   <th className="py-2 px-2 border border-white/20 text-center w-24">{t('wb.tool.history')}</th>
                 </tr>
@@ -1771,33 +3053,32 @@ export function WorkbookWorkspace({
               <tbody>
                 {budgetRows.length === 0 ? (
                   <tr>
-                    <td colSpan={15 + activeSheetCustomCols.length} className="p-8 text-center text-slate-500">
-                      {t('wb.emptySheet')}
-                    </td>
+                    <td colSpan={15 + activeSheetCustomCols.length} className="p-8 text-center text-slate-500">{t('wb.emptySheet')}</td>
                   </tr>
                 ) : (
                   budgetRows.map((r, rIdx) => {
-                    const isSel = selectedRowIds.includes(r.fac.id);
+                    const isSel = selectedRowKeys.includes(r.fac.rowKey);
                     const rowDeletedCls = r.isDeleted ? 'opacity-60 line-through bg-red-50/40' : '';
                     return (
                       <tr
-                        key={r.fac.id}
+                        key={r.fac.rowKey}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           setContextMenu({
                             x: e.clientX,
                             y: e.clientY,
-                            rowId: r.fac.id,
+                            rowId: r.fac.rowKey,
                             rowIndex: rIdx,
                             rowName: r.fac.name,
-                            field: activeCell.field ?? 'monthlyLiters',
+                            entityType: 'facility',
                             isDeleted: r.isDeleted,
+                            target: activeCell.target?.rowId === r.fac.rowKey ? activeCell.target : { sheet: 'budget', rowId: r.fac.rowKey, field: 'monthlyLiters' },
                           });
                         }}
                         className={`border-b ${gridBorder} ${isSel ? 'ring-1 ring-inset ring-sky-500' : ''} ${rowDeletedCls}`}
                       >
                         <td className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-0 ${stickyBg} text-center`}>
-                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(r.fac.id)} />
+                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(r.fac.rowKey)} />
                         </td>
                         <td
                           style={{ minWidth: `${colWidths.facility}px`, width: `${colWidths.facility}px` }}
@@ -1809,9 +3090,11 @@ export function WorkbookWorkspace({
                               disabled={!canEditClientCells || r.isDeleted}
                               value={r.fac.name}
                               title={r.fac.name}
-                              onFocus={() => setActiveCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, rowId: r.fac.id, field: 'name' })}
+                              onClick={(e) => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 }, e)}
+                              onFocus={() => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 })}
+                              onPaste={(e) => handleMultiCellPaste(e, rIdx, 'name')}
                               onKeyDown={handleGridKeyDown}
-                              onChange={(e) => patchFacilityDraft(r.fac.id, { name: e.target.value })}
+                              onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, e.target.value)}
                               className="w-full bg-transparent outline-none font-medium"
                             />
                             {r.isDeleted && (
@@ -1821,9 +3104,7 @@ export function WorkbookWorkspace({
                             )}
                           </div>
                         </td>
-                        <td className={`${cellPadY} px-2.5 border-e ${gridBorder} whitespace-nowrap text-[11px]`} title={r.clientLabel}>
-                          {r.clientLabel}
-                        </td>
+                        <td className={`${cellPadY} px-2.5 border-e ${gridBorder} whitespace-nowrap text-[11px]`} title={r.clientLabel}>{r.clientLabel}</td>
                         <td
                           style={{ minWidth: `${colWidths.hub}px`, width: `${colWidths.hub}px` }}
                           className={`py-0.5 px-2 border-e ${gridBorder} ${clientCell}`}
@@ -1833,39 +3114,51 @@ export function WorkbookWorkspace({
                             disabled={!canEditClientCells || r.isDeleted}
                             value={r.lta.id}
                             title={`${r.lta.hubFo} | ${r.lta.destination}`}
-                            onFocus={() => setActiveCell({ address: `C${r.excelRow}`, owner: 'client', formula: `${r.lta.hubFo} | ${r.lta.destination}`, displayValue: `${r.lta.hubFo} | ${r.lta.destination}`, rowId: r.fac.id })}
+                            onFocus={() => selectCell({ address: `C${r.excelRow}`, owner: 'client', formula: `${r.lta.hubFo} | ${r.lta.destination}`, displayValue: `${r.lta.hubFo} | ${r.lta.destination}`, editable: false, rowIdx: rIdx }, { key: `b-hub-${r.fac.rowKey}`, value: `${r.lta.hubFo} | ${r.lta.destination}`, rowIdx: rIdx, colIdx: 3 })}
                             onChange={(e) => {
                               const nextLta = LTA_RATES_28.find((x) => x.id === Number(e.target.value));
                               if (nextLta) {
-                                patchFacilityDraft(r.fac.id, { ltaRateId: nextLta.id, hubFo: nextLta.hubFo, destination: nextLta.destination });
+                                if (r.fac.isStagedNew) {
+                                  setHistory((prev) =>
+                                    pushSpreadsheetDraft(prev, (cur) => ({
+                                      ...cur,
+                                      pendingAdds: cur.pendingAdds.map((a) =>
+                                        a.tempId === r.fac.rowKey
+                                          ? { ...a, data: { ...a.data, ltaRateId: nextLta.id, hubFo: nextLta.hubFo, destination: nextLta.destination } }
+                                          : a,
+                                      ),
+                                    })),
+                                  );
+                                } else {
+                                  patchFacilityDraft(r.fac.id, { ltaRateId: nextLta.id, hubFo: nextLta.hubFo, destination: nextLta.destination });
+                                }
                               }
                             }}
                             className="w-full bg-transparent outline-none text-xs"
                           >
                             {LTA_RATES_28.map((l) => (
-                              <option key={l.id} value={l.id} className="text-slate-900">
-                                {l.hubFo} | {l.destination}
-                              </option>
+                              <option key={l.id} value={l.id} className="text-slate-900">{l.hubFo} | {l.destination}</option>
                             ))}
                           </select>
                         </td>
-                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${clientCell}`}>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${clientCell} ${isCellSelected(`b-ml-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}>
                           <input
                             type="number"
                             min="0"
                             step="1000"
                             disabled={!canEditClientCells || r.isDeleted}
                             value={r.fac.monthlyLiters}
-                            onFocus={() => setActiveCell({ address: `D${r.excelRow}`, owner: 'client', formula: String(r.fac.monthlyLiters), displayValue: String(r.fac.monthlyLiters), rowId: r.fac.id, field: 'monthlyLiters' })}
+                            onClick={(e) => selectCell({ address: `D${r.excelRow}`, owner: 'client', formula: String(r.fac.monthlyLiters), displayValue: String(r.fac.monthlyLiters), editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'monthlyLiters' }, rowIdx: rIdx }, { key: `b-ml-${r.fac.rowKey}`, value: r.fac.monthlyLiters, rowIdx: rIdx, colIdx: 4 }, e)}
+                            onFocus={() => selectCell({ address: `D${r.excelRow}`, owner: 'client', formula: String(r.fac.monthlyLiters), displayValue: String(r.fac.monthlyLiters), editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'monthlyLiters' }, rowIdx: rIdx }, { key: `b-ml-${r.fac.rowKey}`, value: r.fac.monthlyLiters, rowIdx: rIdx, colIdx: 4 })}
                             onPaste={(e) => handleMultiCellPaste(e, rIdx, 'monthlyLiters')}
                             onKeyDown={handleGridKeyDown}
-                            onChange={(e) => patchFacilityDraft(r.fac.id, { monthlyLiters: Math.max(0, Number(e.target.value) || 0) })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'monthlyLiters' }, e.target.value)}
                             className="w-24 bg-transparent outline-none text-end tabular-nums"
                           />
                         </td>
                         <td
-                          onClick={() => setActiveCell({ address: `E${r.excelRow}`, owner: 'auto', formula: `=D${r.excelRow}/1000`, displayValue: r.calc.monthlyM3.toFixed(1), rowId: r.fac.id })}
-                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums cursor-pointer ${autoCell}`}
+                          onClick={(e) => selectCell({ address: `E${r.excelRow}`, owner: 'auto', formula: `=D${r.excelRow}/1000`, displayValue: r.calc.monthlyM3.toFixed(1), editable: false }, { key: `b-m3-${r.fac.rowKey}`, value: r.calc.monthlyM3, rowIdx: rIdx, colIdx: 5 }, e)}
+                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums cursor-pointer ${autoCell} ${isCellSelected(`b-m3-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
                         >
                           {showFormulas ? `=D${r.excelRow}/1000` : r.calc.monthlyM3.toFixed(1)}
                         </td>
@@ -1876,89 +3169,70 @@ export function WorkbookWorkspace({
                             max="36"
                             disabled={!canEditClientCells || r.isDeleted}
                             value={r.fac.durationMonths}
-                            onFocus={() => setActiveCell({ address: `F${r.excelRow}`, owner: 'client', formula: String(r.fac.durationMonths), displayValue: String(r.fac.durationMonths), rowId: r.fac.id, field: 'durationMonths' })}
+                            onClick={(e) => selectCell({ address: `F${r.excelRow}`, owner: 'client', formula: String(r.fac.durationMonths), displayValue: String(r.fac.durationMonths), editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'durationMonths' }, rowIdx: rIdx }, { key: `b-mo-${r.fac.rowKey}`, value: r.fac.durationMonths, rowIdx: rIdx, colIdx: 6 }, e)}
+                            onFocus={() => selectCell({ address: `F${r.excelRow}`, owner: 'client', formula: String(r.fac.durationMonths), displayValue: String(r.fac.durationMonths), editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'durationMonths' }, rowIdx: rIdx }, { key: `b-mo-${r.fac.rowKey}`, value: r.fac.durationMonths, rowIdx: rIdx, colIdx: 6 })}
                             onPaste={(e) => handleMultiCellPaste(e, rIdx, 'durationMonths')}
                             onKeyDown={handleGridKeyDown}
-                            onChange={(e) => patchFacilityDraft(r.fac.id, { durationMonths: Math.max(1, Number(e.target.value) || 1) })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'durationMonths' }, e.target.value)}
                             className="w-14 bg-transparent outline-none text-end tabular-nums"
                           />
                         </td>
                         <td
-                          onClick={() => setActiveCell({ address: `G${r.excelRow}`, owner: 'auto', formula: `=D${r.excelRow}*F${r.excelRow}`, displayValue: r.calc.totalLiters.toLocaleString(), rowId: r.fac.id })}
+                          onClick={(e) => selectCell({ address: `G${r.excelRow}`, owner: 'auto', formula: `=D${r.excelRow}*F${r.excelRow}`, displayValue: r.calc.totalLiters.toLocaleString(), editable: false }, { key: `b-tl-${r.fac.rowKey}`, value: r.calc.totalLiters, rowIdx: rIdx, colIdx: 7 }, e)}
                           className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums cursor-pointer ${autoCell}`}
                         >
                           {showFormulas ? `=D${r.excelRow}*F${r.excelRow}` : r.calc.totalLiters.toLocaleString()}
                         </td>
-                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            disabled={!canEditVendorCells || r.isDeleted}
-                            value={r.fac.kmAsphalt}
-                            onFocus={() => setActiveCell({ address: `I${r.excelRow}`, owner: 'vendor', formula: String(r.fac.kmAsphalt), displayValue: String(r.fac.kmAsphalt), rowId: r.fac.id, field: 'kmAsphalt' })}
-                            onPaste={(e) => handleMultiCellPaste(e, rIdx, 'kmAsphalt')}
-                            onKeyDown={handleGridKeyDown}
-                            onChange={(e) => patchFacilityDraft(r.fac.id, { kmAsphalt: Math.max(0, Number(e.target.value) || 0) })}
-                            className="w-16 bg-transparent outline-none text-end tabular-nums"
-                          />
-                        </td>
-                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            disabled={!canEditVendorCells || r.isDeleted}
-                            value={r.fac.kmNonAsphalt}
-                            onFocus={() => setActiveCell({ address: `L${r.excelRow}`, owner: 'vendor', formula: String(r.fac.kmNonAsphalt), displayValue: String(r.fac.kmNonAsphalt), rowId: r.fac.id, field: 'kmNonAsphalt' })}
-                            onPaste={(e) => handleMultiCellPaste(e, rIdx, 'kmNonAsphalt')}
-                            onKeyDown={handleGridKeyDown}
-                            onChange={(e) => patchFacilityDraft(r.fac.id, { kmNonAsphalt: Math.max(0, Number(e.target.value) || 0) })}
-                            className="w-16 bg-transparent outline-none text-end tabular-nums"
-                          />
-                        </td>
-                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            disabled={!canEditVendorCells || r.isDeleted}
-                            value={r.fac.kmPumpy}
-                            onFocus={() => setActiveCell({ address: `O${r.excelRow}`, owner: 'vendor', formula: String(r.fac.kmPumpy), displayValue: String(r.fac.kmPumpy), rowId: r.fac.id, field: 'kmPumpy' })}
-                            onPaste={(e) => handleMultiCellPaste(e, rIdx, 'kmPumpy')}
-                            onKeyDown={handleGridKeyDown}
-                            onChange={(e) => patchFacilityDraft(r.fac.id, { kmPumpy: Math.max(0, Number(e.target.value) || 0) })}
-                            className="w-16 bg-transparent outline-none text-end tabular-nums"
-                          />
-                        </td>
+                        {(['kmAsphalt', 'kmNonAsphalt', 'kmPumpy'] as const).map((kmField, kIdx) => {
+                          const colLetter = ['I', 'L', 'O'][kIdx];
+                          const val = r.fac[kmField];
+                          return (
+                            <td key={kmField} className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.5"
+                                disabled={!canEditVendorCells || r.isDeleted}
+                                value={val}
+                                onClick={(e) => selectCell({ address: `${colLetter}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: kmField }, rowIdx: rIdx }, { key: `b-${kmField}-${r.fac.rowKey}`, value: val, rowIdx: rIdx, colIdx: 8 + kIdx }, e)}
+                                onFocus={() => selectCell({ address: `${colLetter}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: kmField }, rowIdx: rIdx }, { key: `b-${kmField}-${r.fac.rowKey}`, value: val, rowIdx: rIdx, colIdx: 8 + kIdx })}
+                                onPaste={(e) => handleMultiCellPaste(e, rIdx, kmField)}
+                                onKeyDown={handleGridKeyDown}
+                                onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: kmField }, e.target.value)}
+                                className="w-16 bg-transparent outline-none text-end tabular-nums"
+                              />
+                            </td>
+                          );
+                        })}
                         <td
-                          onClick={() => setActiveCell({ address: `S${r.excelRow}`, owner: 'auto', formula: `=R${r.excelRow}+K${r.excelRow}+N${r.excelRow}+Q${r.excelRow}`, displayValue: `$${r.calc.totalUnitRateUsdM3.toFixed(2)}`, rowId: r.fac.id })}
-                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                          onClick={(e) => selectCell({ address: `S${r.excelRow}`, owner: 'auto', formula: `=R${r.excelRow}+K${r.excelRow}+N${r.excelRow}+Q${r.excelRow}`, displayValue: `$${r.calc.totalUnitRateUsdM3.toFixed(2)}`, editable: false }, { key: `b-rt-${r.fac.rowKey}`, value: r.calc.totalUnitRateUsdM3, rowIdx: rIdx, colIdx: 11 }, e)}
+                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${highlightAnomalies && r.calc.totalUnitRateUsdM3 <= 0 ? 'bg-red-100 text-red-800' : autoCell}`}
                         >
-                          {showFormulas ? `=R${r.excelRow}+K${r.excelRow}` : `$${r.calc.totalUnitRateUsdM3.toFixed(2)}`}
+                          {showFormulas ? `=R${r.excelRow}+K${r.excelRow}+N${r.excelRow}+Q${r.excelRow}` : `$${r.calc.totalUnitRateUsdM3.toFixed(2)}`}
                         </td>
                         <td
-                          onClick={() => setActiveCell({ address: `U${r.excelRow}`, owner: 'auto', formula: `=E${r.excelRow}*S${r.excelRow}`, displayValue: `$${r.calc.monthlyCostUsd.toFixed(2)}`, rowId: r.fac.id })}
+                          onClick={(e) => selectCell({ address: `U${r.excelRow}`, owner: 'auto', formula: `=E${r.excelRow}*S${r.excelRow}`, displayValue: `$${r.calc.monthlyCostUsd.toFixed(2)}`, editable: false }, { key: `b-mc-${r.fac.rowKey}`, value: r.calc.monthlyCostUsd, rowIdx: rIdx, colIdx: 12 }, e)}
                           className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums dir-ltr cursor-pointer ${autoCell}`}
                         >
                           {showFormulas ? `=E${r.excelRow}*S${r.excelRow}` : `$${r.calc.monthlyCostUsd.toFixed(2)}`}
                         </td>
                         <td
-                          onClick={() => setActiveCell({ address: `V${r.excelRow}`, owner: 'auto', formula: `=U${r.excelRow}*F${r.excelRow}`, displayValue: `$${r.calc.totalPeriodCostUsd.toFixed(2)}`, rowId: r.fac.id })}
-                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                          onClick={(e) => selectCell({ address: `V${r.excelRow}`, owner: 'auto', formula: `=U${r.excelRow}*F${r.excelRow}`, displayValue: `$${r.calc.totalPeriodCostUsd.toFixed(2)}`, editable: false }, { key: `b-tc-${r.fac.rowKey}`, value: r.calc.totalPeriodCostUsd, rowIdx: rIdx, colIdx: 13 }, e)}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell} ${isCellSelected(`b-tc-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
                         >
                           {showFormulas ? `=U${r.excelRow}*F${r.excelRow}` : `$${r.calc.totalPeriodCostUsd.toFixed(2)}`}
                         </td>
-                        {activeSheetCustomCols.map((c) => {
-                          const rk = `budget_breakdown:${r.fac.id}`;
-                          const val = customFieldValues[rk]?.[c.column_key] ?? '';
+                        {activeSheetCustomCols.map((c, cIdx) => {
+                          const val = getCustomFieldValue('budget_breakdown', r.fac.rowKey, c.column_key);
+                          const target: UniversalCellTarget = { sheet: 'budget', rowId: r.fac.rowKey, field: c.column_key, isCustom: true, sheetKey: 'budget_breakdown' };
                           return (
                             <td key={c.id} className={`py-0.5 px-2 border-e ${gridBorder}`}>
                               <input
                                 type={c.data_type === 'number' ? 'number' : c.data_type === 'date' ? 'date' : 'text'}
                                 disabled={!canEditClientCells || r.isDeleted}
                                 value={val}
-                                onChange={(e) => handleCustomFieldChange(r.fac.id, c.column_key, e.target.value)}
+                                onFocus={() => selectCell({ address: `${c.label}@R${r.excelRow}`, owner: 'client', formula: val, displayValue: val, editable: canEditClientCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `b-cf-${c.column_key}-${r.fac.rowKey}`, value: val, rowIdx: rIdx, colIdx: 14 + cIdx })}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
                                 className="w-28 bg-transparent outline-none text-xs"
                               />
                             </td>
@@ -1967,20 +3241,11 @@ export function WorkbookWorkspace({
                         <td className="py-1 px-2 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
                             {r.isDeleted && canEditVendorCells && (
-                              <button
-                                type="button"
-                                onClick={() => stageRestoreId(r.fac.id)}
-                                className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline"
-                              >
+                              <button type="button" onClick={() => stageRestoreRow(r.fac.rowKey, 'facility')} className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline">
                                 {t('wb.ribbon.restoreRow')}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => void openRowHistory(r.fac.id, r.fac.name)}
-                              title={t('wb.tool.history')}
-                              className="p-1 rounded hover:bg-slate-200/60 text-slate-500"
-                            >
+                            <button type="button" onClick={() => void openRowHistory(r.fac.rowKey, r.fac.name, 'budget_line')} title={t('wb.tool.history')} className="p-1 rounded hover:bg-slate-200/60 text-slate-500">
                               <History className="w-3.5 h-3.5" />
                             </button>
                           </div>
@@ -2009,13 +3274,13 @@ export function WorkbookWorkspace({
           </div>
         )}
 
-        {/* SHEET 3: Subcontractor Rate Card */}
+        {/* SHEET 3: Subcontractor Rate Card (Full CRUD, TSV Paste, Fill Down, Custom Cols, Show Formulas, Show Deleted) */}
         {effectiveSheet === 'rate_card' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-            <table className="w-full text-xs border-collapse text-start min-w-[1160px]">
+            <table className="w-full text-xs border-collapse text-start min-w-[1220px]">
               <thead>
                 <tr className="bg-[#1B54B2] text-white">
-                  <th className="py-2 px-2 border border-white/20">{t('wb.col.index')}</th>
+                  <th className="py-2 px-2 border border-white/20 w-8 text-center">✓</th>
                   <th className="py-2 px-3 border border-white/20 text-start min-w-[180px]">{t('wb.col.subcontractor')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start min-w-[240px]">{t('wb.col.facility')}</th>
                   <th className="py-2 px-2 border border-white/20 text-end">{t('wb.col.litersMo')}</th>
@@ -2027,91 +3292,135 @@ export function WorkbookWorkspace({
                   <th className="py-2 px-2 border border-white/20 text-end">{t('wb.col.totalRate')}</th>
                   <th className="py-2 px-2 border border-white/20 text-end">{t('wb.col.payableMo')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.payableTotal')}</th>
+                  {activeSheetCustomCols.map((c) => (
+                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">{c.label}</th>
+                  ))}
+                  <th className="py-2 px-2 border border-white/20 text-center w-20">{t('wb.tool.history')}</th>
                 </tr>
               </thead>
               <tbody>
                 {subRateRows.length === 0 ? (
                   <tr>
-                    <td colSpan={12} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={13 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
                   </tr>
                 ) : (
-                  subRateRows.map((r) => (
-                    <tr key={r.sr.id} className={`border-b ${gridBorder}`}>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} font-mono`}>{r.rowNum}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{r.subLabel}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder}`} title={r.fac?.name}>{r.fac?.name ?? `HF #${r.sr.facilityId}`}</td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.assignedMonthlyLiters.toLocaleString()}</td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.durationMonths}</td>
-                      <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.05"
-                          disabled={!canEditVendorCells}
-                          value={r.sr.waterCostM3}
-                          onFocus={() => setActiveCell({ address: `H${r.excelRow}`, owner: 'vendor', formula: String(r.sr.waterCostM3), displayValue: String(r.sr.waterCostM3) })}
-                          onKeyDown={handleGridKeyDown}
-                          onChange={(e) => patchSubRateDraft(r.sr.id, { waterCostM3: Math.max(0, Number(e.target.value) || 0) })}
-                          className="w-16 bg-transparent outline-none text-end tabular-nums"
-                        />
-                      </td>
-                      <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.05"
-                          disabled={!canEditVendorCells}
-                          value={r.sr.asphaltKmRate}
-                          onKeyDown={handleGridKeyDown}
-                          onChange={(e) => patchSubRateDraft(r.sr.id, { asphaltKmRate: Math.max(0, Number(e.target.value) || 0) })}
-                          className="w-16 bg-transparent outline-none text-end tabular-nums"
-                        />
-                      </td>
-                      <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.05"
-                          disabled={!canEditVendorCells}
-                          value={r.sr.nonAsphaltKmRate}
-                          onKeyDown={handleGridKeyDown}
-                          onChange={(e) => patchSubRateDraft(r.sr.id, { nonAsphaltKmRate: Math.max(0, Number(e.target.value) || 0) })}
-                          className="w-16 bg-transparent outline-none text-end tabular-nums"
-                        />
-                      </td>
-                      <td className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.05"
-                          disabled={!canEditVendorCells}
-                          value={r.sr.pumpyKmRate}
-                          onKeyDown={handleGridKeyDown}
-                          onChange={(e) => patchSubRateDraft(r.sr.id, { pumpyKmRate: Math.max(0, Number(e.target.value) || 0) })}
-                          className="w-16 bg-transparent outline-none text-end tabular-nums"
-                        />
-                      </td>
-                      <td
-                        onClick={() => setActiveCell({ address: `N${r.excelRow}`, owner: 'auto', formula: `=H${r.excelRow}+(L${r.excelRow}*I${r.excelRow})+(M${r.excelRow}*J${r.excelRow})`, displayValue: `$${r.calc.totalRateUsdM3.toFixed(2)}` })}
-                        className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                  subRateRows.map((r, rIdx) => {
+                    const isSel = selectedRowKeys.includes(r.rowKey);
+                    const rateFields: Array<{ key: EditableRateCardField; col: string }> = [
+                      { key: 'waterCostM3', col: 'H' },
+                      { key: 'asphaltKmRate', col: 'I' },
+                      { key: 'nonAsphaltKmRate', col: 'J' },
+                      { key: 'pumpyKmRate', col: 'K' },
+                    ];
+                    return (
+                      <tr
+                        key={r.rowKey}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            rowId: r.rowKey,
+                            rowIndex: rIdx,
+                            rowName: r.fac?.name ?? `Rate #${r.rowKey}`,
+                            entityType: 'subcontractor_rate_line',
+                            isDeleted: r.isDeleted,
+                            target: { sheet: 'rate_card', rowId: r.rowKey, field: 'waterCostM3' },
+                          });
+                        }}
+                        className={`border-b ${gridBorder} ${isSel ? 'ring-1 ring-inset ring-sky-500' : ''} ${r.isDeleted ? 'opacity-60 line-through bg-red-50/40' : ''}`}
                       >
-                        ${r.calc.totalRateUsdM3.toFixed(2)}
-                      </td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums dir-ltr ${autoCell}`}>
-                        ${r.calc.monthlyPayableUsd.toFixed(2)}
-                      </td>
-                      <td className={`${cellPadY} px-3 text-end tabular-nums font-bold dir-ltr ${autoCell}`}>
-                        ${r.calc.contractedPayableUsd.toFixed(2)}
-                      </td>
-                    </tr>
-                  ))
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-center`}>
+                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(r.rowKey)} />
+                        </td>
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{r.subLabel}</td>
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder}`} title={r.fac?.name}>{r.fac?.name ?? `HF #${r.sr.facilityId}`}</td>
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.assignedMonthlyLiters.toLocaleString()}</td>
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.durationMonths}</td>
+                        {rateFields.map((rf, fIdx) => {
+                          const val = r.sr[rf.key];
+                          const target: UniversalCellTarget = { sheet: 'rate_card', rowId: r.rowKey, field: rf.key };
+                          return (
+                            <td key={rf.key} className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.05"
+                                disabled={!canEditVendorCells || r.isDeleted}
+                                value={val}
+                                onClick={(e) => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx }, e)}
+                                onFocus={() => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx })}
+                                onPaste={(e) => {
+                                  const raw = e.clipboardData.getData('text/plain');
+                                  if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                    e.preventDefault();
+                                    applyPastedText(raw, { sheet: 'rate_card', rowIdx: rIdx, field: rf.key });
+                                  }
+                                }}
+                                onKeyDown={handleGridKeyDown}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-16 bg-transparent outline-none text-end tabular-nums"
+                              />
+                            </td>
+                          );
+                        })}
+                        <td
+                          title={r.zeroRateAnomaly ? 'Agreed rate is $0.00' : undefined}
+                          onClick={(e) => selectCell({ address: `N${r.excelRow}`, owner: 'auto', formula: `=H${r.excelRow}+(L${r.excelRow}*I${r.excelRow})+(M${r.excelRow}*J${r.excelRow})`, displayValue: `$${r.calc.totalRateUsdM3.toFixed(2)}`, editable: false }, { key: `rc-tr-${r.rowKey}`, value: r.calc.totalRateUsdM3, rowIdx: rIdx, colIdx: 9 }, e)}
+                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${highlightAnomalies && r.zeroRateAnomaly ? 'bg-amber-100 text-amber-900' : autoCell}`}
+                        >
+                          {showFormulas ? `=H${r.excelRow}+(L${r.excelRow}*I${r.excelRow})` : `$${r.calc.totalRateUsdM3.toFixed(2)}`}
+                        </td>
+                        <td
+                          onClick={(e) => selectCell({ address: `P${r.excelRow}`, owner: 'auto', formula: `=E${r.excelRow}*N${r.excelRow}`, displayValue: `$${r.calc.monthlyPayableUsd.toFixed(2)}`, editable: false }, { key: `rc-mp-${r.rowKey}`, value: r.calc.monthlyPayableUsd, rowIdx: rIdx, colIdx: 10 }, e)}
+                          className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums dir-ltr cursor-pointer ${autoCell}`}
+                        >
+                          {showFormulas ? `=E${r.excelRow}*N${r.excelRow}` : `$${r.calc.monthlyPayableUsd.toFixed(2)}`}
+                        </td>
+                        <td
+                          onClick={(e) => selectCell({ address: `Q${r.excelRow}`, owner: 'auto', formula: `=P${r.excelRow}*G${r.excelRow}`, displayValue: `$${r.calc.contractedPayableUsd.toFixed(2)}`, editable: false }, { key: `rc-tp-${r.rowKey}`, value: r.calc.contractedPayableUsd, rowIdx: rIdx, colIdx: 11 }, e)}
+                          className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                        >
+                          {showFormulas ? `=P${r.excelRow}*G${r.excelRow}` : `$${r.calc.contractedPayableUsd.toFixed(2)}`}
+                        </td>
+                        {activeSheetCustomCols.map((c, cIdx) => {
+                          const val = getCustomFieldValue('subcontractor_rate_card', r.rowKey, c.column_key);
+                          const target: UniversalCellTarget = { sheet: 'rate_card', rowId: r.rowKey, field: c.column_key, isCustom: true, sheetKey: 'subcontractor_rate_card' };
+                          return (
+                            <td key={c.id} className={`py-0.5 px-2 border-e ${gridBorder}`}>
+                              <input
+                                type={c.data_type === 'number' ? 'number' : c.data_type === 'date' ? 'date' : 'text'}
+                                disabled={!canEditVendorCells || r.isDeleted}
+                                value={val}
+                                onFocus={() => selectCell({ address: `${c.label}@R${r.excelRow}`, owner: 'vendor', formula: val, displayValue: val, editable: canEditVendorCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `rc-cf-${c.column_key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 12 + cIdx })}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-28 bg-transparent outline-none text-xs"
+                              />
+                            </td>
+                          );
+                        })}
+                        <td className="py-1 px-2 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {r.isDeleted && canEditVendorCells && (
+                              <button type="button" onClick={() => stageRestoreRow(r.rowKey, 'subcontractor_rate_line')} className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline">
+                                {t('wb.ribbon.restoreRow')}
+                              </button>
+                            )}
+                            <button type="button" onClick={() => void openRowHistory(r.rowKey, r.fac?.name ?? `Rate #${r.rowKey}`, 'subcontractor_rate_line')} title={t('wb.tool.history')} className="p-1 rounded hover:bg-slate-200/60 text-slate-500">
+                              <History className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
         )}
 
-        {/* SHEET 4: Daily Delivery Log */}
+        {/* SHEET 4: Daily Delivery Log 365 (Sticky Facility + Total L + Total m3 + Active Days + Earned USD + TSV Paste + Cut/Clear/FillDown!) */}
         {effectiveSheet === 'daily_log' && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2124,9 +3433,7 @@ export function WorkbookWorkspace({
                 >
                   <option value="all">{t('wb.allMonths')}</option>
                   {(locale === 'ar' ? MONTH_NAMES_AR : MONTH_NAMES_EN).map((mName, idx) => (
-                    <option key={mName} value={String(idx + 1)}>
-                      {mName} {year}
-                    </option>
+                    <option key={mName} value={String(idx + 1)}>{mName} {year}</option>
                   ))}
                 </select>
               </div>
@@ -2135,12 +3442,21 @@ export function WorkbookWorkspace({
               <table className="text-xs border-collapse text-start">
                 <thead>
                   <tr className="bg-[#1B54B2] text-white">
-                    <th className="py-2 px-3 border border-white/20 sticky start-0 bg-[#1B54B2] z-20 min-w-[250px] text-start">
+                    <th className="py-2 px-3 border border-white/20 sticky start-0 bg-[#1B54B2] z-20 min-w-[240px] w-[240px] text-start">
                       {t('wb.col.facility')}
                     </th>
-                    <th className="py-2 px-2 border border-white/20 text-end min-w-[90px]">{t('wb.col.totalLiters')}</th>
-                    <th className="py-2 px-2 border border-white/20 text-end min-w-[90px]">{t('wb.col.totalUsd')}</th>
-                    <th className="py-2 px-2 border border-white/20 text-end min-w-[60px]">{t('wb.col.activeDays')}</th>
+                    <th className="py-2 px-2 border border-white/20 sticky start-[240px] bg-[#174899] z-20 text-end min-w-[90px] w-[90px]">
+                      {t('wb.col.totalLiters')}
+                    </th>
+                    <th className="py-2 px-2 border border-white/20 sticky start-[330px] bg-[#174899] z-20 text-end min-w-[75px] w-[75px]">
+                      {t('wb.col.totalM3')}
+                    </th>
+                    <th className="py-2 px-2 border border-white/20 sticky start-[405px] bg-[#174899] z-20 text-end min-w-[60px] w-[60px]">
+                      {t('wb.col.activeDays')}
+                    </th>
+                    <th className="py-2 px-2 border border-white/20 sticky start-[465px] bg-[#174899] z-20 text-end min-w-[92px] w-[92px]">
+                      {t('wb.col.earnedUsd')}
+                    </th>
                     {visibleDays.map((d) => (
                       <th
                         key={d.isoDate}
@@ -2156,27 +3472,68 @@ export function WorkbookWorkspace({
                   </tr>
                 </thead>
                 <tbody>
-                  {activeBudgetRows.map((r) => (
-                    <tr key={r.fac.id} className={`border-b ${gridBorder}`}>
+                  {activeBudgetRows.map((r, rIdx) => (
+                    <tr key={r.fac.rowKey} className={`border-b ${gridBorder}`}>
                       <td className={`${cellPadY} px-3 border-e ${gridBorder} sticky start-0 z-10 font-medium ${stickyBg}`} title={r.fac.name}>
                         {r.fac.name}
                       </td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold ${autoCell}`}>
-                        {r.deliveredLiters.toLocaleString()}
+                      <td
+                        onClick={(e) => selectCell({ address: `E${r.excelRow + 1}`, owner: 'auto', formula: `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})`, displayValue: r.deliveredLiters.toLocaleString(), editable: false }, { key: `dl-tl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 1 }, e)}
+                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[240px] z-10 text-end tabular-nums font-bold cursor-pointer ${autoCell}`}
+                      >
+                        {showFormulas ? `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})` : r.deliveredLiters.toLocaleString()}
                       </td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums font-bold dir-ltr ${autoCell}`}>
-                        ${r.deliveredUsd.toFixed(2)}
+                      <td
+                        onClick={(e) => selectCell({ address: `F${r.excelRow + 1}`, owner: 'auto', formula: `=E${r.excelRow + 1}/1000`, displayValue: r.deliveredM3.toFixed(1), editable: false }, { key: `dl-m3-${r.fac.rowKey}`, value: r.deliveredM3, rowIdx: rIdx, colIdx: 2 }, e)}
+                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[330px] z-10 text-end tabular-nums cursor-pointer ${autoCell}`}
+                      >
+                        {showFormulas ? `=E${r.excelRow + 1}/1000` : r.deliveredM3.toFixed(1)}
                       </td>
-                      <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums ${autoCell}`}>
-                        {r.activeDays}
+                      <td
+                        onClick={(e) => selectCell({ address: `H${r.excelRow + 1}`, owner: 'auto', formula: `=COUNTIF(I${r.excelRow + 1}:NI${r.excelRow + 1},">0")`, displayValue: String(r.activeDays), editable: false }, { key: `dl-ad-${r.fac.rowKey}`, value: r.activeDays, rowIdx: rIdx, colIdx: 3 }, e)}
+                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[405px] z-10 text-end tabular-nums cursor-pointer ${autoCell}`}
+                      >
+                        {showFormulas ? `=COUNTIF(>0)` : r.activeDays}
                       </td>
-                      {visibleDays.map((d) => {
+                      <td
+                        onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*D${r.excelRow + 1}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
+                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[465px] z-10 text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                      >
+                        {showFormulas ? `=F${r.excelRow + 1}*D${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
+                      </td>
+                      {visibleDays.map((d, dIdx) => {
                         const key = `${r.fac.id}|${d.isoDate}`;
                         const val = deliveryMap.get(key) ?? 0;
+                        const target: UniversalCellTarget = {
+                          sheet: 'daily_log',
+                          rowId: r.fac.rowKey,
+                          field: d.isoDate,
+                          isoDate: d.isoDate,
+                        };
+                        const cellSelKey = `dl-cell-${r.fac.rowKey}-${d.isoDate}`;
                         return (
                           <td
                             key={d.isoDate}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              selectCell(
+                                { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
+                                { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
+                              );
+                              setContextMenu({
+                                x: e.clientX,
+                                y: e.clientY,
+                                rowId: r.fac.rowKey,
+                                rowIndex: rIdx,
+                                rowName: `${r.fac.name} (${d.isoDate})`,
+                                entityType: 'facility',
+                                isDeleted: false,
+                                target,
+                              });
+                            }}
                             className={`p-0.5 border-e ${gridBorder} ${
+                              isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
+                            } ${
                               d.isYemenWeekend
                                 ? weekendCell
                                 : val > 0
@@ -2191,9 +3548,28 @@ export function WorkbookWorkspace({
                               disabled={!canEditDailyCells}
                               value={val === 0 ? '' : val}
                               placeholder="0"
-                              onFocus={() => setActiveCell({ address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val) })}
+                              onClick={(e) =>
+                                selectCell(
+                                  { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
+                                  { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
+                                  e,
+                                )
+                              }
+                              onFocus={() =>
+                                selectCell(
+                                  { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
+                                  { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
+                                )
+                              }
+                              onPaste={(e) => {
+                                const raw = e.clipboardData.getData('text/plain');
+                                if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                  e.preventDefault();
+                                  applyPastedText(raw, { sheet: 'daily_log', rowIdx: rIdx, field: d.isoDate, dateIdx: dIdx });
+                                }
+                              }}
                               onKeyDown={handleGridKeyDown}
-                              onChange={(e) => patchCellDraft(r.fac.id, d.isoDate, Number(e.target.value) || 0)}
+                              onChange={(e) => updateUniversalCell(target, e.target.value)}
                               className="w-16 px-1 py-1 bg-transparent outline-none text-end tabular-nums text-[11px]"
                             />
                           </td>
@@ -2207,63 +3583,172 @@ export function WorkbookWorkspace({
           </div>
         )}
 
-        {/* SHEET 5: Waybill & Trip Log */}
+        {/* SHEET 5: Waybill & Trip Log (Inline Editable + Add/Duplicate/Delete/Restore + TSV Paste + Anomalies) */}
         {effectiveSheet === 'waybills' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-            <table className="w-full text-xs border-collapse text-start">
+            <table className="w-full text-xs border-collapse text-start min-w-[1100px]">
               <thead>
                 <tr className="bg-[#1B54B2] text-white">
+                  <th className="py-2 px-2 border border-white/20 w-8 text-center">✓</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.date')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.waybill')}</th>
-                  <th className="py-2 px-3 border border-white/20 text-start min-w-[220px]">{t('wb.col.facility')}</th>
+                  <th className="py-2 px-3 border border-white/20 text-start min-w-[200px]">{t('wb.col.facility')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.plate')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.driver')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.deliveredL')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.frc')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.clean')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.sign')}</th>
+                  {activeSheetCustomCols.map((c) => (
+                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">{c.label}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {workspace.deliveries.filter((d) => !d.deletedAt).length === 0 ? (
+                {waybillRows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={10 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
                   </tr>
                 ) : (
-                  workspace.deliveries
-                    .filter((d) => !d.deletedAt)
-                    .slice(0, 60)
-                    .map((d) => {
-                      const fac = workspace.facilities.find((f) => f.id === d.facilityId);
-                      const frcVal = Number(d.frcChlorinePpm ?? d.frcMgL ?? 0);
-                      const frcOk = frcVal >= 0.2 && frcVal <= 0.5;
-                      const unsignedPod = !d.podSigned;
-                      return (
-                        <tr key={d.id} className={`border-b ${gridBorder} ${highlightAnomalies && !frcOk ? 'bg-red-50/70' : ''}`}>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono dir-ltr text-start`}>{d.deliveryDate}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono dir-ltr text-start`}>{d.waybillNo || '—'}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{fac?.name ?? `HF #${d.facilityId}`}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono`}>{d.truckPlate || '—'}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{d.driverName || '—'}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold`}>{d.qtyLiters.toLocaleString()}</td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums ${frcOk ? 'text-emerald-700 font-semibold' : highlightAnomalies ? 'bg-red-100 text-red-700 font-bold' : ''}`}>
-                            {highlightAnomalies && !frcOk && <AlertTriangle className="w-3 h-3 inline me-1" />}
-                            {frcVal.toFixed(2)}
-                          </td>
-                          <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{d.tankerClean ? '✓' : '✕'}</td>
-                          <td className={`${cellPadY} px-3 font-medium ${unsignedPod && highlightAnomalies ? 'text-amber-700 bg-amber-50/70' : 'text-emerald-700'}`}>
-                            {unsignedPod ? t('wb.anomalyUnsignedPod') : t('wb.podSigned')}
-                          </td>
-                        </tr>
-                      );
-                    })
+                  waybillRows.map((item, rIdx) => {
+                    const d = item.row;
+                    const frcVal = Number(d.frcMgL ?? 0);
+                    const frcOk = frcVal >= 0.2 && frcVal <= 0.5;
+                    const rowEditable = canEditWaybillCells && !item.isSignedLocked && !item.isDeleted;
+                    const isSel = selectedRowKeys.includes(item.rowKey);
+                    return (
+                      <tr
+                        key={item.rowKey}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            rowId: item.rowKey,
+                            rowIndex: rIdx,
+                            rowName: d.waybillNo || item.facilityName,
+                            entityType: 'waybill_trip_log',
+                            isDeleted: item.isDeleted,
+                            target: { sheet: 'waybills', rowId: item.rowKey, field: 'qtyLiters', readOnly: !rowEditable },
+                          });
+                        }}
+                        className={`border-b ${gridBorder} ${isSel ? 'ring-1 ring-inset ring-sky-500' : ''} ${item.isDeleted ? 'opacity-60 line-through bg-red-50/40' : highlightAnomalies && !frcOk ? 'bg-red-50/60' : ''}`}
+                      >
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-center`}>
+                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(item.rowKey)} />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono dir-ltr ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            type="date"
+                            disabled={!rowEditable}
+                            value={d.deliveryDate}
+                            onFocus={() => selectCell({ address: `WB-DT@${rIdx + 1}`, owner: 'vendor', formula: d.deliveryDate, displayValue: d.deliveryDate, editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'deliveryDate' }, rowIdx: rIdx }, { key: `wb-dt-${item.rowKey}`, value: d.deliveryDate, rowIdx: rIdx, colIdx: 1 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'deliveryDate' }, e.target.value)}
+                            className="bg-transparent outline-none text-xs w-28"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono dir-ltr ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={d.waybillNo}
+                            onFocus={() => selectCell({ address: `WB-NO@${rIdx + 1}`, owner: 'vendor', formula: d.waybillNo, displayValue: d.waybillNo, editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'waybillNo' }, rowIdx: rIdx }, { key: `wb-no-${item.rowKey}`, value: d.waybillNo, rowIdx: rIdx, colIdx: 2 })}
+                            onPaste={(e) => {
+                              const raw = e.clipboardData.getData('text/plain');
+                              if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                e.preventDefault();
+                                applyPastedText(raw, { sheet: 'waybills', rowIdx: rIdx, field: 'waybillNo' });
+                              }
+                            }}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'waybillNo' }, e.target.value)}
+                            className="bg-transparent outline-none text-xs w-32"
+                          />
+                        </td>
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{item.facilityName}</td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={d.truckPlate}
+                            onFocus={() => selectCell({ address: `WB-PL@${rIdx + 1}`, owner: 'vendor', formula: d.truckPlate, displayValue: d.truckPlate, editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'truckPlate' }, rowIdx: rIdx }, { key: `wb-pl-${item.rowKey}`, value: d.truckPlate, rowIdx: rIdx, colIdx: 4 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'truckPlate' }, e.target.value)}
+                            className="bg-transparent outline-none text-xs w-24"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={d.driverName}
+                            onFocus={() => selectCell({ address: `WB-DR@${rIdx + 1}`, owner: 'vendor', formula: d.driverName, displayValue: d.driverName, editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'driverName' }, rowIdx: rIdx }, { key: `wb-dr-${item.rowKey}`, value: d.driverName, rowIdx: rIdx, colIdx: 5 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'driverName' }, e.target.value)}
+                            className="bg-transparent outline-none text-xs w-28"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1000"
+                            disabled={!rowEditable}
+                            value={d.qtyLiters}
+                            onClick={(e) => selectCell({ address: `WB-QTY@${rIdx + 1}`, owner: 'vendor', formula: String(d.qtyLiters), displayValue: String(d.qtyLiters), editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'qtyLiters' }, rowIdx: rIdx }, { key: `wb-qty-${item.rowKey}`, value: d.qtyLiters, rowIdx: rIdx, colIdx: 6 }, e)}
+                            onFocus={() => selectCell({ address: `WB-QTY@${rIdx + 1}`, owner: 'vendor', formula: String(d.qtyLiters), displayValue: String(d.qtyLiters), editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'qtyLiters' }, rowIdx: rIdx }, { key: `wb-qty-${item.rowKey}`, value: d.qtyLiters, rowIdx: rIdx, colIdx: 6 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'qtyLiters' }, e.target.value)}
+                            className="bg-transparent outline-none text-end tabular-nums text-xs w-20 font-semibold"
+                          />
+                        </td>
+                        <td
+                          title={!frcOk ? 'FRC out of WHO 0.2–0.5 mg/L range' : undefined}
+                          className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${frcOk ? 'text-emerald-700 font-semibold' : highlightAnomalies ? 'bg-red-100 text-red-700 font-bold' : ''}`}
+                        >
+                          <input
+                            type="number"
+                            min="0"
+                            max="5"
+                            step="0.05"
+                            disabled={!rowEditable}
+                            value={frcVal}
+                            onFocus={() => selectCell({ address: `WB-FRC@${rIdx + 1}`, owner: 'vendor', formula: String(frcVal), displayValue: String(frcVal), editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'frcMgL' }, rowIdx: rIdx }, { key: `wb-frc-${item.rowKey}`, value: frcVal, rowIdx: rIdx, colIdx: 7 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'frcMgL' }, e.target.value)}
+                            className="bg-transparent outline-none text-end tabular-nums text-xs w-14"
+                          />
+                        </td>
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{d.tankerClean ? '✓' : '✕'}</td>
+                        <td className={`${cellPadY} px-3 font-medium ${!d.podSigned && highlightAnomalies ? 'text-amber-700 bg-amber-50/70' : 'text-emerald-700'}`}>
+                          {item.isDeleted && canDeleteRowsOnActiveSheet ? (
+                            <button type="button" onClick={() => stageRestoreRow(item.rowKey, 'waybill_trip_log')} className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline">
+                              {t('wb.ribbon.restoreRow')}
+                            </button>
+                          ) : d.podSigned ? (
+                            <span className="inline-flex items-center gap-1"><Lock className="w-3 h-3" /> {t('wb.podSigned')}</span>
+                          ) : (
+                            t('wb.anomalyUnsignedPod')
+                          )}
+                        </td>
+                        {activeSheetCustomCols.map((c, cIdx) => {
+                          const val = getCustomFieldValue('waybill_trip_log', item.rowKey, c.column_key);
+                          const target: UniversalCellTarget = { sheet: 'waybills', rowId: item.rowKey, field: c.column_key, isCustom: true, sheetKey: 'waybill_trip_log' };
+                          return (
+                            <td key={c.id} className={`py-0.5 px-2 border-e ${gridBorder}`}>
+                              <input
+                                type={c.data_type === 'number' ? 'number' : c.data_type === 'date' ? 'date' : 'text'}
+                                disabled={!rowEditable}
+                                value={val}
+                                onFocus={() => selectCell({ address: `${c.label}@WB${rIdx + 1}`, owner: 'vendor', formula: val, displayValue: val, editable: rowEditable, target, rowIdx: rIdx }, { key: `wb-cf-${c.column_key}-${item.rowKey}`, value: val, rowIdx: rIdx, colIdx: 10 + cIdx })}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-28 bg-transparent outline-none text-xs"
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
         )}
 
-        {/* SHEET 6: Periodic Reports */}
+        {/* SHEET 6: Periodic Reports (Read-Only Derived + Show Formulas + Multi-Cell Stats) */}
         {effectiveSheet === 'periodic' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
             <table className="w-full text-xs border-collapse text-start">
@@ -2279,25 +3764,38 @@ export function WorkbookWorkspace({
                 </tr>
               </thead>
               <tbody>
-                {monthlyRollups.map((m) => (
-                  <tr key={m.monthIndex} className={`border-b ${gridBorder}`}>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{m.label}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{m.activeDays}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold`}>{m.liters.toLocaleString()}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{m.m3.toFixed(1)}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr font-semibold ${autoCell}`}>${m.usd.toFixed(2)}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{m.share.toFixed(1)}%</td>
-                    <td className={`${cellPadY} px-3 text-end tabular-nums`}>{m.targetMonthlyL.toLocaleString()}</td>
-                  </tr>
-                ))}
+                {monthlyRollups.map((m, mIdx) => {
+                  const rowNum = mIdx + 6;
+                  return (
+                    <tr key={m.monthIndex} className={`border-b ${gridBorder}`}>
+                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{m.label}</td>
+                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{m.activeDays}</td>
+                      <td
+                        onClick={(e) => selectCell({ address: `C${rowNum}`, owner: 'auto', formula: `=SUMIFS('Daily Delivery Log'!$I$27:$NI$27,Month=${mIdx + 1})`, displayValue: String(m.liters), editable: false }, { key: `pr-l-${mIdx}`, value: m.liters, rowIdx: mIdx, colIdx: 2 }, e)}
+                        className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums font-semibold cursor-pointer ${isCellSelected(`pr-l-${mIdx}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                      >
+                        {showFormulas ? `=SUMIFS(DailyLog,M${mIdx + 1})` : m.liters.toLocaleString()}
+                      </td>
+                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{showFormulas ? `=C${rowNum}/1000` : m.m3.toFixed(1)}</td>
+                      <td
+                        onClick={(e) => selectCell({ address: `E${rowNum}`, owner: 'auto', formula: `=D${rowNum}*AvgRate`, displayValue: m.usd.toFixed(2), editable: false }, { key: `pr-u-${mIdx}`, value: m.usd, rowIdx: mIdx, colIdx: 4 }, e)}
+                        className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr font-semibold cursor-pointer ${autoCell} ${isCellSelected(`pr-u-${mIdx}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+                      >
+                        {showFormulas ? `=D${rowNum}*AvgRate` : `$${m.usd.toFixed(2)}`}
+                      </td>
+                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{showFormulas ? `=IF($C$18=0,0,C${rowNum}/$C$18)` : `${m.share.toFixed(1)}%`}</td>
+                      <td className={`${cellPadY} px-3 text-end tabular-nums`}>{m.targetMonthlyL.toLocaleString()}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
               <tfoot>
                 <tr className={`font-bold border-t-2 ${crispLight ? 'bg-sky-100/80 border-[#1B54B2] text-[#1B54B2]' : 'bg-slate-900 border-sky-700 text-sky-200'}`}>
                   <td className="py-2 px-3">{t('wb.annualTotal')}</td>
                   <td className="py-2 px-3 text-end tabular-nums">{monthlyRollups.reduce((s, m) => s + m.activeDays, 0)}</td>
-                  <td className="py-2 px-3 text-end tabular-nums">{monthlyRollups.reduce((s, m) => s + m.liters, 0).toLocaleString()}</td>
-                  <td className="py-2 px-3 text-end tabular-nums">{monthlyRollups.reduce((s, m) => s + m.m3, 0).toFixed(1)}</td>
-                  <td className="py-2 px-3 text-end tabular-nums dir-ltr">${monthlyRollups.reduce((s, m) => s + m.usd, 0).toFixed(2)}</td>
+                  <td className="py-2 px-3 text-end tabular-nums">{showFormulas ? '=SUM(C6:C17)' : monthlyRollups.reduce((s, m) => s + m.liters, 0).toLocaleString()}</td>
+                  <td className="py-2 px-3 text-end tabular-nums">{showFormulas ? '=SUM(D6:D17)' : monthlyRollups.reduce((s, m) => s + m.m3, 0).toFixed(1)}</td>
+                  <td className="py-2 px-3 text-end tabular-nums dir-ltr">{showFormulas ? '=SUM(E6:E17)' : `$${monthlyRollups.reduce((s, m) => s + m.usd, 0).toFixed(2)}`}</td>
                   <td className="py-2 px-3 text-end tabular-nums">100.0%</td>
                   <td className="py-2 px-3 text-end tabular-nums">{monthlyRollups.reduce((s, m) => s + m.targetMonthlyL, 0).toLocaleString()}</td>
                 </tr>
@@ -2320,9 +3818,7 @@ export function WorkbookWorkspace({
                   </div>
                   <div className="grid grid-cols-7 text-center text-[10px] font-bold">
                     {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((wd, wi) => (
-                      <div key={wd} className={`py-1 ${wi >= 5 ? 'bg-[#B88B00] text-white' : 'bg-[#1E8FBC] text-white'}`}>
-                        {wd}
-                      </div>
+                      <div key={wd} className={`py-1 ${wi >= 5 ? 'bg-[#B88B00] text-white' : 'bg-[#1E8FBC] text-white'}`}>{wd}</div>
                     ))}
                     {Array.from({ length: firstWeekday }).map((_, pad) => (
                       <div key={`pad-${pad}`} className={`py-1.5 ${cellBase}`} />
@@ -2361,11 +3857,14 @@ export function WorkbookWorkspace({
                 </tr>
               </thead>
               <tbody>
-                {LTA_RATES_28.map((r) => (
+                {LTA_RATES_28.filter((r) => {
+                  const q = searchQuery.trim().toLowerCase();
+                  return !q || `${r.hubFo} ${r.destination}`.toLowerCase().includes(q);
+                }).map((r, rIdx) => (
                   <tr
                     key={r.id}
-                    onClick={() => setActiveCell({ address: `REF#${r.id}`, owner: 'locked', formula: 'LRPS-9176019 (Read-Only)', displayValue: `${r.hubFo} | ${r.destination}` })}
-                    className={`border-b ${gridBorder} cursor-pointer`}
+                    onClick={(e) => selectCell({ address: `REF#${r.id}`, owner: 'locked', formula: 'LRPS-9176019 (Read-Only)', displayValue: `${r.hubFo} | ${r.destination}`, editable: false }, { key: `lta-${r.id}`, value: r.asphaltKmRate, rowIdx: rIdx, colIdx: 2 }, e)}
+                    className={`border-b ${gridBorder} cursor-pointer ${isCellSelected(`lta-${r.id}`) ? 'bg-sky-50/70' : ''}`}
                   >
                     <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{r.hubFo} | {r.destination}</td>
                     <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>${r.waterCostM3.toFixed(2)}</td>
@@ -2379,12 +3878,13 @@ export function WorkbookWorkspace({
           </div>
         )}
 
-        {/* SHEET 9: Beneficiaries & HFs */}
+        {/* SHEET 9: Beneficiaries & HFs (Inline Editable + Add/Duplicate/Delete/Restore + Custom Cols) */}
         {effectiveSheet === 'beneficiaries' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-            <table className="w-full text-xs border-collapse text-start">
+            <table className="w-full text-xs border-collapse text-start min-w-[1000px]">
               <thead>
                 <tr className="bg-[#1E6C9E] text-white">
+                  <th className="py-2 px-2 border border-white/20 w-8 text-center">✓</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('vcp.beneficiaries.hfCode')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start min-w-[240px]">{t('vcp.beneficiaries.hfName')}</th>
                   {!isSub && <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.client')}</th>}
@@ -2392,88 +3892,277 @@ export function WorkbookWorkspace({
                   <th className="py-2 px-3 border border-white/20 text-end">{t('vcp.beneficiaries.monthlyLiters')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('vcp.beneficiaries.durationMonths')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.status')}</th>
+                  {activeSheetCustomCols.map((c) => (
+                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">{c.label}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {budgetRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
                   </tr>
                 ) : (
-                  budgetRows.map((r) => (
-                    <tr key={r.fac.id} className={`border-b ${gridBorder} ${r.isDeleted ? 'opacity-60 line-through' : ''}`}>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono dir-ltr text-start`}>{r.fac.facilityCode ?? `HF-${r.fac.id}`}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`} title={r.fac.name}>{r.fac.name}</td>
-                      {!isSub && <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{r.clientLabel}</td>}
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{r.fac.hubFo} | {r.fac.destination}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{r.fac.monthlyLiters.toLocaleString()}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{r.fac.durationMonths}</td>
-                      <td className={`${cellPadY} px-3`}>
-                        {r.isDeleted && canEditVendorCells ? (
-                          <button
-                            type="button"
-                            onClick={() => stageRestoreId(r.fac.id)}
-                            className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline"
-                          >
-                            {t('wb.ribbon.restoreRow')}
-                          </button>
-                        ) : (
-                          r.fac.isActive ? t('vcp.common.active') : t('vcp.common.inactive')
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                  budgetRows.map((r, rIdx) => {
+                    const isSel = selectedRowKeys.includes(r.fac.rowKey);
+                    const rowEditable = canEditClientCells && !r.isDeleted;
+                    return (
+                      <tr
+                        key={r.fac.rowKey}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            rowId: r.fac.rowKey,
+                            rowIndex: rIdx,
+                            rowName: r.fac.name,
+                            entityType: 'beneficiary_hf',
+                            isDeleted: r.isDeleted,
+                            target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'name' },
+                          });
+                        }}
+                        className={`border-b ${gridBorder} ${isSel ? 'ring-1 ring-inset ring-sky-500' : ''} ${r.isDeleted ? 'opacity-60 line-through bg-red-50/40' : ''}`}
+                      >
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-center`}>
+                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(r.fac.rowKey)} />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono dir-ltr ${rowEditable ? clientCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={r.fac.facilityCode ?? `HF-${r.fac.id}`}
+                            onFocus={() => selectCell({ address: `HF-CD@${rIdx + 1}`, owner: 'client', formula: r.fac.facilityCode ?? `HF-${r.fac.id}`, displayValue: r.fac.facilityCode ?? `HF-${r.fac.id}`, editable: rowEditable, target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'facilityCode' }, rowIdx: rIdx }, { key: `ben-cd-${r.fac.rowKey}`, value: r.fac.facilityCode ?? `HF-${r.fac.id}`, rowIdx: rIdx, colIdx: 1 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'facilityCode' }, e.target.value)}
+                            className="bg-transparent outline-none w-24 text-xs"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-medium ${rowEditable ? clientCell : ''}`} title={r.fac.name}>
+                          <input
+                            disabled={!rowEditable}
+                            value={r.fac.name}
+                            onFocus={() => selectCell({ address: `HF-NM@${rIdx + 1}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: rowEditable, target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `ben-nm-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 2 })}
+                            onPaste={(e) => handleMultiCellPaste(e, rIdx, 'name')}
+                            onChange={(e) => updateUniversalCell({ sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'name' }, e.target.value)}
+                            className="bg-transparent outline-none w-full text-xs font-medium"
+                          />
+                        </td>
+                        {!isSub && <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{r.clientLabel}</td>}
+                        <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{r.fac.hubFo} | {r.fac.destination}</td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${rowEditable ? clientCell : ''}`}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1000"
+                            disabled={!rowEditable}
+                            value={r.fac.monthlyLiters}
+                            onClick={(e) => selectCell({ address: `HF-ML@${rIdx + 1}`, owner: 'client', formula: String(r.fac.monthlyLiters), displayValue: String(r.fac.monthlyLiters), editable: rowEditable, target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'monthlyLiters' }, rowIdx: rIdx }, { key: `ben-ml-${r.fac.rowKey}`, value: r.fac.monthlyLiters, rowIdx: rIdx, colIdx: 5 }, e)}
+                            onFocus={() => selectCell({ address: `HF-ML@${rIdx + 1}`, owner: 'client', formula: String(r.fac.monthlyLiters), displayValue: String(r.fac.monthlyLiters), editable: rowEditable, target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'monthlyLiters' }, rowIdx: rIdx }, { key: `ben-ml-${r.fac.rowKey}`, value: r.fac.monthlyLiters, rowIdx: rIdx, colIdx: 5 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'monthlyLiters' }, e.target.value)}
+                            className="bg-transparent outline-none text-end tabular-nums w-24 text-xs"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${rowEditable ? clientCell : ''}`}>
+                          <input
+                            type="number"
+                            min="1"
+                            max="36"
+                            disabled={!rowEditable}
+                            value={r.fac.durationMonths}
+                            onFocus={() => selectCell({ address: `HF-MO@${rIdx + 1}`, owner: 'client', formula: String(r.fac.durationMonths), displayValue: String(r.fac.durationMonths), editable: rowEditable, target: { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'durationMonths' }, rowIdx: rIdx }, { key: `ben-mo-${r.fac.rowKey}`, value: r.fac.durationMonths, rowIdx: rIdx, colIdx: 6 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'beneficiaries', rowId: r.fac.rowKey, field: 'durationMonths' }, e.target.value)}
+                            className="bg-transparent outline-none text-end tabular-nums w-14 text-xs"
+                          />
+                        </td>
+                        <td className={`${cellPadY} px-3`}>
+                          {r.isDeleted && canEditVendorCells ? (
+                            <button type="button" onClick={() => stageRestoreRow(r.fac.rowKey, 'beneficiary_hf')} className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline">
+                              {t('wb.ribbon.restoreRow')}
+                            </button>
+                          ) : (
+                            r.fac.isActive ? t('vcp.common.active') : t('vcp.common.inactive')
+                          )}
+                        </td>
+                        {activeSheetCustomCols.map((c, cIdx) => {
+                          const val = getCustomFieldValue('beneficiaries_hf', r.fac.rowKey, c.column_key);
+                          const target: UniversalCellTarget = { sheet: 'beneficiaries', rowId: r.fac.rowKey, field: c.column_key, isCustom: true, sheetKey: 'beneficiaries_hf' };
+                          return (
+                            <td key={c.id} className={`py-0.5 px-2 border-e ${gridBorder}`}>
+                              <input
+                                type={c.data_type === 'number' ? 'number' : c.data_type === 'date' ? 'date' : 'text'}
+                                disabled={!rowEditable}
+                                value={val}
+                                onFocus={() => selectCell({ address: `${c.label}@HF${rIdx + 1}`, owner: 'client', formula: val, displayValue: val, editable: rowEditable, target, rowIdx: rIdx }, { key: `ben-cf-${c.column_key}-${r.fac.rowKey}`, value: val, rowIdx: rIdx, colIdx: 8 + cIdx })}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-28 bg-transparent outline-none text-xs"
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
         )}
 
-        {/* SHEET 10: Water Sources */}
+        {/* SHEET 10: Water Sources (Inline Editable + Add/Duplicate/Delete/Restore + TSV Paste + Custom Cols + Client-Approval Gate Intact) */}
         {effectiveSheet === 'sources' && (
           <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-            <table className="w-full text-xs border-collapse text-start">
+            <table className="w-full text-xs border-collapse text-start min-w-[960px]">
               <thead>
                 <tr className="bg-[#17698F] text-white">
+                  <th className="py-2 px-2 border border-white/20 w-8 text-center">✓</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('vcp.sources.code')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start min-w-[200px]">{t('vcp.sources.name')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('vcp.sources.governorate')}</th>
                   <th className="py-2 px-3 border border-white/20 text-start">{t('vcp.sources.permit')}</th>
                   <th className="py-2 px-3 border border-white/20 text-end">{t('vcp.sources.capacity')}</th>
-                  {isAdmin && <th className="py-2 px-3 border border-white/20 text-end">{t('vcp.sources.cost')}</th>}
+                  {isAdmin && <th className="py-2 px-3 border border-white/20 bg-[#B88B00] text-end">{t('vcp.sources.cost')}</th>}
                   <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.status')}</th>
+                  {activeSheetCustomCols.map((c) => (
+                    <th key={c.id} className="py-2 px-2 border border-white/20 bg-indigo-700 text-start whitespace-nowrap">{c.label}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {(workspace.waterSources ?? []).length === 0 ? (
+                {waterSourceRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
+                    <td colSpan={8 + activeSheetCustomCols.length} className="p-6 text-center text-slate-500">{t('wb.emptySheet')}</td>
                   </tr>
                 ) : (
-                  (workspace.waterSources ?? []).map((ws) => (
-                    <tr key={ws.id} className={`border-b ${gridBorder}`}>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono dir-ltr text-start`}>{ws.code}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium flex items-center gap-1.5`}>
-                        <Droplets className="w-3.5 h-3.5 text-sky-500 shrink-0" aria-hidden="true" />
-                        {ws.name}
-                      </td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder}`}>{ws.governorate}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} font-mono dir-ltr text-start`}>{ws.authorityApprovalNo ?? '—'}</td>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums`}>{ws.dailyCapacityM3}</td>
-                      {isAdmin && (
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>
-                          ${ws.costPerM3Usd.toFixed(2)}
+                  waterSourceRows.map((item, rIdx) => {
+                    const ws = item.ws;
+                    const isSel = selectedRowKeys.includes(item.rowKey);
+                    const rowEditable = canEditSourceCells && !item.isDeleted;
+                    return (
+                      <tr
+                        key={item.rowKey}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            rowId: item.rowKey,
+                            rowIndex: rIdx,
+                            rowName: ws.name,
+                            entityType: 'water_source',
+                            isDeleted: item.isDeleted,
+                            target: { sheet: 'sources', rowId: item.rowKey, field: 'dailyCapacityM3', readOnly: !rowEditable },
+                          });
+                        }}
+                        className={`border-b ${gridBorder} ${isSel ? 'ring-1 ring-inset ring-sky-500' : ''} ${item.isDeleted ? 'opacity-60 line-through bg-red-50/40' : ''}`}
+                      >
+                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-center`}>
+                          <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(item.rowKey)} />
                         </td>
-                      )}
-                      <td className={`${cellPadY} px-3 font-semibold`}>
-                        {ws.approvalStatus === 'approved'
-                          ? t('vcp.common.approved')
-                          : ws.approvalStatus === 'suspended'
-                            ? t('vcp.common.suspended')
-                            : t('vcp.common.pendingTest')}
-                      </td>
-                    </tr>
-                  ))
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono dir-ltr ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={ws.code}
+                            onFocus={() => selectCell({ address: `WS-CD@${rIdx + 1}`, owner: 'vendor', formula: ws.code, displayValue: ws.code, editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'code' }, rowIdx: rIdx }, { key: `ws-cd-${item.rowKey}`, value: ws.code, rowIdx: rIdx, colIdx: 1 })}
+                            onPaste={(e) => {
+                              const raw = e.clipboardData.getData('text/plain');
+                              if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                e.preventDefault();
+                                applyPastedText(raw, { sheet: 'sources', rowIdx: rIdx, field: 'code' });
+                              }
+                            }}
+                            onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'code' }, e.target.value)}
+                            className="bg-transparent outline-none w-24 text-xs"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-medium ${rowEditable ? vendorCell : ''}`}>
+                          <div className="flex items-center gap-1.5">
+                            <Droplets className="w-3.5 h-3.5 text-sky-500 shrink-0" aria-hidden="true" />
+                            <input
+                              disabled={!rowEditable}
+                              value={ws.name}
+                              onFocus={() => selectCell({ address: `WS-NM@${rIdx + 1}`, owner: 'vendor', formula: ws.name, displayValue: ws.name, editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `ws-nm-${item.rowKey}`, value: ws.name, rowIdx: rIdx, colIdx: 2 })}
+                              onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'name' }, e.target.value)}
+                              className="bg-transparent outline-none w-full text-xs font-medium"
+                            />
+                          </div>
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={ws.governorate}
+                            onFocus={() => selectCell({ address: `WS-GV@${rIdx + 1}`, owner: 'vendor', formula: ws.governorate, displayValue: ws.governorate, editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'governorate' }, rowIdx: rIdx }, { key: `ws-gv-${item.rowKey}`, value: ws.governorate, rowIdx: rIdx, colIdx: 3 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'governorate' }, e.target.value)}
+                            className="bg-transparent outline-none w-28 text-xs"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono dir-ltr ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            disabled={!rowEditable}
+                            value={ws.authorityApprovalNo ?? ''}
+                            onFocus={() => selectCell({ address: `WS-PR@${rIdx + 1}`, owner: 'vendor', formula: ws.authorityApprovalNo ?? '', displayValue: ws.authorityApprovalNo ?? '', editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'authorityApprovalNo' }, rowIdx: rIdx }, { key: `ws-pr-${item.rowKey}`, value: ws.authorityApprovalNo ?? '', rowIdx: rIdx, colIdx: 4 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'authorityApprovalNo' }, e.target.value)}
+                            className="bg-transparent outline-none w-28 text-xs"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${rowEditable ? vendorCell : ''}`}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="10"
+                            disabled={!rowEditable}
+                            value={ws.dailyCapacityM3}
+                            onClick={(e) => selectCell({ address: `WS-CP@${rIdx + 1}`, owner: 'vendor', formula: String(ws.dailyCapacityM3), displayValue: String(ws.dailyCapacityM3), editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'dailyCapacityM3' }, rowIdx: rIdx }, { key: `ws-cp-${item.rowKey}`, value: ws.dailyCapacityM3, rowIdx: rIdx, colIdx: 5 }, e)}
+                            onFocus={() => selectCell({ address: `WS-CP@${rIdx + 1}`, owner: 'vendor', formula: String(ws.dailyCapacityM3), displayValue: String(ws.dailyCapacityM3), editable: rowEditable, target: { sheet: 'sources', rowId: item.rowKey, field: 'dailyCapacityM3' }, rowIdx: rIdx }, { key: `ws-cp-${item.rowKey}`, value: ws.dailyCapacityM3, rowIdx: rIdx, colIdx: 5 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'dailyCapacityM3' }, e.target.value)}
+                            className="bg-transparent outline-none text-end tabular-nums w-20 text-xs"
+                          />
+                        </td>
+                        {isAdmin && (
+                          <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums dir-ltr ${rowEditable ? vendorCell : ''}`}>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.05"
+                              disabled={!canEditVendorCells || item.isDeleted}
+                              value={ws.costPerM3Usd}
+                              onClick={(e) => selectCell({ address: `WS-CS@${rIdx + 1}`, owner: 'vendor', formula: String(ws.costPerM3Usd), displayValue: String(ws.costPerM3Usd), editable: canEditVendorCells && !item.isDeleted, target: { sheet: 'sources', rowId: item.rowKey, field: 'costPerM3Usd' }, rowIdx: rIdx }, { key: `ws-cs-${item.rowKey}`, value: ws.costPerM3Usd, rowIdx: rIdx, colIdx: 6 }, e)}
+                              onFocus={() => selectCell({ address: `WS-CS@${rIdx + 1}`, owner: 'vendor', formula: String(ws.costPerM3Usd), displayValue: String(ws.costPerM3Usd), editable: canEditVendorCells && !item.isDeleted, target: { sheet: 'sources', rowId: item.rowKey, field: 'costPerM3Usd' }, rowIdx: rIdx }, { key: `ws-cs-${item.rowKey}`, value: ws.costPerM3Usd, rowIdx: rIdx, colIdx: 6 })}
+                              onChange={(e) => updateUniversalCell({ sheet: 'sources', rowId: item.rowKey, field: 'costPerM3Usd' }, e.target.value)}
+                              className="bg-transparent outline-none text-end tabular-nums w-16 text-xs"
+                            />
+                          </td>
+                        )}
+                        <td className={`${cellPadY} px-3 font-semibold`}>
+                          {item.isDeleted && canEditVendorCells ? (
+                            <button type="button" onClick={() => stageRestoreRow(item.rowKey, 'water_source')} className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold no-underline">
+                              {t('wb.ribbon.restoreRow')}
+                            </button>
+                          ) : ws.approvalStatus === 'approved' ? (
+                            t('vcp.common.approved')
+                          ) : ws.approvalStatus === 'suspended' ? (
+                            t('vcp.common.suspended')
+                          ) : (
+                            t('vcp.common.pendingTest')
+                          )}
+                        </td>
+                        {activeSheetCustomCols.map((c, cIdx) => {
+                          const val = getCustomFieldValue('water_sources', item.rowKey, c.column_key);
+                          const target: UniversalCellTarget = { sheet: 'sources', rowId: item.rowKey, field: c.column_key, isCustom: true, sheetKey: 'water_sources' };
+                          return (
+                            <td key={c.id} className={`py-0.5 px-2 border-e ${gridBorder}`}>
+                              <input
+                                type={c.data_type === 'number' ? 'number' : c.data_type === 'date' ? 'date' : 'text'}
+                                disabled={!rowEditable}
+                                value={val}
+                                onFocus={() => selectCell({ address: `${c.label}@WS${rIdx + 1}`, owner: 'vendor', formula: val, displayValue: val, editable: rowEditable, target, rowIdx: rIdx }, { key: `ws-cf-${c.column_key}-${item.rowKey}`, value: val, rowIdx: rIdx, colIdx: 8 + cIdx })}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-28 bg-transparent outline-none text-xs"
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2481,13 +4170,11 @@ export function WorkbookWorkspace({
         )}
       </div>
 
-      {/* EXCEL-STYLE BOTTOM STATUS BAR (Selected Count, SUM, AVG, MIN, MAX, COUNT, Last Synced) */}
-      <div
-        className={`px-4 py-1.5 border-t flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono ${ribbonBg}`}
-      >
+      {/* EXCEL-STYLE BOTTOM STATUS BAR (Selected Count, SUM, AVG, MIN, MAX, COUNT, Active Rows, Synced) */}
+      <div className={`px-4 py-1.5 border-t flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono ${ribbonBg}`}>
         <div className="flex flex-wrap items-center gap-3">
-          <span>{t('wb.status.rows', { count: String(activeBudgetRows.length) })}</span>
-          <span>{t('wb.status.selected', { count: String(selectedRowIds.length || 1) })}</span>
+          <span>{t('wb.status.rows', { count: String(activeSheetRowCount) })}</span>
+          <span>{t('wb.status.selected', { count: String(selectedCells.length || selectedRowKeys.length || 1) })}</span>
           <span className="opacity-75">{t('wb.status.lastSynced', { time: lastSyncedAt })}</span>
         </div>
         {selectionStats.numericCount > 0 && (
@@ -2501,29 +4188,29 @@ export function WorkbookWorkspace({
         )}
       </div>
 
-      {/* RIGHT-CLICK CONTEXT MENU (RTL/LTR Aware) */}
+      {/* RIGHT-CLICK CONTEXT MENU (RTL/LTR Aware — Works Across ALL Editable Sheets!) */}
       {contextMenu && (
         <div
           dir={dir}
-          style={{ top: Math.min(contextMenu.y, window.innerHeight - 310), left: Math.min(contextMenu.x, window.innerWidth - 220) }}
+          style={{ top: Math.min(contextMenu.y, window.innerHeight - 330), left: Math.min(contextMenu.x, window.innerWidth - 220) }}
           className="fixed z-50 w-52 rounded-lg border border-slate-700 bg-[#0F172A] text-slate-100 shadow-2xl py-1 text-xs text-start"
         >
-          <button type="button" onClick={() => { handleCutActive(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+          <button type="button" disabled={!canEditActiveSheet} onClick={() => { handleCutActive(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2">
             <Scissors className="w-3.5 h-3.5 text-slate-400" /> {t('wb.ribbon.cut')}
           </button>
           <button type="button" onClick={() => { handleCopyActive(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
             <Copy className="w-3.5 h-3.5 text-slate-400" /> {t('wb.ribbon.copy')}
           </button>
-          <button type="button" onClick={() => { void handlePasteButton(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+          <button type="button" disabled={!canEditActiveSheet} onClick={() => { void handlePasteButton(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2">
             <ClipboardPaste className="w-3.5 h-3.5 text-slate-400" /> {t('wb.ribbon.paste')}
           </button>
           <div className="my-1 border-t border-slate-800" />
-          {canEditClientCells && onAddFacility && (
+          {canAddRowsOnActiveSheet && (
             <>
-              <button type="button" onClick={() => { handleQuickAddRow(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+              <button type="button" onClick={() => { handleStageAddRow(contextMenu.rowId, 'above'); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
                 <Plus className="w-3.5 h-3.5 text-sky-400" /> {t('wb.ribbon.insertAbove')}
               </button>
-              <button type="button" onClick={() => { handleQuickAddRow(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+              <button type="button" onClick={() => { handleStageAddRow(contextMenu.rowId, 'below'); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
                 <Plus className="w-3.5 h-3.5 text-sky-400" /> {t('wb.ribbon.insertBelow')}
               </button>
               <button type="button" onClick={() => { handleDuplicateRows([contextMenu.rowId]); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
@@ -2531,23 +4218,23 @@ export function WorkbookWorkspace({
               </button>
             </>
           )}
-          <button type="button" onClick={() => { handleFillDownSelected(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+          <button type="button" disabled={!canEditActiveSheet} onClick={() => { handleFillDownSelected(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2">
             <ArrowDownToLine className="w-3.5 h-3.5 text-slate-400" /> {t('wb.tool.fillDown')}
           </button>
-          <button type="button" onClick={() => { handleClearActive(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+          <button type="button" disabled={!canEditActiveSheet} onClick={() => { handleClearActive(); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2">
             <Eraser className="w-3.5 h-3.5 text-slate-400" /> {t('wb.ribbon.clear')}
           </button>
-          <button type="button" onClick={() => { void openRowHistory(contextMenu.rowId, contextMenu.rowName); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
+          <button type="button" onClick={() => { void openRowHistory(contextMenu.rowId, contextMenu.rowName, contextMenu.entityType); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
             <History className="w-3.5 h-3.5 text-slate-400" /> {t('wb.historyDrawerTitle')}
           </button>
           <div className="my-1 border-t border-slate-800" />
-          {canEditVendorCells && (
+          {canDeleteRowsOnActiveSheet && (
             contextMenu.isDeleted ? (
-              <button type="button" onClick={() => { stageRestoreId(contextMenu.rowId); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-emerald-950/60 text-emerald-300 flex items-center gap-2">
+              <button type="button" onClick={() => { stageRestoreRow(contextMenu.rowId, contextMenu.entityType); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-emerald-950/60 text-emerald-300 flex items-center gap-2">
                 <RotateCcw className="w-3.5 h-3.5" /> {t('wb.ribbon.restoreRow')}
               </button>
             ) : (
-              <button type="button" onClick={() => { stageSoftDeleteIds([contextMenu.rowId]); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-red-950/60 text-red-300 flex items-center gap-2">
+              <button type="button" onClick={() => { stageSoftDeleteRows([contextMenu.rowId], contextMenu.entityType); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-red-950/60 text-red-300 flex items-center gap-2">
                 <Trash2 className="w-3.5 h-3.5" /> {t('wb.tool.deleteRows')}
               </button>
             )
@@ -2555,35 +4242,43 @@ export function WorkbookWorkspace({
         </div>
       )}
 
-      {/* Row Audit History Slide-Over Drawer */}
+      {/* Row Audit History Drawer */}
       {historyRow && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60">
-          <div className="w-full max-w-md bg-[#0F172A] text-slate-100 border-s border-slate-700 h-full flex flex-col text-start">
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/60 flex justify-end"
+          onClick={() => setHistoryRow(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#0F172A] text-slate-100 h-full p-5 overflow-y-auto space-y-4 border-s border-slate-700 text-start"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
-                <h4 className="text-sm font-semibold">{t('wb.historyDrawerTitle')}</h4>
+                <h3 className="text-sm font-bold">{t('wb.historyDrawerTitle')}</h3>
                 <p className="text-xs text-slate-400">{historyRow.name}</p>
               </div>
-              <button type="button" onClick={() => setHistoryRow(null)} aria-label={t('common.close')} className="p-1 text-slate-400 hover:text-white">
+              <button type="button" onClick={() => setHistoryRow(null)} className="text-slate-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
-              {historyItems.length === 0 ? (
-                <p className="text-slate-400">{t('wb.historyEmpty')}</p>
-              ) : (
-                historyItems.map((h) => (
-                  <div key={h.id} className="rounded border border-slate-800 bg-[#0B1120] p-3 space-y-1">
+            {historyItems.length === 0 ? (
+              <p className="text-xs text-slate-400">{t('wb.historyEmpty')}</p>
+            ) : (
+              <div className="space-y-2.5">
+                {historyItems.map((it) => (
+                  <div key={it.id} className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-sky-300">{h.action}</span>
-                      <span className="font-mono text-[10px] text-slate-500 dir-ltr">{h.timestamp}</span>
+                      <span className="font-semibold text-sky-300">{it.action}</span>
+                      <span className="text-[10px] text-slate-400 font-mono dir-ltr">{it.timestamp}</span>
                     </div>
-                    <div className="text-slate-300">{h.actor}</div>
-                    {h.detail && <div className="text-slate-400">{h.detail}</div>}
+                    <div className="text-[11px] text-slate-300">{it.actor}</div>
+                    {it.detail && <div className="text-[11px] text-slate-400">{it.detail}</div>}
                   </div>
-                ))
-              )}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

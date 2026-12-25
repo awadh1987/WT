@@ -6807,6 +6807,10 @@ class WorkbookBatchSavePayload(BaseModel):
     budget_updates: list[dict[str, Any]] = Field(default_factory=list)
     rate_updates: list[dict[str, Any]] = Field(default_factory=list)
     delivery_updates: list[dict[str, Any]] = Field(default_factory=list)
+    waybill_updates: list[dict[str, Any]] = Field(default_factory=list)
+    beneficiary_updates: list[dict[str, Any]] = Field(default_factory=list)
+    water_source_updates: list[dict[str, Any]] = Field(default_factory=list)
+    custom_field_updates: list[dict[str, Any]] = Field(default_factory=list)
     soft_deletes: list[dict[str, Any]] = Field(default_factory=list)
     restores: list[dict[str, Any]] = Field(default_factory=list)
 

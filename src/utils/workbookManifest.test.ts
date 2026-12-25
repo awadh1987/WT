@@ -211,13 +211,25 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     'wb.status.avg',
     'wb.status.rows',
     'wb.unsavedChanges',
+    'wb.ribbon.readOnlySheet',
+    'wb.ribbon.findNext',
+    'wb.ribbon.replaceOne',
+    'wb.ribbon.matchCount',
+    'wb.ribbon.renameCol',
+    'wb.col.earnedUsd',
   ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
 
-  // Verify WorkbookWorkspace renders always-visible Save, Show Deleted, right-click menu, status bar, and batch-save
+  // Verify WorkbookWorkspace renders always-visible Save, editable fx bar, Show Deleted, right-click menu, status bar, sticky Daily Log totals, and full 6-sheet batch-save
   assert.ok(wbWsSrc.includes('/api/workbook/batch-save'), 'WorkbookWorkspace must persist via /api/workbook/batch-save');
+  assert.ok(wbWsSrc.includes('waybill_updates'), 'WorkbookWorkspace batch-save must include waybill_updates');
+  assert.ok(wbWsSrc.includes('beneficiary_updates'), 'WorkbookWorkspace batch-save must include beneficiary_updates');
+  assert.ok(wbWsSrc.includes('water_source_updates'), 'WorkbookWorkspace batch-save must include water_source_updates');
+  assert.ok(wbWsSrc.includes('custom_field_updates'), 'WorkbookWorkspace batch-save must include custom_field_updates');
+  assert.ok(wbWsSrc.includes('aria-label="Formula bar input"'), 'WorkbookWorkspace must render editable fx formula bar');
+  assert.ok(wbWsSrc.includes("t('wb.col.earnedUsd')"), 'Daily Delivery Log 365 must include Earned USD sticky summary column');
   assert.ok(wbWsSrc.includes('wb.ribbon.savedSynced'), 'WorkbookWorkspace must render live save state badge');
   assert.ok(wbWsSrc.includes('wb.ribbon.showDeleted'), 'WorkbookWorkspace must include Show Deleted toggle');
   assert.ok(wbWsSrc.includes('onContextMenu'), 'WorkbookWorkspace must support right-click context menu');

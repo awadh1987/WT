@@ -917,6 +917,138 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         )
         self.assertEqual(r_forbid.status_code, 403)
 
+    def test_10_batch_save_all_six_editable_sheets_zero_clear_rollback_and_dashboard_reflection(self):
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-ALL6", "client_name": "All6 Client"}
+        ).json()["client_id"]
+        s1_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-ALL6", "vendor_name": "All6 Sub"}
+        ).json()["subcontractor_id"]
+        bl1 = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "All6 Hospital", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 10},
+        ).json()
+        fac1_id = bl1["facility_id"]
+        sr1 = self.client.post(
+            "/api/workbooks/v1/rate-lines",
+            headers=self.admin_headers,
+            json={
+                "subcontractor_id": s1_id,
+                "facility_id": fac1_id,
+                "facility_name": "All6 Hospital",
+                "governorate_area": "Aden",
+                "assigned_monthly_liters": 100000,
+                "duration_months": 3,
+                "water_rate_usd_m3": 0.75,
+                "asphalt_rate_usd_km": 0.5,
+                "km_asphalt": 10,
+            },
+        ).json()
+
+        # 1. Single atomic batch-save across ALL 6 editable sheets + custom_field_updates
+        r_all = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-all6-1"},
+            json={
+                "budget_updates": [{"facility_id": fac1_id, "monthly_liters": 120000, "km_asphalt": 12}],
+                "rate_updates": [{"id": sr1["id"], "water_rate_usd_m3": 0.90}],
+                "delivery_updates": [{"facility_id": fac1_id, "delivery_date": "2026-05-10", "qty_liters": 20000, "subcontractor_id": s1_id}],
+                "waybill_updates": [
+                    {
+                        "delivery_date": "2026-05-11",
+                        "waybill_dn_no": "WB-ALL6-01",
+                        "facility_id": fac1_id,
+                        "facility_name": "All6 Hospital",
+                        "subcontractor_id": s1_id,
+                        "truck_plate": "ADN-606",
+                        "driver_name_phone": "Saleh 777",
+                        "qty_delivered_liters": 15000,
+                        "frc_chlorine_mg_l": 0.35,
+                    }
+                ],
+                "beneficiary_updates": [
+                    {
+                        "client_id": c1_id,
+                        "hf_code": "HF-ALL6-NEW",
+                        "hf_name": "All6 New Clinic",
+                        "governorate": "Aden",
+                        "hub_destination": "Aden FO | Aden",
+                        "target_monthly_liters": 80000,
+                        "duration_months": 3,
+                    }
+                ],
+                "water_source_updates": [
+                    {
+                        "code": "WS-ALL6-01",
+                        "name": "All6 Borehole",
+                        "governorate": "Aden",
+                        "daily_capacity_m3": 400,
+                        "cost_per_m3_usd": 0.85,
+                    }
+                ],
+                "custom_field_updates": [
+                    {"sheet_key": "budget_breakdown", "row_id": str(fac1_id), "values": {"donor_code": "WHO-ALL6"}}
+                ],
+            },
+        )
+        self.assertEqual(r_all.status_code, 200, r_all.text)
+        cnts = r_all.json()["counts"]
+        self.assertEqual(cnts["budget_updated"], 1)
+        self.assertEqual(cnts["rates_updated"], 1)
+        self.assertEqual(cnts["deliveries_upserted"], 1)
+        self.assertEqual(cnts["waybills_upserted"], 1)
+        self.assertEqual(cnts["beneficiaries_upserted"], 1)
+        self.assertEqual(cnts["water_sources_upserted"], 1)
+        self.assertEqual(cnts["custom_fields_updated"], 1)
+
+        # Verify delivered total reflects BOTH 20,000 L (May 10) + 15,000 L (May 11 waybill sync) = 35,000 L
+        self.assertEqual(r_all.json()["totals"]["delivered_liters"], 35000)
+
+        # 2. Clearing a Daily Delivery Log cell cleanly to 0 resets qty_liters=0, delivered_m3=0, trip_count=0
+        r_clear = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-all6-clear-0"},
+            json={"delivery_updates": [{"facility_id": fac1_id, "delivery_date": "2026-05-10", "qty_liters": 0}]},
+        )
+        self.assertEqual(r_clear.status_code, 200, r_clear.text)
+        cleared_row = self.tdb.fetch_one(
+            "SELECT qty_liters, delivered_m3, trip_count FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-05-10'",
+            {"fid": fac1_id},
+        )
+        self.assertEqual(int(cleared_row["qty_liters"]), 0)
+        self.assertEqual(float(cleared_row["delivered_m3"]), 0.0)
+        self.assertEqual(int(cleared_row["trip_count"]), 0)
+        self.assertEqual(r_clear.json()["totals"]["delivered_liters"], 15000)
+
+        # 3. Atomic rollback on period-close lock: valid budget edit + locked-month delivery -> 409 and ZERO partial writes!
+        r_close = self.client.post(
+            "/api/workbooks/period-locks/2026-02/close",
+            headers=self.admin_headers,
+            json={"reason": "Close Feb 2026 for audit"},
+        )
+        self.assertEqual(r_close.status_code, 200, r_close.text)
+        r_fail = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-all6-rollback"},
+            json={
+                "budget_updates": [{"facility_id": fac1_id, "monthly_liters": 999000}],
+                "delivery_updates": [{"facility_id": fac1_id, "delivery_date": "2026-02-15", "qty_liters": 10000}],
+            },
+        )
+        self.assertEqual(r_fail.status_code, 409, r_fail.text)
+        bl_after = self.tdb.fetch_one("SELECT monthly_liters FROM budget_lines WHERE facility_id = :fid AND deleted_at IS NULL", {"fid": fac1_id})
+        self.assertEqual(int(bl_after["monthly_liters"]), 120000, "Atomic rollback must revert budget_updates on period-lock error")
+
+        # 4. Strict RBAC 403 checks on batch-save
+        _, cli_tok = self._create_and_login_user(role="client_portal", email="cli_all6@org.ye", full_name="Cli All6", client_id=c1_id)
+        r_cli_forbid = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-all6-cli-403"},
+            json={"delivery_updates": [{"facility_id": fac1_id, "delivery_date": "2026-05-12", "qty_liters": 5000}]},
+        )
+        self.assertEqual(r_cli_forbid.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
