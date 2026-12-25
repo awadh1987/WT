@@ -76,27 +76,79 @@ EDITABLE_TARGET_ENTITIES: tuple[str, ...] = (
     "waybill_trip_log",
 )
 
+INDEX_COLUMN_HEADERS: set[str] = {
+    "#", "no", "no.", "sr", "sr.", "sr no", "sr. no.", "s/n", "sn", "row",
+    "id", "index", "idx", "item no", "item #", "م", "الرقم", "تسلسل", "ر.ت",
+}
+
+NON_DATA_PREFIXES: tuple[str, ...] = (
+    "*", "note:", "*note", "ملاحظة", "ملاحظات",
+    "total", "grand total", "sub-total", "subtotal", "daily total", "annual total",
+    "الإجمالي", "المجموع", "ملخص", "[enter ",
+)
+
+CALCULATED_SKIP_TOKENS: set[str] = {
+    "lta_rate", "lta_rate_ref", "total_rate", "total_rate_usd_m3", "unit_rate",
+    "unit_rate_usd_liter", "monthly_cost", "monthly_cost_usd", "total_period_cost",
+    "total_period_cost_usd", "monthly_payable", "monthly_payable_usd",
+    "total_contract_payable", "total_contract_payable_usd", "m3_mo", "m3_mo_auto",
+    "total_liter", "total_liters", "total_m3",
+}
+
 COLUMN_SYNONYMS: dict[str, dict[str, list[str]]] = {
     "budget_breakdown": {
-        "facility_name": ["facility_name", "health_facility", "items_description_health_facility", "facility", "site_name", "hf_name", "name", "المرفق الصحي", "اسم المرفق", "المرفق"],
-        "hub_destination": ["hub_destination", "hub_dest", "hub_destination_dropdown", "lookup_key", "destination", "governorate", "المركز والوجهة", "الوجهة", "المحافظة"],
-        "monthly_liters": ["monthly_liters", "liter_mo", "liters_mo", "target_monthly_liters", "qty_monthly", "لتر شهريا", "لتر شهرياً", "الكمية الشهرية", "الكمية الشهرية باللتر"],
+        "facility_name": [
+            "facility_name", "health_facility", "items_description_health_facility",
+            "health_facility_who", "facility", "site_name", "hf_name",
+            "المرفق الصحي", "اسم المرفق", "المرفق",
+        ],
+        "client_name": ["client_name", "client", "العميل", "اسم العميل"],
+        "hub_destination": [
+            "hub_destination", "hub_dest", "hub_destination_dropdown",
+            "lookup_key", "destination", "governorate", "المركز والوجهة", "الوجهة", "المحافظة",
+        ],
+        "monthly_liters": [
+            "monthly_liters", "liter_mo", "liters_mo", "target_monthly_liters",
+            "qty_monthly", "لتر شهريا", "لتر شهرياً", "الكمية الشهرية", "الكمية الشهرية باللتر",
+        ],
         "duration_months": ["duration_months", "duration", "months", "المدة", "المدة بالأشهر", "الأشهر"],
-        "km_asphalt": ["km_asphalt", "asphalt_km", "asphalt", "كم إسفلت", "كم اسفلت", "إسفلت"],
-        "km_non_asphalt": ["km_non_asphalt", "non_asphalt_km", "non_asphalt", "كم غير معبد", "غير معبد"],
-        "km_pumpy": ["km_pumpy", "pumpy_km", "pumpy", "rough_km", "كم وعر", "وعر"],
+        "km_asphalt": ["km_asphalt", "asphalt_km", "كم إسفلت", "كم اسفلت"],
+        "km_non_asphalt": ["km_non_asphalt", "km_non_asp", "non_asphalt_km", "non_asp_km", "كم غير معبد"],
+        "km_pumpy": ["km_pumpy", "pumpy_km", "rough_km", "كم وعر"],
     },
     "subcontractor_rate_card": {
-        "facility_name": ["facility_name", "health_facility", "delivery_location", "hf_name", "name", "المرفق الصحي", "اسم المرفق"],
+        "facility_name": [
+            "facility_name", "health_facility", "delivery_location",
+            "health_facility_delivery_location", "hf_name",
+            "المرفق الصحي", "اسم المرفق",
+        ],
+        "subcontractor_name": [
+            "subcontractor_name", "subcontractor", "vendor_name", "contractor",
+            "المقاول الفرعي", "اسم المقاول", "المقاول",
+        ],
         "governorate_area": ["governorate_area", "governorate", "area", "destination", "المحافظة", "المنطقة"],
-        "assigned_monthly_liters": ["assigned_monthly_liters", "liters_mo", "monthly_liters", "لتر شهريا", "الكمية الشهرية"],
-        "duration_months": ["duration_months", "duration", "months", "المدة", "الأشهر"],
-        "water_rate_usd_m3": ["water_rate_usd_m3", "water_cost_usd_m3", "water_cost", "water_rate", "سعر المياه", "تكلفة المياه"],
-        "asphalt_rate_usd_km": ["asphalt_rate_usd_km", "asphalt_usd_km", "asphalt_rate", "سعر كم إسفلت", "سعر الإسفلت"],
-        "non_asphalt_rate_usd_km": ["non_asphalt_rate_usd_km", "non_asp_usd_km", "non_asphalt_rate", "سعر كم غير معبد"],
-        "pumpy_rate_usd_km": ["pumpy_rate_usd_km", "pumpy_usd_km", "pumpy_rate", "سعر كم وعر"],
-        "km_asphalt": ["km_asphalt", "asphalt_km", "كم إسفلت"],
-        "km_non_asphalt": ["km_non_asphalt", "km_non_pumpy", "non_asphalt_km", "كم غير معبد"],
+        "assigned_monthly_liters": [
+            "assigned_monthly_liters", "liters_mo", "liter_mo", "monthly_liters",
+            "لتر شهريا", "لتر شهرياً", "الكمية الشهرية",
+        ],
+        "duration_months": ["duration_months", "duration", "months", "المدة", "المدة بالأشهر", "الأشهر"],
+        "water_rate_usd_m3": [
+            "water_rate_usd_m3", "water_cost_usd_m3", "water_usd_m3",
+            "water_cost", "water_rate", "سعر المياه", "تكلفة المياه",
+        ],
+        "asphalt_rate_usd_km": [
+            "asphalt_rate_usd_km", "asphalt_usd_km", "asphalt_rate",
+            "سعر كم إسفلت", "سعر الإسفلت",
+        ],
+        "non_asphalt_rate_usd_km": [
+            "non_asphalt_rate_usd_km", "non_asphalt_usd_km", "non_asp_usd_km",
+            "non_asphalt_rate", "سعر كم غير معبد",
+        ],
+        "pumpy_rate_usd_km": [
+            "pumpy_rate_usd_km", "pumpy_usd_km", "pumpy_rate", "سعر كم وعر",
+        ],
+        "km_asphalt": ["km_asphalt", "asphalt_km", "كم إسفلت", "كم اسفلت"],
+        "km_non_asphalt": ["km_non_asphalt", "km_non_pumpy", "km_non_asp", "non_asphalt_km", "كم غير معبد"],
         "km_pumpy": ["km_pumpy", "pumpy_km", "كم وعر"],
     },
     "daily_delivery_log": {
@@ -168,9 +220,193 @@ SHEET_READ_ROLES: dict[str, set[str]] = {
 
 def _norm_token(text: Any) -> str:
     s = str(text or "").strip().lower()
+    s = s.replace("$", " usd ").replace("³", "3")
     s = re.sub(r"[\n\r\t]+", " ", s)
     s = re.sub(r"[^\w\u0600-\u06FF]+", "_", s)
     return s.strip("_")
+
+
+INDEX_COLUMN_TOKENS: set[str] = {
+    _norm_token(h) for h in INDEX_COLUMN_HEADERS if _norm_token(h)
+} | {"", "no", "sr", "sn", "s_n", "sr_no", "row", "id", "index", "idx", "item_no", "م", "الرقم", "تسلسل"}
+
+
+def _is_index_header(raw_header: Any) -> bool:
+    raw_clean = str(raw_header or "").strip()
+    if not raw_clean:
+        return True
+    low = raw_clean.lower()
+    if low in INDEX_COLUMN_HEADERS:
+        return True
+    tok = _norm_token(raw_clean)
+    return not tok or tok in INDEX_COLUMN_TOKENS or len(tok) < 2
+
+
+def _is_non_data_label(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return True
+    if len(s) > 120:
+        return True
+    low = s.lower()
+    if low.startswith(NON_DATA_PREFIXES):
+        return True
+    if "enter agreed subcontractor rates" in low or "client unicef/who lta rates" in low:
+        return True
+    return False
+
+
+def _is_pure_integer_label(val: Any) -> bool:
+    s = str(val or "").strip()
+    return bool(s) and bool(re.match(r"^\d+(?:\.0+)?$", s))
+
+
+def _is_repeated_header_row(row: list[Any], headers: list[str]) -> bool:
+    if not row or not headers:
+        return False
+    hits = 0
+    for ci, h in enumerate(headers):
+        if ci >= len(row):
+            break
+        nh = _norm_token(h)
+        nc = _norm_token(row[ci])
+        if nh and nc and len(nh) >= 3 and nh == nc:
+            hits += 1
+    return hits >= 2
+
+
+def _col_letter_to_idx(col_letters: str) -> int:
+    idx = 0
+    for ch in col_letters.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _hydrate_uncached_xlsx_formulas(
+    content: bytes,
+    sheets: dict[str, list[list[Any]]],
+) -> dict[str, list[list[Any]]]:
+    """
+    Hydrates uncached openpyxl formulas (where data_only=True yields None) for:
+    - =DATE($B$3,1,1) and =DATE($B$3,1,1)+N (365-day date headers)
+    - =IF('Budget Breakdown'!B7="","",'Budget Breakdown'!B7) and ='Sheet'!B7 (linked HF names)
+    - =TEXT(I6,"ddd") (weekday subheaders)
+    """
+    from datetime import date as _date, timedelta as _timedelta
+    import openpyxl
+
+    try:
+        wb_f = openpyxl.load_workbook(io.BytesIO(content), data_only=False, read_only=True)
+    except Exception:
+        return sheets
+
+    sheet_lookup = {k.strip().lower(): k for k in sheets.keys()}
+
+    def _get_cell_val(sh_name: str, col_letters: str, row_1based: int) -> Any:
+        real_key = sheet_lookup.get(sh_name.strip().lower())
+        if not real_key:
+            return None
+        sh_rows = sheets.get(real_key) or []
+        ri = row_1based - 1
+        ci = _col_letter_to_idx(col_letters)
+        if 0 <= ri < len(sh_rows) and 0 <= ci < len(sh_rows[ri]):
+            return sh_rows[ri][ci]
+        return None
+
+    re_date = re.compile(
+        r"^=\s*DATE\(\s*(?:\$?[A-Z]+\$?\d+|(\d{4}))\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)(?:\s*\+\s*(\d+))?\s*$",
+        re.IGNORECASE,
+    )
+    re_if_ref = re.compile(
+        r"^=\s*IF\(\s*'?([^'!]+)'?!\$?([A-Z]+)\$?(\d+)\s*=\s*\"\"\s*,\s*\"\"\s*,\s*'?([^'!]+)'?!\$?([A-Z]+)\$?(\d+)\s*\)\s*$",
+        re.IGNORECASE,
+    )
+    re_direct_ref = re.compile(
+        r"^=\s*'?([^'!]+)'?!\$?([A-Z]+)\$?(\d+)\s*$",
+        re.IGNORECASE,
+    )
+    re_text_dow = re.compile(
+        r"^=\s*TEXT\(\s*\$?([A-Z]+)\$?(\d+)\s*,\s*\"ddd\"\s*\)\s*$",
+        re.IGNORECASE,
+    )
+
+    formula_grid: dict[str, list[list[Any]]] = {}
+    try:
+        for sname in wb_f.sheetnames:
+            ws = wb_f[sname]
+            formula_grid[sname] = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb_f.close()
+
+    # Pass 1: hydrate =DATE(...) and cross-sheet cell references
+    for sname, f_rows in formula_grid.items():
+        v_rows = sheets.get(sname)
+        if not v_rows:
+            continue
+        yr_hint = _detect_year_hint(v_rows)
+        for ri, f_row in enumerate(f_rows):
+            if ri >= len(v_rows):
+                break
+            v_row = v_rows[ri]
+            for ci, fml in enumerate(f_row):
+                if ci >= len(v_row):
+                    continue
+                if v_row[ci] is not None and str(v_row[ci]).strip() != "":
+                    continue
+                if not isinstance(fml, str) or not fml.startswith("="):
+                    continue
+                m_dt = re_date.match(fml.strip())
+                if m_dt:
+                    yr = int(m_dt.group(1)) if m_dt.group(1) else yr_hint
+                    mon = int(m_dt.group(2))
+                    day = int(m_dt.group(3))
+                    offset = int(m_dt.group(4) or 0)
+                    try:
+                        v_row[ci] = (_date(yr, mon, day) + _timedelta(days=offset)).isoformat()
+                    except ValueError:
+                        pass
+                    continue
+                m_ifr = re_if_ref.match(fml.strip())
+                if m_ifr:
+                    ref_val = _get_cell_val(m_ifr.group(4), m_ifr.group(5), int(m_ifr.group(6)))
+                    if ref_val is not None and str(ref_val).strip() != "":
+                        v_row[ci] = ref_val
+                    continue
+                m_dir = re_direct_ref.match(fml.strip())
+                if m_dir:
+                    ref_val = _get_cell_val(m_dir.group(1), m_dir.group(2), int(m_dir.group(3)))
+                    if ref_val is not None and str(ref_val).strip() != "":
+                        v_row[ci] = ref_val
+                    continue
+
+    # Pass 2: hydrate =TEXT(<col><row>, "ddd") weekday subheaders from Pass 1 dates
+    _dows = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    for sname, f_rows in formula_grid.items():
+        v_rows = sheets.get(sname)
+        if not v_rows:
+            continue
+        for ri, f_row in enumerate(f_rows):
+            if ri >= len(v_rows):
+                break
+            v_row = v_rows[ri]
+            for ci, fml in enumerate(f_row):
+                if ci >= len(v_row) or (v_row[ci] is not None and str(v_row[ci]).strip() != ""):
+                    continue
+                if not isinstance(fml, str) or not fml.startswith("="):
+                    continue
+                m_dow = re_text_dow.match(fml.strip())
+                if m_dow:
+                    ref_ri = int(m_dow.group(2)) - 1
+                    ref_ci = _col_letter_to_idx(m_dow.group(1))
+                    if 0 <= ref_ri < len(v_rows) and 0 <= ref_ci < len(v_rows[ref_ri]):
+                        iso = _parse_matrix_date_header(v_rows[ref_ri][ref_ci])
+                        if iso:
+                            try:
+                                d_obj = _date.fromisoformat(iso)
+                                v_row[ci] = _dows[d_obj.weekday()]
+                            except ValueError:
+                                pass
+    return sheets
 
 
 def _decode_csv_bytes(content: bytes) -> tuple[str, str, str]:
@@ -210,6 +446,7 @@ def _parse_universal_file(content: bytes, filename: str) -> tuple[str, str, Opti
         stem = Path(filename or "Sheet1").stem
         return "csv", encoding, delimiter, {stem or "CSV Data": rows}
     sheets = excel_svc.parse_xlsx_sheets(content, filename)
+    sheets = _hydrate_uncached_xlsx_formulas(content, sheets)
     return "xlsx", "binary-xlsx", None, sheets
 
 
@@ -224,21 +461,46 @@ def _score_columns_for_target(headers: list[str], target: str) -> tuple[dict[int
         raw_clean = str(raw_h or "").strip()
         if not raw_clean:
             continue
+        if _is_index_header(raw_clean):
+            ignored.append(raw_clean)
+            continue
         nh = _norm_token(raw_clean)
+        if not nh or nh in CALCULATED_SKIP_TOKENS or (target == "budget_breakdown" and nh == "cost_usd_m3"):
+            ignored.append(raw_clean)
+            continue
+        # Detect rate/currency vs distance semantic polarity
+        has_rate_cue = any(k in nh for k in ("usd", "rate", "cost", "سعر", "تكلفة"))
+        has_non_asp_cue = any(k in nh for k in ("non_asp", "non_asphalt", "km_non", "non_pumpy", "غير_معبد"))
+        has_pumpy_cue = "pumpy" in nh or "وعر" in nh
+
         best_field: Optional[str] = None
         best_score = 0.0
         for field, syns in syn_map.items():
             if field in used_fields:
                 continue
+            # Entity name fields must never hijack currency/rate columns (e.g. "Agreed Subcontractor Rate Components... Water Cost")
+            if field in ("facility_name", "subcontractor_name", "client_name", "hf_name", "name") and has_rate_cue:
+                continue
+            # Prevent non-asphalt / pumpy headers from hijacking asphalt columns
+            if field in ("km_asphalt", "asphalt_rate_usd_km") and has_non_asp_cue:
+                continue
+            if field == "km_non_asphalt" and has_pumpy_cue and not has_non_asp_cue:
+                continue
+            # Prevent currency/rate columns from hijacking KM distance columns and vice versa
+            if field.startswith("km_") and has_rate_cue:
+                continue
+            if field.endswith(("_usd_m3", "_usd_km")) and not has_rate_cue and ("km_" in nh or nh.endswith("_km")):
+                continue
             for syn in syns:
                 ns = _norm_token(syn)
-                if not ns:
+                if not ns or len(ns) < 2:
                     continue
                 if nh == ns:
                     best_field, best_score = field, 1.0
                     break
-                if ns in nh or nh in ns:
-                    score = 0.82 if len(ns) >= 4 else 0.7
+                if len(nh) >= 2 and (ns in nh or nh in ns):
+                    # Prefer longer, more specific synonym matches
+                    score = 0.72 + min(0.24, len(ns) / 60.0)
                     if score > best_score:
                         best_field, best_score = field, score
             if best_score == 1.0:
@@ -249,6 +511,118 @@ def _score_columns_for_target(headers: list[str], target: str) -> tuple[dict[int
         else:
             ignored.append(raw_clean)
     return matched, ignored
+
+
+def _filter_valid_data_rows(
+    rows: list[list[Any]],
+    *,
+    hdr_idx: int,
+    headers: list[str],
+    target: str,
+    col_map: dict[str, int],
+    matrix_mode: str = "table",
+    fac_col_index: Optional[int] = None,
+) -> list[list[Any]]:
+    """
+    Strictly filters out blank rows, footer/total/note rows (*Note:..., Total, الإجمالي),
+    repeated header rows, and pure-integer index rows ('1', '2', '3', '4') across BOTH
+    preview and atomic import so counts, sample_rows, and imported records match 100%.
+    """
+    out: list[list[Any]] = []
+    entity_label_fields = {
+        "budget_breakdown": ("facility_name",),
+        "subcontractor_rate_card": ("facility_name",),
+        "daily_delivery_log": ("facility_name",),
+        "beneficiaries_hf": ("hf_name", "hf_code"),
+        "water_sources": ("name", "code"),
+        "waybill_trip_log": ("waybill_dn_no", "facility_name", "delivery_date"),
+    }.get(target, ("facility_name",))
+
+    for r in rows[hdr_idx + 1:]:
+        if not any(str(c or "").strip() for c in r):
+            continue
+        if _is_repeated_header_row(r, headers):
+            continue
+        # Reject footer/legend/total rows placed in col 0 or col 1
+        c0 = str(r[0] if len(r) > 0 and r[0] is not None else "").strip()
+        c1 = str(r[1] if len(r) > 1 and r[1] is not None else "").strip()
+        if c0 and _is_non_data_label(c0):
+            continue
+        if c1 and _is_non_data_label(c1):
+            continue
+
+        if matrix_mode == "wide_365":
+            fci = int(fac_col_index if fac_col_index is not None else col_map.get("facility_name", 1))
+            fname = str(r[fci] if fci < len(r) and r[fci] is not None else "").strip()
+            if not fname or _is_non_data_label(fname) or _is_pure_integer_label(fname):
+                continue
+            out.append(r)
+            continue
+
+        # Table mode: require primary entity identifier(s) to be present and valid
+        if target in ("budget_breakdown", "subcontractor_rate_card", "daily_delivery_log"):
+            fci = col_map.get("facility_name")
+            if fci is None or fci >= len(r):
+                continue
+            fname = str(r[fci] if r[fci] is not None else "").strip()
+            if not fname or _is_non_data_label(fname):
+                continue
+            # Reject pure integer values ('1','2','3','4') as facility_name (especially when other text exists or always)
+            if _is_pure_integer_label(fname):
+                continue
+            out.append(r)
+        elif target == "beneficiaries_hf":
+            nci = col_map.get("hf_name")
+            cci = col_map.get("hf_code")
+            hname = str(r[nci] if nci is not None and nci < len(r) and r[nci] is not None else "").strip()
+            hcode = str(r[cci] if cci is not None and cci < len(r) and r[cci] is not None else "").strip()
+            if not hname and not hcode:
+                continue
+            if hname and (_is_non_data_label(hname) or _is_pure_integer_label(hname)):
+                continue
+            if not hname and _is_non_data_label(hcode):
+                continue
+            out.append(r)
+        elif target == "water_sources":
+            nci = col_map.get("name")
+            cci = col_map.get("code")
+            sname = str(r[nci] if nci is not None and nci < len(r) and r[nci] is not None else "").strip()
+            scode = str(r[cci] if cci is not None and cci < len(r) and r[cci] is not None else "").strip()
+            if not sname and not scode:
+                continue
+            if sname and (_is_non_data_label(sname) or _is_pure_integer_label(sname)):
+                continue
+            if not sname and _is_non_data_label(scode):
+                continue
+            out.append(r)
+        elif target == "waybill_trip_log":
+            dci = col_map.get("delivery_date")
+            wci = col_map.get("waybill_dn_no")
+            fci = col_map.get("facility_name")
+            dt_v = str(r[dci] if dci is not None and dci < len(r) and r[dci] is not None else "").strip()
+            wb_v = str(r[wci] if wci is not None and wci < len(r) and r[wci] is not None else "").strip()
+            fn_v = str(r[fci] if fci is not None and fci < len(r) and r[fci] is not None else "").strip()
+            if not dt_v and not wb_v and not fn_v:
+                continue
+            if fn_v and (_is_non_data_label(fn_v) or _is_pure_integer_label(fn_v)):
+                continue
+            if wb_v and _is_non_data_label(wb_v):
+                continue
+            if not dt_v:
+                continue
+            out.append(r)
+        else:
+            # Fallback for any other sheet
+            has_label = any(
+                col_map.get(fld) is not None
+                and col_map[fld] < len(r)
+                and str(r[col_map[fld]] or "").strip()
+                and not _is_non_data_label(r[col_map[fld]])
+                for fld in entity_label_fields
+            )
+            if has_label:
+                out.append(r)
+    return out
 
 
 _MONTH_ABBR_MAP = {
@@ -477,15 +851,25 @@ def _detect_sheet_target_and_header(
 
     for r_idx in range(scan_limit):
         single_hdrs = [str(c or "").strip() for c in rows[r_idx]]
-        header_variants: list[tuple[int, list[str]]] = []
+        header_variants: list[tuple[int, list[str], bool]] = []
         if sum(1 for h in single_hdrs if h) >= 2:
-            header_variants.append((r_idx, single_hdrs))
+            header_variants.append((r_idx, single_hdrs, False))
         if r_idx + 1 < scan_limit:
-            merged_hdrs = _build_combined_header_row(rows[r_idx], rows[r_idx + 1])
-            if sum(1 for h in merged_hdrs if h) >= 2:
-                header_variants.append((r_idx + 1, merged_hdrs))
+            next_row = rows[r_idx + 1]
+            # Never merge a data row (containing pure numbers or ISO dates) as a 2nd header row!
+            next_has_data_values = any(
+                isinstance(c, (int, float))
+                or bool(re.match(r"^\d+(?:\.\d+)?$", str(c or "").strip()))
+                or bool(re.match(r"^\d{4}-\d{2}-\d{2}", str(c or "").strip()))
+                for c in next_row
+                if c is not None and str(c).strip() != ""
+            )
+            if not next_has_data_values:
+                merged_hdrs = _build_combined_header_row(rows[r_idx], next_row)
+                if sum(1 for h in merged_hdrs if h) >= 2:
+                    header_variants.append((r_idx + 1, merged_hdrs, True))
 
-        for eff_hdr_idx, hdrs in header_variants:
+        for eff_hdr_idx, hdrs, is_merged in header_variants:
             for cand in candidates:
                 if not cand:
                     continue
@@ -493,8 +877,8 @@ def _detect_sheet_target_and_header(
                 min_cols = 1 if forced_target else 2
                 if len(matched) < min_cols:
                     continue
-                # Slight bonus for hinted target and for matching more distinct canonical fields
-                score = len(matched) * 12 + (8 if cand == hinted_target else 0) - (eff_hdr_idx // 6)
+                # Slight bonus for hinted target, single-row exact header over merged tie, and matching more canonical fields
+                score = len(matched) * 12 + (8 if cand == hinted_target else 0) + (0 if is_merged else 2) - (eff_hdr_idx // 6)
                 if score > best[0]:
                     best = (score, cand, eff_hdr_idx, hdrs, matched, ignored)
 
@@ -653,18 +1037,16 @@ def universal_preview_file(
                 else:
                     final_ignored.append(raw_h)
 
-        data_rows = [
-            r for r in rows[hdr_idx + 1:]
-            if any(str(c or "").strip() for c in r)
-            and not str(r[0] if r else "").strip().lower().startswith(("total", "annual total", "daily total", "subtotal"))
-            and not str(r[1] if len(r) > 1 else "").strip().lower().startswith(("total", "annual total", "daily total", "subtotal"))
-        ]
-        if matrix_mode == "wide_365":
-            fac_ci = int(det.get("facility_col_index", 1))
-            data_rows = [
-                r for r in data_rows
-                if fac_ci < len(r) and str(r[fac_ci] or "").strip()
-            ]
+        col_map_preview = {m["target_field"]: m["col_index"] for m in final_matched}
+        data_rows = _filter_valid_data_rows(
+            rows,
+            hdr_idx=hdr_idx,
+            headers=hdrs,
+            target=target,
+            col_map=col_map_preview,
+            matrix_mode=matrix_mode,
+            fac_col_index=det.get("facility_col_index"),
+        )
 
         if len(data_rows) == 0:
             ignored_sheets.append({
@@ -682,6 +1064,7 @@ def universal_preview_file(
                 "row_count": 0,
                 "writable": False,
                 "matched_columns": final_matched,
+                "mapped_columns": {m["source_header"]: m["target_field"] for m in final_matched},
                 "ignored_columns": final_ignored,
                 "reason_key": "hub.sheetStatus.emptyReason",
             })
@@ -694,19 +1077,50 @@ def universal_preview_file(
         if target == "water_sources":
             warnings.append("Imported water sources start in 'pending_test' status pending client lab approval.")
 
-        sample_rows = []
-        for r in data_rows[:5]:
-            obj: dict[str, Any] = {}
-            for m in final_matched:
-                ci = m["col_index"]
-                obj[m["target_field"]] = r[ci] if ci < len(r) else ""
-            sample_rows.append(obj)
+        mapped_columns = {m["source_header"]: m["target_field"] for m in final_matched}
+        sample_rows: list[dict[str, Any]] = []
+        if matrix_mode == "wide_365":
+            fac_ci = int(det.get("facility_col_index", 1))
+            for r in data_rows[:3]:
+                fname = str(r[fac_ci] if fac_ci < len(r) and r[fac_ci] is not None else "").strip()
+                active_days = 0
+                total_l = 0
+                first_dt = ""
+                for dc in date_columns:
+                    dci = int(dc["col_index"])
+                    raw_q = r[dci] if dci < len(r) else None
+                    if raw_q is None or str(raw_q).strip() == "":
+                        continue
+                    try:
+                        qv = int(round(float(str(raw_q).replace(",", "").strip())))
+                    except ValueError:
+                        continue
+                    if qv > 0:
+                        active_days += 1
+                        total_l += qv
+                        if not first_dt:
+                            first_dt = str(dc["iso_date"])[:10]
+                sample_rows.append({
+                    "facility_name": fname,
+                    "delivery_date": first_dt or (date_columns[0]["iso_date"] if date_columns else ""),
+                    "qty_liters": total_l,
+                    "active_days": active_days,
+                })
+        else:
+            for r in data_rows[:3]:
+                obj: dict[str, Any] = {}
+                for m in final_matched:
+                    ci = m["col_index"]
+                    val = r[ci] if ci < len(r) and r[ci] is not None else ""
+                    obj[m["target_field"]] = val
+                sample_rows.append(obj)
 
         sheet_entry = {
             "sheet_name": sname,
             "status": "matched",
             "target_entity": target,
             "header_row_index": hdr_idx,
+            "headers": hdrs,
             "row_count": len(data_rows),
             "matrix_mode": matrix_mode,
             "date_columns_count": len(date_columns),
@@ -715,6 +1129,7 @@ def universal_preview_file(
             "writable": writable,
             "default_selected": writable and len(data_rows) > 0,
             "matched_columns": final_matched,
+            "mapped_columns": mapped_columns,
             "ignored_columns": final_ignored,
             "available_target_fields": valid_fields,
             "sample_rows": sample_rows,
@@ -730,6 +1145,7 @@ def universal_preview_file(
             "row_count": len(data_rows),
             "writable": writable,
             "matched_columns": final_matched,
+            "mapped_columns": mapped_columns,
             "ignored_columns": final_ignored,
             "reason_key": "hub.sheetStatus.matchedReason",
         })
@@ -892,12 +1308,15 @@ def universal_import_file(
             raw_rows = sheets[sname]
             hdr_idx = item["header_row_index"]
             col_map = {m["target_field"]: m["col_index"] for m in item["matched_columns"]}
-            data_rows = [
-                r for r in raw_rows[hdr_idx + 1:]
-                if any(str(c or "").strip() for c in r)
-                and not str(r[0] if r else "").strip().lower().startswith(("total", "annual total", "daily total"))
-                and not str(r[1] if len(r) > 1 else "").strip().lower().startswith(("total", "annual total"))
-            ]
+            data_rows = _filter_valid_data_rows(
+                raw_rows,
+                hdr_idx=hdr_idx,
+                headers=item.get("headers") or [],
+                target=target,
+                col_map=col_map,
+                matrix_mode=str(item.get("matrix_mode") or "table"),
+                fac_col_index=item.get("facility_col_index"),
+            )
 
             def _val(r: list[Any], fld: str, default: str = "") -> str:
                 ci = col_map.get(fld)
@@ -1039,8 +1458,17 @@ def universal_import_file(
             elif target == "budget_breakdown":
                 for r in data_rows:
                     fname = _val(r, "facility_name")
-                    if not fname:
+                    if not fname or _is_non_data_label(fname) or _is_pure_integer_label(fname):
                         continue
+                    row_client_id = resolved_client_id
+                    cname_row = _val(r, "client_name")
+                    if cname_row and role == "vendor_admin" and not _is_non_data_label(cname_row):
+                        c_match = tenant_db.fetch_one(
+                            "SELECT id FROM clients WHERE lower(name) = lower(:n) LIMIT 1",
+                            {"n": cname_row},
+                        )
+                        if c_match:
+                            row_client_id = str(c_match["id"])
                     ml = int(round(_num(r, "monthly_liters", 100000)))
                     dm = int(round(_num(r, "duration_months", 3)))
                     kma = _num(r, "km_asphalt", 0.0)
@@ -1051,7 +1479,7 @@ def universal_import_file(
                     hub_dest = _val(r, "hub_destination", "Aden FO | Aden")
                     payload_bl: dict[str, Any] = {
                         "tenant_id": tenant_id,
-                        "client_id": resolved_client_id,
+                        "client_id": row_client_id,
                         "facility_name": fname,
                         "hub_destination": hub_dest,
                         "monthly_liters": max(1, ml),
@@ -1083,8 +1511,17 @@ def universal_import_file(
             elif target == "subcontractor_rate_card":
                 for r in data_rows:
                     fname = _val(r, "facility_name")
-                    if not fname:
+                    if not fname or _is_non_data_label(fname) or _is_pure_integer_label(fname):
                         continue
+                    row_sub_id = resolved_sub_id
+                    sname_row = _val(r, "subcontractor_name")
+                    if sname_row and role == "vendor_admin" and not _is_non_data_label(sname_row):
+                        s_match = tenant_db.fetch_one(
+                            "SELECT id FROM subcontractors WHERE lower(name) = lower(:n) LIMIT 1",
+                            {"n": sname_row},
+                        )
+                        if s_match:
+                            row_sub_id = str(s_match["id"])
                     ml = int(round(_num(r, "assigned_monthly_liters", 100000)))
                     dm = int(round(_num(r, "duration_months", 3)))
                     wr = _num(r, "water_rate_usd_m3", 0.0)
@@ -1102,7 +1539,7 @@ def universal_import_file(
                     )
                     payload_sr = {
                         "tenant_id": tenant_id,
-                        "subcontractor_id": resolved_sub_id,
+                        "subcontractor_id": row_sub_id,
                         "facility_name": fname,
                         "governorate_area": _val(r, "governorate_area", "Aden"),
                         "assigned_monthly_liters": max(1, ml),

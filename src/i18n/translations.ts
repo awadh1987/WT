@@ -1436,6 +1436,10 @@ const EN = {
   'hub.warn.activeTrips': 'Water source linked to active or verified dispatch trips',
   'hub.warn.sourcePendingLab': 'Water source imported as pending lab approval (client gate preserved)',
   'hub.warn.ltaLockedDiff': 'Reference LTA sheet values differ from locked contract tariff (contract tariff preserved)',
+  'hub.previewSampleRows': 'Preview Mapped Rows (First {count} Rows)',
+  'hub.hideSampleRows': 'Hide Mapped Rows Preview',
+  'hub.noSampleRows': 'No mapped sample rows available',
+  'hub.sampleRowIndex': 'Row',
 
   // Accounting Hub & Sub-Ledger Statements (IFRS / Double-Entry GL)
   'acct.title': 'General Ledger & Sub-Ledger Accounting (IFRS)',
@@ -2939,6 +2943,10 @@ const AR: Record<TranslationKey, string> = {
   'hub.warn.activeTrips': 'مصدر مياه مرتبط برحلات تشغيلية نشطة أو معتمدة',
   'hub.warn.sourcePendingLab': 'تم استيراد مصدر المياه بحالة بانتظار اعتماد المختبر من العميل',
   'hub.warn.ltaLockedDiff': 'تم رصد اختلاف في ورقة الأسعار المرجعية المقفلة وتم الحفاظ على التسعيرة التعاقدية المعتمدة',
+  'hub.previewSampleRows': 'معاينة الصفوف المطابقة (أول {count} صفوف)',
+  'hub.hideSampleRows': 'إخفاء معاينة الصفوف المطابقة',
+  'hub.noSampleRows': 'لا توجد صفوف عينة متاحة للمعاينة',
+  'hub.sampleRowIndex': 'صف',
 
   // Accounting Hub & Sub-Ledger Statements (IFRS / Double-Entry GL)
   'acct.title': 'الأستاذ العام والحسابات الفرعية (IFRS)',

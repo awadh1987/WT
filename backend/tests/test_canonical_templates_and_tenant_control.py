@@ -1822,6 +1822,197 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(r_ovr.json()["sheets_imported"], 1)
         self.assertIsNotNone(self.tdb.fetch_one("SELECT id FROM water_sources WHERE code = 'WS-OVR-9' AND deleted_at IS NULL"))
 
+    def test_16_full_canonical_export_roundtrip_index_column_guard_and_note_footer_filter(self):
+        import io
+        import openpyxl
+
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-RT16", "client_name": "RoundTrip Org"}
+        ).json()["client_id"]
+        sub_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-RT16", "vendor_name": "RoundTrip Fleet"}
+        ).json()["subcontractor_id"]
+
+        # Seed all 6 editable sheets so a full 10-sheet canonical export contains real rows on every sheet
+        r_ben = self.client.post(
+            "/api/beneficiaries",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "hf_code": "HF-RT16-1",
+                "hf_name": "Al-Sadaqa Central Hospital",
+                "governorate": "Aden",
+                "district": "Sheikh Othman",
+                "hub_destination": "Aden FO | Aden",
+                "target_monthly_liters": 120000,
+                "duration_months": 3,
+            },
+        )
+        self.assertIn(r_ben.status_code, (200, 201), r_ben.text)
+
+        self.tdb.execute(
+            """
+            INSERT INTO water_sources (id, tenant_id, vendor_id, code, name, governorate, district, authority_approval_no, daily_capacity_m3, cost_per_m3_usd, approval_status)
+            VALUES ('ws-rt16-1', :tid, :tid, 'WS-RT16-1', 'Bir Ahmed Borehole', 'Aden', 'Dar Saad', 'PRM-RT16', 350, 0.55, 'approved')
+            """,
+            {"tid": self.tenant_id},
+        )
+        bl_ex = self.tdb.fetch_one("SELECT id, facility_id FROM budget_lines WHERE lower(facility_name) = lower('Al-Sadaqa Central Hospital') LIMIT 1")
+        self.assertIsNotNone(bl_ex)
+        wb_svc.update_v9_budget_line(self.tdb, {"id": "admin", "canonical_role": "vendor_admin"}, int(bl_ex["id"]), {"km_asphalt": 12})
+
+        r_rc = self.client.post(
+            "/api/workbooks/v1/rate-lines",
+            headers=self.admin_headers,
+            json={
+                "subcontractor_id": sub_id,
+                "facility_name": "Al-Sadaqa Central Hospital",
+                "governorate_area": "Aden",
+                "assigned_monthly_liters": 120000,
+                "duration_months": 3,
+                "water_rate_usd_m3": 1.25,
+                "asphalt_rate_usd_km": 0.65,
+                "non_asphalt_rate_usd_km": 0.85,
+                "pumpy_rate_usd_km": 1.05,
+                "km_asphalt": 12,
+                "km_non_asphalt": 0,
+                "km_pumpy": 0,
+            },
+        )
+        self.assertIn(r_rc.status_code, (200, 201), r_rc.text)
+
+        fid = int(bl_ex["facility_id"])
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, subcontractor_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, :sid, '2026-03-10', 15, 15, 15000, 1, 'WB-RT16-001', 1, 0, 'Pending')
+            """,
+            {"cid": c1_id, "fid": fid, "sid": sub_id},
+        )
+        wb_svc.create_waybill_trip_log(
+            self.tdb,
+            {"id": "admin", "canonical_role": "vendor_admin"},
+            {
+                "delivery_date": "2026-03-10",
+                "waybill_dn_no": "WB-RT16-001",
+                "facility_id": fid,
+                "facility_name": "Al-Sadaqa Central Hospital",
+                "subcontractor_id": sub_id,
+                "truck_plate": "ADN-888",
+                "driver_name_phone": "Saleh 777",
+                "qty_delivered_liters": 15000,
+                "frc_chlorine_mg_l": 0.35,
+            },
+        )
+        self.tdb.commit()
+
+        # 1. Export full 10-sheet WTS workbook (.xlsx) via canonical endpoint
+        r_exp = self.client.get(
+            f"/api/workbook/export?scope=full&year=2026&include_extended=true&client_id={c1_id}&subcontractor_id={sub_id}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(r_exp.status_code, 200, r_exp.text)
+        wb_exp = openpyxl.load_workbook(io.BytesIO(r_exp.content), data_only=False)
+        self.assertEqual(len(wb_exp.sheetnames), 10, wb_exp.sheetnames)
+
+        # Inject realistic '*Note: Enter agreed subcontractor rates...' footer row + Total row into Subcontractor Rate Card
+        ws_rc_exp = wb_exp["Subcontractor Rate Card"]
+        ws_rc_exp.cell(28, 1, "*Note: Enter agreed subcontractor rates (USD/m³ or USD/KM) in Gold cells (Cols H–K). Client UNICEF/WHO LTA rates are intentionally excluded from this subcontractor copy.")
+        ws_rc_exp.cell(29, 2, "Grand Total")
+        buf_rt = io.BytesIO()
+        wb_exp.save(buf_rt)
+        rt_bytes = buf_rt.getvalue()
+
+        # 2. Dry-run universal-preview must match ALL 6 editable sheets with exact mapped_columns and clean sample_rows
+        r_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self.admin_headers,
+            files={"file": ("full_roundtrip_10sheets.xlsx", rt_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev.status_code, 200, r_prev.text)
+        prev = r_prev.json()
+        self.assertEqual(prev["sheet_count"], 10)
+        self.assertEqual(len(prev["matched_sheets"]), 6, [m["sheet_name"] for m in prev["matched_sheets"]])
+
+        by_target = {m["target_entity"]: m for m in prev["matched_sheets"]}
+        for expected_target in (
+            "budget_breakdown",
+            "subcontractor_rate_card",
+            "daily_delivery_log",
+            "waybill_trip_log",
+            "beneficiaries_hf",
+            "water_sources",
+        ):
+            self.assertIn(expected_target, by_target)
+            ms = by_target[expected_target]
+            self.assertIn("mapped_columns", ms)
+            # Column '#' must NEVER map to facility_name or any entity field
+            self.assertNotIn("#", ms["mapped_columns"])
+            self.assertLessEqual(len(ms["sample_rows"]), 3)
+            self.assertGreaterEqual(len(ms["sample_rows"]), 1)
+            for sr in ms["sample_rows"]:
+                for lbl_k in ("facility_name", "hf_name", "name"):
+                    if lbl_k in sr:
+                        lbl_val = str(sr[lbl_k]).strip()
+                        self.assertNotIn(lbl_val, ("1", "2", "3", "4"))
+                        self.assertFalse(lbl_val.lower().startswith(("*note", "note:", "total", "grand total")))
+
+        rc_sample = by_target["subcontractor_rate_card"]["sample_rows"][0]
+        self.assertEqual(rc_sample["facility_name"], "Al-Sadaqa Central Hospital")
+        self.assertAlmostEqual(float(rc_sample["water_rate_usd_m3"]), 1.25, places=2)
+        self.assertAlmostEqual(float(rc_sample["asphalt_rate_usd_km"]), 0.65, places=2)
+
+        # 3. Re-import atomically via universal-import -> sheets_imported == 6, exact non-zero rates, ZERO garbage facilities!
+        # First zero out existing rate line values to prove import restores exact 1.25 / 0.65 values!
+        self.tdb.execute("UPDATE subcontractor_rate_lines SET water_rate_usd_m3 = 0, asphalt_rate_usd_km = 0")
+        self.tdb.commit()
+
+        r_imp = self.client.post(
+            f"/api/workbook/universal-import?import_mode=merge_update&client_id={c1_id}&subcontractor_id={sub_id}",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rt16-imp"},
+            files={"file": ("full_roundtrip_10sheets.xlsx", rt_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp.status_code, 200, r_imp.text)
+        imp = r_imp.json()
+        self.assertEqual(imp["sheets_imported"], 6)
+
+        rl_after = self.tdb.fetch_one(
+            "SELECT facility_name, water_rate_usd_m3, asphalt_rate_usd_km FROM subcontractor_rate_lines WHERE lower(facility_name) = lower('Al-Sadaqa Central Hospital') AND deleted_at IS NULL"
+        )
+        self.assertIsNotNone(rl_after)
+        self.assertAlmostEqual(float(rl_after["water_rate_usd_m3"]), 1.25, places=2)
+        self.assertAlmostEqual(float(rl_after["asphalt_rate_usd_km"]), 0.65, places=2)
+
+        # Assert ZERO numeric ('1','2','3','4') or '*Note:' garbage facilities exist in any table!
+        for tbl, col in (
+            ("health_facilities", "name"),
+            ("budget_lines", "facility_name"),
+            ("subcontractor_rate_lines", "facility_name"),
+            ("beneficiaries_hf", "hf_name"),
+        ):
+            all_names = [str(r[col] or "").strip() for r in self.tdb.fetch_all(f"SELECT {col} FROM {tbl} WHERE deleted_at IS NULL")]
+            for nm in all_names:
+                self.assertNotIn(nm, ("1", "2", "3", "4"), f"Garbage numeric row '{nm}' found in {tbl}")
+                self.assertFalse(nm.lower().startswith(("*note", "note:", "grand total")), f"Footer row '{nm}' imported into {tbl}")
+
+        # 4. Also verify both canonical templates on disk preview with zero index/footer corruption
+        for tpl_key in ("client", "subcontractor"):
+            tpl_path = wb_svc.resolve_canonical_template_path(tpl_key)
+            r_tpl = self.client.post(
+                "/api/workbook/universal-preview",
+                headers=self.admin_headers,
+                files={"file": (tpl_path.name, tpl_path.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            self.assertEqual(r_tpl.status_code, 200, r_tpl.text)
+            tpl_prev = r_tpl.json()
+            self.assertGreaterEqual(len(tpl_prev["matched_sheets"]), 2)
+            for ms in tpl_prev["matched_sheets"]:
+                self.assertNotIn("#", ms["mapped_columns"])
+                for sr in ms["sample_rows"]:
+                    if "facility_name" in sr:
+                        self.assertNotIn(str(sr["facility_name"]).strip(), ("1", "2", "3", "4"))
+                        self.assertFalse(str(sr["facility_name"]).strip().lower().startswith("*note"))
+
 
 if __name__ == "__main__":
     unittest.main()

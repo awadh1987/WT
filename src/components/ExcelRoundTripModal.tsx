@@ -124,6 +124,7 @@ interface MatchedSheetSpec {
   writable: boolean;
   default_selected: boolean;
   matched_columns: MatchedColumnSpec[];
+  mapped_columns?: Record<string, string>;
   ignored_columns: string[];
   available_target_fields: string[];
   sample_rows: Record<string, unknown>[];
@@ -266,6 +267,7 @@ export function ExcelRoundTripModal({
   const [selectedSheetNames, setSelectedSheetNames] = useState<string[]>([]);
   const [columnOverrides, setColumnOverrides] = useState<Record<string, Record<string, string>>>({});
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, string>>({});
+  const [expandedSampleSheets, setExpandedSampleSheets] = useState<Record<string, boolean>>({});
   const [importMode, setImportMode] = useState<'merge_update' | 'append_only' | 'clean_replace'>('merge_update');
   const [commitReport, setCommitReport] = useState<CommitSheetReport[]>([]);
   const [warningSummary, setWarningSummary] = useState<WarningSummaryItem[]>([]);
@@ -357,6 +359,11 @@ export function ExcelRoundTripModal({
       setSelectedSheetNames(
         data.matched_sheets.filter((s) => s.default_selected).map((s) => s.sheet_name),
       );
+      setExpandedSampleSheets((prev) => {
+        if (Object.keys(prev).length > 0) return prev;
+        const first = data.matched_sheets[0]?.sheet_name;
+        return first ? { [first]: true } : {};
+      });
       if (data.lta_tamper_warnings.length > 0) {
         setWarningSummary([
           {
@@ -381,6 +388,7 @@ export function ExcelRoundTripModal({
     setSelectedFile(f);
     setColumnOverrides({});
     setSheetOverrides({});
+    setExpandedSampleSheets({});
     await runUniversalPreview(f, {}, {});
   }
 
@@ -957,11 +965,95 @@ export function ExcelRoundTripModal({
                           </div>
 
                           {ms.ignored_columns.length > 0 && (
-                            <div className="text-[11px] text-slate-400">
-                              <span className="font-medium text-slate-300">{t('hub.ignoredColumnsLabel')}: </span>
-                              {ms.ignored_columns.join(', ')}
+                            <div className="space-y-1.5">
+                              <div className="text-[11px] text-slate-400">
+                                <span className="font-medium text-slate-300">{t('hub.ignoredColumnsLabel')}: </span>
+                                {ms.ignored_columns.join(', ')}
+                              </div>
                             </div>
                           )}
+
+                          {/* Expandable Preview Mapped Rows (First 3 Rows) */}
+                          <div className="pt-1 border-t border-slate-800/80 space-y-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSampleSheets((prev) => ({
+                                  ...prev,
+                                  [ms.sheet_name]: !prev[ms.sheet_name],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-700 bg-slate-900/80 hover:bg-slate-800 text-[11px] font-medium text-sky-300"
+                            >
+                              <Table2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>
+                                {expandedSampleSheets[ms.sheet_name]
+                                  ? t('hub.hideSampleRows')
+                                  : t('hub.previewSampleRows', {
+                                      count: String(Math.min(3, ms.sample_rows.length)),
+                                    })}
+                              </span>
+                              {expandedSampleSheets[ms.sheet_name] ? (
+                                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                            {expandedSampleSheets[ms.sheet_name] && (
+                              ms.sample_rows.length === 0 ? (
+                                <div className="text-[11px] text-slate-400 italic">
+                                  {t('hub.noSampleRows')}
+                                </div>
+                              ) : (
+                                <div className="overflow-x-auto rounded border border-slate-800 bg-[#0F172A]">
+                                  <table className="min-w-full text-[11px] border-collapse">
+                                    <thead>
+                                      <tr className="bg-slate-900/90 border-b border-slate-800 text-slate-300">
+                                        <th className="px-2 py-1.5 text-start font-mono text-[10px] text-slate-400">
+                                          {t('hub.sampleRowIndex')}
+                                        </th>
+                                        {Object.keys(ms.sample_rows[0] ?? {}).map((fld) => (
+                                          <th
+                                            key={fld}
+                                            className="px-2 py-1.5 text-start font-mono text-[10px] text-sky-300 whitespace-nowrap"
+                                          >
+                                            {fld}
+                                          </th>
+                                        ))}
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-800/70">
+                                      {ms.sample_rows.slice(0, 3).map((srow, rIdx) => (
+                                        <tr key={`${ms.sheet_name}-sr-${rIdx}`} className="hover:bg-slate-800/40">
+                                          <td className="px-2 py-1 font-mono text-[10px] text-slate-500 tabular-nums">
+                                            {rIdx + 1}
+                                          </td>
+                                          {Object.keys(ms.sample_rows[0] ?? {}).map((fld) => {
+                                            const rawVal = srow[fld];
+                                            const disp =
+                                              rawVal === null || rawVal === undefined || rawVal === ''
+                                                ? '—'
+                                                : typeof rawVal === 'number'
+                                                  ? rawVal.toLocaleString()
+                                                  : String(rawVal);
+                                            return (
+                                              <td
+                                                key={`${ms.sheet_name}-sr-${rIdx}-${fld}`}
+                                                className="px-2 py-1 text-slate-200 whitespace-nowrap max-w-[220px] truncate"
+                                                title={disp}
+                                              >
+                                                {disp}
+                                              </td>
+                                            );
+                                          })}
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )
+                            )}
+                          </div>
 
                           {ms.warnings.length > 0 && (
                             <div className="text-[11px] text-amber-300">{ms.warnings.join(' · ')}</div>

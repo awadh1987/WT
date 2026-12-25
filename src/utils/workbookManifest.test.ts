@@ -344,8 +344,13 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
 
-  // Verify ExcelRoundTripModal surfaces 423 locked_target, sheet_overrides, and structured warning_summary accordion
+  // Verify ExcelRoundTripModal surfaces 423 locked_target, sheet_overrides, structured warning_summary accordion, and expandable sample_rows preview
   assert.ok(modalSrc.includes('sheet_overrides'), 'ExcelRoundTripModal must support sheet_overrides');
   assert.ok(modalSrc.includes('locked_target') && modalSrc.includes('res.status === 423'), 'ExcelRoundTripModal must surface HTTP 423 locked_target blocks cleanly');
   assert.ok(modalSrc.includes('warning_summary') && modalSrc.includes('warningsExpanded'), 'ExcelRoundTripModal must render collapsible localized warning_summary');
+  assert.ok(modalSrc.includes('expandedSampleSheets') && modalSrc.includes('hub.previewSampleRows'), 'ExcelRoundTripModal must render expandable Preview Mapped Rows (First 3 Rows) table');
+  for (const key of ['hub.previewSampleRows', 'hub.hideSampleRows', 'hub.noSampleRows', 'hub.sampleRowIndex'] as const) {
+    assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
+    assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
+  }
 });
