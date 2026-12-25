@@ -12,6 +12,7 @@ import {
   Scale,
   TrendingUp,
 } from 'lucide-react';
+import { notifyWorkspaceMutated, subscribeWorkspaceSync } from '../utils/workspaceSync';
 
 interface GLAccount {
   id: string;
@@ -220,6 +221,22 @@ export const AccountingHub: React.FC<AccountingHubProps> = ({ authToken }) => {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    const unsubscribe = subscribeWorkspaceSync((ev) => {
+      if (
+        ev.source === 'AccountingHub' ||
+        (!ev.domains.includes('all') &&
+          !ev.domains.includes('accounting_gl') &&
+          !ev.domains.includes('invoices') &&
+          !ev.domains.includes('deliveries'))
+      ) {
+        return;
+      }
+      void loadAll();
+    });
+    return unsubscribe;
+  }, [loadAll]);
+
   const handlePostManualJournal = async (ev: React.FormEvent) => {
     ev.preventDefault();
     const amt = Number(jeAmount);
@@ -245,6 +262,7 @@ export const AccountingHub: React.FC<AccountingHubProps> = ({ authToken }) => {
       setJeDesc('');
       setJeAmount('');
       setNotice('Balanced double-entry journal posted to General Ledger.');
+      notifyWorkspaceMutated(['accounting_gl', 'invoices'], 'AccountingHub');
       await loadAll();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to post journal entry.');
@@ -262,6 +280,7 @@ export const AccountingHub: React.FC<AccountingHubProps> = ({ authToken }) => {
         body: JSON.stringify({ reason: reason.trim() }),
       });
       setNotice(`Contra-entry reversal posted for ${entryNo}.`);
+      notifyWorkspaceMutated(['accounting_gl', 'invoices'], 'AccountingHub');
       await loadAll();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to reverse journal.');
@@ -277,6 +296,7 @@ export const AccountingHub: React.FC<AccountingHubProps> = ({ authToken }) => {
         body: JSON.stringify({ as_of_date: revalDate, fx_regime: revalRegime }),
       });
       setNotice(`IAS 21 FX Revaluation completed (Net Impact: ${fmtUsd(res.net_fx_impact_usd)}).`);
+      notifyWorkspaceMutated(['accounting_gl'], 'AccountingHub');
       await loadAll();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'FX Revaluation failed.');
@@ -296,6 +316,7 @@ export const AccountingHub: React.FC<AccountingHubProps> = ({ authToken }) => {
         },
       );
       setNotice(`FY${closeYear} closed cleanly. Net transferred to Retained Earnings: ${fmtUsd(res.retained_earnings_net_usd)}.`);
+      notifyWorkspaceMutated(['accounting_gl', 'invoices'], 'AccountingHub');
       await loadAll();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Fiscal year close failed.');

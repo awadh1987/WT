@@ -11,6 +11,7 @@ import {
 import { useI18n } from '../../i18n/I18nContext';
 import { createIdempotencyKey, formatApiError } from '../../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../../context/ProcessingFeedbackContext';
+import { notifyWorkspaceMutated } from '../../utils/workspaceSync';
 
 export type WorkbookEntityType =
   | 'facility'
@@ -149,6 +150,7 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
           successMessage: `Amended ${entityTitle}`,
         },
       );
+      notifyWorkspaceMutated(['all'], 'RowAmendModal');
       onSuccess(patch);
       onClose();
     } catch (err) {
@@ -368,6 +370,7 @@ export const RowSoftDeleteModal: React.FC<RowSoftDeleteModalProps> = ({
           successMessage: `Soft-deleted ${entityTitle}`,
         },
       );
+      notifyWorkspaceMutated(['all'], 'RowSoftDeleteModal');
       onSuccess();
       onClose();
     } catch (err) {
@@ -668,6 +671,7 @@ export async function restoreWorkbookEntityRequest(
     const reqId = res.headers.get('x-request-id') || b.request_id || undefined;
     throw new Error(formatApiError(res.status, b.detail, reqId));
   }
+  notifyWorkspaceMutated(['all'], 'restoreWorkbookEntityRequest');
 }
 
 export const RestoreRowButton: React.FC<{ onClick: () => void; label: string }> = ({

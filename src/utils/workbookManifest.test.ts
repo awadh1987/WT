@@ -189,8 +189,38 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   // Verify PortalGuidanceBar is mounted in App.tsx and localized in EN/AR
   const appSrc = fs.readFileSync(path.join(srcRoot, 'App.tsx'), 'utf8');
   assert.ok(appSrc.includes('PortalGuidanceBar'), 'App.tsx must mount PortalGuidanceBar');
-  for (const key of ['hub.title', 'hub.tabImport', 'hub.tabExport', 'guide.title', 'wb.tool.addRow', 'wb.tool.customColumns', 'matrix.logDeliveryBtn'] as const) {
+  assert.ok(appSrc.includes('subscribeWorkspaceSync'), 'App.tsx must subscribe to workspaceSync');
+  assert.ok(appSrc.includes('notifyWorkspaceMutated'), 'App.tsx must notify workspaceSync on mutations');
+  for (const key of [
+    'hub.title',
+    'hub.tabImport',
+    'hub.tabExport',
+    'guide.title',
+    'wb.tool.addRow',
+    'wb.tool.customColumns',
+    'matrix.logDeliveryBtn',
+    'wb.ribbon.savedSynced',
+    'wb.ribbon.saving',
+    'wb.ribbon.autoSave',
+    'wb.ribbon.undo',
+    'wb.ribbon.redo',
+    'wb.ribbon.findReplace',
+    'wb.ribbon.showDeleted',
+    'wb.ribbon.restoreRow',
+    'wb.status.sum',
+    'wb.status.avg',
+    'wb.status.rows',
+    'wb.unsavedChanges',
+  ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Verify WorkbookWorkspace renders always-visible Save, Show Deleted, right-click menu, status bar, and batch-save
+  assert.ok(wbWsSrc.includes('/api/workbook/batch-save'), 'WorkbookWorkspace must persist via /api/workbook/batch-save');
+  assert.ok(wbWsSrc.includes('wb.ribbon.savedSynced'), 'WorkbookWorkspace must render live save state badge');
+  assert.ok(wbWsSrc.includes('wb.ribbon.showDeleted'), 'WorkbookWorkspace must include Show Deleted toggle');
+  assert.ok(wbWsSrc.includes('onContextMenu'), 'WorkbookWorkspace must support right-click context menu');
+  assert.ok(wbWsSrc.includes('computeSelectionStats'), 'WorkbookWorkspace must render bottom status bar stats');
+  assert.ok(wbWsSrc.includes('notifyWorkspaceMutated'), 'WorkbookWorkspace must emit workspaceSync events');
 });

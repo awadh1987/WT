@@ -385,7 +385,7 @@ class TestPhases2To5PostgresGLImmutability(unittest.TestCase):
             try:
                 with admin_conn.cursor() as cur:
                     cur.execute(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid() AND usename = current_user",
                         (cls.db_name,),
                     )
                     cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(cls.db_name)))

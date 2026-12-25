@@ -747,6 +747,176 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(self.client.get("/api/workbook/export-csv?sheet=budget_breakdown", headers=self._auth_headers(sub_tok)).status_code, 403)
         self.assertEqual(self.client.get("/api/workbook/export-pdf?sheet=budget_breakdown", headers=self._auth_headers(sub_tok)).status_code, 403)
 
+    def test_9_batch_save_soft_delete_restore_and_rollup_reflection(self):
+        # Seed Client, Subcontractor, Budget Line (auto-creates health_facility & beneficiary_hf),
+        # Subcontractor Rate Line, Water Source, and Waybill Trip Log
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-BS", "client_name": "Batch Client"}
+        ).json()["client_id"]
+        s1_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-BS", "vendor_name": "Batch Sub"}
+        ).json()["subcontractor_id"]
+
+        r_bl1 = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "Batch Clinic A", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 10},
+        )
+        self.assertEqual(r_bl1.status_code, 201, r_bl1.text)
+        bl1 = r_bl1.json()
+        fac1_id = bl1["facility_id"]
+
+        r_bl2 = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "Batch Clinic B", "hub_destination": "Aden FO | Aden", "monthly_liters": 200000, "duration_months": 3, "km_asphalt": 12},
+        )
+        self.assertEqual(r_bl2.status_code, 201, r_bl2.text)
+        bl2 = r_bl2.json()
+        fac2_id = bl2["facility_id"]
+
+        r_sr = self.client.post(
+            "/api/workbooks/v1/rate-lines",
+            headers=self.admin_headers,
+            json={
+                "subcontractor_id": s1_id,
+                "facility_id": fac1_id,
+                "facility_name": "Batch Clinic A",
+                "governorate_area": "Aden",
+                "assigned_monthly_liters": 100000,
+                "duration_months": 3,
+                "water_rate_usd_m3": 0.75,
+                "asphalt_rate_usd_km": 0.5,
+                "km_asphalt": 10,
+            },
+        )
+        self.assertEqual(r_sr.status_code, 201, r_sr.text)
+        sr_id = r_sr.json()["id"]
+
+        r_ws = self.client.post(
+            "/api/water-sources",
+            headers=self.admin_headers,
+            json={"code": "WS-BS-01", "name": "Batch Well 1", "governorate": "Aden", "daily_capacity_m3": 500, "cost_per_m3_usd": 0.9},
+        )
+        self.assertIn(r_ws.status_code, (200, 201), r_ws.text)
+        ws_id = r_ws.json()["id"]
+
+        r_wb = self.client.post(
+            "/api/workbooks/v1/waybills",
+            headers=self.admin_headers,
+            json={
+                "delivery_date": "2026-04-10",
+                "waybill_dn_no": "WB-BS-001",
+                "facility_id": fac1_id,
+                "facility_name": "Batch Clinic A",
+                "subcontractor_id": s1_id,
+                "truck_plate": "ADN-777",
+                "driver_name_phone": "Ali 777111",
+                "qty_delivered_liters": 10000,
+                "frc_chlorine_mg_l": 0.35,
+            },
+        )
+        self.assertEqual(r_wb.status_code, 201, r_wb.text)
+        wb_id = r_wb.json()["id"]
+
+        # 1. Atomic batch-save: update Clinic A liters (100k -> 150k), log daily delivery, and soft-delete Clinic B
+        r_batch = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-batch-save-1"},
+            json={
+                "budget_updates": [
+                    {"facility_id": fac1_id, "monthly_liters": 150000, "km_asphalt": 11},
+                ],
+                "delivery_updates": [
+                    {"facility_id": fac1_id, "delivery_date": "2026-04-12", "qty_liters": 15000, "subcontractor_id": s1_id},
+                ],
+                "soft_deletes": [
+                    {"entity_type": "facility", "entity_id": str(fac2_id), "reason": "Removed via spreadsheet toolbar"},
+                ],
+            },
+        )
+        self.assertEqual(r_batch.status_code, 200, r_batch.text)
+        body = r_batch.json()
+        self.assertTrue(body["saved"])
+        self.assertEqual(body["counts"]["budget_updated"], 1)
+        self.assertEqual(body["counts"]["deliveries_upserted"], 1)
+        self.assertEqual(body["counts"]["soft_deleted"], 1)
+
+        # Immediately verify rollup reflects Clinic B soft-delete and Clinic A edit (150k * 3 = 450k L)
+        r_list_after = self.client.get("/api/workbooks/v9/budget-lines", headers=self.admin_headers)
+        self.assertEqual(r_list_after.status_code, 200)
+        active_lines = r_list_after.json()["items"]
+        self.assertEqual(len(active_lines), 1)
+        self.assertEqual(active_lines[0]["facility_id"], fac1_id)
+        self.assertEqual(active_lines[0]["monthly_liters"], 150000)
+        self.assertEqual(r_list_after.json()["totals"]["total_period_liters"], 450000)
+
+        # 2. Restore Clinic B via batch-save restores list and verify rollup jumps back up (+600k L = 1,050,000 L)
+        r_restore_batch = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-batch-save-2"},
+            json={"restores": [{"entity_type": "facility", "entity_id": str(fac2_id)}]},
+        )
+        self.assertEqual(r_restore_batch.status_code, 200, r_restore_batch.text)
+        r_list_restored = self.client.get("/api/workbooks/v9/budget-lines", headers=self.admin_headers)
+        self.assertEqual(len(r_list_restored.json()["items"]), 2)
+        self.assertEqual(r_list_restored.json()["totals"]["total_period_liters"], 1050000)
+
+        # 3. Direct soft-delete + restore on water_source (UUID), subcontractor_rate_line, waybill_trip_log, beneficiary_hf
+        r_del_ws = self.client.post(
+            f"/api/workbooks/entities/water_source/{ws_id}/soft-delete",
+            headers=self.admin_headers,
+            json={"reason": "Temporarily offline"},
+        )
+        self.assertEqual(r_del_ws.status_code, 200, r_del_ws.text)
+        self.assertEqual(
+            self.tdb.fetch_one("SELECT approval_status FROM water_sources WHERE id = :id", {"id": ws_id})["approval_status"],
+            "suspended",
+        )
+        r_res_ws = self.client.post(f"/api/workbooks/entities/water_source/{ws_id}/restore", headers=self.admin_headers)
+        self.assertEqual(r_res_ws.status_code, 200, r_res_ws.text)
+
+        r_del_sr = self.client.post(
+            f"/api/workbooks/entities/subcontractor_rate_line/{sr_id}/soft-delete",
+            headers=self.admin_headers,
+            json={"reason": "Rate line superseded"},
+        )
+        self.assertEqual(r_del_sr.status_code, 200, r_del_sr.text)
+        self.assertEqual(self.client.post(f"/api/workbooks/entities/subcontractor_rate_line/{sr_id}/restore", headers=self.admin_headers).status_code, 200)
+
+        r_del_wb = self.client.post(
+            f"/api/workbooks/entities/waybill_trip_log/{wb_id}/soft-delete",
+            headers=self.admin_headers,
+            json={"reason": "Duplicate waybill draft"},
+        )
+        self.assertEqual(r_del_wb.status_code, 200, r_del_wb.text)
+        self.assertEqual(self.client.post(f"/api/workbooks/entities/waybill_trip_log/{wb_id}/restore", headers=self.admin_headers).status_code, 200)
+
+        ben_row = self.tdb.fetch_one("SELECT id FROM beneficiaries_hf WHERE facility_id = :fid", {"fid": fac1_id})
+        if ben_row:
+            ben_id = str(ben_row["id"])
+            self.assertEqual(
+                self.client.post(
+                    f"/api/workbooks/entities/beneficiary_hf/{ben_id}/soft-delete",
+                    headers=self.admin_headers,
+                    json={"reason": "Archive beneficiary HF"},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(f"/api/workbooks/entities/beneficiary_hf/{ben_id}/restore", headers=self.admin_headers).status_code,
+                200,
+            )
+
+        # 4. Non-admin (subcontractor) gets 403 on facility soft-delete
+        _, sub_tok = self._create_and_login_user(role="subcontractor_portal", email="sub_bs@org.ye", full_name="Sub BS", subcontractor_id=s1_id)
+        r_forbid = self.client.post(
+            f"/api/workbooks/entities/facility/{fac1_id}/soft-delete",
+            headers=self._auth_headers(sub_tok),
+            json={"reason": "Unauthorized attempt"},
+        )
+        self.assertEqual(r_forbid.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

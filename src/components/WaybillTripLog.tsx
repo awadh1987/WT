@@ -28,6 +28,7 @@ import {
   restoreWorkbookEntityRequest,
 } from './ui/RowAuditActionModals';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 
 interface NativeWaybillRecord {
   id: number;
@@ -334,6 +335,7 @@ export function WaybillTripLog({
           setShowAddForm(false);
           setWbRemarks('');
           setActionMsg(`Logged Waybill ${wbNo.trim()} and synced to 365-day Daily Delivery Log.`);
+          notifyWorkspaceMutated(['waybills', 'deliveries'], 'WaybillTripLog');
         },
         {
           label: t('feedback.saving'),
@@ -370,6 +372,7 @@ export function WaybillTripLog({
           const updated = (await res.json()) as NativeWaybillRecord;
           setNativeRows((prev) => prev.map((r) => (r.id === waybillId ? updated : r)));
           setActionMsg(`Waybill ${updated.waybill_dn_no} marked ${decision} (locked).`);
+          notifyWorkspaceMutated(['waybills', 'deliveries'], 'WaybillTripLog');
         },
         {
           label: t('feedback.saving'),
@@ -416,6 +419,7 @@ export function WaybillTripLog({
           setNativeRows((prev) => prev.map((r) => (r.id === waybillId ? updated : r)));
           setConfirmingId(null);
           setActionMsg(`Confirmed water source fill (${liters.toLocaleString()} L) on ${updated.waybill_dn_no}.`);
+          notifyWorkspaceMutated(['waybills', 'water_sources', 'deliveries'], 'WaybillTripLog');
         },
         {
           label: t('feedback.saving'),

@@ -6610,10 +6610,45 @@ def workbook_entity_amend(
     )
 
 
+class WorkbookBatchSavePayload(BaseModel):
+    budget_updates: list[dict[str, Any]] = Field(default_factory=list)
+    rate_updates: list[dict[str, Any]] = Field(default_factory=list)
+    delivery_updates: list[dict[str, Any]] = Field(default_factory=list)
+    soft_deletes: list[dict[str, Any]] = Field(default_factory=list)
+    restores: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@app.post("/api/workbook/batch-save")
+def workbook_batch_save_endpoint(
+    payload: WorkbookBatchSavePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbook/batch-save",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.batch_save_workbook_changes(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            payload=body,
+        ),
+    )
+
+
 @app.post("/api/workbooks/entities/{entity_type}/{entity_id}/soft-delete")
 def workbook_entity_soft_delete(
     entity_type: str,
-    entity_id: int,
+    entity_id: str,
     payload: WorkbookEntitySoftDeletePayload,
     request: Request,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
@@ -6631,7 +6666,7 @@ def workbook_entity_soft_delete(
 @app.post("/api/workbooks/entities/{entity_type}/{entity_id}/restore")
 def workbook_entity_restore(
     entity_type: str,
-    entity_id: int,
+    entity_id: str,
     request: Request,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):

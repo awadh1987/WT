@@ -1078,6 +1078,7 @@ def list_v9_budget_lines(
     actor: Mapping[str, Any],
     *,
     client_id: Optional[str] = None,
+    include_deleted: bool = False,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -1085,13 +1086,15 @@ def list_v9_budget_lines(
         raise ServiceError(403, f"Role '{role}' cannot access WHO v9_2 Budget Breakdown.")
 
     bound_client = str(actor.get("client_id")) if role == "client_portal" and actor.get("client_id") else client_id
+    del_clause = "" if include_deleted else " AND deleted_at IS NULL"
     if bound_client:
         rows = tenant_db.fetch_all(
-            "SELECT * FROM budget_lines WHERE client_id = :cid ORDER BY id ASC",
+            f"SELECT * FROM budget_lines WHERE client_id = :cid{del_clause} ORDER BY id ASC",
             {"cid": bound_client},
         )
     else:
-        rows = tenant_db.fetch_all("SELECT * FROM budget_lines ORDER BY id ASC")
+        where_sql = "" if include_deleted else "WHERE deleted_at IS NULL "
+        rows = tenant_db.fetch_all(f"SELECT * FROM budget_lines {where_sql}ORDER BY id ASC")
 
     items = []
     for r in rows:
@@ -1598,6 +1601,7 @@ def list_v1_rate_lines(
     actor: Mapping[str, Any],
     *,
     subcontractor_id: Optional[str] = None,
+    include_deleted: bool = False,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -1612,13 +1616,15 @@ def list_v1_rate_lines(
     _recompute_subcontractor_rate_line_earnings(tenant_db, subcontractor_id=bound_sub)
     tenant_db.commit()
 
+    del_clause = "" if include_deleted else " AND deleted_at IS NULL"
     if bound_sub:
         rows = tenant_db.fetch_all(
-            "SELECT * FROM subcontractor_rate_lines WHERE subcontractor_id = :sid ORDER BY id ASC",
+            f"SELECT * FROM subcontractor_rate_lines WHERE subcontractor_id = :sid{del_clause} ORDER BY id ASC",
             {"sid": bound_sub},
         )
     else:
-        rows = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines ORDER BY id ASC")
+        where_sql = "" if include_deleted else "WHERE deleted_at IS NULL "
+        rows = tenant_db.fetch_all(f"SELECT * FROM subcontractor_rate_lines {where_sql}ORDER BY id ASC")
 
     items = [dict(r) for r in rows]
     totals = {
@@ -2985,8 +2991,9 @@ def soft_delete_workbook_entity(
     actor: Mapping[str, Any],
     *,
     entity_type: str,
-    entity_id: int,
+    entity_id: Any,
     reason: str = "",
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -3000,15 +3007,75 @@ def soft_delete_workbook_entity(
         "budget_line": "budget_lines",
         "subcontractor_rate_line": "subcontractor_rate_lines",
         "waybill": "waybill_trip_logs",
+        "waybill_trip_log": "waybill_trip_logs",
         "daily_delivery": "daily_deliveries",
+        "beneficiary_hf": "beneficiaries_hf",
+        "water_source": "water_sources",
     }
     table = table_map.get(entity_type)
     if not table:
         raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
 
-    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)})
+    is_uuid_table = table in ("beneficiaries_hf", "water_sources")
+    lookup_id: Any = str(entity_id) if is_uuid_table else int(entity_id)
+    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": lookup_id})
+    if not existing and table == "beneficiaries_hf" and str(entity_id).isdigit():
+        existing = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE facility_id = :fid", {"fid": int(entity_id)})
+        if existing:
+            lookup_id = str(existing["id"])
     if not existing:
         raise ServiceError(404, f"{entity_type} #{entity_id} not found.")
+
+    if is_uuid_table:
+        now_ts = _now_iso()
+        clean_reason = (reason or "Soft-deleted by Vendor Admin").strip()[:500]
+        if table == "water_sources":
+            active_trips = tenant_db.fetch_one(
+                "SELECT COUNT(*) AS c FROM dispatch_trips WHERE source_id = :sid AND status IN ('loading', 'in_transit')",
+                {"sid": str(lookup_id)},
+            )
+            if _to_int((active_trips or {}).get("c"), 0) > 0:
+                raise ServiceError(409, "Cannot soft-delete water source with active loading/in-transit trips.")
+            tenant_db.execute(
+                "UPDATE water_sources SET deleted_at = :ts, approval_status = 'suspended', updated_at = :ts WHERE id = :id",
+                {"ts": now_ts, "id": str(lookup_id)},
+            )
+        else:
+            if existing.get("facility_id") is not None:
+                signed_wb = tenant_db.fetch_one(
+                    "SELECT COUNT(*) AS c FROM waybill_trip_logs WHERE facility_id = :fid AND receiver_sign_status = 'Signed' AND deleted_at IS NULL",
+                    {"fid": int(existing["facility_id"])},
+                )
+                if _to_int((signed_wb or {}).get("c"), 0) > 0:
+                    raise ServiceError(409, "Cannot soft-delete Beneficiary HF referenced by signed waybills.")
+            tenant_db.execute(
+                "UPDATE beneficiaries_hf SET deleted_at = :ts, status = 'inactive', updated_at = :ts WHERE id = :id",
+                {"ts": now_ts, "id": str(lookup_id)},
+            )
+            if existing.get("facility_id") is not None:
+                tenant_db.execute(
+                    "UPDATE health_facilities SET deleted_at = :ts, is_active = :act WHERE id = :fid",
+                    {"ts": now_ts, "act": False if tenant_db.is_sqlalchemy else 0, "fid": int(existing["facility_id"])},
+                )
+                tenant_db.execute(
+                    "UPDATE budget_lines SET deleted_at = :ts WHERE facility_id = :fid AND deleted_at IS NULL",
+                    {"ts": now_ts, "fid": int(existing["facility_id"])},
+                )
+        after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": str(lookup_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type=entity_type,
+            entity_id=str(lookup_id),
+            version_before=1,
+            version_after=2,
+            reason=f"[SOFT-DELETE] {clean_reason}",
+            before_obj=dict(existing),
+            after_obj=after,
+            actor=actor,
+        )
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after, "amendment": amend}
 
     # Referential integrity guards: block deletion if referenced by posted invoices or signed waybills
     if entity_type == "facility":
@@ -3110,6 +3177,21 @@ def soft_delete_workbook_entity(
                 subcontractor_id=existing.get("subcontractor_id"),
             )
 
+    if entity_type == "facility":
+        tenant_db.execute(
+            "UPDATE budget_lines SET deleted_at = :ts, deleted_by = :by, delete_reason = :reason WHERE facility_id = :fid AND deleted_at IS NULL",
+            {"ts": now_ts, "by": actor_email, "reason": clean_reason, "fid": int(entity_id)},
+        )
+        tenant_db.execute(
+            "UPDATE beneficiaries_hf SET deleted_at = :ts, status = 'inactive' WHERE facility_id = :fid AND deleted_at IS NULL",
+            {"ts": now_ts, "fid": int(entity_id)},
+        )
+    elif entity_type == "budget_line" and existing.get("facility_id"):
+        tenant_db.execute(
+            "UPDATE health_facilities SET is_active = :act WHERE id = :fid",
+            {"act": False if tenant_db.is_sqlalchemy else 0, "fid": int(existing["facility_id"])},
+        )
+
     after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
     amend = _record_entity_amendment(
         tenant_db,
@@ -3122,7 +3204,8 @@ def soft_delete_workbook_entity(
         after_obj=after,
         actor=actor,
     )
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     return {"entity": after, "amendment": amend}
 
 
@@ -3131,7 +3214,8 @@ def restore_workbook_entity(
     actor: Mapping[str, Any],
     *,
     entity_type: str,
-    entity_id: int,
+    entity_id: Any,
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -3143,16 +3227,63 @@ def restore_workbook_entity(
         "budget_line": "budget_lines",
         "subcontractor_rate_line": "subcontractor_rate_lines",
         "waybill": "waybill_trip_logs",
+        "waybill_trip_log": "waybill_trip_logs",
         "daily_delivery": "daily_deliveries",
+        "beneficiary_hf": "beneficiaries_hf",
+        "water_source": "water_sources",
     }
     table = table_map.get(entity_type)
     if not table:
         raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
 
-    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)})
+    is_uuid_table = table in ("beneficiaries_hf", "water_sources")
+    lookup_id: Any = str(entity_id) if is_uuid_table else int(entity_id)
+    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": lookup_id})
+    if not existing and table == "beneficiaries_hf" and str(entity_id).isdigit():
+        existing = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE facility_id = :fid", {"fid": int(entity_id)})
+        if existing:
+            lookup_id = str(existing["id"])
     if not existing:
         raise ServiceError(404, f"{entity_type} #{entity_id} not found.")
-    if entity_type in ("daily_delivery", "waybill") and existing.get("delivery_date"):
+
+    if is_uuid_table:
+        now_ts = _now_iso()
+        if table == "water_sources":
+            tenant_db.execute(
+                "UPDATE water_sources SET deleted_at = NULL, approval_status = 'pending_test', updated_at = :ts WHERE id = :id",
+                {"ts": now_ts, "id": str(lookup_id)},
+            )
+        else:
+            tenant_db.execute(
+                "UPDATE beneficiaries_hf SET deleted_at = NULL, status = 'active', updated_at = :ts WHERE id = :id",
+                {"ts": now_ts, "id": str(lookup_id)},
+            )
+            if existing.get("facility_id") is not None:
+                tenant_db.execute(
+                    "UPDATE health_facilities SET deleted_at = NULL, is_active = :act WHERE id = :fid",
+                    {"act": True if tenant_db.is_sqlalchemy else 1, "fid": int(existing["facility_id"])},
+                )
+                tenant_db.execute(
+                    "UPDATE budget_lines SET deleted_at = NULL, deleted_by = NULL, delete_reason = NULL WHERE facility_id = :fid",
+                    {"fid": int(existing["facility_id"])},
+                )
+        after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": str(lookup_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type=entity_type,
+            entity_id=str(lookup_id),
+            version_before=1,
+            version_after=2,
+            reason="[RESTORE] Restored soft-deleted record",
+            before_obj=dict(existing),
+            after_obj=after,
+            actor=actor,
+        )
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after, "amendment": amend}
+
+    if entity_type in ("daily_delivery", "waybill", "waybill_trip_log") and existing.get("delivery_date"):
         dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
 
     cur_ver = _to_int(existing.get("version"), 1)
@@ -3166,6 +3297,14 @@ def restore_workbook_entity(
             """,
             {"id": int(entity_id), "active": True if tenant_db.is_sqlalchemy else 1, "ver": next_ver},
         )
+        tenant_db.execute(
+            "UPDATE budget_lines SET deleted_at = NULL, deleted_by = NULL, delete_reason = NULL WHERE facility_id = :fid",
+            {"fid": int(entity_id)},
+        )
+        tenant_db.execute(
+            "UPDATE beneficiaries_hf SET deleted_at = NULL, status = 'active' WHERE facility_id = :fid",
+            {"fid": int(entity_id)},
+        )
     else:
         tenant_db.execute(
             f"""
@@ -3175,6 +3314,11 @@ def restore_workbook_entity(
             """,
             {"id": int(entity_id), "ver": next_ver},
         )
+        if entity_type == "budget_line" and existing.get("facility_id"):
+            tenant_db.execute(
+                "UPDATE health_facilities SET deleted_at = NULL, is_active = :act WHERE id = :fid",
+                {"act": True if tenant_db.is_sqlalchemy else 1, "fid": int(existing["facility_id"])},
+            )
     if entity_type == "daily_delivery":
         try:
             tenant_db.execute(
@@ -3205,8 +3349,148 @@ def restore_workbook_entity(
         after_obj=after,
         actor=actor,
     )
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     return {"entity": after, "amendment": amend}
+
+
+def batch_save_workbook_changes(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Atomically persists spreadsheet edits, soft-deletes, and restores in ONE DB transaction.
+    Rolls back completely if any edit violates RBAC, period locks, or 409 integrity guards.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    counts = {
+        "budget_updated": 0,
+        "rates_updated": 0,
+        "deliveries_upserted": 0,
+        "soft_deleted": 0,
+        "restored": 0,
+    }
+    try:
+        for bu in payload.get("budget_updates") or []:
+            bl_id = bu.get("id")
+            fac_id = bu.get("facility_id")
+            if bl_id is None and fac_id is not None:
+                found = tenant_db.fetch_one(
+                    "SELECT id FROM budget_lines WHERE facility_id = :fid AND deleted_at IS NULL LIMIT 1",
+                    {"fid": int(fac_id)},
+                )
+                if found:
+                    bl_id = int(found["id"])
+            if bl_id is not None:
+                update_v9_budget_line(tenant_db, actor, int(bl_id), bu, autocommit=False)
+            else:
+                create_v9_budget_line(tenant_db, actor, {**dict(bu), "tenant_id": tenant_id}, autocommit=False)
+            counts["budget_updated"] += 1
+
+        for ru in payload.get("rate_updates") or []:
+            rl_id = ru.get("id")
+            upsert_v1_rate_line(
+                tenant_db,
+                actor,
+                {**dict(ru), "tenant_id": tenant_id},
+                line_id=int(rl_id) if rl_id is not None else None,
+                autocommit=False,
+            )
+            counts["rates_updated"] += 1
+
+        for du in payload.get("delivery_updates") or []:
+            if role not in ("vendor_admin", "subcontractor_portal"):
+                raise ServiceError(403, f"Role '{role}' cannot edit Daily Delivery Log cells.")
+            dt_str = str(du.get("delivery_date") or "")[:10]
+            if not dt_str:
+                continue
+            dc_svc.assert_period_open(tenant_db, dt_str[:7])
+            fid = int(du["facility_id"])
+            qty = int(round(float(du.get("qty_liters") or 0)))
+            if qty < 0:
+                raise ServiceError(400, "Delivery quantity cannot be negative.")
+            existing_d = tenant_db.fetch_one(
+                "SELECT id FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+                {"fid": fid, "dt": dt_str},
+            )
+            if existing_d:
+                tenant_db.execute(
+                    "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3 WHERE id = :id",
+                    {"q": qty, "m3": round(qty / 1000.0, 3), "id": existing_d["id"]},
+                )
+            else:
+                fac_row = tenant_db.fetch_one("SELECT client_id FROM health_facilities WHERE id = :fid", {"fid": fid}) or {}
+                cid = fac_row.get("client_id") or resolve_or_create_client(tenant_db, tenant_id=tenant_id, autocommit=False)
+                tenant_db.execute(
+                    """
+                    INSERT INTO daily_deliveries (
+                        client_id, facility_id, subcontractor_id, delivery_date,
+                        planned_m3, delivered_m3, qty_liters, trip_count,
+                        waybill_no, tanker_clean, pod_signed, status
+                    ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, :trips, :wb, :cln, :pod, 'Pending')
+                    """,
+                    {
+                        "cid": cid,
+                        "fid": fid,
+                        "sid": du.get("subcontractor_id"),
+                        "dt": dt_str,
+                        "m3": round(qty / 1000.0, 3),
+                        "q": qty,
+                        "trips": 1 if qty > 0 else 0,
+                        "wb": f"WB-{dt_str.replace('-', '')}-F{fid}",
+                        "cln": True if tenant_db.is_sqlalchemy else 1,
+                        "pod": False if tenant_db.is_sqlalchemy else 0,
+                    },
+                )
+            counts["deliveries_upserted"] += 1
+
+        for sd in payload.get("soft_deletes") or []:
+            soft_delete_workbook_entity(
+                tenant_db,
+                actor,
+                entity_type=str(sd["entity_type"]),
+                entity_id=sd["entity_id"],
+                reason=str(sd.get("reason") or "Soft-deleted from Workbook Control Panel"),
+                autocommit=False,
+            )
+            counts["soft_deleted"] += 1
+
+        for rs in payload.get("restores") or []:
+            restore_workbook_entity(
+                tenant_db,
+                actor,
+                entity_type=str(rs["entity_type"]),
+                entity_id=rs["entity_id"],
+                autocommit=False,
+            )
+            counts["restored"] += 1
+
+        tenant_db.commit()
+    except Exception:
+        tenant_db.rollback()
+        raise
+
+    bl_tot = tenant_db.fetch_one(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(total_period_cost_usd), 0) AS usd, COALESCE(SUM(total_liters), 0) AS liters FROM budget_lines WHERE deleted_at IS NULL"
+    ) or {}
+    dl_tot = tenant_db.fetch_one(
+        "SELECT COALESCE(SUM(qty_liters), 0) AS liters FROM daily_deliveries WHERE deleted_at IS NULL"
+    ) or {}
+    return {
+        "saved": True,
+        "synced_at": _now_iso(),
+        "counts": counts,
+        "totals": {
+            "active_budget_lines": _to_int(bl_tot.get("cnt"), 0),
+            "contracted_budget_usd": round(_to_float(bl_tot.get("usd"), 0.0), 2),
+            "contracted_liters": _to_int(bl_tot.get("liters"), 0),
+            "delivered_liters": _to_int(dl_tot.get("liters"), 0),
+        },
+    }
 
 
 def get_workbook_entity_history(

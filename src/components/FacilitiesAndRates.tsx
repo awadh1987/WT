@@ -20,6 +20,7 @@ import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 import {
   AmendFieldSpec,
   RestoreRowButton,
@@ -208,6 +209,7 @@ export function FacilitiesAndRates({
           setV1RateLines((prev) => [...prev, created]);
           setV1FacName('');
           setShowAddV1Form(false);
+          notifyWorkspaceMutated(['rate_lines', 'facilities'], 'FacilitiesAndRates');
         },
         {
           label: t('feedback.saving'),

@@ -33,6 +33,7 @@ import {
 } from '../utils/chartActionState';
 import { ChartActionShell } from './ui/ChartActionShell';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -174,6 +175,7 @@ export function PeriodicReports({
           ...prev,
           [periodKey]: { status: currentlyClosed ? 'open' : 'closed', closed_by: 'vendor_admin' },
         }));
+        notifyWorkspaceMutated(['deliveries', 'accounting_gl'], 'PeriodicReports');
       }
     } catch {
       // Local preview state toggle

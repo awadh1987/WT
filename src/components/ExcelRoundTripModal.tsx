@@ -31,6 +31,7 @@ import { normalizeWtsRole } from '../utils/wtsFivePortal';
 import { createIdempotencyKey } from '../hooks/useAsyncLock';
 import { useI18n } from '../i18n/I18nContext';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 
 export function cleanBidiBannerText(text: string): string {
   return text.trim().replace(/^\.+\s*|\s*\.+$/g, '');
@@ -320,6 +321,7 @@ export function ExcelRoundTripModal({
           if (onGlobalSyncRefresh) {
             await Promise.resolve(onGlobalSyncRefresh());
           }
+          notifyWorkspaceMutated(['all'], 'ExcelRoundTripModal');
           setProgress(t('hub.progressDone'), 100);
         },
         {
@@ -478,11 +480,10 @@ export function ExcelRoundTripModal({
             role="tab"
             aria-selected={activeTab === 'import'}
             onClick={() => setActiveTab('import')}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-t-md border-t border-x transition-colors ${
-              activeTab === 'import'
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-t-md border-t border-x transition-colors ${activeTab === 'import'
                 ? 'bg-[#0F172A] text-sky-300 border-slate-700 -mb-px'
                 : 'text-slate-400 border-transparent hover:text-slate-200'
-            }`}
+              }`}
           >
             <Upload className="w-3.5 h-3.5" aria-hidden="true" />
             {t('hub.tabImport')}
@@ -492,11 +493,10 @@ export function ExcelRoundTripModal({
             role="tab"
             aria-selected={activeTab === 'export'}
             onClick={() => setActiveTab('export')}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-t-md border-t border-x transition-colors ${
-              activeTab === 'export'
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-t-md border-t border-x transition-colors ${activeTab === 'export'
                 ? 'bg-[#0F172A] text-emerald-300 border-slate-700 -mb-px'
                 : 'text-slate-400 border-transparent hover:text-slate-200'
-            }`}
+              }`}
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
             {t('hub.tabExport')}
@@ -742,46 +742,46 @@ export function ExcelRoundTripModal({
               {(effectiveRole === 'vendor_admin' ||
                 effectiveRole === 'client_portal' ||
                 effectiveRole === 'subcontractor_portal') && (
-                <div className="rounded-lg border border-sky-800/60 bg-sky-950/25 p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-sky-200 font-semibold">
-                    <FileSpreadsheet className="w-4 h-4" aria-hidden="true" />
-                    <span>{t('excel.canonicalExportTitle')}</span>
+                  <div className="rounded-lg border border-sky-800/60 bg-sky-950/25 p-4 space-y-3">
+                    <div className="flex items-center gap-2 text-sky-200 font-semibold">
+                      <FileSpreadsheet className="w-4 h-4" aria-hidden="true" />
+                      <span>{t('excel.canonicalExportTitle')}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">{t('excel.canonicalExportDesc')}</p>
+                    <div className="flex flex-wrap gap-2">
+                      {(effectiveRole === 'vendor_admin' || effectiveRole === 'client_portal') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleExportXlsx('client')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-[#1B54B2] hover:bg-[#174899]"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          {t('excel.exportClientCanonical')} (.xlsx)
+                        </button>
+                      )}
+                      {(effectiveRole === 'vendor_admin' || effectiveRole === 'subcontractor_portal') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleExportXlsx('subcontractor')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-amber-700 hover:bg-amber-600"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          {t('excel.exportSubCanonical')} (.xlsx)
+                        </button>
+                      )}
+                      {effectiveRole === 'vendor_admin' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleExportXlsx('full')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-600"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          {t('excel.exportFullCanonical')} (.xlsx)
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <p className="text-[11px] text-slate-400">{t('excel.canonicalExportDesc')}</p>
-                  <div className="flex flex-wrap gap-2">
-                    {(effectiveRole === 'vendor_admin' || effectiveRole === 'client_portal') && (
-                      <button
-                        type="button"
-                        onClick={() => void handleExportXlsx('client')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-[#1B54B2] hover:bg-[#174899]"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        {t('excel.exportClientCanonical')} (.xlsx)
-                      </button>
-                    )}
-                    {(effectiveRole === 'vendor_admin' || effectiveRole === 'subcontractor_portal') && (
-                      <button
-                        type="button"
-                        onClick={() => void handleExportXlsx('subcontractor')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-amber-700 hover:bg-amber-600"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        {t('excel.exportSubCanonical')} (.xlsx)
-                      </button>
-                    )}
-                    {effectiveRole === 'vendor_admin' && (
-                      <button
-                        type="button"
-                        onClick={() => void handleExportXlsx('full')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-600"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        {t('excel.exportFullCanonical')} (.xlsx)
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
+                )}
 
               {/* 2. Arabic-Safe UTF-8 BOM CSV & Branded Print-Ready PDF */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -205,6 +205,11 @@ import {
   canVendorSignIn,
   createVendorOnboardingRequest,
 } from './utils/vendorOnboarding';
+import {
+  WorkspaceSyncDomain,
+  notifyWorkspaceMutated,
+  subscribeWorkspaceSync,
+} from './utils/workspaceSync';
 
 type PortalTab =
   | 'control-plane'
@@ -1294,6 +1299,22 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authSession, hostKey, hydrationTick]);
 
+  // Global real-time cross-screen & cross-tab workspaceSync subscriber
+  useEffect(() => {
+    if (!authSession || hostKey === 'root') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = subscribeWorkspaceSync(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setHydrationTick((n) => n + 1);
+      }, 150);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [authSession, hostKey]);
+
   // Load active platform announcements targeted to this tenant once authenticated
   useEffect(() => {
     if (!authSession || hostKey === 'root') {
@@ -2218,6 +2239,24 @@ export default function App() {
       ...cur,
       facilities: cur.facilities.map((f) => (f.id === facilityId ? { ...f, ...cleanPatch } : f)),
     }));
+    notifyWorkspaceMutated(['facilities', 'budget_lines'], 'App.handleUpdateFacility');
+  }
+
+  function inferSyncDomainsFromUrl(url: string): WorkspaceSyncDomain[] {
+    const lower = url.toLowerCase();
+    if (lower.includes('/clients')) return ['clients', 'budget_lines'];
+    if (lower.includes('/subcontractors') || lower.includes('subcontractor-rate'))
+      return ['subcontractors', 'rate_lines'];
+    if (lower.includes('/beneficiaries') || lower.includes('/facilities') || lower.includes('budget-lines'))
+      return ['facilities', 'beneficiaries', 'budget_lines'];
+    if (lower.includes('/water-sources') || lower.includes('/water-quality-tests'))
+      return ['water_sources'];
+    if (lower.includes('/deliveries') || lower.includes('/dispatch-trips') || lower.includes('/waybills'))
+      return ['deliveries', 'waybills'];
+    if (lower.includes('/invoices') || lower.includes('/payments') || lower.includes('/settlement'))
+      return ['invoices', 'accounting_gl'];
+    if (lower.includes('/users') || lower.includes('/invites')) return ['users'];
+    return ['all'];
   }
 
   async function persistTenantMutation<T = Record<string, unknown>>(
@@ -2249,6 +2288,7 @@ export default function App() {
       setGateAlert(msg);
       throw new Error(msg);
     }
+    notifyWorkspaceMutated(inferSyncDomainsFromUrl(url), 'App.persistTenantMutation');
     const text = await res.text();
     if (!text) return null;
     try {
@@ -5225,6 +5265,7 @@ export default function App() {
                     r.id === rateId ? { ...r, ...patch } : r,
                   ),
                 }));
+                notifyWorkspaceMutated(['rate_lines'], 'App.onUpdateSubRate');
               }}
               onOpenControlPanel={
                 activeRole === 'vendor_admin'
@@ -5232,6 +5273,7 @@ export default function App() {
                   : undefined
               }
               onOpenSyncHub={() => setExcelModalOpen(true)}
+              onRefreshWorkspace={() => setHydrationTick((n) => n + 1)}
             />
           )}
 
