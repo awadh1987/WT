@@ -405,19 +405,24 @@ def universal_import_file(
     column_overrides: Optional[dict[str, dict[str, str]]] = None,
     client_id: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
+    import_mode: str = "merge_update",
 ) -> dict[str, Any]:
     """
-    Universal atomic import for ANY .xlsx or .csv file:
-    - Imports matched sheets & columns in dependency order inside ONE transaction
-    - Safely skips unmatched sheets and extra unmatched columns
-    - Auto-resolves/creates Client & Subcontractor bindings (zero orphaned rows)
-    - Enforces RBAC, locked LTA rates, Client-Approval Gate on water sources, and negative-value guards
+    Universal atomic import for ANY .xlsx or .csv file supporting 3 explicit modes:
+    - merge_update (default): Update matched rows + insert new rows; keep untouched rows.
+    - append_only: Insert only unmatched new rows; never modify existing rows.
+    - clean_replace (vendor_admin only): Auto-snapshot first, soft-archive existing
+      unlocked/unverified rows on selected target sheets, then atomically load clean rows.
+    Always captures an automatic restore snapshot before mutating sheets.
     """
     from auth import normalize_role
     import excel_service as excel_svc
     import workbooks_service as wb_svc
 
     wb_svc.ensure_workbooks_schema(tenant_db)
+    mode = str(import_mode or "merge_update").strip().lower()
+    if mode not in ("merge_update", "append_only", "clean_replace"):
+        raise ServiceError(400, f"Unsupported import_mode '{mode}'. Use merge_update, append_only, or clean_replace.")
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
@@ -454,8 +459,40 @@ def universal_import_file(
     per_sheet: list[dict[str, Any]] = []
     resolved_client_id = client_id
     resolved_sub_id = subcontractor_id
+    snapshot_id: Optional[str] = None
+    cleaned_summary: dict[str, dict[str, Any]] = {}
+
+    if mode == "clean_replace" and role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin may run Clean & Replace import.")
 
     try:
+        # Always capture an automatic restore snapshot before mutating workspace sheets!
+        target_sheet_keys = [w["target_entity"] for w in work_items]
+        if target_sheet_keys:
+            snap = wb_svc.create_workbook_snapshot(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                trigger_action=f"universal_import:{mode}",
+                target_sheets=target_sheet_keys,
+                autocommit=False,
+            )
+            snapshot_id = snap["id"]
+
+        # Mode 3: clean_replace -> safely soft-archive unlocked/open-period rows on selected target sheets first
+        if mode == "clean_replace":
+            for tkey in list(dict.fromkeys(target_sheet_keys)):
+                if tkey in wb_svc.CLEANABLE_SHEETS:
+                    cleaned_summary[tkey] = wb_svc.clean_workbook_sheet(
+                        tenant_db,
+                        tenant_id=tenant_id,
+                        actor=actor,
+                        sheet_key=tkey,
+                        reason=f"Clean & Replace import ({filename})",
+                        create_snapshot=False,
+                        autocommit=False,
+                    )
+
         # Auto-resolve Client & Subcontractor if needed
         if any(w["target_entity"] in ("beneficiaries_hf", "budget_breakdown", "daily_delivery_log") for w in work_items):
             if role == "client_portal" and actor.get("client_id"):
@@ -506,7 +543,10 @@ def universal_import_file(
 
             imp_cnt = 0
             upd_cnt = 0
+            skipped_existing = 0
             flags: list[str] = []
+            if target in cleaned_summary and cleaned_summary[target].get("protected_count", 0) > 0:
+                flags.extend(cleaned_summary[target].get("protected_reasons") or [])
 
             if target == "beneficiaries_hf":
                 for r in data_rows:
@@ -523,6 +563,8 @@ def universal_import_file(
                         tenant_db.fetch_one("SELECT id FROM beneficiaries_hf WHERE upper(hf_code) = :c AND deleted_at IS NULL", {"c": hf_code})
                         if hf_code else None
                     )
+                    if not existing and hf_name:
+                        existing = tenant_db.fetch_one("SELECT id FROM beneficiaries_hf WHERE lower(hf_name) = lower(:n) AND deleted_at IS NULL", {"n": hf_name})
                     payload = {
                         "client_id": resolved_client_id,
                         "hf_code": hf_code or None,
@@ -538,6 +580,9 @@ def universal_import_file(
                         "storage_tank_capacity_l": max(0, tank),
                     }
                     if existing:
+                        if mode == "append_only":
+                            skipped_existing += 1
+                            continue
                         wb_svc.update_beneficiary_hf(tenant_db, tenant_id=tenant_id, actor=actor, beneficiary_hf_id=str(existing["id"]), payload=payload, autocommit=False)
                         upd_cnt += 1
                     else:
@@ -559,6 +604,9 @@ def universal_import_file(
                     is_bak = excel_svc._parse_yes_no_flag(_val(r, "is_backup"), default=False)
                     existing = tenant_db.fetch_one("SELECT id FROM water_sources WHERE upper(code) = :c AND deleted_at IS NULL", {"c": code})
                     if existing:
+                        if mode == "append_only":
+                            skipped_existing += 1
+                            continue
                         tenant_db.execute(
                             """
                             UPDATE water_sources
@@ -626,6 +674,9 @@ def universal_import_file(
                         {"fn": fname},
                     )
                     if existing_bl:
+                        if mode == "append_only":
+                            skipped_existing += 1
+                            continue
                         wb_svc.update_v9_budget_line(tenant_db, actor, int(existing_bl["id"]), payload_bl, autocommit=False)
                         upd_cnt += 1
                     else:
@@ -668,6 +719,9 @@ def universal_import_file(
                         "km_pumpy": kmp,
                     }
                     if existing_sr:
+                        if mode == "append_only":
+                            skipped_existing += 1
+                            continue
                         wb_svc.upsert_v1_rate_line(tenant_db, actor, payload_sr, line_id=int(existing_sr["id"]), autocommit=False)
                         upd_cnt += 1
                     else:
@@ -675,6 +729,7 @@ def universal_import_file(
                         imp_cnt += 1
 
             elif target in ("waybill_trip_log", "daily_delivery_log"):
+                closed_periods = wb_svc._get_closed_periods(tenant_db)
                 facs = tenant_db.fetch_all("SELECT id, name FROM health_facilities WHERE deleted_at IS NULL")
                 by_name = {str(f["name"]).strip().lower(): int(f["id"]) for f in facs}
                 for idx_r, r in enumerate(data_rows, start=1):
@@ -685,18 +740,33 @@ def universal_import_file(
                         raise ServiceError(400, f"Sheet '{sname}': negative liters ({qty}).")
                     if not dt_raw or qty == 0:
                         continue
+                    if dt_raw[:7] in closed_periods:
+                        flags.append(f"Row {idx_r} ({dt_raw}) skipped: accounting period {dt_raw[:7]} is closed.")
+                        continue
                     fid = by_name.get(fname.lower())
                     if fid is None and facs:
                         fid = int(facs[0]["id"])
                     if fid is None:
                         continue
                     if target == "waybill_trip_log":
+                        wb_no = _val(r, "waybill_dn_no") or f"WB-UNI-{idx_r}"
+                        existing_wb = tenant_db.fetch_one(
+                            "SELECT id, receiver_locked, receiver_sign_status FROM waybill_trip_logs WHERE lower(waybill_dn_no) = lower(:w) AND deleted_at IS NULL LIMIT 1",
+                            {"w": wb_no},
+                        )
+                        if existing_wb:
+                            if mode == "append_only":
+                                skipped_existing += 1
+                                continue
+                            if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
+                                flags.append(f"Waybill '{wb_no}' skipped: signed POD is locked.")
+                                continue
                         wb_svc.create_waybill_trip_log(
                             tenant_db,
                             actor,
                             {
                                 "delivery_date": dt_raw,
-                                "waybill_dn_no": _val(r, "waybill_dn_no") or f"WB-UNI-{idx_r}",
+                                "waybill_dn_no": wb_no,
                                 "facility_id": fid,
                                 "facility_name": fname or f"Facility #{fid}",
                                 "subcontractor_id": resolved_sub_id,
@@ -712,29 +782,48 @@ def universal_import_file(
                         )
                         imp_cnt += 1
                     else:
-                        tenant_db.execute(
-                            """
-                            INSERT INTO daily_deliveries (
-                                client_id, facility_id, subcontractor_id, delivery_date,
-                                planned_m3, delivered_m3, qty_liters, trip_count,
-                                waybill_no, tanker_clean, pod_signed, status
-                            ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, 1, :wb, :cln, :pod, 'Pending')
-                            """,
-                            {
-                                "cid": resolved_client_id, "fid": fid, "sid": resolved_sub_id,
-                                "dt": dt_raw, "m3": round(qty / 1000.0, 3), "q": qty,
-                                "wb": f"DL-{dt_raw}-F{fid}",
-                                "cln": True if tenant_db.is_sqlalchemy else 1,
-                                "pod": False if tenant_db.is_sqlalchemy else 0,
-                            },
+                        existing_dl = tenant_db.fetch_one(
+                            "SELECT id, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+                            {"fid": fid, "dt": dt_raw},
                         )
-                        imp_cnt += 1
+                        if existing_dl:
+                            if mode == "append_only":
+                                skipped_existing += 1
+                                continue
+                            st = str(existing_dl.get("status") or "").lower()
+                            if bool(existing_dl.get("pod_signed")) or st in ("verified", "invoiced", "settled"):
+                                flags.append(f"Delivery ({dt_raw}, facility #{fid}) skipped: signed/verified.")
+                                continue
+                            tenant_db.execute(
+                                "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :tc WHERE id = :id",
+                                {"q": qty, "m3": round(qty / 1000.0, 3), "tc": max(1, (qty + 9999) // 10000), "id": existing_dl["id"]},
+                            )
+                            upd_cnt += 1
+                        else:
+                            tenant_db.execute(
+                                """
+                                INSERT INTO daily_deliveries (
+                                    client_id, facility_id, subcontractor_id, delivery_date,
+                                    planned_m3, delivered_m3, qty_liters, trip_count,
+                                    waybill_no, tanker_clean, pod_signed, status
+                                ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, 1, :wb, :cln, :pod, 'Pending')
+                                """,
+                                {
+                                    "cid": resolved_client_id, "fid": fid, "sid": resolved_sub_id,
+                                    "dt": dt_raw, "m3": round(qty / 1000.0, 3), "q": qty,
+                                    "wb": f"DL-{dt_raw}-F{fid}",
+                                    "cln": True if tenant_db.is_sqlalchemy else 1,
+                                    "pod": False if tenant_db.is_sqlalchemy else 0,
+                                },
+                            )
+                            imp_cnt += 1
 
             per_sheet.append({
                 "sheet_name": sname,
                 "target_entity": target,
                 "imported": imp_cnt,
                 "updated": upd_cnt,
+                "skipped_existing": skipped_existing,
                 "ignored_columns": item["ignored_columns"],
                 "variance_flags": flags,
                 "status": "Applied",
@@ -766,6 +855,9 @@ def universal_import_file(
         "format": fmt,
         "encoding": encoding,
         "delimiter": delimiter,
+        "import_mode": mode,
+        "snapshot_id": snapshot_id,
+        "cleaned_summary": cleaned_summary,
         "atomic": True,
         "resolved_client_id": resolved_client_id,
         "resolved_subcontractor_id": resolved_sub_id,

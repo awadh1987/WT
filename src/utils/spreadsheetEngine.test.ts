@@ -17,10 +17,12 @@ import {
   computeSelectionStats,
   countDirtyDraftOperations,
   createInitialHistory,
+  executeWithAbortTimeout,
   findMatchingCells,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
+  resolveLiveCellNumericOrString,
   serializeSelectionToTsv,
   undoSpreadsheetHistory,
 } from './spreadsheetEngine';
@@ -307,4 +309,74 @@ test('spreadsheetEngine multi-cell TSV Paste, Copy TSV, Fill Down, Find & Replac
   assert.equal(stats.avg, 200);
   assert.equal(stats.min, 100);
   assert.equal(stats.max, 300);
+});
+
+test('resolveLiveCellNumericOrString recomputes bottom status bar stats immediately on clear/edit (never stale)', () => {
+  const target = { sheet: 'daily_log' as const, rowId: '1', field: '2026-12-10', isoDate: '2026-12-10' };
+  const liveMap = new Map<string, number>([['1|2026-12-10', 126310]]);
+  let draft = createInitialHistory().present;
+
+  // Before clear -> live stats reflect 126,310
+  const beforeVal = resolveLiveCellNumericOrString(target, 126310, draft, liveMap);
+  assert.equal(computeSelectionStats([beforeVal]).sum, 126310);
+
+  // After clear (sets cellDrafts to 0) -> stats immediately drop to 0 (NEVER stale 126,310!)
+  draft = applyClearCellsToDraft(draft, [target], ADMIN_PERMS);
+  const afterClearVal = resolveLiveCellNumericOrString(target, 126310, draft, liveMap);
+  assert.equal(afterClearVal, 0);
+  const statsAfter = computeSelectionStats([afterClearVal]);
+  assert.equal(statsAfter.sum, 0);
+  assert.equal(statsAfter.avg, 0);
+  assert.equal(statsAfter.min, 0);
+  assert.equal(statsAfter.max, 0);
+  assert.equal(statsAfter.numericCount, 1);
+});
+
+test('executeWithAbortTimeout resets isSaving via finally on timeout, error, and manual cancel', async () => {
+  let saving = false;
+
+  // 1. Timeout triggers abort + guaranteed finally reset
+  await assert.rejects(
+    executeWithAbortTimeout(
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+      {
+        timeoutMs: 30,
+        onStart: () => {
+          saving = true;
+        },
+        onFinally: () => {
+          saving = false;
+        },
+      },
+    ),
+    /timed out/i,
+  );
+  assert.equal(saving, false, 'isSaving must ALWAYS reset after timeout');
+
+  // 2. Manual cancel triggers clean reset
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort(), 10);
+  await assert.rejects(
+    executeWithAbortTimeout(
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('cancelled')));
+        }),
+      {
+        timeoutMs: 5000,
+        externalController: ctrl,
+        onStart: () => {
+          saving = true;
+        },
+        onFinally: () => {
+          saving = false;
+        },
+      },
+    ),
+    /cancelled/i,
+  );
+  assert.equal(saving, false, 'isSaving must ALWAYS reset after manual cancel');
 });

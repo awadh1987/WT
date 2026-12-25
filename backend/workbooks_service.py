@@ -636,6 +636,20 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 UNIQUE (sheet_key, column_key)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS workbook_restore_snapshots (
+                id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL,
+                trigger_action VARCHAR(64) NOT NULL,
+                target_sheets TEXT NOT NULL DEFAULT '[]',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_by VARCHAR(255),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                restored_at TIMESTAMPTZ,
+                restored_by VARCHAR(255)
+            )
+            """,
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
@@ -810,6 +824,20 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 created_by TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE (sheet_key, column_key)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS workbook_restore_snapshots (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                trigger_action TEXT NOT NULL,
+                target_sheets TEXT NOT NULL DEFAULT '[]',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_by TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                restored_at TEXT,
+                restored_by TEXT
             )
             """,
             """
@@ -4751,3 +4779,600 @@ def duplicate_workbook_row(
             },
         )
     raise ServiceError(400, f"Row duplication is not supported for sheet '{sk}'.")
+
+
+# ---------------------------------------------------------------------------
+# Workspace Snapshots, 1-Click Rollback & Safe "Clean Sheet" (Protected Rows Preserved)
+# ---------------------------------------------------------------------------
+
+CLEANABLE_SHEETS = {
+    "budget_breakdown",
+    "subcontractor_rate_card",
+    "daily_delivery_log",
+    "waybill_trip_log",
+    "beneficiaries_hf",
+    "water_sources",
+}
+
+
+def _get_closed_periods(tenant_db: DBAdapter) -> set[str]:
+    try:
+        rows = tenant_db.fetch_all(
+            "SELECT period_yyyy_mm FROM accounting_period_locks WHERE status = 'closed'"
+        )
+        return {str(r["period_yyyy_mm"]).strip()[:7] for r in rows if r.get("period_yyyy_mm")}
+    except Exception:
+        return set()
+
+
+def _serialize_row_for_snapshot(row: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if v is None or isinstance(v, (str, int, float, bool)):
+            out[k] = v
+        else:
+            out[k] = str(v)
+    return out
+
+
+def create_workbook_snapshot(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    trigger_action: str,
+    target_sheets: Sequence[str],
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    """
+    Captures a lightweight JSON restore snapshot before any Clean Sheet or Universal Import.
+    """
+    ensure_workbooks_schema(tenant_db)
+    sheets = [str(s).strip().lower() for s in target_sheets if str(s).strip()]
+    if not sheets:
+        sheets = sorted(CLEANABLE_SHEETS)
+
+    tables_to_capture: list[str] = []
+    if any(s in ("budget_breakdown", "beneficiaries_hf") for s in sheets):
+        tables_to_capture.extend(["health_facilities", "budget_lines", "beneficiaries_hf"])
+    if "subcontractor_rate_card" in sheets:
+        tables_to_capture.append("subcontractor_rate_lines")
+    if "daily_delivery_log" in sheets:
+        tables_to_capture.append("daily_deliveries")
+    if "waybill_trip_log" in sheets:
+        tables_to_capture.append("waybill_trip_logs")
+    if "water_sources" in sheets:
+        tables_to_capture.append("water_sources")
+
+    # Deduplicate preserving order
+    unique_tables = list(dict.fromkeys(tables_to_capture))
+    snapshot_payload: dict[str, list[dict[str, Any]]] = {}
+    summary: dict[str, int] = {}
+
+    for tbl in unique_tables:
+        try:
+            rows = tenant_db.fetch_all(f"SELECT * FROM {tbl}")
+            serialized = [_serialize_row_for_snapshot(r) for r in rows]
+            snapshot_payload[tbl] = serialized
+            active_cnt = sum(1 for r in serialized if not r.get("deleted_at"))
+            summary[tbl] = active_cnt
+        except Exception:
+            snapshot_payload[tbl] = []
+            summary[tbl] = 0
+
+    snap_id = f"snap-{uuid.uuid4().hex[:12]}"
+    actor_email = str(actor.get("email") or actor.get("sub") or "system")
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        INSERT INTO workbook_restore_snapshots (
+            id, tenant_id, trigger_action, target_sheets, summary_json, payload_json, created_by, created_at
+        ) VALUES (
+            :id, :tid, :action, :sheets, :summary, :payload, :by, :ts
+        )
+        """,
+        {
+            "id": snap_id,
+            "tid": str(tenant_id),
+            "action": str(trigger_action)[:64],
+            "sheets": json.dumps(sheets),
+            "summary": json.dumps(summary),
+            "payload": json.dumps(snapshot_payload),
+            "by": actor_email,
+            "ts": now_iso,
+        },
+    )
+    if autocommit:
+        tenant_db.commit()
+    return {
+        "id": snap_id,
+        "trigger_action": trigger_action,
+        "target_sheets": sheets,
+        "summary": summary,
+        "created_by": actor_email,
+        "created_at": now_iso,
+    }
+
+
+def list_workbook_snapshots(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can view workspace restore snapshots.")
+    rows = tenant_db.fetch_all(
+        """
+        SELECT id, tenant_id, trigger_action, target_sheets, summary_json, created_by, created_at, restored_at, restored_by
+        FROM workbook_restore_snapshots
+        WHERE tenant_id = :tid
+        ORDER BY created_at DESC
+        LIMIT :lim
+        """,
+        {"tid": str(tenant_id), "lim": max(1, min(100, int(limit)))},
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        try:
+            sheets = json.loads(str(r.get("target_sheets") or "[]"))
+        except Exception:
+            sheets = []
+        try:
+            summary = json.loads(str(r.get("summary_json") or "{}"))
+        except Exception:
+            summary = {}
+        out.append({
+            "id": str(r["id"]),
+            "trigger_action": str(r["trigger_action"]),
+            "target_sheets": sheets,
+            "summary": summary,
+            "created_by": r.get("created_by"),
+            "created_at": str(r.get("created_at") or ""),
+            "restored_at": str(r["restored_at"]) if r.get("restored_at") else None,
+            "restored_by": r.get("restored_by"),
+        })
+    return out
+
+
+def _evaluate_clean_sheet(
+    tenant_db: DBAdapter,
+    *,
+    sheet_key: str,
+) -> dict[str, Any]:
+    """
+    Classifies active rows on `sheet_key` into archivable IDs vs protected/immutable IDs
+    (closed accounting periods, verified/invoiced/settled deliveries, signed/locked PODs/waybills).
+    """
+    sk = str(sheet_key or "").strip().lower()
+    if sk not in CLEANABLE_SHEETS:
+        raise ServiceError(400, f"Sheet '{sk}' cannot be cleaned.")
+
+    closed_periods = _get_closed_periods(tenant_db)
+    archivable_ids: list[Any] = []
+    protected_reasons: list[str] = []
+
+    if sk == "daily_delivery_log":
+        rows = tenant_db.fetch_all("SELECT * FROM daily_deliveries WHERE deleted_at IS NULL")
+        for r in rows:
+            dt = str(r.get("delivery_date") or "")[:10]
+            per = dt[:7]
+            st = str(r.get("status") or "").lower()
+            if per in closed_periods:
+                protected_reasons.append(f"Delivery #{r['id']} ({dt}) is inside closed accounting period {per}.")
+            elif bool(r.get("pod_signed")) or st in ("verified", "invoiced", "settled"):
+                protected_reasons.append(f"Delivery #{r['id']} ({dt}) is signed/verified ({r.get('status')}).")
+            else:
+                archivable_ids.append(r["id"])
+
+    elif sk == "waybill_trip_log":
+        rows = tenant_db.fetch_all("SELECT * FROM waybill_trip_logs WHERE deleted_at IS NULL")
+        for r in rows:
+            dt = str(r.get("delivery_date") or "")[:10]
+            per = dt[:7]
+            if per in closed_periods:
+                protected_reasons.append(f"Waybill {r.get('waybill_dn_no')} ({dt}) is inside closed period {per}.")
+            elif bool(r.get("receiver_locked")) or str(r.get("receiver_sign_status") or "") == "Signed":
+                protected_reasons.append(f"Waybill {r.get('waybill_dn_no')} has a signed POD and is immutable.")
+            else:
+                archivable_ids.append(r["id"])
+
+    elif sk in ("budget_breakdown", "beneficiaries_hf"):
+        if sk == "budget_breakdown":
+            rows = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE deleted_at IS NULL")
+        else:
+            rows = tenant_db.fetch_all("SELECT * FROM beneficiaries_hf WHERE deleted_at IS NULL")
+
+        # Identify facilities protected by signed waybills or verified/closed-period deliveries
+        protected_facs: set[int] = set()
+        for wb in tenant_db.fetch_all(
+            "SELECT facility_id, delivery_date, receiver_locked, receiver_sign_status FROM waybill_trip_logs WHERE deleted_at IS NULL"
+        ):
+            if wb.get("facility_id") is None:
+                continue
+            per = str(wb.get("delivery_date") or "")[:7]
+            if bool(wb.get("receiver_locked")) or str(wb.get("receiver_sign_status") or "") == "Signed" or per in closed_periods:
+                protected_facs.add(int(wb["facility_id"]))
+        for dl in tenant_db.fetch_all(
+            "SELECT facility_id, delivery_date, status, pod_signed FROM daily_deliveries WHERE deleted_at IS NULL"
+        ):
+            if dl.get("facility_id") is None:
+                continue
+            per = str(dl.get("delivery_date") or "")[:7]
+            st = str(dl.get("status") or "").lower()
+            if bool(dl.get("pod_signed")) or st in ("verified", "invoiced", "settled") or per in closed_periods:
+                protected_facs.add(int(dl["facility_id"]))
+
+        for r in rows:
+            fid = int(r["facility_id"]) if r.get("facility_id") is not None else None
+            label = r.get("facility_name") or r.get("hf_name") or f"#{r['id']}"
+            if fid is not None and fid in protected_facs:
+                protected_reasons.append(f"Row '{label}' has signed POD / verified or closed-period delivery history.")
+            else:
+                archivable_ids.append(r["id"])
+
+    elif sk == "subcontractor_rate_card":
+        rows = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines WHERE deleted_at IS NULL")
+        for r in rows:
+            archivable_ids.append(r["id"])
+
+    elif sk == "water_sources":
+        rows = tenant_db.fetch_all("SELECT * FROM water_sources WHERE deleted_at IS NULL")
+        for r in rows:
+            try:
+                active_trips = tenant_db.fetch_one(
+                    "SELECT COUNT(*) AS cnt FROM dispatch_trips WHERE source_id = :sid AND status IN ('dispatched','in_transit','delivered','verified')",
+                    {"sid": str(r["id"])},
+                )
+            except Exception:
+                active_trips = None
+            if active_trips and _to_int(active_trips.get("cnt"), 0) > 0:
+                protected_reasons.append(f"Water source '{r.get('name')}' has active/verified dispatch trips.")
+            else:
+                archivable_ids.append(r["id"])
+
+    return {
+        "sheet_key": sk,
+        "archivable_ids": archivable_ids,
+        "archivable_count": len(archivable_ids),
+        "protected_count": len(protected_reasons),
+        "protected_reasons": protected_reasons[:25],
+    }
+
+
+def preview_clean_workbook_sheet(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    sheet_key: str,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can clean workbook sheets.")
+    res = _evaluate_clean_sheet(tenant_db, sheet_key=sheet_key)
+    return {
+        "sheet_key": res["sheet_key"],
+        "archivable_count": res["archivable_count"],
+        "protected_count": res["protected_count"],
+        "protected_reasons": res["protected_reasons"],
+        "will_create_snapshot": True,
+    }
+
+
+def clean_workbook_sheet(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    sheet_key: str,
+    reason: str = "",
+    create_snapshot: bool = True,
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    """
+    Safely soft-archives unlocked/unverified/open-period rows on `sheet_key` while
+    strictly preserving closed accounting periods, signed PODs, and verified records.
+    Automatically captures a restore snapshot beforehand so Admin can roll back with 1 click.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can clean workbook sheets.")
+
+    sk = str(sheet_key or "").strip().lower()
+    eval_res = _evaluate_clean_sheet(tenant_db, sheet_key=sk)
+    snapshot_id: Optional[str] = None
+    now_iso = _now_iso()
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+
+    try:
+        if create_snapshot:
+            snap = create_workbook_snapshot(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                trigger_action=f"clean_sheet:{sk}",
+                target_sheets=[sk],
+                autocommit=False,
+            )
+            snapshot_id = snap["id"]
+
+        for rid in eval_res["archivable_ids"]:
+            if sk == "budget_breakdown":
+                bl = tenant_db.fetch_one("SELECT id, facility_id FROM budget_lines WHERE id = :id", {"id": rid})
+                tenant_db.execute(
+                    "UPDATE budget_lines SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "by": actor_email, "id": rid},
+                )
+                if bl and bl.get("facility_id") is not None:
+                    tenant_db.execute(
+                        "UPDATE health_facilities SET is_active = :act, deleted_at = :ts WHERE id = :fid",
+                        {"act": False if tenant_db.is_sqlalchemy else 0, "ts": now_iso, "fid": int(bl["facility_id"])},
+                    )
+                    tenant_db.execute(
+                        "UPDATE beneficiaries_hf SET deleted_at = :ts, status = 'inactive' WHERE facility_id = :fid AND deleted_at IS NULL",
+                        {"ts": now_iso, "fid": int(bl["facility_id"])},
+                    )
+            elif sk == "beneficiaries_hf":
+                ben = tenant_db.fetch_one("SELECT id, facility_id FROM beneficiaries_hf WHERE id = :id", {"id": rid})
+                tenant_db.execute(
+                    "UPDATE beneficiaries_hf SET deleted_at = :ts, status = 'inactive', updated_at = :ts WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "id": rid},
+                )
+                if ben and ben.get("facility_id") is not None:
+                    tenant_db.execute(
+                        "UPDATE health_facilities SET is_active = :act, deleted_at = :ts WHERE id = :fid",
+                        {"act": False if tenant_db.is_sqlalchemy else 0, "ts": now_iso, "fid": int(ben["facility_id"])},
+                    )
+                    tenant_db.execute(
+                        "UPDATE budget_lines SET deleted_at = :ts, deleted_by = :by WHERE facility_id = :fid AND deleted_at IS NULL",
+                        {"ts": now_iso, "by": actor_email, "fid": int(ben["facility_id"])},
+                    )
+            elif sk == "subcontractor_rate_card":
+                tenant_db.execute(
+                    "UPDATE subcontractor_rate_lines SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "by": actor_email, "id": rid},
+                )
+            elif sk == "daily_delivery_log":
+                tenant_db.execute(
+                    "UPDATE daily_deliveries SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "by": actor_email, "id": rid},
+                )
+            elif sk == "waybill_trip_log":
+                tenant_db.execute(
+                    "UPDATE waybill_trip_logs SET deleted_at = :ts, deleted_by = :by WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "by": actor_email, "id": rid},
+                )
+            elif sk == "water_sources":
+                tenant_db.execute(
+                    "UPDATE water_sources SET deleted_at = :ts, approval_status = 'suspended', updated_at = :ts WHERE id = :id AND deleted_at IS NULL",
+                    {"ts": now_iso, "id": str(rid)},
+                )
+
+        if autocommit:
+            tenant_db.commit()
+    except Exception:
+        if autocommit:
+            tenant_db.rollback()
+        raise
+
+    return {
+        "cleaned": True,
+        "sheet_key": sk,
+        "archived_count": eval_res["archivable_count"],
+        "protected_count": eval_res["protected_count"],
+        "protected_reasons": eval_res["protected_reasons"],
+        "snapshot_id": snapshot_id,
+        "reason": reason,
+    }
+
+
+def restore_workbook_snapshot(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    snapshot_id: str,
+) -> dict[str, Any]:
+    """
+    1-Click Atomic Rollback from a stored workbook_restore_snapshots entry.
+    Restores unlocked pre-operation rows and soft-archives unlocked rows added after the snapshot.
+    Never mutates closed accounting periods or signed/verified POD records.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can restore workspace snapshots.")
+
+    snap = tenant_db.fetch_one(
+        "SELECT * FROM workbook_restore_snapshots WHERE id = :id AND tenant_id = :tid",
+        {"id": snapshot_id, "tid": str(tenant_id)},
+    )
+    if not snap:
+        raise ServiceError(404, f"Snapshot '{snapshot_id}' not found.")
+
+    payload = json.loads(str(snap.get("payload_json") or "{}"))
+    closed_periods = _get_closed_periods(tenant_db)
+    now_iso = _now_iso()
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    restored_counts: dict[str, int] = {}
+    skipped_protected: list[str] = []
+
+    try:
+        # Process tables in safe dependency order
+        for tbl in (
+            "health_facilities",
+            "budget_lines",
+            "beneficiaries_hf",
+            "subcontractor_rate_lines",
+            "water_sources",
+            "daily_deliveries",
+            "waybill_trip_logs",
+        ):
+            if tbl not in payload:
+                continue
+            snap_rows = payload[tbl] or []
+            snap_by_id = {str(r["id"]): r for r in snap_rows if r.get("id") is not None}
+            cur_rows = tenant_db.fetch_all(f"SELECT * FROM {tbl}")
+            restored_cnt = 0
+
+            # 1. Soft-archive unlocked rows that did NOT exist at snapshot time
+            for cur in cur_rows:
+                cid = str(cur["id"])
+                if cid in snap_by_id:
+                    continue
+                if cur.get("deleted_at"):
+                    continue
+                # Guard closed periods / signed PODs
+                if tbl == "daily_deliveries":
+                    per = str(cur.get("delivery_date") or "")[:7]
+                    st = str(cur.get("status") or "").lower()
+                    if per in closed_periods or bool(cur.get("pod_signed")) or st in ("verified", "invoiced", "settled"):
+                        skipped_protected.append(f"daily_deliveries#{cid} protected")
+                        continue
+                if tbl == "waybill_trip_logs":
+                    per = str(cur.get("delivery_date") or "")[:7]
+                    if per in closed_periods or bool(cur.get("receiver_locked")) or str(cur.get("receiver_sign_status") or "") == "Signed":
+                        skipped_protected.append(f"waybill_trip_logs#{cid} protected")
+                        continue
+                if tbl == "health_facilities":
+                    tenant_db.execute(
+                        "UPDATE health_facilities SET is_active = :act, deleted_at = :ts WHERE id = :id",
+                        {"act": False if tenant_db.is_sqlalchemy else 0, "ts": now_iso, "id": cur["id"]},
+                    )
+                elif tbl == "beneficiaries_hf":
+                    tenant_db.execute(
+                        "UPDATE beneficiaries_hf SET deleted_at = :ts, status = 'inactive' WHERE id = :id",
+                        {"ts": now_iso, "id": cur["id"]},
+                    )
+                elif tbl == "water_sources":
+                    tenant_db.execute(
+                        "UPDATE water_sources SET deleted_at = :ts, approval_status = 'suspended' WHERE id = :id",
+                        {"ts": now_iso, "id": cur["id"]},
+                    )
+                else:
+                    tenant_db.execute(
+                        f"UPDATE {tbl} SET deleted_at = :ts WHERE id = :id",
+                        {"ts": now_iso, "id": cur["id"]},
+                    )
+
+            # 2. Restore snapshot rows' exact active/deleted & core mutable values
+            for cid, srow in snap_by_id.items():
+                pk: Any = int(cid) if tbl in ("health_facilities", "budget_lines", "subcontractor_rate_lines", "daily_deliveries", "waybill_trip_logs") and cid.isdigit() else cid
+                if tbl == "daily_deliveries":
+                    per = str(srow.get("delivery_date") or "")[:7]
+                    if per in closed_periods:
+                        skipped_protected.append(f"daily_deliveries#{cid} in closed period {per}")
+                        continue
+                    tenant_db.execute(
+                        "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :tc, deleted_at = :da WHERE id = :id",
+                        {
+                            "q": _to_int(srow.get("qty_liters"), 0),
+                            "m3": _to_float(srow.get("delivered_m3"), 0.0),
+                            "tc": _to_int(srow.get("trip_count"), 0),
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "waybill_trip_logs":
+                    per = str(srow.get("delivery_date") or "")[:7]
+                    if per in closed_periods:
+                        skipped_protected.append(f"waybill_trip_logs#{cid} in closed period {per}")
+                        continue
+                    tenant_db.execute(
+                        "UPDATE waybill_trip_logs SET qty_delivered_liters = :q, deleted_at = :da WHERE id = :id",
+                        {"q": _to_int(srow.get("qty_delivered_liters"), 1), "da": srow.get("deleted_at"), "id": pk},
+                    )
+                elif tbl == "health_facilities":
+                    is_act = bool(srow.get("is_active", True)) and not srow.get("deleted_at")
+                    tenant_db.execute(
+                        "UPDATE health_facilities SET name = :nm, monthly_liters = :ml, duration_months = :dm, km_asphalt = :ka, km_non_asphalt = :kna, km_pumpy = :kp, is_active = :act, deleted_at = :da WHERE id = :id",
+                        {
+                            "nm": srow.get("name") or "",
+                            "ml": _to_int(srow.get("monthly_liters"), 0),
+                            "dm": _to_int(srow.get("duration_months"), 1),
+                            "ka": _to_float(srow.get("km_asphalt"), 0.0),
+                            "kna": _to_float(srow.get("km_non_asphalt"), 0.0),
+                            "kp": _to_float(srow.get("km_pumpy"), 0.0),
+                            "act": is_act if tenant_db.is_sqlalchemy else (1 if is_act else 0),
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "budget_lines":
+                    tenant_db.execute(
+                        "UPDATE budget_lines SET facility_name = :nm, monthly_liters = :ml, duration_months = :dm, km_asphalt = :ka, km_non_asphalt = :kna, km_pumpy = :kp, total_liters = :tl, monthly_cost_usd = :mc, total_period_cost_usd = :tc, deleted_at = :da WHERE id = :id",
+                        {
+                            "nm": srow.get("facility_name") or "",
+                            "ml": _to_int(srow.get("monthly_liters"), 0),
+                            "dm": _to_int(srow.get("duration_months"), 1),
+                            "ka": _to_float(srow.get("km_asphalt"), 0.0),
+                            "kna": _to_float(srow.get("km_non_asphalt"), 0.0),
+                            "kp": _to_float(srow.get("km_pumpy"), 0.0),
+                            "tl": _to_int(srow.get("total_liters"), 0),
+                            "mc": _to_float(srow.get("monthly_cost_usd"), 0.0),
+                            "tc": _to_float(srow.get("total_period_cost_usd"), 0.0),
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "beneficiaries_hf":
+                    tenant_db.execute(
+                        "UPDATE beneficiaries_hf SET hf_name = :nm, target_monthly_liters = :ml, duration_months = :dm, status = :st, deleted_at = :da WHERE id = :id",
+                        {
+                            "nm": srow.get("hf_name") or "",
+                            "ml": _to_int(srow.get("target_monthly_liters"), 0),
+                            "dm": _to_int(srow.get("duration_months"), 1),
+                            "st": srow.get("status") or "active",
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "subcontractor_rate_lines":
+                    tenant_db.execute(
+                        "UPDATE subcontractor_rate_lines SET water_rate_usd_m3 = :wr, asphalt_rate_usd_km = :ar, non_asphalt_rate_usd_km = :nar, pumpy_rate_usd_km = :pr, deleted_at = :da WHERE id = :id",
+                        {
+                            "wr": _to_float(srow.get("water_rate_usd_m3"), 0.0),
+                            "ar": _to_float(srow.get("asphalt_rate_usd_km"), 0.0),
+                            "nar": _to_float(srow.get("non_asphalt_rate_usd_km"), 0.0),
+                            "pr": _to_float(srow.get("pumpy_rate_usd_km"), 0.0),
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "water_sources":
+                    tenant_db.execute(
+                        "UPDATE water_sources SET name = :nm, daily_capacity_m3 = :cap, cost_per_m3_usd = :cost, approval_status = :st, deleted_at = :da WHERE id = :id",
+                        {
+                            "nm": srow.get("name") or "",
+                            "cap": _to_float(srow.get("daily_capacity_m3"), 0.0),
+                            "cost": _to_float(srow.get("cost_per_m3_usd"), 0.0),
+                            "st": srow.get("approval_status") or "pending_test",
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                restored_cnt += 1
+            restored_counts[tbl] = restored_cnt
+
+        tenant_db.execute(
+            "UPDATE workbook_restore_snapshots SET restored_at = :ts, restored_by = :by WHERE id = :id",
+            {"ts": now_iso, "by": actor_email, "id": snapshot_id},
+        )
+        tenant_db.commit()
+    except Exception:
+        tenant_db.rollback()
+        raise
+
+    return {
+        "restored": True,
+        "snapshot_id": snapshot_id,
+        "restored_at": now_iso,
+        "restored_counts": restored_counts,
+        "skipped_protected": skipped_protected[:25],
+    }

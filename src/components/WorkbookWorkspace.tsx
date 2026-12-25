@@ -82,10 +82,12 @@ import {
   computeSelectionStats,
   countDirtyDraftOperations,
   createInitialHistory,
+  executeWithAbortTimeout,
   findMatchingCells,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
+  resolveLiveCellNumericOrString,
   serializeSelectionToTsv,
   undoSpreadsheetHistory,
 } from '../utils/spreadsheetEngine';
@@ -286,15 +288,61 @@ export function WorkbookWorkspace({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveErrorRequestId, setSaveErrorRequestId] = useState<string | null>(null);
+  const [errorJumpCell, setErrorJumpCell] = useState<{ sheet?: WorkbookSheetId; label?: string } | null>(null);
+  const [lastSnapshotId, setLastSnapshotId] = useState<string | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string>(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
   );
   const [internalClipboard, setInternalClipboard] = useState<string>('');
 
+  // Safe Clean Sheet confirmation modal state (Vendor Admin only)
+  const [cleanModalOpen, setCleanModalOpen] = useState(false);
+  const [cleanLoading, setCleanLoading] = useState(false);
+  const [cleanPreview, setCleanPreview] = useState<{
+    sheet_key: string;
+    archivable_count: number;
+    protected_count: number;
+    protected_reasons: string[];
+  } | null>(null);
+  const [cleanReason, setCleanReason] = useState('');
+
+  // localStorage Draft Rescue (protects unsaved edits across reload/crash)
+  const draftRescueKey = `wts_wb_draft_rescue_${workspace.info.slug ?? 'tenant'}_${activeRole}`;
+  const [hasRescuedDraft, setHasRescuedDraft] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(draftRescueKey);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { present?: unknown };
+      return Boolean(parsed?.present);
+    } catch {
+      return false;
+    }
+  });
+
   // Multi-step Undo/Redo Spreadsheet Command History
   const [history, setHistory] = useState(() => createInitialHistory());
   const draft = history.present;
   const dirtyCount = countDirtyDraftOperations(draft);
+
+  // Auto-save unsaved drafts into localStorage rescue slot
+  useEffect(() => {
+    try {
+      if (dirtyCount > 0) {
+        localStorage.setItem(draftRescueKey, JSON.stringify({ present: draft, savedAt: new Date().toISOString() }));
+      } else {
+        localStorage.removeItem(draftRescueKey);
+      }
+    } catch { /* ignore storage quota */ }
+  }, [draftRescueKey, dirtyCount, draft]);
+
+  // Abort any in-flight save on unmount so isSaving never leaks
+  useEffect(() => {
+    return () => {
+      saveAbortRef.current?.abort();
+    };
+  }, []);
 
   // Editable fx Formula Bar state + Escape snapshot
   const [activeCell, setActiveCell] = useState<ActiveCellInfo>({
@@ -405,7 +453,7 @@ export function WorkbookWorkspace({
           setCustomCols(data.columns);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       cancelled = true;
     };
@@ -983,7 +1031,10 @@ export function WorkbookWorkspace({
 
   const selectionStats = useMemo(() => {
     if (selectedCells.length > 0) {
-      return computeSelectionStats(selectedCells.map((c) => c.value));
+      const liveValues = selectedCells.map((c) =>
+        resolveLiveCellNumericOrString(c.target, c.value, draft, deliveryMap),
+      );
+      return computeSelectionStats(liveValues);
     }
     if (selectedRowKeys.length > 0) {
       if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries' || effectiveSheet === 'exec') {
@@ -1011,8 +1062,26 @@ export function WorkbookWorkspace({
         return computeSelectionStats(vals);
       }
     }
-    return computeSelectionStats(activeCell.displayValue ? [activeCell.displayValue] : []);
-  }, [selectedCells, selectedRowKeys, effectiveSheet, budgetRows, subRateRows, waybillRows, waterSourceRows, activeCell.displayValue]);
+    const liveActive = resolveLiveCellNumericOrString(
+      activeCell.target,
+      activeCell.displayValue,
+      draft,
+      deliveryMap,
+    );
+    return computeSelectionStats(liveActive !== '' ? [liveActive] : []);
+  }, [
+    selectedCells,
+    selectedRowKeys,
+    effectiveSheet,
+    budgetRows,
+    subRateRows,
+    waybillRows,
+    waterSourceRows,
+    activeCell.target,
+    activeCell.displayValue,
+    draft,
+    deliveryMap,
+  ]);
 
   const activeDatesSet = useMemo(() => {
     const s = new Set<string>();
@@ -1423,10 +1492,10 @@ export function WorkbookWorkspace({
           duration_months: merged.durationMonths,
           ...(canEditVendorCells
             ? {
-                km_asphalt: merged.kmAsphalt,
-                km_non_asphalt: merged.kmNonAsphalt,
-                km_pumpy: merged.kmPumpy,
-              }
+              km_asphalt: merged.kmAsphalt,
+              km_non_asphalt: merged.kmNonAsphalt,
+              km_pumpy: merged.kmPumpy,
+            }
             : {}),
         });
         if (patch.facilityCode !== undefined) {
@@ -1508,10 +1577,10 @@ export function WorkbookWorkspace({
             duration_months: d.durationMonths,
             ...(canEditVendorCells
               ? {
-                  km_asphalt: d.kmAsphalt ?? 0,
-                  km_non_asphalt: d.kmNonAsphalt ?? 0,
-                  km_pumpy: d.kmPumpy ?? 0,
-                }
+                km_asphalt: d.kmAsphalt ?? 0,
+                km_non_asphalt: d.kmNonAsphalt ?? 0,
+                km_pumpy: d.kmPumpy ?? 0,
+              }
               : {}),
           });
         } else if (add.sheet === 'beneficiaries') {
@@ -1598,35 +1667,55 @@ export function WorkbookWorkspace({
         })),
       ];
 
-      // Persist atomically to backend PostgreSQL; NEVER silently swallow server validation/403/409/period-lock errors!
-      const res = await fetch('/api/workbook/batch-save', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-          'Idempotency-Key': createIdempotencyKey('/api/workbook/batch-save'),
+      // Persist atomically to backend PostgreSQL with strict 20s AbortController timeout & guaranteed finally reset!
+      const controller = new AbortController();
+      saveAbortRef.current = controller;
+      setSaveErrorRequestId(null);
+      setErrorJumpCell(null);
+
+      await executeWithAbortTimeout(
+        async (signal) => {
+          const res = await fetch('/api/workbook/batch-save', {
+            method: 'POST',
+            credentials: 'include',
+            signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              'Idempotency-Key': createIdempotencyKey('/api/workbook/batch-save'),
+            },
+            body: JSON.stringify({
+              budget_updates: budgetUpdates,
+              rate_updates: rateUpdates,
+              delivery_updates: deliveryUpdates,
+              waybill_updates: waybillUpdates,
+              beneficiary_updates: beneficiaryUpdates,
+              water_source_updates: waterSourceUpdates,
+              custom_field_updates: customFieldUpdates,
+              soft_deletes: softDeletes,
+              restores,
+            }),
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            const reqId = res.headers.get('x-request-id') || (errJson as { request_id?: string }).request_id || null;
+            if (reqId) setSaveErrorRequestId(reqId);
+            const detail = String((errJson as { detail?: string }).detail || `HTTP ${res.status}`);
+            if (detail.toLowerCase().includes('period') || detail.toLowerCase().includes('delivery')) {
+              setErrorJumpCell({ sheet: 'daily_log', label: detail });
+            } else if (detail.toLowerCase().includes('waybill')) {
+              setErrorJumpCell({ sheet: 'waybills', label: detail });
+            }
+            if (res.status !== 401 && res.status !== 404) {
+              throw new Error(detail);
+            }
+          }
         },
-        body: JSON.stringify({
-          budget_updates: budgetUpdates,
-          rate_updates: rateUpdates,
-          delivery_updates: deliveryUpdates,
-          waybill_updates: waybillUpdates,
-          beneficiary_updates: beneficiaryUpdates,
-          water_source_updates: waterSourceUpdates,
-          custom_field_updates: customFieldUpdates,
-          soft_deletes: softDeletes,
-          restores,
-        }),
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const detail = String((errJson as { detail?: string }).detail || `HTTP ${res.status}`);
-        // Allow offline/local preview mode only on 404/401 when no backend is running; always surface 400/403/409/422/500!
-        if (res.status !== 401 && res.status !== 404) {
-          throw new Error(detail);
-        }
-      }
+        {
+          timeoutMs: 20000,
+          externalController: controller,
+        },
+      );
 
       // Apply immediate local state updates so UI reflects changes before next hydration completes
       for (const [idStr, patch] of Object.entries(draft.facDrafts)) {
@@ -1689,6 +1778,8 @@ export function WorkbookWorkspace({
       }
 
       setHistory(resetSpreadsheetHistory());
+      setHasRescuedDraft(false);
+      try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
       setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       setSaveNotice(t('wb.savedOk'));
       notifyWorkspaceMutated(
@@ -1699,6 +1790,7 @@ export function WorkbookWorkspace({
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : t('feedback.error'));
     } finally {
+      saveAbortRef.current = null;
       setIsSaving(false);
     }
   }, [
@@ -1706,6 +1798,7 @@ export function WorkbookWorkspace({
     isWriteBlocked,
     isSaving,
     draft,
+    draftRescueKey,
     workspace.facilities,
     workspace.clients,
     workspace.subcontractors,
@@ -1795,7 +1888,7 @@ export function WorkbookWorkspace({
       text = serializeSelectionToTsv(sortedRows);
     }
     setInternalClipboard(text);
-    navigator.clipboard?.writeText(text).catch(() => {});
+    navigator.clipboard?.writeText(text).catch(() => { });
   }, [activeCell.displayValue, selectedCells]);
 
   // Clear / Clean: Clears active editable cell(s) across ALL 6 editable sheets + custom columns (never clears locked/formula cells)
@@ -2283,9 +2376,8 @@ export function WorkbookWorkspace({
   return (
     <div
       dir={dir}
-      className={`${
-        isFullscreen ? 'fixed inset-0 z-50 rounded-none overflow-y-auto' : 'rounded-xl overflow-hidden'
-      } border shadow-sm flex flex-col ${shellBg}`}
+      className={`${isFullscreen ? 'fixed inset-0 z-50 rounded-none overflow-y-auto' : 'rounded-xl overflow-hidden'
+        } border shadow-sm flex flex-col ${shellBg}`}
     >
       {/* Branded Navy Header Banner */}
       <div
@@ -2359,27 +2451,25 @@ export function WorkbookWorkspace({
             disabled={isWriteBlocked || isSaving || dirtyCount === 0}
             onClick={() => void handleSaveAll()}
             title="Ctrl+S"
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded font-semibold text-xs transition-colors ${
-              dirtyCount > 0
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded font-semibold text-xs transition-colors ${dirtyCount > 0
                 ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm'
                 : crispLight
                   ? 'bg-slate-200 text-slate-500 cursor-default'
                   : 'bg-slate-800 text-slate-400 cursor-default'
-            }`}
+              }`}
           >
             <Save className="w-3.5 h-3.5" />
             <span>{isSaving ? t('wb.ribbon.saving') : t('wb.saveAll')}</span>
           </button>
 
-          {/* Live Persistence Status Badge */}
+          {/* Live Persistence Status Badge + Cancel In-Flight Save */}
           <span
-            className={`px-2 py-1 rounded text-[11px] font-semibold whitespace-nowrap ${
-              isSaving
+            className={`px-2 py-1 rounded text-[11px] font-semibold whitespace-nowrap ${isSaving
                 ? 'bg-sky-100 text-sky-800'
                 : dirtyCount > 0
                   ? 'bg-amber-100 text-amber-800'
                   : 'bg-emerald-100 text-emerald-800'
-            }`}
+              }`}
           >
             {isSaving
               ? t('wb.ribbon.saving')
@@ -2388,13 +2478,29 @@ export function WorkbookWorkspace({
                 : t('wb.ribbon.savedSynced')}
           </span>
 
-          {dirtyCount > 0 && (
+          {isSaving && (
+            <button
+              type="button"
+              onClick={() => {
+                saveAbortRef.current?.abort();
+                setIsSaving(false);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded border border-red-400 bg-red-50 text-red-700 hover:bg-red-100 text-xs font-medium"
+            >
+              <X className="w-3.5 h-3.5" />
+              {t('common.cancel')}
+            </button>
+          )}
+
+          {dirtyCount > 0 && !isSaving && (
             <button
               type="button"
               onClick={() => {
                 setHistory(resetSpreadsheetHistory());
                 setSaveError(null);
+                setSaveErrorRequestId(null);
                 setSaveNotice(null);
+                try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
               }}
               className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border text-xs ${ribbonBtn}`}
             >
@@ -2416,10 +2522,17 @@ export function WorkbookWorkspace({
           <button
             type="button"
             onClick={() => {
+              saveAbortRef.current?.abort();
+              setIsSaving(false);
+              setSaveError(null);
+              setSaveErrorRequestId(null);
+              setHistory(resetSpreadsheetHistory());
+              try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
               onRefreshWorkspace?.();
               setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+              setSaveNotice(t('wb.ribbon.forceResyncOk'));
             }}
-            title={t('wb.ribbon.refresh')}
+            title={t('wb.ribbon.forceResync')}
             className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${ribbonBtn}`}
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -2555,12 +2668,57 @@ export function WorkbookWorkspace({
             <button
               type="button"
               onClick={() => setShowDeleted((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-                showDeleted ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
-              }`}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${showDeleted ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
+                }`}
             >
               {showDeleted ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
               <span>{t('wb.ribbon.showDeleted')}</span>
+            </button>
+          )}
+          {isAdmin && !isReadOnlySheet && !isWriteBlocked && (
+            <button
+              type="button"
+              onClick={async () => {
+                const sk = sheetToBackendKey(effectiveSheet === 'daily_log' ? 'daily_log' : effectiveSheet);
+                const backendKey = effectiveSheet === 'daily_log' ? 'daily_delivery_log' : sk;
+                setCleanModalOpen(true);
+                setCleanLoading(true);
+                setCleanPreview(null);
+                setCleanReason('');
+                try {
+                  await executeWithAbortTimeout(async (signal) => {
+                    const res = await fetch(`/api/workbook/clean-sheet/preview?sheet_key=${encodeURIComponent(backendKey)}`, {
+                      credentials: 'include',
+                      signal,
+                      headers: { Accept: 'application/json' },
+                    });
+                    if (res.ok) {
+                      setCleanPreview(await res.json());
+                    } else {
+                      setCleanPreview({
+                        sheet_key: backendKey,
+                        archivable_count: activeSheetRowCount,
+                        protected_count: 0,
+                        protected_reasons: [],
+                      });
+                    }
+                  }, { timeoutMs: 15000 });
+                } catch {
+                  setCleanPreview({
+                    sheet_key: backendKey,
+                    archivable_count: activeSheetRowCount,
+                    protected_count: 0,
+                    protected_reasons: [],
+                  });
+                } finally {
+                  setCleanLoading(false);
+                }
+              }}
+              title={t('wb.cleanSheet.tooltip')}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-amber-500/80 bg-amber-50 text-amber-900 hover:bg-amber-100 font-medium"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>{t('wb.cleanSheet.btn')}</span>
             </button>
           )}
           <select
@@ -2582,9 +2740,8 @@ export function WorkbookWorkspace({
             disabled={!canEditActiveSheet}
             onClick={() => setShowFindReplace((v) => !v)}
             title={canEditActiveSheet ? `${t('wb.ribbon.findReplace')} (Ctrl+H)` : readOnlyTooltip}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-              showFindReplace ? 'border-sky-500 bg-sky-100 text-sky-900 font-semibold' : ribbonBtn
-            }`}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${showFindReplace ? 'border-sky-500 bg-sky-100 text-sky-900 font-semibold' : ribbonBtn
+              }`}
           >
             <Replace className="w-3.5 h-3.5" />
             <span className="hidden 2xl:inline">{t('wb.ribbon.findReplace')}</span>
@@ -2593,9 +2750,8 @@ export function WorkbookWorkspace({
             type="button"
             onClick={() => setShowFormulas((v) => !v)}
             title={t('wb.ribbon.showFormulas')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-              showFormulas ? 'border-emerald-500 bg-emerald-100 text-emerald-900 font-semibold' : ribbonBtn
-            }`}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${showFormulas ? 'border-emerald-500 bg-emerald-100 text-emerald-900 font-semibold' : ribbonBtn
+              }`}
           >
             <Sigma className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">{t('wb.ribbon.showFormulas')}</span>
@@ -2604,9 +2760,8 @@ export function WorkbookWorkspace({
             type="button"
             onClick={() => setHighlightAnomalies((v) => !v)}
             title={t('wb.ribbon.anomalies')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-              highlightAnomalies ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
-            }`}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${highlightAnomalies ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
+              }`}
           >
             <AlertTriangle className="w-3.5 h-3.5" />
           </button>
@@ -2636,16 +2791,125 @@ export function WorkbookWorkspace({
         </div>
       </div>
 
-      {/* Save Error Banner */}
-      {saveError && (
-        <div role="alert" className="px-4 py-2 bg-red-50 border-b border-red-300 text-red-800 text-xs flex items-center justify-between gap-2">
+      {/* Rescued Draft Recovery Banner */}
+      {hasRescuedDraft && dirtyCount === 0 && (
+        <div className="px-4 py-2 bg-sky-50 border-b border-sky-300 text-sky-900 text-xs flex flex-wrap items-center justify-between gap-2">
+          <span>{t('wb.rescue.banner')}</span>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  const raw = localStorage.getItem(draftRescueKey);
+                  if (raw) {
+                    const parsed = JSON.parse(raw) as { present?: typeof draft };
+                    if (parsed.present) setHistory(createInitialHistory(parsed.present));
+                  }
+                } catch { /* ignore */ }
+                setHasRescuedDraft(false);
+              }}
+              className="px-2.5 py-1 rounded bg-sky-600 text-white font-semibold hover:bg-sky-500"
+            >
+              {t('wb.rescue.restore')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
+                setHasRescuedDraft(false);
+              }}
+              className="px-2 py-1 rounded border border-sky-400 text-sky-800 hover:bg-sky-100"
+            >
+              {t('wb.discard')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Last Snapshot 1-Click Undo Banner (after Clean Sheet) */}
+      {lastSnapshotId && isAdmin && (
+        <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-300 text-emerald-900 text-xs flex flex-wrap items-center justify-between gap-2">
+          <span>{t('wb.snapshot.createdBanner', { id: lastSnapshotId })}</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                setSaveError(null);
+                try {
+                  await executeWithAbortTimeout(async (signal) => {
+                    const res = await fetch(`/api/workbook/snapshots/${encodeURIComponent(lastSnapshotId)}/restore`, {
+                      method: 'POST',
+                      credentials: 'include',
+                      signal,
+                      headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Idempotency-Key': createIdempotencyKey(`/api/workbook/snapshots/${lastSnapshotId}/restore`),
+                      },
+                    });
+                    if (!res.ok) {
+                      const err = await res.json().catch(() => ({}));
+                      throw new Error(String((err as { detail?: string }).detail || `HTTP ${res.status}`));
+                    }
+                  }, { timeoutMs: 20000 });
+                  setLastSnapshotId(null);
+                  setSaveNotice(t('wb.snapshot.restoredOk'));
+                  notifyWorkspaceMutated(['all'], 'WorkbookWorkspace.restoreSnapshot');
+                  onRefreshWorkspace?.();
+                } catch (err) {
+                  setSaveError(err instanceof Error ? err.message : t('feedback.error'));
+                }
+              }}
+              className="px-2.5 py-1 rounded bg-emerald-700 text-white font-semibold hover:bg-emerald-600"
+            >
+              {t('wb.snapshot.restoreNow')}
+            </button>
+            <button type="button" onClick={() => setLastSnapshotId(null)} className="text-emerald-700 hover:text-emerald-900">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Save Error Banner (with Retry + Clickable Cell Jump + Copyable X-Request-ID) */}
+      {saveError && (
+        <div role="alert" className="px-4 py-2 bg-red-50 border-b border-red-300 text-red-800 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{saveError}</span>
+            {errorJumpCell?.sheet && (
+              <button
+                type="button"
+                onClick={() => setActiveSheet(errorJumpCell.sheet!)}
+                className="underline font-semibold text-red-900 hover:text-red-700"
+              >
+                {t('wb.ribbon.jumpToError')}
+              </button>
+            )}
+            {saveErrorRequestId && (
+              <button
+                type="button"
+                onClick={() => navigator.clipboard?.writeText(saveErrorRequestId).catch(() => {})}
+                title="Copy X-Request-ID"
+                className="px-1.5 py-0.5 rounded bg-red-100 border border-red-300 font-mono text-[10px] dir-ltr hover:bg-red-200"
+              >
+                ID: {saveErrorRequestId}
+              </button>
+            )}
           </div>
-          <button type="button" onClick={() => setSaveError(null)} className="text-red-700 hover:text-red-900">
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-2">
+            {dirtyCount > 0 && !isSaving && (
+              <button
+                type="button"
+                onClick={() => void handleSaveAll()}
+                className="px-2.5 py-1 rounded bg-red-700 text-white font-semibold hover:bg-red-600"
+              >
+                {t('wb.ribbon.retrySave')}
+              </button>
+            )}
+            <button type="button" onClick={() => { setSaveError(null); setSaveErrorRequestId(null); }} className="text-red-700 hover:text-red-900">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -2706,9 +2970,8 @@ export function WorkbookWorkspace({
       {/* Custom Columns Manager Popover Strip (Add, Rename, Hide/Show) */}
       {showColManager && (
         <div
-          className={`px-4 py-3 border-b text-xs space-y-2.5 text-start ${
-            crispLight ? 'bg-sky-50/70 border-sky-200' : 'bg-slate-900 border-slate-800'
-          }`}
+          className={`px-4 py-3 border-b text-xs space-y-2.5 text-start ${crispLight ? 'bg-sky-50/70 border-sky-200' : 'bg-slate-900 border-slate-800'
+            }`}
         >
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -2771,9 +3034,8 @@ export function WorkbookWorkspace({
 
       {/* LIVE EDITABLE fx FORMULA BAR */}
       <div
-        className={`px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
-          crispLight ? 'bg-white border-slate-300' : 'bg-[#0B1120] border-slate-800'
-        }`}
+        className={`px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${crispLight ? 'bg-white border-slate-300' : 'bg-[#0B1120] border-slate-800'
+          }`}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <span className={`px-2 py-0.5 rounded border font-mono font-bold text-[11px] dir-ltr shrink-0 ${gridBorder} ${stickyBg}`}>
@@ -2816,15 +3078,14 @@ export function WorkbookWorkspace({
             </code>
           )}
           <span
-            className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${
-              activeCell.owner === 'client'
+            className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${activeCell.owner === 'client'
                 ? 'bg-sky-100 text-sky-900'
                 : activeCell.owner === 'vendor'
                   ? 'bg-amber-100 text-amber-900'
                   : activeCell.owner === 'locked'
                     ? 'bg-slate-200 text-slate-800'
                     : 'bg-emerald-100 text-emerald-900'
-            }`}
+              }`}
           >
             {ownerBadgeLabel}
           </span>
@@ -2839,9 +3100,8 @@ export function WorkbookWorkspace({
 
       {/* Sleek Excel Sheet Tab Bar with Scroll Arrows (Zero Native Scrollbar) */}
       <div
-        className={`flex items-center border-b ${
-          crispLight ? 'bg-slate-200/80 border-slate-300' : 'bg-[#0B1120] border-slate-800'
-        }`}
+        className={`flex items-center border-b ${crispLight ? 'bg-slate-200/80 border-slate-300' : 'bg-[#0B1120] border-slate-800'
+          }`}
       >
         <button
           type="button"
@@ -2871,15 +3131,14 @@ export function WorkbookWorkspace({
                   setSelectedCells([]);
                   setFindMatchIdx(0);
                 }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-md border-t border-x whitespace-nowrap shrink-0 transition-colors ${
-                  isActive
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-md border-t border-x whitespace-nowrap shrink-0 transition-colors ${isActive
                     ? crispLight
                       ? 'bg-white text-[#1B54B2] border-slate-300 -mb-px border-b-white'
                       : 'bg-[#0F172A] text-sky-300 border-slate-700 -mb-px'
                     : crispLight
                       ? 'bg-slate-100/70 text-slate-600 border-transparent hover:bg-white/70'
                       : 'bg-slate-900/40 text-slate-400 border-transparent hover:text-slate-200'
-                }`}
+                  }`}
               >
                 {sheet.locked && <Lock className="w-3 h-3 text-amber-600" aria-hidden="true" />}
                 <span>{t(sheet.labelKey)}</span>
@@ -3439,30 +3698,44 @@ export function WorkbookWorkspace({
               </div>
             </div>
             <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-              <table className="text-xs border-collapse text-start">
+              <table className="text-xs border-separate border-spacing-0 text-start">
                 <thead>
                   <tr className="bg-[#1B54B2] text-white">
-                    <th className="py-2 px-3 border border-white/20 sticky start-0 bg-[#1B54B2] z-20 min-w-[240px] w-[240px] text-start">
+                    <th
+                      style={{ insetInlineStart: '0px', width: '220px', minWidth: '220px', maxWidth: '220px' }}
+                      className="py-2 px-3 border-b border-e border-white/25 sticky bg-[#1B54B2] z-30 text-start"
+                    >
                       {t('wb.col.facility')}
                     </th>
-                    <th className="py-2 px-2 border border-white/20 sticky start-[240px] bg-[#174899] z-20 text-end min-w-[90px] w-[90px]">
+                    <th
+                      style={{ insetInlineStart: '220px', width: '92px', minWidth: '92px', maxWidth: '92px' }}
+                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                    >
                       {t('wb.col.totalLiters')}
                     </th>
-                    <th className="py-2 px-2 border border-white/20 sticky start-[330px] bg-[#174899] z-20 text-end min-w-[75px] w-[75px]">
+                    <th
+                      style={{ insetInlineStart: '312px', width: '76px', minWidth: '76px', maxWidth: '76px' }}
+                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                    >
                       {t('wb.col.totalM3')}
                     </th>
-                    <th className="py-2 px-2 border border-white/20 sticky start-[405px] bg-[#174899] z-20 text-end min-w-[60px] w-[60px]">
+                    <th
+                      style={{ insetInlineStart: '388px', width: '64px', minWidth: '64px', maxWidth: '64px' }}
+                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                    >
                       {t('wb.col.activeDays')}
                     </th>
-                    <th className="py-2 px-2 border border-white/20 sticky start-[465px] bg-[#174899] z-20 text-end min-w-[92px] w-[92px]">
+                    <th
+                      style={{ insetInlineStart: '452px', width: '96px', minWidth: '96px', maxWidth: '96px' }}
+                      className="py-2 px-2 border-b border-e-2 border-white/40 sticky bg-[#174899] z-30 text-end shadow-sm"
+                    >
                       {t('wb.col.earnedUsd')}
                     </th>
                     {visibleDays.map((d) => (
                       <th
                         key={d.isoDate}
-                        className={`py-1 px-1.5 border border-white/20 text-center min-w-[68px] ${
-                          d.isYemenWeekend ? 'bg-[#B88B00] text-white' : 'bg-[#1E6C9E] text-white'
-                        }`}
+                        className={`py-1 px-1.5 border-b border-e border-white/20 text-center min-w-[68px] ${d.isYemenWeekend ? 'bg-[#B88B00] text-white' : 'bg-[#1E6C9E] text-white'
+                          }`}
                       >
                         <div className="text-[9px] opacity-80">{d.isoWeek}</div>
                         <div className="font-bold whitespace-nowrap">{d.dayOfMonth}-{d.monthShort}</div>
@@ -3472,32 +3745,43 @@ export function WorkbookWorkspace({
                   </tr>
                 </thead>
                 <tbody>
-                  {activeBudgetRows.map((r, rIdx) => (
-                    <tr key={r.fac.rowKey} className={`border-b ${gridBorder}`}>
-                      <td className={`${cellPadY} px-3 border-e ${gridBorder} sticky start-0 z-10 font-medium ${stickyBg}`} title={r.fac.name}>
+                  {activeBudgetRows.map((r, rIdx) => {
+                    const opaqueStickyFac = crispLight ? 'bg-slate-50 text-slate-900' : 'bg-[#0F172A] text-slate-100';
+                    const opaqueStickyAuto = crispLight ? 'bg-[#EEF7F3] text-slate-900' : 'bg-[#0F241D] text-emerald-100';
+                    return (
+                    <tr key={r.fac.rowKey}>
+                      <td
+                        style={{ insetInlineStart: '0px', width: '220px', minWidth: '220px', maxWidth: '220px' }}
+                        className={`${cellPadY} px-3 border-b border-e ${gridBorder} sticky z-20 font-medium overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyFac}`}
+                        title={r.fac.name}
+                      >
                         {r.fac.name}
                       </td>
                       <td
+                        style={{ insetInlineStart: '220px', width: '92px', minWidth: '92px', maxWidth: '92px' }}
                         onClick={(e) => selectCell({ address: `E${r.excelRow + 1}`, owner: 'auto', formula: `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})`, displayValue: r.deliveredLiters.toLocaleString(), editable: false }, { key: `dl-tl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 1 }, e)}
-                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[240px] z-10 text-end tabular-nums font-bold cursor-pointer ${autoCell}`}
+                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums font-bold cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})` : r.deliveredLiters.toLocaleString()}
                       </td>
                       <td
+                        style={{ insetInlineStart: '312px', width: '76px', minWidth: '76px', maxWidth: '76px' }}
                         onClick={(e) => selectCell({ address: `F${r.excelRow + 1}`, owner: 'auto', formula: `=E${r.excelRow + 1}/1000`, displayValue: r.deliveredM3.toFixed(1), editable: false }, { key: `dl-m3-${r.fac.rowKey}`, value: r.deliveredM3, rowIdx: rIdx, colIdx: 2 }, e)}
-                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[330px] z-10 text-end tabular-nums cursor-pointer ${autoCell}`}
+                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=E${r.excelRow + 1}/1000` : r.deliveredM3.toFixed(1)}
                       </td>
                       <td
+                        style={{ insetInlineStart: '388px', width: '64px', minWidth: '64px', maxWidth: '64px' }}
                         onClick={(e) => selectCell({ address: `H${r.excelRow + 1}`, owner: 'auto', formula: `=COUNTIF(I${r.excelRow + 1}:NI${r.excelRow + 1},">0")`, displayValue: String(r.activeDays), editable: false }, { key: `dl-ad-${r.fac.rowKey}`, value: r.activeDays, rowIdx: rIdx, colIdx: 3 }, e)}
-                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[405px] z-10 text-end tabular-nums cursor-pointer ${autoCell}`}
+                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=COUNTIF(>0)` : r.activeDays}
                       </td>
                       <td
+                        style={{ insetInlineStart: '452px', width: '96px', minWidth: '96px', maxWidth: '96px' }}
                         onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*D${r.excelRow + 1}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
-                        className={`${cellPadY} px-2 border-e ${gridBorder} sticky start-[465px] z-10 text-end tabular-nums font-bold dir-ltr cursor-pointer ${autoCell}`}
+                        className={`${cellPadY} px-2 border-b border-e-2 ${crispLight ? 'border-e-slate-400' : 'border-e-slate-600'} ${gridBorder} sticky z-20 text-end tabular-nums font-bold dir-ltr cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=F${r.excelRow + 1}*D${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
                       </td>
@@ -3531,15 +3815,13 @@ export function WorkbookWorkspace({
                                 target,
                               });
                             }}
-                            className={`p-0.5 border-e ${gridBorder} ${
-                              isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
-                            } ${
-                              d.isYemenWeekend
+                            className={`p-0.5 border-b border-e ${gridBorder} ${isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
+                              } ${d.isYemenWeekend
                                 ? weekendCell
                                 : val > 0
                                   ? 'bg-emerald-100/80 text-emerald-950 font-semibold'
                                   : cellBase
-                            }`}
+                              }`}
                           >
                             <input
                               type="number"
@@ -3576,7 +3858,8 @@ export function WorkbookWorkspace({
                         );
                       })}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -3828,9 +4111,8 @@ export function WorkbookWorkspace({
                       return (
                         <div
                           key={d.isoDate}
-                          className={`py-1.5 border-t border-e ${gridBorder} tabular-nums ${
-                            hasDel ? 'bg-emerald-500 text-white font-bold' : d.isYemenWeekend ? weekendCell : cellBase
-                          }`}
+                          className={`py-1.5 border-t border-e ${gridBorder} tabular-nums ${hasDel ? 'bg-emerald-500 text-white font-bold' : d.isYemenWeekend ? weekendCell : cellBase
+                            }`}
                         >
                           {d.dayOfMonth}
                         </div>
@@ -4239,6 +4521,125 @@ export function WorkbookWorkspace({
               </button>
             )
           )}
+        </div>
+      )}
+
+      {/* Safe Clean Sheet Confirmation Modal (Vendor Admin only) */}
+      {cleanModalOpen && (
+        <div
+          dir={dir}
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
+          onClick={() => !cleanLoading && setCleanModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] text-slate-100 p-5 space-y-4 shadow-2xl text-start"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Eraser className="w-4 h-4 text-amber-400" />
+                <h3 className="text-sm font-bold">{t('wb.cleanSheet.modalTitle')}</h3>
+              </div>
+              <button type="button" disabled={cleanLoading} onClick={() => setCleanModalOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {cleanLoading && !cleanPreview ? (
+              <div className="py-6 text-center text-xs text-slate-400">{t('wb.ribbon.saving')}</div>
+            ) : cleanPreview ? (
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-lg border border-amber-700/60 bg-amber-950/30 p-3">
+                    <div className="text-[10px] uppercase text-amber-300">{t('wb.cleanSheet.toArchive')}</div>
+                    <div className="text-xl font-bold text-amber-200 tabular-nums mt-1">{cleanPreview.archivable_count}</div>
+                  </div>
+                  <div className="rounded-lg border border-emerald-700/60 bg-emerald-950/30 p-3">
+                    <div className="text-[10px] uppercase text-emerald-300">{t('wb.cleanSheet.protected')}</div>
+                    <div className="text-xl font-bold text-emerald-200 tabular-nums mt-1">{cleanPreview.protected_count}</div>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-sky-800/70 bg-sky-950/30 px-3 py-2 text-sky-200">
+                  {t('wb.cleanSheet.snapshotNotice')}
+                </div>
+                {cleanPreview.protected_reasons.length > 0 && (
+                  <div className="rounded-lg border border-slate-700 bg-slate-900 p-2.5 max-h-32 overflow-y-auto space-y-1">
+                    {cleanPreview.protected_reasons.map((r, i) => (
+                      <div key={i} className="text-[11px] text-emerald-300">• {r}</div>
+                    ))}
+                  </div>
+                )}
+                <input
+                  value={cleanReason}
+                  onChange={(e) => setCleanReason(e.target.value)}
+                  placeholder={t('wb.cleanSheet.reasonPlaceholder')}
+                  className="w-full px-3 py-2 rounded border border-slate-700 bg-slate-900 text-slate-100 text-xs"
+                />
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={cleanLoading}
+                    onClick={() => setCleanModalOpen(false)}
+                    className="px-3 py-1.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cleanLoading || cleanPreview.archivable_count === 0}
+                    onClick={async () => {
+                      setCleanLoading(true);
+                      setSaveError(null);
+                      try {
+                        const result = await executeWithAbortTimeout(async (signal) => {
+                          const res = await fetch('/api/workbook/clean-sheet', {
+                            method: 'POST',
+                            credentials: 'include',
+                            signal,
+                            headers: {
+                              'Content-Type': 'application/json',
+                              'X-Requested-With': 'XMLHttpRequest',
+                              'Idempotency-Key': createIdempotencyKey('/api/workbook/clean-sheet'),
+                            },
+                            body: JSON.stringify({
+                              sheet_key: cleanPreview.sheet_key,
+                              reason: cleanReason.trim() || 'Clean Sheet from Workbook Control Panel',
+                            }),
+                          });
+                          if (!res.ok) {
+                            const err = await res.json().catch(() => ({}));
+                            throw new Error(String((err as { detail?: string }).detail || `HTTP ${res.status}`));
+                          }
+                          return (await res.json()) as { archived_count: number; protected_count: number; snapshot_id?: string };
+                        }, { timeoutMs: 20000 });
+                        setCleanModalOpen(false);
+                        setHistory(resetSpreadsheetHistory());
+                        if (result.snapshot_id) setLastSnapshotId(result.snapshot_id);
+                        setSaveNotice(
+                          t('wb.cleanSheet.done', {
+                            archived: String(result.archived_count),
+                            protected: String(result.protected_count),
+                          }),
+                        );
+                        notifyWorkspaceMutated(['all'], 'WorkbookWorkspace.cleanSheet');
+                        onRefreshWorkspace?.();
+                      } catch (err) {
+                        setSaveError(err instanceof Error ? err.message : t('feedback.error'));
+                        setCleanModalOpen(false);
+                      } finally {
+                        setCleanLoading(false);
+                      }
+                    }}
+                    className="px-4 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold disabled:opacity-40"
+                  >
+                    {cleanLoading ? t('wb.ribbon.saving') : t('wb.cleanSheet.confirmBtn')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
       )}
 

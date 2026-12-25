@@ -217,10 +217,29 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     'wb.ribbon.matchCount',
     'wb.ribbon.renameCol',
     'wb.col.earnedUsd',
+    'wb.cleanSheet.btn',
+    'wb.cleanSheet.modalTitle',
+    'wb.snapshot.restoreNow',
+    'wb.snapshot.historyTitle',
+    'hub.modeTitle',
+    'hub.modeMerge',
+    'hub.modeAppend',
+    'hub.modeCleanReplace',
+    'errorBoundary.title',
+    'errorBoundary.recover',
   ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Verify WorkspaceErrorBoundary, 3-mode import, Clean Sheet, AbortController timeout, and RTL-safe sticky Daily Log
+  assert.ok(appSrc.includes('WorkspaceErrorBoundary'), 'App.tsx must wrap workspace views in WorkspaceErrorBoundary');
+  assert.ok(modalSrc.includes('merge_update') && modalSrc.includes('append_only') && modalSrc.includes('clean_replace'), 'ExcelRoundTripModal must expose all 3 import modes');
+  assert.ok(modalSrc.includes('/api/workbook/snapshots'), 'ExcelRoundTripModal must support 1-click snapshot restore');
+  assert.ok(wbWsSrc.includes('executeWithAbortTimeout'), 'WorkbookWorkspace must guard saves with AbortController timeout');
+  assert.ok(wbWsSrc.includes('resolveLiveCellNumericOrString'), 'WorkbookWorkspace must compute live non-stale bottom status bar stats');
+  assert.ok(wbWsSrc.includes("insetInlineStart: '220px'") && wbWsSrc.includes('border-separate border-spacing-0'), 'Daily Delivery Log 365 must use RTL-safe opaque sticky column offsets');
+  assert.ok(wbWsSrc.includes('/api/workbook/clean-sheet'), 'WorkbookWorkspace must wire Safe Clean Sheet modal');
 
   // Verify WorkbookWorkspace renders always-visible Save, editable fx bar, Show Deleted, right-click menu, status bar, sticky Daily Log totals, and full 6-sheet batch-save
   assert.ok(wbWsSrc.includes('/api/workbook/batch-save'), 'WorkbookWorkspace must persist via /api/workbook/batch-save');

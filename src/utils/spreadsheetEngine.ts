@@ -837,3 +837,94 @@ export function computeSelectionStats(values: Array<number | string | null | und
     max: Number(max.toFixed(2)),
   };
 }
+
+/**
+ * Resolves the live current value of a cell from live draft + base data maps
+ * so the Bottom Status Bar (SUM, AVG, MIN, MAX, COUNT) NEVER shows stale values
+ * after editing, clearing (0), cutting, pasting, or undoing.
+ */
+export function resolveLiveCellNumericOrString(
+  target: UniversalCellTarget | undefined,
+  fallbackValue: string | number,
+  draft: SpreadsheetDraftState,
+  liveDeliveryMap?: Map<string, number>,
+): string | number {
+  if (!target) return fallbackValue;
+  if (target.isCustom && target.sheetKey) {
+    const v = draft.customFieldDrafts[`${target.sheetKey}:${target.rowId}`]?.[target.field];
+    return v !== undefined ? v : fallbackValue;
+  }
+  if (target.sheet === 'daily_log') {
+    const key = `${target.rowId}|${target.isoDate || target.field}`;
+    if (draft.cellDrafts[key] !== undefined) return draft.cellDrafts[key];
+    if (liveDeliveryMap?.has(key)) return liveDeliveryMap.get(key) ?? 0;
+    return fallbackValue;
+  }
+  if (target.sheet === 'budget' || target.sheet === 'beneficiaries') {
+    if (target.rowId.startsWith('new-')) {
+      const add = draft.pendingAdds.find((a) => a.tempId === target.rowId);
+      const val = add?.data[target.field];
+      return typeof val === 'number' || typeof val === 'string' ? val : fallbackValue;
+    }
+    const patch = draft.facDrafts[Number(target.rowId)] as Record<string, unknown> | undefined;
+    const val = patch?.[target.field];
+    return typeof val === 'number' || typeof val === 'string' ? val : fallbackValue;
+  }
+  if (target.sheet === 'rate_card') {
+    const patch = draft.subRateDrafts[Number(target.rowId)] as Record<string, unknown> | undefined;
+    const val = patch?.[target.field];
+    return typeof val === 'number' || typeof val === 'string' ? val : fallbackValue;
+  }
+  if (target.sheet === 'waybills') {
+    const patch = draft.waybillDrafts[target.rowId] as Record<string, unknown> | undefined;
+    const val = patch?.[target.field];
+    return typeof val === 'number' || typeof val === 'string' ? val : fallbackValue;
+  }
+  if (target.sheet === 'sources') {
+    const patch = draft.waterSourceDrafts[target.rowId] as Record<string, unknown> | undefined;
+    const val = patch?.[target.field];
+    return typeof val === 'number' || typeof val === 'string' ? val : fallbackValue;
+  }
+  return fallbackValue;
+}
+
+/**
+ * Wraps an async save/mutation with a hard AbortController timeout and guaranteed
+ * finally cleanup so `isSaving` can NEVER remain stuck indefinitely.
+ */
+export async function executeWithAbortTimeout<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  opts: {
+    timeoutMs?: number;
+    onStart?: () => void;
+    onFinally?: () => void;
+    externalController?: AbortController;
+  } = {},
+): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 20000;
+  const controller = opts.externalController ?? new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  opts.onStart?.();
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. You can retry safely.`));
+      }, timeoutMs);
+    });
+    return await Promise.race([task(controller.signal), timeoutPromise]);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. You can retry safely.`);
+    }
+    if (controller.signal.aborted) {
+      throw new Error('Save operation was cancelled.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    opts.onFinally?.();
+  }
+}

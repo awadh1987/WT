@@ -45,6 +45,7 @@ import { EvidenceVaultPanel } from './components/EvidenceVaultPanel';
 import type { PaymentSubmitPayload } from './components/PaymentModal';
 import { SettingsControlPanel } from './components/SettingsControlPanel';
 import { BrandedSuspenseFallback } from './components/ui/BrandedProcessingOverlay';
+import { WorkspaceErrorBoundary } from './components/ui/WorkspaceErrorBoundary';
 import { useProcessingFeedback } from './context/ProcessingFeedbackContext';
 import { clearAllFormDrafts } from './utils/draftQueue';
 import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
@@ -690,21 +691,21 @@ export default function App() {
     () =>
       typeof window === 'undefined'
         ? {
-            valid: true,
-            canonicalHost: 'localhost',
-            isRoot: false,
-            isLoopback: true,
-            isPreviewHost: false,
-            hostPolicy: 'loopback' as const,
-            hostClass: 'preview' as const,
-            tenantSlug: null,
-            requiredRole: null,
-          }
+          valid: true,
+          canonicalHost: 'localhost',
+          isRoot: false,
+          isLoopback: true,
+          isPreviewHost: false,
+          hostPolicy: 'loopback' as const,
+          hostClass: 'preview' as const,
+          tenantSlug: null,
+          requiredRole: null,
+        }
         : parseWtsHost(
-            window.location.hostname,
-            CONFIGURED_ROOT_DOMAIN,
-            getHostParseOptions(window.location.hostname),
-          ),
+          window.location.hostname,
+          CONFIGURED_ROOT_DOMAIN,
+          getHostParseOptions(window.location.hostname),
+        ),
     [],
   );
 
@@ -1097,220 +1098,220 @@ export default function App() {
           },
           clients: Array.isArray(clientRows) && clientRows.length > 0
             ? clientRows.map((c) => ({
-                clientId: String(c.client_id ?? c.id ?? ''),
-                tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
-                clientCode: String(c.client_code ?? ''),
-                clientName: String(c.client_name ?? c.name ?? ''),
-                currency: String(c.currency ?? 'USD'),
-                defaultFrcMinPpm: Number(c.default_frc_min_ppm ?? 0.2),
-                defaultFrcMaxPpm: Number(c.default_frc_max_ppm ?? 0.5),
-                status: (String(c.status ?? 'active') as 'active' | 'inactive' | 'archived'),
-              }))
+              clientId: String(c.client_id ?? c.id ?? ''),
+              tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+              clientCode: String(c.client_code ?? ''),
+              clientName: String(c.client_name ?? c.name ?? ''),
+              currency: String(c.currency ?? 'USD'),
+              defaultFrcMinPpm: Number(c.default_frc_min_ppm ?? 0.2),
+              defaultFrcMaxPpm: Number(c.default_frc_max_ppm ?? 0.5),
+              status: (String(c.status ?? 'active') as 'active' | 'inactive' | 'archived'),
+            }))
             : cur.clients,
           contracts: Array.isArray(contractRows) && contractRows.length > 0
             ? contractRows.map((c) => ({
-                contractId: String(c.contract_id ?? c.id ?? ''),
-                tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
-                clientId: String(c.client_id ?? ''),
-                contractRef: String(c.contract_ref ?? c.contract_code ?? ''),
-                contractName: String(c.contract_name ?? c.title ?? c.contract_code ?? ''),
-                currency: String(c.currency ?? 'USD'),
-                annualBudgetCapUsd: Number(c.annual_budget_cap_usd ?? c.budget_cap_usd ?? 0),
-                startDate: String(c.start_date ?? ''),
-                validUntil: String(c.valid_until ?? c.end_date ?? ''),
-                isLocked: Boolean(c.is_locked ?? false),
-                status: (String(c.status ?? 'active') as TenantWorkspaceData['contracts'][number]['status']),
-              }))
+              contractId: String(c.contract_id ?? c.id ?? ''),
+              tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+              clientId: String(c.client_id ?? ''),
+              contractRef: String(c.contract_ref ?? c.contract_code ?? ''),
+              contractName: String(c.contract_name ?? c.title ?? c.contract_code ?? ''),
+              currency: String(c.currency ?? 'USD'),
+              annualBudgetCapUsd: Number(c.annual_budget_cap_usd ?? c.budget_cap_usd ?? 0),
+              startDate: String(c.start_date ?? ''),
+              validUntil: String(c.valid_until ?? c.end_date ?? ''),
+              isLocked: Boolean(c.is_locked ?? false),
+              status: (String(c.status ?? 'active') as TenantWorkspaceData['contracts'][number]['status']),
+            }))
             : cur.contracts,
           subcontractors: Array.isArray(subRows) && subRows.length > 0
             ? subRows.map((s) => ({
-                subcontractorId: String(s.subcontractor_id ?? s.id ?? ''),
-                tenantId: String(s.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
-                vendorCode: String(s.vendor_code ?? ''),
-                vendorName: String(s.vendor_name ?? s.name ?? ''),
-                contactPerson: String(s.contact_person ?? s.vendor_name ?? ''),
-                phone: String(s.phone ?? s.contact_phone ?? ''),
-                bankDetails: {
-                  bankName: String(s.bank_name ?? 'Local Bank'),
-                  accountName: String(s.vendor_name ?? s.name ?? ''),
-                  accountNumber: String(s.bank_account_ref ?? ''),
-                  ibanOrSwift: '',
-                  currency: 'USD',
-                },
-                taxId: String(s.tax_id ?? ''),
-                status: (String(s.status ?? 'active') as 'active' | 'inactive' | 'suspended'),
-              }))
+              subcontractorId: String(s.subcontractor_id ?? s.id ?? ''),
+              tenantId: String(s.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+              vendorCode: String(s.vendor_code ?? ''),
+              vendorName: String(s.vendor_name ?? s.name ?? ''),
+              contactPerson: String(s.contact_person ?? s.vendor_name ?? ''),
+              phone: String(s.phone ?? s.contact_phone ?? ''),
+              bankDetails: {
+                bankName: String(s.bank_name ?? 'Local Bank'),
+                accountName: String(s.vendor_name ?? s.name ?? ''),
+                accountNumber: String(s.bank_account_ref ?? ''),
+                ibanOrSwift: '',
+                currency: 'USD',
+              },
+              taxId: String(s.tax_id ?? ''),
+              status: (String(s.status ?? 'active') as 'active' | 'inactive' | 'suspended'),
+            }))
             : cur.subcontractors,
           facilities: Array.isArray(facRows)
             ? facRows.map((f) => ({
-                id: Number(f.id ?? 0),
-                facilityCode: f.facility_code ? String(f.facility_code) : undefined,
-                name: String(f.name ?? ''),
-                hubFo: String(f.hub_fo ?? ''),
-                hubFoOther: f.hub_fo_other ? String(f.hub_fo_other) : undefined,
-                destination: String(f.destination ?? ''),
-                clientId: f.client_id ? String(f.client_id) : undefined,
-                contractId: f.contract_id ? String(f.contract_id) : undefined,
-                ltaRateId: Number(f.lta_rate_id ?? 1),
-                monthlyLiters: Number(f.monthly_liters ?? 0),
-                durationMonths: Number(f.duration_months ?? 1),
-                kmAsphalt: Number(f.km_asphalt ?? 0),
-                kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
-                kmPumpy: Number(f.km_pumpy ?? 0),
-                roadTypeOther: f.road_type_other ? String(f.road_type_other) : undefined,
-                isActive: Boolean(f.is_active ?? true),
-              }))
+              id: Number(f.id ?? 0),
+              facilityCode: f.facility_code ? String(f.facility_code) : undefined,
+              name: String(f.name ?? ''),
+              hubFo: String(f.hub_fo ?? ''),
+              hubFoOther: f.hub_fo_other ? String(f.hub_fo_other) : undefined,
+              destination: String(f.destination ?? ''),
+              clientId: f.client_id ? String(f.client_id) : undefined,
+              contractId: f.contract_id ? String(f.contract_id) : undefined,
+              ltaRateId: Number(f.lta_rate_id ?? 1),
+              monthlyLiters: Number(f.monthly_liters ?? 0),
+              durationMonths: Number(f.duration_months ?? 1),
+              kmAsphalt: Number(f.km_asphalt ?? 0),
+              kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
+              kmPumpy: Number(f.km_pumpy ?? 0),
+              roadTypeOther: f.road_type_other ? String(f.road_type_other) : undefined,
+              isActive: Boolean(f.is_active ?? true),
+            }))
             : cur.facilities,
           subcontractorRates: Array.isArray(subRateRows)
             ? subRateRows.map((sr) => ({
-                id: Number(sr.id ?? 0),
-                subcontractorId: String(sr.subcontractor_id ?? ''),
-                subcontractorName: String(sr.subcontractor_name ?? sr.vendor_name ?? ''),
-                vendorCode: sr.vendor_code ? String(sr.vendor_code) : undefined,
-                vendorName: sr.vendor_name ? String(sr.vendor_name) : undefined,
-                clientId: sr.client_id ? String(sr.client_id) : undefined,
-                contractId: sr.contract_id ? String(sr.contract_id) : undefined,
-                facilityId: Number(sr.facility_id ?? 0),
-                costRateUsd: Number(sr.cost_rate_usd ?? 0),
-                rateType: (String(sr.rate_type ?? 'per_m3') as TenantWorkspaceData['subcontractorRates'][number]['rateType']),
-                waterCostM3: Number(sr.water_cost_m3 ?? 0.75),
-                asphaltKmRate: Number(sr.asphalt_km_rate ?? 0.5),
-                nonAsphaltKmRate: Number(sr.non_asphalt_km_rate ?? 0.58),
-                pumpyKmRate: Number(sr.pumpy_km_rate ?? 0.72),
-              }))
+              id: Number(sr.id ?? 0),
+              subcontractorId: String(sr.subcontractor_id ?? ''),
+              subcontractorName: String(sr.subcontractor_name ?? sr.vendor_name ?? ''),
+              vendorCode: sr.vendor_code ? String(sr.vendor_code) : undefined,
+              vendorName: sr.vendor_name ? String(sr.vendor_name) : undefined,
+              clientId: sr.client_id ? String(sr.client_id) : undefined,
+              contractId: sr.contract_id ? String(sr.contract_id) : undefined,
+              facilityId: Number(sr.facility_id ?? 0),
+              costRateUsd: Number(sr.cost_rate_usd ?? 0),
+              rateType: (String(sr.rate_type ?? 'per_m3') as TenantWorkspaceData['subcontractorRates'][number]['rateType']),
+              waterCostM3: Number(sr.water_cost_m3 ?? 0.75),
+              asphaltKmRate: Number(sr.asphalt_km_rate ?? 0.5),
+              nonAsphaltKmRate: Number(sr.non_asphalt_km_rate ?? 0.58),
+              pumpyKmRate: Number(sr.pumpy_km_rate ?? 0.72),
+            }))
             : cur.subcontractorRates,
           deliveries: Array.isArray(delRows)
             ? delRows.map((d) => ({
-                id: Number(d.id ?? 0),
-                facilityId: Number(d.facility_id ?? 0),
-                clientId: d.client_id ? String(d.client_id) : undefined,
-                contractId: d.contract_id ? String(d.contract_id) : undefined,
-                subcontractorId: d.subcontractor_id ? String(d.subcontractor_id) : undefined,
-                vendorCode: d.vendor_code ? String(d.vendor_code) : undefined,
-                vendorName: d.vendor_name ? String(d.vendor_name) : undefined,
-                deliveryDate: String(d.delivery_date ?? '').slice(0, 10),
-                qtyLiters: Number(d.qty_liters ?? 0),
-                plannedM3: Number(d.planned_m3 ?? 0),
-                deliveredM3: Number(d.delivered_m3 ?? (Number(d.qty_liters ?? 0) / 1000)),
-                tripCount: Number(d.trip_count ?? 1),
-                waybillNo: String(d.waybill_no ?? ''),
-                deliveryNoteRef: d.delivery_note_ref ? String(d.delivery_note_ref) : undefined,
-                truckPlate: String(d.truck_plate ?? ''),
-                driverName: String(d.driver_name ?? ''),
-                frcMgL: d.frc_mg_l !== undefined && d.frc_mg_l !== null ? Number(d.frc_mg_l) : null,
-                tankerClean: d.tanker_clean !== undefined ? Boolean(d.tanker_clean) : true,
-                podSigned: Boolean(d.pod_signed ?? false),
-                status: (String(d.status ?? 'Pending') as DeliveryStatus),
-                remarks: d.remarks ? String(d.remarks) : undefined,
-              }))
+              id: Number(d.id ?? 0),
+              facilityId: Number(d.facility_id ?? 0),
+              clientId: d.client_id ? String(d.client_id) : undefined,
+              contractId: d.contract_id ? String(d.contract_id) : undefined,
+              subcontractorId: d.subcontractor_id ? String(d.subcontractor_id) : undefined,
+              vendorCode: d.vendor_code ? String(d.vendor_code) : undefined,
+              vendorName: d.vendor_name ? String(d.vendor_name) : undefined,
+              deliveryDate: String(d.delivery_date ?? '').slice(0, 10),
+              qtyLiters: Number(d.qty_liters ?? 0),
+              plannedM3: Number(d.planned_m3 ?? 0),
+              deliveredM3: Number(d.delivered_m3 ?? (Number(d.qty_liters ?? 0) / 1000)),
+              tripCount: Number(d.trip_count ?? 1),
+              waybillNo: String(d.waybill_no ?? ''),
+              deliveryNoteRef: d.delivery_note_ref ? String(d.delivery_note_ref) : undefined,
+              truckPlate: String(d.truck_plate ?? ''),
+              driverName: String(d.driver_name ?? ''),
+              frcMgL: d.frc_mg_l !== undefined && d.frc_mg_l !== null ? Number(d.frc_mg_l) : null,
+              tankerClean: d.tanker_clean !== undefined ? Boolean(d.tanker_clean) : true,
+              podSigned: Boolean(d.pod_signed ?? false),
+              status: (String(d.status ?? 'Pending') as DeliveryStatus),
+              remarks: d.remarks ? String(d.remarks) : undefined,
+            }))
             : cur.deliveries,
           clientInvoices: Array.isArray(cInvRows) && cInvRows.length > 0
             ? cInvRows.map((inv) => ({
-                id: String(inv.id ?? ''),
-                invoiceNo: String(inv.invoice_no ?? ''),
-                clientId: inv.client_id ? String(inv.client_id) : undefined,
-                contractId: inv.contract_id ? String(inv.contract_id) : undefined,
-                clientName: String(inv.client_name ?? ''),
-                currency: String(inv.currency ?? 'USD'),
-                periodStart: String(inv.period_start ?? '').slice(0, 10),
-                periodEnd: String(inv.period_end ?? '').slice(0, 10),
-                totalLiters: Number(inv.total_liters ?? 0),
-                totalM3: Number(inv.total_m3 ?? 0),
-                subtotalUsd: Number(inv.subtotal_usd ?? 0),
-                taxUsd: Number(inv.tax_usd ?? 0),
-                totalUsd: Number(inv.total_usd ?? 0),
-                paidUsd: Number(inv.paid_usd ?? 0),
-                dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
-                status: (String(inv.status ?? 'draft') as TenantWorkspaceData['clientInvoices'][number]['status']),
-                notes: inv.notes ? String(inv.notes) : undefined,
-                lines: Array.isArray(inv.lines)
-                  ? (inv.lines as TenantWorkspaceData['clientInvoices'][number]['lines'])
-                  : Array.isArray(inv.line_items)
-                    ? (inv.line_items as TenantWorkspaceData['clientInvoices'][number]['lines'])
-                    : [],
-              }))
+              id: String(inv.id ?? ''),
+              invoiceNo: String(inv.invoice_no ?? ''),
+              clientId: inv.client_id ? String(inv.client_id) : undefined,
+              contractId: inv.contract_id ? String(inv.contract_id) : undefined,
+              clientName: String(inv.client_name ?? ''),
+              currency: String(inv.currency ?? 'USD'),
+              periodStart: String(inv.period_start ?? '').slice(0, 10),
+              periodEnd: String(inv.period_end ?? '').slice(0, 10),
+              totalLiters: Number(inv.total_liters ?? 0),
+              totalM3: Number(inv.total_m3 ?? 0),
+              subtotalUsd: Number(inv.subtotal_usd ?? 0),
+              taxUsd: Number(inv.tax_usd ?? 0),
+              totalUsd: Number(inv.total_usd ?? 0),
+              paidUsd: Number(inv.paid_usd ?? 0),
+              dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
+              status: (String(inv.status ?? 'draft') as TenantWorkspaceData['clientInvoices'][number]['status']),
+              notes: inv.notes ? String(inv.notes) : undefined,
+              lines: Array.isArray(inv.lines)
+                ? (inv.lines as TenantWorkspaceData['clientInvoices'][number]['lines'])
+                : Array.isArray(inv.line_items)
+                  ? (inv.line_items as TenantWorkspaceData['clientInvoices'][number]['lines'])
+                  : [],
+            }))
             : cur.clientInvoices,
           subcontractorInvoices: Array.isArray(sInvRows) && sInvRows.length > 0
             ? sInvRows.map((inv) => ({
-                id: String(inv.id ?? ''),
-                invoiceNo: String(inv.invoice_no ?? ''),
-                subcontractorId: String(inv.subcontractor_id ?? ''),
-                subcontractorName: String(inv.subcontractor_name ?? inv.vendor_name ?? ''),
-                vendorCode: inv.vendor_code ? String(inv.vendor_code) : undefined,
-                vendorName: inv.vendor_name ? String(inv.vendor_name) : undefined,
-                clientId: inv.client_id ? String(inv.client_id) : undefined,
-                contractId: inv.contract_id ? String(inv.contract_id) : undefined,
-                periodStart: String(inv.period_start ?? '').slice(0, 10),
-                periodEnd: String(inv.period_end ?? '').slice(0, 10),
-                totalLiters: Number(inv.total_liters ?? 0),
-                totalM3: Number(inv.total_m3 ?? 0),
-                grossAmountUsd: Number(inv.gross_payable_usd ?? inv.total_usd ?? 0),
-                retentionUsd: Number(inv.retention_usd ?? 0),
-                penaltiesUsd: Number(inv.penalties_usd ?? 0),
-                advancesUsd: Number(inv.advances_usd ?? 0),
-                netPayableUsd: Number(inv.net_payable_usd ?? inv.total_usd ?? 0),
-                totalUsd: Number(inv.total_usd ?? 0),
-                paidUsd: Number(inv.paid_usd ?? 0),
-                dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
-                status: (String(inv.status ?? 'submitted') as TenantWorkspaceData['subcontractorInvoices'][number]['status']),
-                waybillBundleRef: inv.waybill_bundle_ref ? String(inv.waybill_bundle_ref) : undefined,
-                lines: Array.isArray(inv.lines)
-                  ? (inv.lines as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
-                  : Array.isArray(inv.line_items)
-                    ? (inv.line_items as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
-                    : [],
-              }))
+              id: String(inv.id ?? ''),
+              invoiceNo: String(inv.invoice_no ?? ''),
+              subcontractorId: String(inv.subcontractor_id ?? ''),
+              subcontractorName: String(inv.subcontractor_name ?? inv.vendor_name ?? ''),
+              vendorCode: inv.vendor_code ? String(inv.vendor_code) : undefined,
+              vendorName: inv.vendor_name ? String(inv.vendor_name) : undefined,
+              clientId: inv.client_id ? String(inv.client_id) : undefined,
+              contractId: inv.contract_id ? String(inv.contract_id) : undefined,
+              periodStart: String(inv.period_start ?? '').slice(0, 10),
+              periodEnd: String(inv.period_end ?? '').slice(0, 10),
+              totalLiters: Number(inv.total_liters ?? 0),
+              totalM3: Number(inv.total_m3 ?? 0),
+              grossAmountUsd: Number(inv.gross_payable_usd ?? inv.total_usd ?? 0),
+              retentionUsd: Number(inv.retention_usd ?? 0),
+              penaltiesUsd: Number(inv.penalties_usd ?? 0),
+              advancesUsd: Number(inv.advances_usd ?? 0),
+              netPayableUsd: Number(inv.net_payable_usd ?? inv.total_usd ?? 0),
+              totalUsd: Number(inv.total_usd ?? 0),
+              paidUsd: Number(inv.paid_usd ?? 0),
+              dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
+              status: (String(inv.status ?? 'submitted') as TenantWorkspaceData['subcontractorInvoices'][number]['status']),
+              waybillBundleRef: inv.waybill_bundle_ref ? String(inv.waybill_bundle_ref) : undefined,
+              lines: Array.isArray(inv.lines)
+                ? (inv.lines as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
+                : Array.isArray(inv.line_items)
+                  ? (inv.line_items as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
+                  : [],
+            }))
             : cur.subcontractorInvoices,
           payments: Array.isArray(payRows) && payRows.length > 0
             ? payRows.map((p) => ({
-                id: String(p.id ?? ''),
-                invoiceType: (String(p.invoice_type ?? 'client') as 'client' | 'subcontractor'),
-                invoiceId: String(p.invoice_id ?? ''),
-                invoiceNo: String(p.invoice_no ?? p.invoice_id ?? ''),
-                amountUsd: Number(p.amount_usd ?? 0),
-                currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
-                amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
-                fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
-                fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
-                amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
-                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
-                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
-                walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
-                senderName: p.sender_name ? String(p.sender_name) : undefined,
-                senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
-                transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
-                exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
-                referenceNo: String(p.reference_no ?? p.transfer_ref ?? ''),
-                receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
-                paidAt: String(p.paid_at ?? p.created_at ?? '').slice(0, 10),
-                status: (String(p.status ?? 'pending') as 'pending' | 'confirmed' | 'rejected'),
-                notes: p.notes ? String(p.notes) : undefined,
-              }))
+              id: String(p.id ?? ''),
+              invoiceType: (String(p.invoice_type ?? 'client') as 'client' | 'subcontractor'),
+              invoiceId: String(p.invoice_id ?? ''),
+              invoiceNo: String(p.invoice_no ?? p.invoice_id ?? ''),
+              amountUsd: Number(p.amount_usd ?? 0),
+              currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
+              amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
+              fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
+              fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
+              amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
+              paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
+              paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+              walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
+              senderName: p.sender_name ? String(p.sender_name) : undefined,
+              senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
+              transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
+              exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
+              referenceNo: String(p.reference_no ?? p.transfer_ref ?? ''),
+              receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
+              paidAt: String(p.paid_at ?? p.created_at ?? '').slice(0, 10),
+              status: (String(p.status ?? 'pending') as 'pending' | 'confirmed' | 'rejected'),
+              notes: p.notes ? String(p.notes) : undefined,
+            }))
             : cur.payments,
           users: usersJson?.users
             ? usersJson.users.map((u) => mapBackendUser(u, cur.branding.displayName))
             : cur.users,
           platformPayments: Array.isArray(billingJson?.payments)
             ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
-                id: String(p.id ?? ''),
-                amountUsd: Number(p.amount_usd ?? 0),
-                currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
-                amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
-                fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
-                fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
-                amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
-                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
-                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
-                walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
-                senderName: p.sender_name ? String(p.sender_name) : undefined,
-                senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
-                transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
-                exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
-                paymentRef: String(p.payment_ref ?? ''),
-                receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
-                status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
-                createdAt: String(p.created_at ?? '').slice(0, 10),
-              }))
+              id: String(p.id ?? ''),
+              amountUsd: Number(p.amount_usd ?? 0),
+              currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
+              amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
+              fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
+              fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
+              amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
+              paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
+              paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+              walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
+              senderName: p.sender_name ? String(p.sender_name) : undefined,
+              senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
+              transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
+              exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
+              paymentRef: String(p.payment_ref ?? ''),
+              receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
+              status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
+              createdAt: String(p.created_at ?? '').slice(0, 10),
+            }))
             : cur.platformPayments,
           portalInvites: invitesJson?.invites
             ? invitesJson.invites.map((inv) => mapBackendInvite(inv))
@@ -1320,24 +1321,24 @@ export default function App() {
             : cur.accessAuditLogs,
           waterSources: scopedSources
             ? scopedSources.map((ws) => ({
-                id: String(ws.id ?? ''),
-                tenantId: String(ws.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
-                vendorId: String(ws.vendor_id ?? ''),
-                name: String(ws.name ?? ''),
-                code: String(ws.code ?? ''),
-                governorate: String(ws.governorate ?? ''),
-                district: ws.district ? String(ws.district) : undefined,
-                gpsLat: ws.gps_lat !== undefined && ws.gps_lat !== null ? Number(ws.gps_lat) : undefined,
-                gpsLng: ws.gps_lng !== undefined && ws.gps_lng !== null ? Number(ws.gps_lng) : undefined,
-                ownerName: ws.owner_name ? String(ws.owner_name) : undefined,
-                ownerPhone: ws.owner_phone ? String(ws.owner_phone) : undefined,
-                authorityApprovalNo: ws.authority_approval_no ? String(ws.authority_approval_no) : undefined,
-                dailyCapacityM3: Number(ws.daily_capacity_m3 ?? 0),
-                costPerM3Usd: Number(ws.cost_per_m3_usd ?? 0),
-                approvalStatus: String(ws.approval_status ?? 'pending_test') as WaterSource['approvalStatus'],
-                isBackup: Boolean(ws.is_backup ?? false),
-                createdAt: String(ws.created_at ?? ''),
-              }))
+              id: String(ws.id ?? ''),
+              tenantId: String(ws.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+              vendorId: String(ws.vendor_id ?? ''),
+              name: String(ws.name ?? ''),
+              code: String(ws.code ?? ''),
+              governorate: String(ws.governorate ?? ''),
+              district: ws.district ? String(ws.district) : undefined,
+              gpsLat: ws.gps_lat !== undefined && ws.gps_lat !== null ? Number(ws.gps_lat) : undefined,
+              gpsLng: ws.gps_lng !== undefined && ws.gps_lng !== null ? Number(ws.gps_lng) : undefined,
+              ownerName: ws.owner_name ? String(ws.owner_name) : undefined,
+              ownerPhone: ws.owner_phone ? String(ws.owner_phone) : undefined,
+              authorityApprovalNo: ws.authority_approval_no ? String(ws.authority_approval_no) : undefined,
+              dailyCapacityM3: Number(ws.daily_capacity_m3 ?? 0),
+              costPerM3Usd: Number(ws.cost_per_m3_usd ?? 0),
+              approvalStatus: String(ws.approval_status ?? 'pending_test') as WaterSource['approvalStatus'],
+              isBackup: Boolean(ws.is_backup ?? false),
+              createdAt: String(ws.created_at ?? ''),
+            }))
             : cur.waterSources,
           waterQualityTests: testsJson?.tests ? (testsJson.tests as unknown as TenantWorkspaceData['waterQualityTests']) : cur.waterQualityTests,
           fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
@@ -1399,7 +1400,7 @@ export default function App() {
           setTenantAnnouncements(data.announcements ?? []);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       cancelled = true;
     };
@@ -1433,10 +1434,10 @@ export default function App() {
       apexPresetId: 'executive_slate',
       tenantDefaults: tenantRec
         ? {
-            primary: tenantRec.branding.primaryColor,
-            secondary: tenantRec.branding.secondaryColor,
-            accent: tenantRec.branding.accentColor,
-          }
+          primary: tenantRec.branding.primaryColor,
+          secondary: tenantRec.branding.secondaryColor,
+          accent: tenantRec.branding.accentColor,
+        }
         : undefined,
       userPreference: activeThemePref,
     });
@@ -2112,8 +2113,8 @@ export default function App() {
     hostKey === 'root'
       ? t('common.previewApexLabel', { domain: CONFIGURED_ROOT_DOMAIN })
       : t('common.previewVendorLabel', {
-          host: activeTenant?.info.subdomain ?? `${hostKey}.${CONFIGURED_ROOT_DOMAIN}`,
-        });
+        host: activeTenant?.info.subdomain ?? `${hostKey}.${CONFIGURED_ROOT_DOMAIN}`,
+      });
 
   const previewHostBar = isPreviewHostMode ? (
     <div
@@ -2133,11 +2134,10 @@ export default function App() {
             type="button"
             aria-pressed={hostKey === item.key}
             onClick={() => handleChangeHostKey(item.key)}
-            className={`px-2 py-0.5 rounded font-mono text-[11px] transition-colors dir-ltr ${
-              hostKey === item.key
+            className={`px-2 py-0.5 rounded font-mono text-[11px] transition-colors dir-ltr ${hostKey === item.key
                 ? 'bg-sky-700 text-white'
                 : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-100'
-            }`}
+              }`}
           >
             {item.label}
           </button>
@@ -2251,9 +2251,9 @@ export default function App() {
           onOpenVendorRegistration={
             hostKey === 'root'
               ? (tab = 'login') => {
-                  setRegistrationModalTab(tab);
-                  setRegistrationModalOpen(true);
-                }
+                setRegistrationModalTab(tab);
+                setRegistrationModalOpen(true);
+              }
               : undefined
           }
           onLookupVendorWorkspace={handleLookupVendorWorkspace}
@@ -2297,13 +2297,13 @@ export default function App() {
     const cleanPatch: Partial<HealthFacility> =
       activeRole === 'client_portal'
         ? {
-            ...(patch.name !== undefined ? { name: patch.name } : {}),
-            ...(patch.hubFo !== undefined ? { hubFo: patch.hubFo } : {}),
-            ...(patch.destination !== undefined ? { destination: patch.destination } : {}),
-            ...(patch.ltaRateId !== undefined ? { ltaRateId: patch.ltaRateId } : {}),
-            ...(patch.monthlyLiters !== undefined ? { monthlyLiters: patch.monthlyLiters } : {}),
-            ...(patch.durationMonths !== undefined ? { durationMonths: patch.durationMonths } : {}),
-          }
+          ...(patch.name !== undefined ? { name: patch.name } : {}),
+          ...(patch.hubFo !== undefined ? { hubFo: patch.hubFo } : {}),
+          ...(patch.destination !== undefined ? { destination: patch.destination } : {}),
+          ...(patch.ltaRateId !== undefined ? { ltaRateId: patch.ltaRateId } : {}),
+          ...(patch.monthlyLiters !== undefined ? { monthlyLiters: patch.monthlyLiters } : {}),
+          ...(patch.durationMonths !== undefined ? { durationMonths: patch.durationMonths } : {}),
+        }
         : patch;
 
     if (INITIAL_STRICT_AUTH && authSession) {
@@ -2461,7 +2461,7 @@ export default function App() {
               }));
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Write operation blocked.');
@@ -2536,12 +2536,12 @@ export default function App() {
       deliveries: cur.deliveries.map((d) =>
         d.id === deliveryId
           ? {
-              ...d,
-              deletedAt: nowIso,
-              deletedBy: authSession?.email ?? activeRole,
-              deleteReason: reason || 'Soft-deleted',
-              version: (d.version ?? 1) + 1,
-            }
+            ...d,
+            deletedAt: nowIso,
+            deletedBy: authSession?.email ?? activeRole,
+            deleteReason: reason || 'Soft-deleted',
+            version: (d.version ?? 1) + 1,
+          }
           : d,
       ),
     }));
@@ -2553,12 +2553,12 @@ export default function App() {
       deliveries: cur.deliveries.map((d) =>
         d.id === deliveryId
           ? {
-              ...d,
-              deletedAt: null,
-              deletedBy: null,
-              deleteReason: null,
-              version: (d.version ?? 1) + 1,
-            }
+            ...d,
+            deletedAt: null,
+            deletedBy: null,
+            deleteReason: null,
+            version: (d.version ?? 1) + 1,
+          }
           : d,
       ),
     }));
@@ -2579,7 +2579,7 @@ export default function App() {
           activeRole === 'client_portal'
             ? `/api/client/deliveries/${deliveryId}/verify`
             : `/api/admin/deliveries/${deliveryId}/verify`;
-        void persistTenantMutation(endpoint, 'PATCH', { status, remarks }).catch(() => {});
+        void persistTenantMutation(endpoint, 'PATCH', { status, remarks }).catch(() => { });
       }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Verification blocked.');
@@ -2611,7 +2611,7 @@ export default function App() {
           trip_count: target.tripCount ?? 1,
           pod_signed: podSigned,
           remarks: target.remarks,
-        }).catch(() => {});
+        }).catch(() => { });
       }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'PoD update blocked.');
@@ -2697,7 +2697,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
   }
 
@@ -2761,7 +2761,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
   }
 
@@ -2778,7 +2778,7 @@ export default function App() {
       void persistTenantMutation(
         `/api/admin/client-invoices/${encodeURIComponent(invoiceId)}/${status === 'issued' ? 'issue' : 'void'}`,
         'PATCH',
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -2850,7 +2850,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return created;
   }
@@ -2869,7 +2869,7 @@ export default function App() {
         `/api/admin/subcontractor-invoices/${encodeURIComponent(invoiceId)}/review`,
         'PATCH',
         { decision },
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -2919,19 +2919,19 @@ export default function App() {
       const nextClientInvoices =
         isConfirmed && params.invoiceType === 'client'
           ? cur.clientInvoices.map((inv) =>
-              inv.id === params.invoiceId
-                ? applyConfirmedPaymentToClientInvoice(inv, params.amountUsd)
-                : inv,
-            )
+            inv.id === params.invoiceId
+              ? applyConfirmedPaymentToClientInvoice(inv, params.amountUsd)
+              : inv,
+          )
           : cur.clientInvoices;
 
       const nextSubInvoices =
         isConfirmed && params.invoiceType === 'subcontractor'
           ? cur.subcontractorInvoices.map((inv) =>
-              inv.id === params.invoiceId
-                ? applyConfirmedPaymentToSubInvoice(inv, params.amountUsd)
-                : inv,
-            )
+            inv.id === params.invoiceId
+              ? applyConfirmedPaymentToSubInvoice(inv, params.amountUsd)
+              : inv,
+          )
           : cur.subcontractorInvoices;
 
       return {
@@ -2977,7 +2977,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
   }
 
@@ -3000,19 +3000,19 @@ export default function App() {
         const nextClientInvoices =
           target.invoiceType === 'client'
             ? cur.clientInvoices.map((inv) =>
-                inv.id === target.invoiceId
-                  ? applyConfirmedPaymentToClientInvoice(inv, target.amountUsd)
-                  : inv,
-              )
+              inv.id === target.invoiceId
+                ? applyConfirmedPaymentToClientInvoice(inv, target.amountUsd)
+                : inv,
+            )
             : cur.clientInvoices;
 
         const nextSubInvoices =
           target.invoiceType === 'subcontractor'
             ? cur.subcontractorInvoices.map((inv) =>
-                inv.id === target.invoiceId
-                  ? applyConfirmedPaymentToSubInvoice(inv, target.amountUsd)
-                  : inv,
-              )
+              inv.id === target.invoiceId
+                ? applyConfirmedPaymentToSubInvoice(inv, target.amountUsd)
+                : inv,
+            )
             : cur.subcontractorInvoices;
 
         return {
@@ -3027,7 +3027,7 @@ export default function App() {
           `/api/admin/payments/${encodeURIComponent(paymentId)}/decision`,
           'PATCH',
           { decision },
-        ).catch(() => {});
+        ).catch(() => { });
       }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Payment confirmation blocked.');
@@ -3169,8 +3169,8 @@ export default function App() {
     selectedSubcontractorId !== 'all'
       ? selectedSubcontractorId
       : activeTenant.subcontractors[1]?.subcontractorId ??
-        activeTenant.subcontractors[0]?.subcontractorId ??
-        '';
+      activeTenant.subcontractors[0]?.subcontractorId ??
+      '';
   const boundSourceId = selectedSourceId || activeTenant.waterSources?.[0]?.id || '';
   const boundBeneficiaryId =
     selectedBeneficiaryId || activeTenant.facilities[0]?.id || 0;
@@ -3330,16 +3330,16 @@ export default function App() {
       users: (cur.users ?? []).map((u) =>
         u.id === userId
           ? {
-              ...u,
-              fullName: payload.fullName ?? u.fullName,
-              orgName: payload.orgName ?? u.orgName,
-              role: payload.role,
-              clientId: payload.clientId ?? undefined,
-              subcontractorId: payload.subcontractorId ?? undefined,
-              sourceId: payload.sourceId ?? undefined,
-              beneficiaryId: payload.beneficiaryId ?? undefined,
-              requireMfa: payload.requireMfa ?? u.requireMfa,
-            }
+            ...u,
+            fullName: payload.fullName ?? u.fullName,
+            orgName: payload.orgName ?? u.orgName,
+            role: payload.role,
+            clientId: payload.clientId ?? undefined,
+            subcontractorId: payload.subcontractorId ?? undefined,
+            sourceId: payload.sourceId ?? undefined,
+            beneficiaryId: payload.beneficiaryId ?? undefined,
+            requireMfa: payload.requireMfa ?? u.requireMfa,
+          }
           : u,
       ),
     }));
@@ -3433,10 +3433,10 @@ export default function App() {
       users: (cur.users ?? []).map((u) =>
         u.id === userId
           ? {
-              ...u,
-              requireMfa: action === 'require' ? true : action === 'optional' ? false : u.requireMfa,
-              mfaEnabled: action === 'reset' ? false : u.mfaEnabled,
-            }
+            ...u,
+            requireMfa: action === 'require' ? true : action === 'optional' ? false : u.requireMfa,
+            mfaEnabled: action === 'reset' ? false : u.mfaEnabled,
+          }
           : u,
       ),
     }));
@@ -3566,7 +3566,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return { ok: true };
   }
@@ -3593,10 +3593,10 @@ export default function App() {
       waterQualityTests: (cur.waterQualityTests ?? []).map((t) =>
         t.id === payload.testId
           ? {
-              ...t,
-              clientApprovalStatus: payload.decision,
-              clientApprovedAt: new Date().toISOString(),
-            }
+            ...t,
+            clientApprovalStatus: payload.decision,
+            clientApprovedAt: new Date().toISOString(),
+          }
           : t,
       ),
       waterSources: (cur.waterSources ?? []).map((s) =>
@@ -3621,7 +3621,7 @@ export default function App() {
         `/api/water-quality-tests/${encodeURIComponent(payload.testId)}/review`,
         'POST',
         { decision: payload.decision },
-      ).catch(() => {});
+      ).catch(() => { });
     }
     return { ok: true };
   }
@@ -3680,7 +3680,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return { ok: true };
   }
@@ -3703,21 +3703,21 @@ export default function App() {
       dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
         t.id === payload.tripId
           ? {
-              ...t,
-              f04Ok: payload.f04Ok,
-              f04CheckedAt: new Date().toISOString(),
-              volumeLoadedL: payload.volumeLoadedL,
-              chlorineMethod: payload.chlorineMethod,
-              chlorineDosageG: payload.chlorineDosageG,
-              contactTimeMinutes: payload.contactTimeMinutes,
-              sourceFrcMgL: payload.sourceFrcMgL,
-              sourceTurbidityNtu: payload.sourceTurbidityNtu,
-              topHatchSealId: payload.topHatchSealId,
-              dischargeValveSealId: payload.dischargeValveSealId,
-              departedAt: t.departedAt ?? new Date().toISOString(),
-              arrivedAt: payload.submitDeliveryProof ? new Date().toISOString() : t.arrivedAt,
-              status: payload.submitDeliveryProof ? 'delivered_pending_beneficiary' : 'in_transit',
-            }
+            ...t,
+            f04Ok: payload.f04Ok,
+            f04CheckedAt: new Date().toISOString(),
+            volumeLoadedL: payload.volumeLoadedL,
+            chlorineMethod: payload.chlorineMethod,
+            chlorineDosageG: payload.chlorineDosageG,
+            contactTimeMinutes: payload.contactTimeMinutes,
+            sourceFrcMgL: payload.sourceFrcMgL,
+            sourceTurbidityNtu: payload.sourceTurbidityNtu,
+            topHatchSealId: payload.topHatchSealId,
+            dischargeValveSealId: payload.dischargeValveSealId,
+            departedAt: t.departedAt ?? new Date().toISOString(),
+            arrivedAt: payload.submitDeliveryProof ? new Date().toISOString() : t.arrivedAt,
+            status: payload.submitDeliveryProof ? 'delivered_pending_beneficiary' : 'in_transit',
+          }
           : t,
       ),
     }));
@@ -3736,7 +3736,7 @@ export default function App() {
           top_hatch_seal_id: payload.topHatchSealId,
           discharge_valve_seal_id: payload.dischargeValveSealId,
         },
-      ).catch(() => {});
+      ).catch(() => { });
     }
     return { ok: true };
   }
@@ -3812,7 +3812,7 @@ export default function App() {
             }));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return { ok: true };
   }
@@ -3848,31 +3848,31 @@ export default function App() {
       dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
         t.id === payload.tripId
           ? {
-              ...t,
-              sealsIntact: payload.sealsIntact,
-              deliveryFrcMgL: payload.deliveryFrcMgL,
-              deliveryTurbidityNtu: payload.deliveryTurbidityNtu,
-              tasteOk: payload.tasteOk,
-              visualOk: payload.visualOk,
-              smellOk: payload.smellOk,
-              volumeReceivedL: payload.volumeReceivedL,
-              beneficiaryNotes: payload.notes,
-              beneficiaryStatus: evaluation.accepted ? 'confirmed' : 'rejected',
-              beneficiaryConfirmedAt: new Date().toISOString(),
-              status: evaluation.accepted ? 'confirmed' : 'rejected',
-              clientInvoiceGreenLight: evaluation.accepted ? 'locked' : 'locked',
-            }
+            ...t,
+            sealsIntact: payload.sealsIntact,
+            deliveryFrcMgL: payload.deliveryFrcMgL,
+            deliveryTurbidityNtu: payload.deliveryTurbidityNtu,
+            tasteOk: payload.tasteOk,
+            visualOk: payload.visualOk,
+            smellOk: payload.smellOk,
+            volumeReceivedL: payload.volumeReceivedL,
+            beneficiaryNotes: payload.notes,
+            beneficiaryStatus: evaluation.accepted ? 'confirmed' : 'rejected',
+            beneficiaryConfirmedAt: new Date().toISOString(),
+            status: evaluation.accepted ? 'confirmed' : 'rejected',
+            clientInvoiceGreenLight: evaluation.accepted ? 'locked' : 'locked',
+          }
           : t,
       ),
       waterSources: evaluation.isolateAssets
         ? (cur.waterSources ?? []).map((s) =>
-            s.id === trip.sourceId ? { ...s, approvalStatus: 'suspended' } : s,
-          )
+          s.id === trip.sourceId ? { ...s, approvalStatus: 'suspended' } : s,
+        )
         : cur.waterSources,
       fleetTankers: evaluation.isolateAssets
         ? (cur.fleetTankers ?? []).map((k) =>
-            k.id === trip.tankerId ? { ...k, active: false } : k,
-          )
+          k.id === trip.tankerId ? { ...k, active: false } : k,
+        )
         : cur.fleetTankers,
       capaIncidents: [...evaluation.generatedCapas, ...(cur.capaIncidents ?? [])],
     }));
@@ -3891,7 +3891,7 @@ export default function App() {
           volume_received_l: payload.volumeReceivedL,
           beneficiary_notes: payload.notes,
         },
-      ).catch(() => {});
+      ).catch(() => { });
     }
     return { ok: true, capaCreated: evaluation.generatedCapas.length };
   }
@@ -3912,7 +3912,7 @@ export default function App() {
         `/api/dispatch-trips/${encodeURIComponent(tripId)}/green-light`,
         'POST',
         {},
-      ).catch(() => {});
+      ).catch(() => { });
     }
     return { ok: true };
   }
@@ -3929,7 +3929,7 @@ export default function App() {
         `/api/capa-incidents/${encodeURIComponent(capaId)}/update`,
         'POST',
         { status: 'closed' },
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -3945,7 +3945,7 @@ export default function App() {
         `/api/water-sources/${encodeURIComponent(sourceId)}`,
         'PATCH',
         { approval_status: 'pending_test' },
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -4021,14 +4021,14 @@ export default function App() {
       clients: cur.clients.map((c) =>
         c.clientId === clientId
           ? {
-              ...c,
-              clientCode: payload.clientCode ?? c.clientCode,
-              clientName: payload.clientName ?? c.clientName,
-              currency: payload.currency ?? c.currency,
-              defaultFrcMinPpm: payload.defaultFrcMinPpm ?? c.defaultFrcMinPpm,
-              defaultFrcMaxPpm: payload.defaultFrcMaxPpm ?? c.defaultFrcMaxPpm,
-              status: payload.status ?? c.status,
-            }
+            ...c,
+            clientCode: payload.clientCode ?? c.clientCode,
+            clientName: payload.clientName ?? c.clientName,
+            currency: payload.currency ?? c.currency,
+            defaultFrcMinPpm: payload.defaultFrcMinPpm ?? c.defaultFrcMinPpm,
+            defaultFrcMaxPpm: payload.defaultFrcMaxPpm ?? c.defaultFrcMaxPpm,
+            status: payload.status ?? c.status,
+          }
           : c,
       ),
     }));
@@ -4131,14 +4131,14 @@ export default function App() {
       subcontractors: cur.subcontractors.map((s) =>
         s.subcontractorId === subcontractorId
           ? {
-              ...s,
-              vendorCode: payload.vendorCode ?? s.vendorCode,
-              vendorName: payload.vendorName ?? s.vendorName,
-              contactPerson: payload.contactPerson ?? s.contactPerson,
-              phone: payload.phone ?? s.phone,
-              taxId: payload.taxId ?? s.taxId,
-              status: payload.status ?? s.status,
-            }
+            ...s,
+            vendorCode: payload.vendorCode ?? s.vendorCode,
+            vendorName: payload.vendorName ?? s.vendorName,
+            contactPerson: payload.contactPerson ?? s.contactPerson,
+            phone: payload.phone ?? s.phone,
+            taxId: payload.taxId ?? s.taxId,
+            status: payload.status ?? s.status,
+          }
           : s,
       ),
     }));
@@ -4279,18 +4279,18 @@ export default function App() {
       facilities: cur.facilities.map((f) =>
         f.id === facilityId
           ? {
-              ...f,
-              clientId: payload.clientId ?? f.clientId,
-              facilityCode: payload.hfCode ?? f.facilityCode,
-              name: payload.hfName ?? f.name,
-              governorate: payload.governorate ?? f.governorate,
-              district: payload.district ?? f.district,
-              hubFo: parts ? parts[0].trim() : f.hubFo,
-              destination: parts && parts[1] ? parts[1].trim() : f.destination,
-              monthlyLiters: payload.targetMonthlyLiters ?? f.monthlyLiters,
-              durationMonths: payload.durationMonths ?? f.durationMonths,
-              isActive: payload.status ? payload.status === 'active' : f.isActive,
-            }
+            ...f,
+            clientId: payload.clientId ?? f.clientId,
+            facilityCode: payload.hfCode ?? f.facilityCode,
+            name: payload.hfName ?? f.name,
+            governorate: payload.governorate ?? f.governorate,
+            district: payload.district ?? f.district,
+            hubFo: parts ? parts[0].trim() : f.hubFo,
+            destination: parts && parts[1] ? parts[1].trim() : f.destination,
+            monthlyLiters: payload.targetMonthlyLiters ?? f.monthlyLiters,
+            durationMonths: payload.durationMonths ?? f.durationMonths,
+            isActive: payload.status ? payload.status === 'active' : f.isActive,
+          }
           : f,
       ),
     }));
@@ -4410,18 +4410,18 @@ export default function App() {
       waterSources: (cur.waterSources ?? []).map((s) =>
         s.id === sourceId
           ? {
-              ...s,
-              code: payload.code ?? s.code,
-              name: payload.name ?? s.name,
-              governorate: payload.governorate ?? s.governorate,
-              district: payload.district ?? s.district,
-              authorityApprovalNo: payload.authorityApprovalNo ?? s.authorityApprovalNo,
-              dailyCapacityM3: payload.dailyCapacityM3 ?? s.dailyCapacityM3,
-              costPerM3Usd: payload.costPerM3Usd ?? s.costPerM3Usd,
-              ownerName: payload.ownerName ?? s.ownerName,
-              ownerPhone: payload.ownerPhone ?? s.ownerPhone,
-              isBackup: payload.isBackup ?? s.isBackup,
-            }
+            ...s,
+            code: payload.code ?? s.code,
+            name: payload.name ?? s.name,
+            governorate: payload.governorate ?? s.governorate,
+            district: payload.district ?? s.district,
+            authorityApprovalNo: payload.authorityApprovalNo ?? s.authorityApprovalNo,
+            dailyCapacityM3: payload.dailyCapacityM3 ?? s.dailyCapacityM3,
+            costPerM3Usd: payload.costPerM3Usd ?? s.costPerM3Usd,
+            ownerName: payload.ownerName ?? s.ownerName,
+            ownerPhone: payload.ownerPhone ?? s.ownerPhone,
+            isBackup: payload.isBackup ?? s.isBackup,
+          }
           : s,
       ),
     }));
@@ -4452,13 +4452,13 @@ export default function App() {
       settlementLedger: (cur.settlementLedger ?? []).map((s) =>
         s.id === entryId
           ? {
-              ...s,
-              clientInvoiceGreenLight:
-                action === 'mark_client_paid' ? 'paid' : s.clientInvoiceGreenLight,
-              subcontractorPayoutStatus:
-                action === 'mark_sub_paid' ? 'paid' : s.subcontractorPayoutStatus,
-              updatedAt: new Date().toISOString(),
-            }
+            ...s,
+            clientInvoiceGreenLight:
+              action === 'mark_client_paid' ? 'paid' : s.clientInvoiceGreenLight,
+            subcontractorPayoutStatus:
+              action === 'mark_sub_paid' ? 'paid' : s.subcontractorPayoutStatus,
+            updatedAt: new Date().toISOString(),
+          }
           : s,
       ),
     }));
@@ -4467,7 +4467,7 @@ export default function App() {
         `/api/dispatch-trips/${encodeURIComponent(entry.tripId)}/settle`,
         'POST',
         { action },
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -4854,11 +4854,10 @@ export default function App() {
                       setGateAlert(null);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2 text-sm rounded-md text-start whitespace-nowrap ${
-                      isActive
+                    className={`w-full flex items-center gap-3 px-3 py-2 text-sm rounded-md text-start whitespace-nowrap ${isActive
                         ? 'text-white font-medium'
                         : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
-                    }`}
+                      }`}
                     style={isActive ? { backgroundColor: 'var(--brand-primary)' } : undefined}
                   >
                     <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -4883,11 +4882,10 @@ export default function App() {
                   type="button"
                   aria-pressed={activeRole === r}
                   onClick={() => resetPortalState(r)}
-                  className={`flex-1 min-w-[30%] px-1.5 py-1.5 text-[11px] font-medium rounded text-center truncate ${
-                    activeRole === r
+                  className={`flex-1 min-w-[30%] px-1.5 py-1.5 text-[11px] font-medium rounded text-center truncate ${activeRole === r
                       ? 'bg-slate-700 text-white'
                       : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                  }`}
+                    }`}
                 >
                   {t(`role.${r}.short`)}
                 </button>
@@ -4929,505 +4927,441 @@ export default function App() {
     <div dir={dir} className="min-h-screen bg-[#0B1120] text-slate-100 flex flex-col">
       {previewHostBar}
       <div className="flex-1 flex min-h-0">
-      {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-e border-slate-800 bg-[#0F172A] print:hidden">
-        {sidebarContent}
-      </aside>
+        {/* Desktop Fixed Sidebar */}
+        <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-e border-slate-800 bg-[#0F172A] print:hidden">
+          {sidebarContent}
+        </aside>
 
-      {/* Mobile Navigation Drawer */}
-      {mobileMenuOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Portal navigation menu"
-          className="fixed inset-0 z-50 lg:hidden flex"
-        >
+        {/* Mobile Navigation Drawer */}
+        {mobileMenuOpen && (
           <div
-            className="fixed inset-0 bg-black/70"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-          <div className="relative w-72 max-w-[85vw] bg-[#0F172A] border-e border-slate-800 h-full z-10 flex flex-col">
-            <div className="flex justify-end px-4 pt-3">
+            role="dialog"
+            aria-modal="true"
+            aria-label="Portal navigation menu"
+            className="fixed inset-0 z-50 lg:hidden flex"
+          >
+            <div
+              className="fixed inset-0 bg-black/70"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+            <div className="relative w-72 max-w-[85vw] bg-[#0F172A] border-e border-slate-800 h-full z-10 flex flex-col">
+              <div className="flex justify-end px-4 pt-3">
+                <button
+                  type="button"
+                  aria-label={t('common.closeMenu')}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-white"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto">{sidebarContent}</div>
+            </div>
+          </div>
+        )}
+
+        {/* Main Content Area */}
+        <div className="flex-1 min-w-0 flex flex-col">
+          {/* Top Bar */}
+          <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 print:hidden">
+            <div className="flex items-center gap-3 min-w-[160px] max-w-xs flex-1">
               <button
                 type="button"
-                aria-label={t('common.closeMenu')}
-                onClick={() => setMobileMenuOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white"
+                aria-label={t('common.openMenu')}
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-1.5 text-slate-300 hover:text-white border border-slate-800 rounded-md shrink-0"
               >
-                <X className="w-5 h-5" />
+                <Menu className="w-5 h-5" />
+              </button>
+              <div className="min-w-0 text-start">
+                <div className="text-[11px] text-slate-400 truncate">
+                  {roleInfo.label} · <span className="dir-ltr">{activeTenant.info.subdomain}</span>
+                </div>
+                <h1 className="text-sm font-semibold text-slate-100 truncate">
+                  {activeNavMeta ? t(`nav.${activeNavMeta.id}`) : t(`role.${activeRole}`)}
+                </h1>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+              {/* Scope selectors strictly bound to active portal role */}
+              {activeRole === 'vendor_admin' && (
+                <>
+                  <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
+                    <span>{t('common.activeClientFilter')}</span>
+                    <select
+                      aria-label="Active client filter"
+                      value={selectedClientId}
+                      onChange={(e) => setSelectedClientId(e.target.value)}
+                      className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
+                    >
+                      <option value="all">
+                        {t('common.allClients', { count: activeTenant.clients.length })}
+                      </option>
+                      {activeTenant.clients.map((c) => (
+                        <option key={c.clientId} value={c.clientId}>
+                          {c.clientCode} — {c.clientName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
+                    <span>{t('common.activeSubFilter')}</span>
+                    <select
+                      aria-label="Active subcontractor filter"
+                      value={selectedSubcontractorId}
+                      onChange={(e) => setSelectedSubcontractorId(e.target.value)}
+                      className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
+                    >
+                      <option value="all">
+                        {t('common.allVendors', { count: activeTenant.subcontractors.length })}
+                      </option>
+                      {activeTenant.subcontractors.map((s) => (
+                        <option key={s.subcontractorId} value={s.subcontractorId}>
+                          {s.vendorCode} — {s.vendorName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {(selectedClientId !== 'all' || selectedSubcontractorId !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedClientId('all');
+                        setSelectedSubcontractorId('all');
+                      }}
+                      className="hidden xl:inline-flex items-center px-2 py-1.5 text-[11px] font-medium text-amber-200 border border-amber-700/60 bg-amber-950/40 hover:bg-amber-900/50 rounded-md whitespace-nowrap"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setCommandPaletteOpen(true)}
+                aria-label={t('common.commandPalette')}
+                className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
+                title="Ctrl/Cmd + K"
+              >
+                <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="dir-ltr text-[10px] text-slate-400">⌘K</span>
+              </button>
+
+              <LanguageSwitcher compact />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileDrawerTab('profile');
+                  setProfileDrawerOpen(true);
+                }}
+                aria-label={t('common.profileSecurity')}
+                title={t('common.profileSecurity')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-200 hover:text-white border border-slate-700 hover:border-slate-500 rounded-md whitespace-nowrap"
+              >
+                <UserCircle2 className="w-3.5 h-3.5 text-teal-400" aria-hidden="true" />
+                <span className="hidden lg:inline">{t('common.profileSecurity')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExcelModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                style={{ backgroundColor: 'var(--brand-primary)' }}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{t('common.excelSync')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  void handleLogout();
+                }}
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
+              >
+                {INITIAL_STRICT_AUTH ? t('vendorLogin.signOut') : t('common.backHome')}
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto">{sidebarContent}</div>
-          </div>
-        </div>
-      )}
+          </header>
 
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar */}
-        <header className="border-b border-slate-800 bg-[#0B1120]/95 sticky top-0 z-20 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 print:hidden">
-          <div className="flex items-center gap-3 min-w-[160px] max-w-xs flex-1">
-            <button
-              type="button"
-              aria-label={t('common.openMenu')}
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 text-slate-300 hover:text-white border border-slate-800 rounded-md shrink-0"
+          <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-6 space-y-6">
+            <WorkspaceErrorBoundary
+              key={`err-${activeTab}-${activeRole}`}
+              sectionLabel={activeTab}
+              title={t('errorBoundary.title')}
+              subtitle={t('errorBoundary.subtitle')}
+              recoverLabel={t('errorBoundary.recover')}
+              onRecover={() => setHydrationTick((n) => n + 1)}
             >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="min-w-0 text-start">
-              <div className="text-[11px] text-slate-400 truncate">
-                {roleInfo.label} · <span className="dir-ltr">{activeTenant.info.subdomain}</span>
+            {/* Optional Dev-Only 5-Portal Walkthrough Bar (hidden by default) */}
+            {SHOW_WALKTHROUGH && (
+              <div
+                role="region"
+                aria-label="Demo portal walkthrough"
+                className="print:hidden rounded-lg border border-slate-800 bg-[#0F172A]/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="text-[11px] font-medium text-slate-400">
+                  Dev Walkthrough (clears session between portals):
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { role: 'vendor_admin', label: '1. Vendor Admin' },
+                      { role: 'water_source_portal', label: '2. Water Source' },
+                      { role: 'subcontractor_portal', label: '3. Subcontractor' },
+                      { role: 'client_portal', label: '4. Client' },
+                      { role: 'beneficiary_portal', label: '5. Beneficiary' },
+                    ] as { role: WtsPortalRole; label: string }[]
+                  ).map((step) => {
+                    const isCurrent = activeRole === step.role;
+                    return (
+                      <button
+                        key={step.role}
+                        type="button"
+                        aria-pressed={isCurrent}
+                        onClick={() => resetPortalState(step.role)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${isCurrent
+                            ? 'text-white'
+                            : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                          }`}
+                        style={isCurrent ? { backgroundColor: 'var(--brand-primary)' } : undefined}
+                      >
+                        {step.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <h1 className="text-sm font-semibold text-slate-100 truncate">
-                {activeNavMeta ? t(`nav.${activeNavMeta.id}`) : t(`role.${activeRole}`)}
-              </h1>
-            </div>
-          </div>
+            )}
+            {/* Offline / Degraded Field Queue Banner (field roles only) */}
+            <OfflineQueueBanner
+              tenantSlug={activeTenant.info.slug ?? activeScopeSlug}
+              role={activeRole}
+            />
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-            {/* Scope selectors strictly bound to active portal role */}
-            {activeRole === 'vendor_admin' && (
-              <>
-                <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
-                  <span>{t('common.activeClientFilter')}</span>
-                  <select
-                    aria-label="Active client filter"
-                    value={selectedClientId}
-                    onChange={(e) => setSelectedClientId(e.target.value)}
-                    className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
-                  >
-                    <option value="all">
-                      {t('common.allClients', { count: activeTenant.clients.length })}
-                    </option>
-                    {activeTenant.clients.map((c) => (
-                      <option key={c.clientId} value={c.clientId}>
-                        {c.clientCode} — {c.clientName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="hidden xl:inline-flex items-center gap-1 text-[11px] text-slate-400">
-                  <span>{t('common.activeSubFilter')}</span>
-                  <select
-                    aria-label="Active subcontractor filter"
-                    value={selectedSubcontractorId}
-                    onChange={(e) => setSelectedSubcontractorId(e.target.value)}
-                    className="max-w-[132px] truncate px-2 py-1.5 text-xs bg-[#0F172A] border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-[#1E8FBC]"
-                  >
-                    <option value="all">
-                      {t('common.allVendors', { count: activeTenant.subcontractors.length })}
-                    </option>
-                    {activeTenant.subcontractors.map((s) => (
-                      <option key={s.subcontractorId} value={s.subcontractorId}>
-                        {s.vendorCode} — {s.vendorName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {(selectedClientId !== 'all' || selectedSubcontractorId !== 'all') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedClientId('all');
-                      setSelectedSubcontractorId('all');
-                    }}
-                    className="hidden xl:inline-flex items-center px-2 py-1.5 text-[11px] font-medium text-amber-200 border border-amber-700/60 bg-amber-950/40 hover:bg-amber-900/50 rounded-md whitespace-nowrap"
-                  >
-                    Reset Filters
-                  </button>
-                )}
-              </>
+            {/* Platform Announcements Targeted to This Tenant */}
+            {tenantAnnouncements
+              .filter((ann) => !dismissedAnnouncementIds.includes(ann.id))
+              .map((ann) => (
+                <div
+                  key={ann.id}
+                  role="status"
+                  className={`print:hidden rounded-lg border px-4 py-3 flex items-start justify-between gap-3 text-xs ${ann.severity === 'maintenance'
+                      ? 'border-red-800/80 bg-red-950/40 text-red-100'
+                      : ann.severity === 'warning'
+                        ? 'border-amber-700/80 bg-amber-950/40 text-amber-100'
+                        : 'border-sky-800/80 bg-sky-950/40 text-sky-100'
+                    }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Megaphone className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold">{ann.title}</div>
+                      <div className="opacity-90 leading-relaxed">{ann.message}</div>
+                    </div>
+                  </div>
+                  {ann.dismissible && (
+                    <button
+                      type="button"
+                      aria-label="Dismiss announcement"
+                      onClick={() => {
+                        const next = [...dismissedAnnouncementIds, ann.id];
+                        setDismissedAnnouncementIds(next);
+                        try {
+                          window.localStorage.setItem('wts_dismissed_notices', JSON.stringify(next));
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      className="opacity-75 hover:opacity-100 p-1 shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ))}
+
+            {/* Subscription Billing Gate Banner (past_due or suspended) */}
+            <BillingGateBanner
+              status={activeTenant.info.subscriptionStatus}
+              gracePeriodEndsAt={activeTenant.info.gracePeriodEndsAt}
+              role={legacyRole}
+              onGoToBilling={() => setActiveTab('billing')}
+            />
+
+            {/* Transient HTTP 402 Gate Alert */}
+            {gateAlert && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-800/80 bg-red-950/40 px-4 py-3 flex items-center justify-between gap-4 text-xs text-red-200"
+              >
+                <span>{gateAlert}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss billing gate alert"
+                  onClick={() => setGateAlert(null)}
+                  className="text-red-300 hover:text-white p-1 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => setCommandPaletteOpen(true)}
-              aria-label={t('common.commandPalette')}
-              className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
-              title="Ctrl/Cmd + K"
-            >
-              <Search className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="dir-ltr text-[10px] text-slate-400">⌘K</span>
-            </button>
-
-            <LanguageSwitcher compact />
-
-            <button
-              type="button"
-              onClick={() => {
-                setProfileDrawerTab('profile');
-                setProfileDrawerOpen(true);
-              }}
-              aria-label={t('common.profileSecurity')}
-              title={t('common.profileSecurity')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-200 hover:text-white border border-slate-700 hover:border-slate-500 rounded-md whitespace-nowrap"
-            >
-              <UserCircle2 className="w-3.5 h-3.5 text-teal-400" aria-hidden="true" />
-              <span className="hidden lg:inline">{t('common.profileSecurity')}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setExcelModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
-              style={{ backgroundColor: 'var(--brand-primary)' }}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">{t('common.excelSync')}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                void handleLogout();
-              }}
-              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-md whitespace-nowrap"
-            >
-              {INITIAL_STRICT_AUTH ? t('vendorLogin.signOut') : t('common.backHome')}
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-6 space-y-6">
-          {/* Optional Dev-Only 5-Portal Walkthrough Bar (hidden by default) */}
-          {SHOW_WALKTHROUGH && (
-            <div
-              role="region"
-              aria-label="Demo portal walkthrough"
-              className="print:hidden rounded-lg border border-slate-800 bg-[#0F172A]/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
-            >
-              <span className="text-[11px] font-medium text-slate-400">
-                Dev Walkthrough (clears session between portals):
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { role: 'vendor_admin', label: '1. Vendor Admin' },
-                    { role: 'water_source_portal', label: '2. Water Source' },
-                    { role: 'subcontractor_portal', label: '3. Subcontractor' },
-                    { role: 'client_portal', label: '4. Client' },
-                    { role: 'beneficiary_portal', label: '5. Beneficiary' },
-                  ] as { role: WtsPortalRole; label: string }[]
-                ).map((step) => {
-                  const isCurrent = activeRole === step.role;
-                  return (
-                    <button
-                      key={step.role}
-                      type="button"
-                      aria-pressed={isCurrent}
-                      onClick={() => resetPortalState(step.role)}
-                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
-                        isCurrent
-                          ? 'text-white'
-                          : 'bg-[#0B1120] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
-                      }`}
-                      style={isCurrent ? { backgroundColor: 'var(--brand-primary)' } : undefined}
-                    >
-                      {step.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-          {/* Offline / Degraded Field Queue Banner (field roles only) */}
-          <OfflineQueueBanner
-            tenantSlug={activeTenant.info.slug ?? activeScopeSlug}
-            role={activeRole}
-          />
-
-          {/* Platform Announcements Targeted to This Tenant */}
-          {tenantAnnouncements
-            .filter((ann) => !dismissedAnnouncementIds.includes(ann.id))
-            .map((ann) => (
-              <div
-                key={ann.id}
-                role="status"
-                className={`print:hidden rounded-lg border px-4 py-3 flex items-start justify-between gap-3 text-xs ${
-                  ann.severity === 'maintenance'
-                    ? 'border-red-800/80 bg-red-950/40 text-red-100'
-                    : ann.severity === 'warning'
-                      ? 'border-amber-700/80 bg-amber-950/40 text-amber-100'
-                      : 'border-sky-800/80 bg-sky-950/40 text-sky-100'
-                }`}
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <Megaphone className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="font-semibold">{ann.title}</div>
-                    <div className="opacity-90 leading-relaxed">{ann.message}</div>
-                  </div>
-                </div>
-                {ann.dismissible && (
-                  <button
-                    type="button"
-                    aria-label="Dismiss announcement"
-                    onClick={() => {
-                      const next = [...dismissedAnnouncementIds, ann.id];
-                      setDismissedAnnouncementIds(next);
-                      try {
-                        window.localStorage.setItem('wts_dismissed_notices', JSON.stringify(next));
-                      } catch {
-                        // ignore storage errors
-                      }
-                    }}
-                    className="opacity-75 hover:opacity-100 p-1 shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            ))}
-
-          {/* Subscription Billing Gate Banner (past_due or suspended) */}
-          <BillingGateBanner
-            status={activeTenant.info.subscriptionStatus}
-            gracePeriodEndsAt={activeTenant.info.gracePeriodEndsAt}
-            role={legacyRole}
-            onGoToBilling={() => setActiveTab('billing')}
-          />
-
-          {/* Transient HTTP 402 Gate Alert */}
-          {gateAlert && (
-            <div
-              role="alert"
-              className="rounded-lg border border-red-800/80 bg-red-950/40 px-4 py-3 flex items-center justify-between gap-4 text-xs text-red-200"
-            >
-              <span>{gateAlert}</span>
-              <button
-                type="button"
-                aria-label="Dismiss billing gate alert"
-                onClick={() => setGateAlert(null)}
-                className="text-red-300 hover:text-white p-1 shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-
-          {/* Self-Guiding Setup & Workflow Checklist (Role-Aware, Collapsible) */}
-          <PortalGuidanceBar
-            workspace={activeTenant}
-            activeRole={activeRole}
-            onNavigateTab={(tab) => setActiveTab(tab as PortalTab)}
-            onOpenSyncHub={() => setExcelModalOpen(true)}
-          />
-
-          {/* 5 ISOLATED PORTAL VIEWS */}
-          {activeRole === 'vendor_admin' && activeTab === 'control-plane' && (
-            <VendorControlPlane
-              key={`cp-${activeTenant.info.slug}`}
+            {/* Self-Guiding Setup & Workflow Checklist (Role-Aware, Collapsible) */}
+            <PortalGuidanceBar
               workspace={activeTenant}
-              isWriteBlocked={isWriteBlocked}
-              onCreateClient={handleCreateClient}
-              onUpdateClient={handleUpdateClient}
-              onDeactivateClient={handleDeactivateClient}
-              onCreateSubcontractor={handleCreateSubcontractor}
-              onUpdateSubcontractor={handleUpdateSubcontractor}
-              onDeactivateSubcontractor={handleDeactivateSubcontractor}
-              onCreateBeneficiaryHf={handleCreateBeneficiaryHf}
-              onUpdateBeneficiaryHf={handleUpdateBeneficiaryHf}
-              onDeactivateBeneficiaryHf={handleDeactivateBeneficiaryHf}
-              onCreateWaterSource={handleCreateWaterSource}
-              onUpdateWaterSource={handleUpdateWaterSource}
-              onDeactivateWaterSource={handleDeactivateWaterSource}
-              onCreateUser={handleCreatePortalUser}
-              onToggleUserActive={handleToggleUserActive}
-              onUpdateUserRoleScope={handleUpdatePortalUserRoleScope}
-              onUpdateUserStatus={handleUpdatePortalUserStatus}
-              onResetUserPassword={handleResetPortalUserPassword}
-              onUpdateUserMfa={handleUpdatePortalUserMfa}
-              onRevokeUserSessions={handleRevokePortalUserSessions}
-              onFetchUserAuditLogs={handleFetchPortalUserAuditLogs}
-              onDispatchTrip={handleDispatchTrip}
-              onCloseCapa={handleCloseCapa}
-              onReactivateSource={handleReactivateSource}
-              onSettleEntry={handleSettleEntry}
-              onCreateInvite={handleCreateInvite}
-              onRevokeInvite={handleRevokeInvite}
-              onResendInvite={handleResendInvite}
-              onOpenPreviewInvite={handleOpenPreviewInvite}
-              mediaAssets={activeVendorMedia}
-              onChangeMediaAssets={(nextAssets) => {
-                const slug = activeTenant.info.slug ?? hostKey;
-                setVendorMediaBySlug((prev) => ({ ...prev, [slug]: nextAssets }));
-              }}
-              onMediaAudit={(action, resourceId, outcome, reason) =>
-                handlePortalAuditEvent({
-                  action,
-                  resourceType: 'tenant_media_assets',
-                  resourceId,
-                  outcome,
-                  reason,
-                })
-              }
-              session={authSession}
-              onSessionPatched={handleSessionPatched}
-            />
-          )}
-
-          {activeRole === 'water_source_portal' && activeTab === 'source-home' && (
-            <WaterSourcePortal
-              key={`src-${activeTenant.info.slug}-${boundSourceId}`}
-              source={(activeTenant.waterSources ?? []).find((s) => s.id === boundSourceId)}
-              qualityTests={activeTenant.waterQualityTests ?? []}
-              dispatchTrips={activeTenant.dispatchTrips ?? []}
-              isWriteBlocked={isWriteBlocked}
-              session={authSession}
-              onSessionPatched={handleSessionPatched}
-              onSubmitLabTest={handleSubmitLabTest}
-            />
-          )}
-
-          {activeRole === 'subcontractor_portal' && activeTab === 'subcontractor-home' && (
-            <SubcontractorPortal
-              key={`sub-${activeTenant.info.slug}-${boundSubcontractorId}`}
-              subcontractor={activeTenant.subcontractors.find(
-                (s) => s.subcontractorId === boundSubcontractorId,
-              )}
-              tankers={activeTenant.fleetTankers ?? []}
-              dispatchTrips={activeTenant.dispatchTrips ?? []}
-              sources={activeTenant.waterSources ?? []}
-              facilities={activeTenant.facilities}
-              bankAccounts={activeTenant.bankAccounts ?? []}
-              settlementLedger={activeTenant.settlementLedger ?? []}
-              isWriteBlocked={isWriteBlocked}
-              session={authSession}
-              onSessionPatched={handleSessionPatched}
-              onAddTanker={handleAddTanker}
-              onSubmitF04F05Proof={handleSubmitF04F05Proof}
-            />
-          )}
-
-          {activeRole === 'client_portal' && activeTab === 'client-home' && (
-            <ClientPortal
-              key={`cl-${activeTenant.info.slug}-${boundClientId}`}
-              workspace={activeTenant}
-              client={activeTenant.clients.find((c) => c.clientId === boundClientId)}
-              contracts={activeTenant.contracts}
-              facilities={activeTenant.facilities}
-              waterSources={activeTenant.waterSources ?? []}
-              qualityTests={activeTenant.waterQualityTests ?? []}
-              monthlyPlans={activeTenant.monthlyPlans ?? []}
-              dispatchTrips={activeTenant.dispatchTrips ?? []}
-              beneficiaryUsers={activeTenant.users ?? []}
-              bankAccounts={activeTenant.bankAccounts ?? []}
-              settlementLedger={activeTenant.settlementLedger ?? []}
-              portalInvites={activeTenant.portalInvites ?? []}
-              isWriteBlocked={isWriteBlocked}
-              session={authSession}
-              onSessionPatched={handleSessionPatched}
-              onReviewLabTest={handleReviewLabTest}
-              onCreateBeneficiaryUser={(payload) =>
-                handleCreatePortalUser({
-                  role: 'beneficiary_portal',
-                  fullName: payload.fullName,
-                  email: payload.email,
-                  orgName:
-                    activeTenant.facilities.find((f) => f.id === payload.beneficiaryId)?.name ??
-                    'Beneficiary Facility',
-                  clientId: payload.clientId,
-                  beneficiaryId: payload.beneficiaryId,
-                  generateTempPassword: payload.generateTempPassword ?? true,
-                  mustChangePassword: payload.mustChangePassword ?? true,
-                })
-              }
-              onToggleGreenLight={handleToggleGreenLight}
-              onCreateInvite={handleCreateInvite}
-              onRevokeInvite={handleRevokeInvite}
-              onResendInvite={handleResendInvite}
-              onOpenPreviewInvite={handleOpenPreviewInvite}
-            />
-          )}
-
-          {activeRole === 'beneficiary_portal' && activeTab === 'beneficiary-home' && (
-            <BeneficiaryPortal
-              key={`ben-${activeTenant.info.slug}-${boundBeneficiaryId}`}
-              facility={activeTenant.facilities.find((f) => f.id === boundBeneficiaryId)}
-              dispatchTrips={activeTenant.dispatchTrips ?? []}
-              monthlyPlans={activeTenant.monthlyPlans ?? []}
-              isWriteBlocked={isWriteBlocked}
-              session={authSession}
-              onSessionPatched={handleSessionPatched}
-              onConfirmReceipt={handleBeneficiaryConfirmReceipt}
-            />
-          )}
-
-          {/* Excel-Native Unified Workbook Workspace */}
-          {activeTab === 'workbook' && (
-            <WorkbookWorkspace
-              key={`wb-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
-              workspace={projectWorkspaceForScopedTools(activeTenant, {
-                role: activeRole,
-                clientId: boundClientId,
-                subcontractorId: boundSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              })}
               activeRole={activeRole}
-              selectedClientId={
-                activeRole === 'client_portal' ? boundClientId : selectedClientId
-              }
-              selectedSubcontractorId={
-                activeRole === 'subcontractor_portal'
-                  ? boundSubcontractorId
-                  : selectedSubcontractorId
-              }
-              isWriteBlocked={isWriteBlocked}
-              onAddFacility={handleAddFacility}
-              onUpdateFacility={handleUpdateFacility}
-              onUpsertDelivery={handleUpsertDelivery}
-              onUpdateSubRate={(rateId, patch) => {
-                updateActiveTenant((cur) => ({
-                  ...cur,
-                  subcontractorRates: cur.subcontractorRates.map((r) =>
-                    r.id === rateId ? { ...r, ...patch } : r,
-                  ),
-                }));
-                notifyWorkspaceMutated(['rate_lines'], 'App.onUpdateSubRate');
-              }}
-              onOpenControlPanel={
-                activeRole === 'vendor_admin'
-                  ? () => setActiveTab('control-plane')
-                  : undefined
-              }
+              onNavigateTab={(tab) => setActiveTab(tab as PortalTab)}
               onOpenSyncHub={() => setExcelModalOpen(true)}
-              onRefreshWorkspace={() => setHydrationTick((n) => n + 1)}
             />
-          )}
 
-          {/* Printable / Exportable Role-Gated Business Forms (F-01 to F-09) */}
-          {activeTab === 'forms' && (
-            <OperationalFormsHub
-              key={`forms-${activeTenant.info.slug}-${activeRole}`}
-              workspace={activeTenant}
-              scope={{
-                role: activeRole,
-                clientId: boundClientId,
-                subcontractorId: boundSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              }}
-              onLogExport={(formCode) =>
-                handlePortalAuditEvent({
-                  action: 'form.export',
-                  resourceType: 'operational_form',
-                  resourceId: formCode,
-                  outcome: 'allowed',
-                  reason: `Exported ${formCode}.`,
-                })
-              }
-            />
-          )}
+            {/* 5 ISOLATED PORTAL VIEWS */}
+            {activeRole === 'vendor_admin' && activeTab === 'control-plane' && (
+              <VendorControlPlane
+                key={`cp-${activeTenant.info.slug}`}
+                workspace={activeTenant}
+                isWriteBlocked={isWriteBlocked}
+                onCreateClient={handleCreateClient}
+                onUpdateClient={handleUpdateClient}
+                onDeactivateClient={handleDeactivateClient}
+                onCreateSubcontractor={handleCreateSubcontractor}
+                onUpdateSubcontractor={handleUpdateSubcontractor}
+                onDeactivateSubcontractor={handleDeactivateSubcontractor}
+                onCreateBeneficiaryHf={handleCreateBeneficiaryHf}
+                onUpdateBeneficiaryHf={handleUpdateBeneficiaryHf}
+                onDeactivateBeneficiaryHf={handleDeactivateBeneficiaryHf}
+                onCreateWaterSource={handleCreateWaterSource}
+                onUpdateWaterSource={handleUpdateWaterSource}
+                onDeactivateWaterSource={handleDeactivateWaterSource}
+                onCreateUser={handleCreatePortalUser}
+                onToggleUserActive={handleToggleUserActive}
+                onUpdateUserRoleScope={handleUpdatePortalUserRoleScope}
+                onUpdateUserStatus={handleUpdatePortalUserStatus}
+                onResetUserPassword={handleResetPortalUserPassword}
+                onUpdateUserMfa={handleUpdatePortalUserMfa}
+                onRevokeUserSessions={handleRevokePortalUserSessions}
+                onFetchUserAuditLogs={handleFetchPortalUserAuditLogs}
+                onDispatchTrip={handleDispatchTrip}
+                onCloseCapa={handleCloseCapa}
+                onReactivateSource={handleReactivateSource}
+                onSettleEntry={handleSettleEntry}
+                onCreateInvite={handleCreateInvite}
+                onRevokeInvite={handleRevokeInvite}
+                onResendInvite={handleResendInvite}
+                onOpenPreviewInvite={handleOpenPreviewInvite}
+                mediaAssets={activeVendorMedia}
+                onChangeMediaAssets={(nextAssets) => {
+                  const slug = activeTenant.info.slug ?? hostKey;
+                  setVendorMediaBySlug((prev) => ({ ...prev, [slug]: nextAssets }));
+                }}
+                onMediaAudit={(action, resourceId, outcome, reason) =>
+                  handlePortalAuditEvent({
+                    action,
+                    resourceType: 'tenant_media_assets',
+                    resourceId,
+                    outcome,
+                    reason,
+                  })
+                }
+                session={authSession}
+                onSessionPatched={handleSessionPatched}
+              />
+            )}
 
-          {/* 6 Restored Operational Tools (strictly DTO-projected per active role) */}
-          {activeTab === 'dashboard' &&
-            (activeRole === 'vendor_admin' ||
-              activeRole === 'client_portal' ||
-              activeRole === 'subcontractor_portal') && (
-              <ExecutiveDashboard
-                key={`dash-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+            {activeRole === 'water_source_portal' && activeTab === 'source-home' && (
+              <WaterSourcePortal
+                key={`src-${activeTenant.info.slug}-${boundSourceId}`}
+                source={(activeTenant.waterSources ?? []).find((s) => s.id === boundSourceId)}
+                qualityTests={activeTenant.waterQualityTests ?? []}
+                dispatchTrips={activeTenant.dispatchTrips ?? []}
+                isWriteBlocked={isWriteBlocked}
+                session={authSession}
+                onSessionPatched={handleSessionPatched}
+                onSubmitLabTest={handleSubmitLabTest}
+              />
+            )}
+
+            {activeRole === 'subcontractor_portal' && activeTab === 'subcontractor-home' && (
+              <SubcontractorPortal
+                key={`sub-${activeTenant.info.slug}-${boundSubcontractorId}`}
+                subcontractor={activeTenant.subcontractors.find(
+                  (s) => s.subcontractorId === boundSubcontractorId,
+                )}
+                tankers={activeTenant.fleetTankers ?? []}
+                dispatchTrips={activeTenant.dispatchTrips ?? []}
+                sources={activeTenant.waterSources ?? []}
+                facilities={activeTenant.facilities}
+                bankAccounts={activeTenant.bankAccounts ?? []}
+                settlementLedger={activeTenant.settlementLedger ?? []}
+                isWriteBlocked={isWriteBlocked}
+                session={authSession}
+                onSessionPatched={handleSessionPatched}
+                onAddTanker={handleAddTanker}
+                onSubmitF04F05Proof={handleSubmitF04F05Proof}
+              />
+            )}
+
+            {activeRole === 'client_portal' && activeTab === 'client-home' && (
+              <ClientPortal
+                key={`cl-${activeTenant.info.slug}-${boundClientId}`}
+                workspace={activeTenant}
+                client={activeTenant.clients.find((c) => c.clientId === boundClientId)}
+                contracts={activeTenant.contracts}
+                facilities={activeTenant.facilities}
+                waterSources={activeTenant.waterSources ?? []}
+                qualityTests={activeTenant.waterQualityTests ?? []}
+                monthlyPlans={activeTenant.monthlyPlans ?? []}
+                dispatchTrips={activeTenant.dispatchTrips ?? []}
+                beneficiaryUsers={activeTenant.users ?? []}
+                bankAccounts={activeTenant.bankAccounts ?? []}
+                settlementLedger={activeTenant.settlementLedger ?? []}
+                portalInvites={activeTenant.portalInvites ?? []}
+                isWriteBlocked={isWriteBlocked}
+                session={authSession}
+                onSessionPatched={handleSessionPatched}
+                onReviewLabTest={handleReviewLabTest}
+                onCreateBeneficiaryUser={(payload) =>
+                  handleCreatePortalUser({
+                    role: 'beneficiary_portal',
+                    fullName: payload.fullName,
+                    email: payload.email,
+                    orgName:
+                      activeTenant.facilities.find((f) => f.id === payload.beneficiaryId)?.name ??
+                      'Beneficiary Facility',
+                    clientId: payload.clientId,
+                    beneficiaryId: payload.beneficiaryId,
+                    generateTempPassword: payload.generateTempPassword ?? true,
+                    mustChangePassword: payload.mustChangePassword ?? true,
+                  })
+                }
+                onToggleGreenLight={handleToggleGreenLight}
+                onCreateInvite={handleCreateInvite}
+                onRevokeInvite={handleRevokeInvite}
+                onResendInvite={handleResendInvite}
+                onOpenPreviewInvite={handleOpenPreviewInvite}
+              />
+            )}
+
+            {activeRole === 'beneficiary_portal' && activeTab === 'beneficiary-home' && (
+              <BeneficiaryPortal
+                key={`ben-${activeTenant.info.slug}-${boundBeneficiaryId}`}
+                facility={activeTenant.facilities.find((f) => f.id === boundBeneficiaryId)}
+                dispatchTrips={activeTenant.dispatchTrips ?? []}
+                monthlyPlans={activeTenant.monthlyPlans ?? []}
+                isWriteBlocked={isWriteBlocked}
+                session={authSession}
+                onSessionPatched={handleSessionPatched}
+                onConfirmReceipt={handleBeneficiaryConfirmReceipt}
+              />
+            )}
+
+            {/* Excel-Native Unified Workbook Workspace */}
+            {activeTab === 'workbook' && (
+              <WorkbookWorkspace
+                key={`wb-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
                 workspace={projectWorkspaceForScopedTools(activeTenant, {
                   role: activeRole,
                   clientId: boundClientId,
@@ -5435,7 +5369,7 @@ export default function App() {
                   sourceId: boundSourceId,
                   beneficiaryId: boundBeneficiaryId,
                 })}
-                role={legacyRole}
+                activeRole={activeRole}
                 selectedClientId={
                   activeRole === 'client_portal' ? boundClientId : selectedClientId
                 }
@@ -5444,70 +5378,68 @@ export default function App() {
                     ? boundSubcontractorId
                     : selectedSubcontractorId
                 }
-                onChangeClientId={activeRole === 'vendor_admin' ? setSelectedClientId : undefined}
-                onChangeSubcontractorId={
-                  activeRole === 'vendor_admin' ? setSelectedSubcontractorId : undefined
-                }
-                onUpsertDelivery={handleUpsertDelivery}
-                onAmendDelivery={handleAmendDeliveryLocal}
-                onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
-                onRestoreDelivery={handleRestoreDeliveryLocal}
+                isWriteBlocked={isWriteBlocked}
+                onAddFacility={handleAddFacility}
                 onUpdateFacility={handleUpdateFacility}
-                onResetFilters={() => {
-                  setSelectedClientId('all');
-                  setSelectedSubcontractorId('all');
+                onUpsertDelivery={handleUpsertDelivery}
+                onUpdateSubRate={(rateId, patch) => {
+                  updateActiveTenant((cur) => ({
+                    ...cur,
+                    subcontractorRates: cur.subcontractorRates.map((r) =>
+                      r.id === rateId ? { ...r, ...patch } : r,
+                    ),
+                  }));
+                  notifyWorkspaceMutated(['rate_lines'], 'App.onUpdateSubRate');
                 }}
-                onNavigate={(tab) => {
-                  const target = tab as PortalTab;
-                  if (
-                    PORTAL_NAV_ITEMS.some(
-                      (i) => i.id === target && i.roles.includes(activeRole),
-                    )
-                  ) {
-                    setActiveTab(target);
-                  } else {
-                    setActiveTab(defaultTabForRole(activeRole));
-                  }
-                }}
+                onOpenControlPanel={
+                  activeRole === 'vendor_admin'
+                    ? () => setActiveTab('control-plane')
+                    : undefined
+                }
+                onOpenSyncHub={() => setExcelModalOpen(true)}
+                onRefreshWorkspace={() => setHydrationTick((n) => n + 1)}
               />
             )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'sub-rate-card' && (
-            <FacilitiesAndRates
-              key={`sub-rc-${activeTenant.info.slug}`}
-              role={legacyRole}
-              workspace={activeTenant}
-              selectedClientId={selectedClientId}
-              selectedSubcontractorId={selectedSubcontractorId}
-              initialSubTab="sub-rates"
-              onAddFacility={handleAddFacility}
-              onUpdateFacility={handleUpdateFacility}
-              onResetFilters={() => {
-                setSelectedClientId('all');
-                setSelectedSubcontractorId('all');
-              }}
-            />
-          )}
+            {/* Printable / Exportable Role-Gated Business Forms (F-01 to F-09) */}
+            {activeTab === 'forms' && (
+              <OperationalFormsHub
+                key={`forms-${activeTenant.info.slug}-${activeRole}`}
+                workspace={activeTenant}
+                scope={{
+                  role: activeRole,
+                  clientId: boundClientId,
+                  subcontractorId: boundSubcontractorId,
+                  sourceId: boundSourceId,
+                  beneficiaryId: boundBeneficiaryId,
+                }}
+                onLogExport={(formCode) =>
+                  handlePortalAuditEvent({
+                    action: 'form.export',
+                    resourceType: 'operational_form',
+                    resourceId: formCode,
+                    outcome: 'allowed',
+                    reason: `Exported ${formCode}.`,
+                  })
+                }
+              />
+            )}
 
-          {activeTab === 'matrix' &&
-            (activeRole === 'vendor_admin' ||
-              activeRole === 'client_portal' ||
-              activeRole === 'subcontractor_portal') && (() => {
-              const projected = projectWorkspaceForScopedTools(activeTenant, {
-                role: activeRole,
-                clientId: boundClientId,
-                subcontractorId: boundSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              });
-              return (
-                <DeliveryMatrix365
-                  key={`matrix-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
-                  workspace={projected}
-                  facilities={projected.facilities}
-                  deliveries={projected.deliveries}
+            {/* 6 Restored Operational Tools (strictly DTO-projected per active role) */}
+            {activeTab === 'dashboard' &&
+              (activeRole === 'vendor_admin' ||
+                activeRole === 'client_portal' ||
+                activeRole === 'subcontractor_portal') && (
+                <ExecutiveDashboard
+                  key={`dash-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+                  workspace={projectWorkspaceForScopedTools(activeTenant, {
+                    role: activeRole,
+                    clientId: boundClientId,
+                    subcontractorId: boundSubcontractorId,
+                    sourceId: boundSourceId,
+                    beneficiaryId: boundBeneficiaryId,
+                  })}
                   role={legacyRole}
-                  portalRole={activeRole}
                   selectedClientId={
                     activeRole === 'client_portal' ? boundClientId : selectedClientId
                   }
@@ -5516,373 +5448,446 @@ export default function App() {
                       ? boundSubcontractorId
                       : selectedSubcontractorId
                   }
-                  isWriteBlocked={isWriteBlocked}
+                  onChangeClientId={activeRole === 'vendor_admin' ? setSelectedClientId : undefined}
+                  onChangeSubcontractorId={
+                    activeRole === 'vendor_admin' ? setSelectedSubcontractorId : undefined
+                  }
                   onUpsertDelivery={handleUpsertDelivery}
-                  onImportDeliveries={handleImportDeliveries}
-                  onVerifyDelivery={handleVerifyDelivery}
-                  onTogglePodSigned={handleTogglePodSigned}
                   onAmendDelivery={handleAmendDeliveryLocal}
                   onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
                   onRestoreDelivery={handleRestoreDeliveryLocal}
+                  onUpdateFacility={handleUpdateFacility}
                   onResetFilters={() => {
                     setSelectedClientId('all');
                     setSelectedSubcontractorId('all');
                   }}
-                  onNavigateToFacilities={
-                    activeRole === 'vendor_admin' || activeRole === 'client_portal'
-                      ? () => setActiveTab('facilities')
-                      : undefined
-                  }
+                  onNavigate={(tab) => {
+                    const target = tab as PortalTab;
+                    if (
+                      PORTAL_NAV_ITEMS.some(
+                        (i) => i.id === target && i.roles.includes(activeRole),
+                      )
+                    ) {
+                      setActiveTab(target);
+                    } else {
+                      setActiveTab(defaultTabForRole(activeRole));
+                    }
+                  }}
                 />
-              );
-            })()}
+              )}
 
-          {activeTab === 'periodic-reports' && (
-            <PeriodicReports
-              key={`rep-${activeTenant.info.slug}-${activeRole}`}
-              workspace={activeTenant}
-              scope={{
-                role: activeRole,
-                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
-                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              }}
-              onLogExport={(resourceId) =>
-                handlePortalAuditEvent({
-                  action: 'report.export',
-                  resourceType: 'periodic_report',
-                  resourceId,
-                  outcome: 'allowed',
-                  reason: `Exported ${resourceId}.`,
-                })
-              }
-              onUpsertDelivery={handleUpsertDelivery}
-              onAmendDelivery={handleAmendDeliveryLocal}
-              onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
-              onRestoreDelivery={handleRestoreDeliveryLocal}
-              onResetFilters={() => {
-                setSelectedClientId('all');
-                setSelectedSubcontractorId('all');
-              }}
-            />
-          )}
+            {activeRole === 'vendor_admin' && activeTab === 'sub-rate-card' && (
+              <FacilitiesAndRates
+                key={`sub-rc-${activeTenant.info.slug}`}
+                role={legacyRole}
+                workspace={activeTenant}
+                selectedClientId={selectedClientId}
+                selectedSubcontractorId={selectedSubcontractorId}
+                initialSubTab="sub-rates"
+                onAddFacility={handleAddFacility}
+                onUpdateFacility={handleUpdateFacility}
+                onResetFilters={() => {
+                  setSelectedClientId('all');
+                  setSelectedSubcontractorId('all');
+                }}
+              />
+            )}
 
-          {activeTab === 'waybill-log' && (
-            <WaybillTripLog
-              key={`wb-${activeTenant.info.slug}-${activeRole}`}
-              workspace={activeTenant}
-              scope={{
-                role: activeRole,
-                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
-                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              }}
-              onUpsertDelivery={handleUpsertDelivery}
-              onLogExport={(resourceId) =>
-                handlePortalAuditEvent({
-                  action: 'waybill.export',
-                  resourceType: 'waybill_log',
-                  resourceId,
-                  outcome: 'allowed',
-                  reason: `Exported ${resourceId}.`,
-                })
-              }
-            />
-          )}
+            {activeTab === 'matrix' &&
+              (activeRole === 'vendor_admin' ||
+                activeRole === 'client_portal' ||
+                activeRole === 'subcontractor_portal') && (() => {
+                  const projected = projectWorkspaceForScopedTools(activeTenant, {
+                    role: activeRole,
+                    clientId: boundClientId,
+                    subcontractorId: boundSubcontractorId,
+                    sourceId: boundSourceId,
+                    beneficiaryId: boundBeneficiaryId,
+                  });
+                  return (
+                    <DeliveryMatrix365
+                      key={`matrix-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+                      workspace={projected}
+                      facilities={projected.facilities}
+                      deliveries={projected.deliveries}
+                      role={legacyRole}
+                      portalRole={activeRole}
+                      selectedClientId={
+                        activeRole === 'client_portal' ? boundClientId : selectedClientId
+                      }
+                      selectedSubcontractorId={
+                        activeRole === 'subcontractor_portal'
+                          ? boundSubcontractorId
+                          : selectedSubcontractorId
+                      }
+                      isWriteBlocked={isWriteBlocked}
+                      onUpsertDelivery={handleUpsertDelivery}
+                      onImportDeliveries={handleImportDeliveries}
+                      onVerifyDelivery={handleVerifyDelivery}
+                      onTogglePodSigned={handleTogglePodSigned}
+                      onAmendDelivery={handleAmendDeliveryLocal}
+                      onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+                      onRestoreDelivery={handleRestoreDeliveryLocal}
+                      onResetFilters={() => {
+                        setSelectedClientId('all');
+                        setSelectedSubcontractorId('all');
+                      }}
+                      onNavigateToFacilities={
+                        activeRole === 'vendor_admin' || activeRole === 'client_portal'
+                          ? () => setActiveTab('facilities')
+                          : undefined
+                      }
+                    />
+                  );
+                })()}
 
-          {activeTab === 'year-calendar' && (
-            <YearCalendar
-              key={`cal-${activeTenant.info.slug}-${activeRole}`}
-              workspace={activeTenant}
-              scope={{
-                role: activeRole,
-                clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
-                subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
-                sourceId: boundSourceId,
-                beneficiaryId: boundBeneficiaryId,
-              }}
-              onUpsertDelivery={handleUpsertDelivery}
-              onAmendDelivery={handleAmendDeliveryLocal}
-              onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
-              onRestoreDelivery={handleRestoreDeliveryLocal}
-            />
-          )}
+            {activeTab === 'periodic-reports' && (
+              <PeriodicReports
+                key={`rep-${activeTenant.info.slug}-${activeRole}`}
+                workspace={activeTenant}
+                scope={{
+                  role: activeRole,
+                  clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                  subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                  sourceId: boundSourceId,
+                  beneficiaryId: boundBeneficiaryId,
+                }}
+                onLogExport={(resourceId) =>
+                  handlePortalAuditEvent({
+                    action: 'report.export',
+                    resourceType: 'periodic_report',
+                    resourceId,
+                    outcome: 'allowed',
+                    reason: `Exported ${resourceId}.`,
+                  })
+                }
+                onUpsertDelivery={handleUpsertDelivery}
+                onAmendDelivery={handleAmendDeliveryLocal}
+                onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+                onRestoreDelivery={handleRestoreDeliveryLocal}
+                onResetFilters={() => {
+                  setSelectedClientId('all');
+                  setSelectedSubcontractorId('all');
+                }}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'data-control' && (
-            <DataControlPanel
-              key={`dc-${activeTenant.info.slug}`}
-              tenantSlug={activeTenant.info.slug || 'default'}
-            />
-          )}
+            {activeTab === 'waybill-log' && (
+              <WaybillTripLog
+                key={`wb-${activeTenant.info.slug}-${activeRole}`}
+                workspace={activeTenant}
+                scope={{
+                  role: activeRole,
+                  clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                  subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                  sourceId: boundSourceId,
+                  beneficiaryId: boundBeneficiaryId,
+                }}
+                onUpsertDelivery={handleUpsertDelivery}
+                onLogExport={(resourceId) =>
+                  handlePortalAuditEvent({
+                    action: 'waybill.export',
+                    resourceType: 'waybill_log',
+                    resourceId,
+                    outcome: 'allowed',
+                    reason: `Exported ${resourceId}.`,
+                  })
+                }
+              />
+            )}
 
-          {activeTab === 'evidence-vault' && (
-            <EvidenceVaultPanel
-              key={`vault-${activeTenant.info.slug}-${activeRole}`}
-              role={activeRole}
-              tenantSlug={activeTenant.info.slug || 'default'}
-              boundClientId={activeRole === 'client_portal' ? boundClientId : undefined}
-              boundSubcontractorId={activeRole === 'subcontractor_portal' ? boundSubcontractorId : undefined}
-              boundSourceId={activeRole === 'water_source_portal' ? boundSourceId : undefined}
-              boundBeneficiaryId={activeRole === 'beneficiary_portal' ? boundBeneficiaryId : undefined}
-            />
-          )}
+            {activeTab === 'year-calendar' && (
+              <YearCalendar
+                key={`cal-${activeTenant.info.slug}-${activeRole}`}
+                workspace={activeTenant}
+                scope={{
+                  role: activeRole,
+                  clientId: activeRole === 'client_portal' ? boundClientId : selectedClientId === 'all' ? undefined : selectedClientId,
+                  subcontractorId: activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId === 'all' ? undefined : selectedSubcontractorId,
+                  sourceId: boundSourceId,
+                  beneficiaryId: boundBeneficiaryId,
+                }}
+                onUpsertDelivery={handleUpsertDelivery}
+                onAmendDelivery={handleAmendDeliveryLocal}
+                onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
+                onRestoreDelivery={handleRestoreDeliveryLocal}
+              />
+            )}
 
-          {(activeRole === 'vendor_admin' || activeRole === 'client_portal') && activeTab === 'facilities' && (
-            <FacilitiesAndRates
-              key={`fac-${activeTenant.info.slug}`}
-              role={legacyRole}
-              workspace={activeTenant}
-              selectedClientId={selectedClientId}
-              selectedSubcontractorId={selectedSubcontractorId}
-              onAddFacility={handleAddFacility}
-              onUpdateFacility={handleUpdateFacility}
-              onResetFilters={() => {
-                setSelectedClientId('all');
-                setSelectedSubcontractorId('all');
-              }}
-            />
-          )}
+            {activeRole === 'vendor_admin' && activeTab === 'data-control' && (
+              <DataControlPanel
+                key={`dc-${activeTenant.info.slug}`}
+                tenantSlug={activeTenant.info.slug || 'default'}
+              />
+            )}
 
-          {activeTab === 'settings' && (
-            <SettingsControlPanel
-              role={activeRole}
-              tenantSlug={activeTenant.info.slug || 'default'}
-              orgName={activeTenant.branding.displayName}
-            />
-          )}
+            {activeTab === 'evidence-vault' && (
+              <EvidenceVaultPanel
+                key={`vault-${activeTenant.info.slug}-${activeRole}`}
+                role={activeRole}
+                tenantSlug={activeTenant.info.slug || 'default'}
+                boundClientId={activeRole === 'client_portal' ? boundClientId : undefined}
+                boundSubcontractorId={activeRole === 'subcontractor_portal' ? boundSubcontractorId : undefined}
+                boundSourceId={activeRole === 'water_source_portal' ? boundSourceId : undefined}
+                boundBeneficiaryId={activeRole === 'beneficiary_portal' ? boundBeneficiaryId : undefined}
+              />
+            )}
 
-          {activeTab === 'account' && (
-            <PortalAccountPanel
-              key={`acct-${activeTenant.info.slug}-${activeRole}`}
-              session={authSession}
-              activeRole={activeRole}
-              orgName={authSession?.orgName || activeTenant.branding.displayName}
-              isWriteBlocked={isWriteBlocked}
-              onSessionPatched={handleSessionPatched}
-            />
-          )}
+            {(activeRole === 'vendor_admin' || activeRole === 'client_portal') && activeTab === 'facilities' && (
+              <FacilitiesAndRates
+                key={`fac-${activeTenant.info.slug}`}
+                role={legacyRole}
+                workspace={activeTenant}
+                selectedClientId={selectedClientId}
+                selectedSubcontractorId={selectedSubcontractorId}
+                onAddFacility={handleAddFacility}
+                onUpdateFacility={handleUpdateFacility}
+                onResetFilters={() => {
+                  setSelectedClientId('all');
+                  setSelectedSubcontractorId('all');
+                }}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'client-invoices' && (
-            <InvoicingModule
-              key={`cl-inv-${activeTenant.info.slug}`}
-              mode="client"
-              role={legacyRole}
-              workspace={activeTenant}
-              selectedClientId={selectedClientId}
-              selectedSubcontractorId={selectedSubcontractorId}
-              onChangeMode={(nextMode) =>
-                setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
-              }
-              isWriteBlocked={isWriteBlocked}
-              onGenerateClientInvoice={handleGenerateClientInvoice}
-              onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
-              onSubmitSubInvoice={handleSubmitSubInvoice}
-              onReviewSubInvoice={handleReviewSubInvoice}
-              onRecordPayment={handleRecordPayment}
-              onDecidePayment={handleDecidePayment}
-            />
-          )}
+            {activeTab === 'settings' && (
+              <SettingsControlPanel
+                role={activeRole}
+                tenantSlug={activeTenant.info.slug || 'default'}
+                orgName={activeTenant.branding.displayName}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'sub-invoices' && (
-            <InvoicingModule
-              key={`sub-inv-${activeTenant.info.slug}`}
-              mode="subcontractor"
-              role={legacyRole}
-              workspace={activeTenant}
-              selectedClientId={selectedClientId}
-              selectedSubcontractorId={selectedSubcontractorId}
-              onChangeMode={(nextMode) =>
-                setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
-              }
-              isWriteBlocked={isWriteBlocked}
-              onGenerateClientInvoice={handleGenerateClientInvoice}
-              onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
-              onSubmitSubInvoice={handleSubmitSubInvoice}
-              onReviewSubInvoice={handleReviewSubInvoice}
-              onRecordPayment={handleRecordPayment}
-              onDecidePayment={handleDecidePayment}
-            />
-          )}
+            {activeTab === 'account' && (
+              <PortalAccountPanel
+                key={`acct-${activeTenant.info.slug}-${activeRole}`}
+                session={authSession}
+                activeRole={activeRole}
+                orgName={authSession?.orgName || activeTenant.branding.displayName}
+                isWriteBlocked={isWriteBlocked}
+                onSessionPatched={handleSessionPatched}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'accounting-gl' && (
-            <AccountingHub />
-          )}
+            {activeRole === 'vendor_admin' && activeTab === 'client-invoices' && (
+              <InvoicingModule
+                key={`cl-inv-${activeTenant.info.slug}`}
+                mode="client"
+                role={legacyRole}
+                workspace={activeTenant}
+                selectedClientId={selectedClientId}
+                selectedSubcontractorId={selectedSubcontractorId}
+                onChangeMode={(nextMode) =>
+                  setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
+                }
+                isWriteBlocked={isWriteBlocked}
+                onGenerateClientInvoice={handleGenerateClientInvoice}
+                onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
+                onSubmitSubInvoice={handleSubmitSubInvoice}
+                onReviewSubInvoice={handleReviewSubInvoice}
+                onRecordPayment={handleRecordPayment}
+                onDecidePayment={handleDecidePayment}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'branding' && (
-            <AdminBrandingSettings
-              key={`brand-${activeTenant.info.slug}`}
-              branding={activeTenant.branding}
-              subdomain={
-                activeTenant.info.subdomain ??
-                `${activeTenant.info.slug ?? 'tenant'}.${CONFIGURED_ROOT_DOMAIN}`
-              }
-              onSaveBranding={handleSaveBranding}
-            />
-          )}
+            {activeRole === 'vendor_admin' && activeTab === 'sub-invoices' && (
+              <InvoicingModule
+                key={`sub-inv-${activeTenant.info.slug}`}
+                mode="subcontractor"
+                role={legacyRole}
+                workspace={activeTenant}
+                selectedClientId={selectedClientId}
+                selectedSubcontractorId={selectedSubcontractorId}
+                onChangeMode={(nextMode) =>
+                  setActiveTab(nextMode === 'client' ? 'client-invoices' : 'sub-invoices')
+                }
+                isWriteBlocked={isWriteBlocked}
+                onGenerateClientInvoice={handleGenerateClientInvoice}
+                onUpdateClientInvoiceStatus={handleUpdateClientInvoiceStatus}
+                onSubmitSubInvoice={handleSubmitSubInvoice}
+                onReviewSubInvoice={handleReviewSubInvoice}
+                onRecordPayment={handleRecordPayment}
+                onDecidePayment={handleDecidePayment}
+              />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'billing' && (
-            <AdminBillingPage
-              key={`bill-${activeTenant.info.slug}`}
-              workspace={activeTenant}
-              onSubmitPlatformPayment={handleSubmitPlatformPayment}
-            />
-          )}
-          {activeTab === 'chat' && (
-            <ScopedChatHub
-              tenantSlug={activeScopeSlug}
-              brandName={activeTenant.branding.displayName}
-              activeRole={activeRole}
-              threads={
-                chatThreadsBySlug[activeScopeSlug] ??
-                createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName)
-              }
-              onUpdateThreads={(next) =>
-                setChatThreadsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onAudit={(action, resourceId, outcome, reason) =>
-                handlePortalAuditEvent({
-                  action,
-                  resourceType: 'chat',
-                  resourceId,
-                  outcome,
-                  reason,
-                })
-              }
-            />
-          )}
+            {activeRole === 'vendor_admin' && activeTab === 'accounting-gl' && (
+              <AccountingHub />
+            )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'comms' && (
-            <CommsAndWebhooksHub
-              tenantSlug={activeScopeSlug}
-              activeRole={activeRole}
-              quietHoursEnabled={Boolean(activeUserProfile.notifications.quietHoursEnabled)}
-              commsLogs={commsLogsBySlug[activeScopeSlug] ?? []}
-              shareLinks={shareLinksBySlug[activeScopeSlug] ?? []}
-              webhooks={webhooksBySlug[activeScopeSlug] ?? []}
-              webhookDeliveries={webhookDeliveriesBySlug[activeScopeSlug] ?? []}
-              escalationRules={escalationRulesBySlug[activeScopeSlug] ?? DEFAULT_ESCALATION_RULES}
-              onUpdateCommsLogs={(next) =>
-                setCommsLogsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onUpdateShareLinks={(next) =>
-                setShareLinksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onUpdateWebhooks={(next) =>
-                setWebhooksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onUpdateWebhookDeliveries={(next) =>
-                setWebhookDeliveriesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onUpdateEscalationRules={(next) =>
-                setEscalationRulesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
-              }
-              onEmitEscalationChat={(rule) => {
-                const current =
+            {activeRole === 'vendor_admin' && activeTab === 'branding' && (
+              <AdminBrandingSettings
+                key={`brand-${activeTenant.info.slug}`}
+                branding={activeTenant.branding}
+                subdomain={
+                  activeTenant.info.subdomain ??
+                  `${activeTenant.info.slug ?? 'tenant'}.${CONFIGURED_ROOT_DOMAIN}`
+                }
+                onSaveBranding={handleSaveBranding}
+              />
+            )}
+
+            {activeRole === 'vendor_admin' && activeTab === 'billing' && (
+              <AdminBillingPage
+                key={`bill-${activeTenant.info.slug}`}
+                workspace={activeTenant}
+                onSubmitPlatformPayment={handleSubmitPlatformPayment}
+              />
+            )}
+            {activeTab === 'chat' && (
+              <ScopedChatHub
+                tenantSlug={activeScopeSlug}
+                brandName={activeTenant.branding.displayName}
+                activeRole={activeRole}
+                threads={
                   chatThreadsBySlug[activeScopeSlug] ??
-                  createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName);
-                const first = current[0];
-                if (!first) return;
-                const escalationMsg: ChatThread['messages'][number] = {
-                  id: `esc-${Date.now()}`,
-                  threadId: first.id,
-                  senderRole: 'vendor_admin' as WtsPortalRole,
-                  senderLabel: 'Escalation Engine',
-                  body:
-                    locale === 'ar'
-                      ? `تصعيد تلقائي: ${rule.labelAr}`
-                      : `Automated escalation: ${rule.labelEn}`,
-                  messageType: 'escalation' as const,
-                  deliveryState: 'delivered' as const,
-                  readByRoles: ['vendor_admin' as WtsPortalRole],
-                  isCompliancePinned: true,
-                  attachments: [],
-                  revisions: [],
-                  createdAt: new Date().toISOString(),
-                };
-                setChatThreadsBySlug((prev) => ({
-                  ...prev,
-                  [activeScopeSlug]: current.map((t) =>
-                    t.id === first.id
-                      ? { ...t, updatedAt: escalationMsg.createdAt, messages: [...t.messages, escalationMsg] }
-                      : t,
-                  ),
-                }));
-              }}
-              onAudit={(action, resourceId, outcome, reason) =>
-                handlePortalAuditEvent({
-                  action,
-                  resourceType: 'comms_webhooks',
-                  resourceId,
-                  outcome,
-                  reason,
-                })
-              }
-            />
-          )}
-        </main>
-      </div>
+                  createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName)
+                }
+                onUpdateThreads={(next) =>
+                  setChatThreadsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onAudit={(action, resourceId, outcome, reason) =>
+                  handlePortalAuditEvent({
+                    action,
+                    resourceType: 'chat',
+                    resourceId,
+                    outcome,
+                    reason,
+                  })
+                }
+              />
+            )}
 
-      {/* Global Firewall-Safe Excel Round-Trip Modal */}
-      {excelModalOpen && (
-        <ExcelRoundTripModal
-          workspace={activeTenant}
-          role={legacyRole}
-          portalRole={activeRole}
-          initialProfile={excelInitialProfile}
-          selectedClientId={activeRole === 'client_portal' ? boundClientId : selectedClientId}
-          selectedSubcontractorId={
-            activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId
-          }
-          selectedSourceId={boundSourceId}
-          selectedBeneficiaryId={boundBeneficiaryId}
-          isWriteBlocked={isWriteBlocked}
-          onImportDeliveries={handleImportDeliveries}
-          onImportBudgetLines={async (lines: ParsedBudgetLineRow[]) => {
-            const clientIdTarget =
-              activeRole === 'client_portal'
-                ? boundClientId
-                : selectedClientId !== 'all'
-                  ? selectedClientId
-                  : activeTenant.clients[0]?.clientId;
-            for (const line of lines) {
-              const matchedLta =
-                LTA_RATES_28.find(
-                  (r) =>
-                    r.lookupKey.toLowerCase() === line.hubDestination.toLowerCase() ||
-                    r.destination.toLowerCase() ===
+            {activeRole === 'vendor_admin' && activeTab === 'comms' && (
+              <CommsAndWebhooksHub
+                tenantSlug={activeScopeSlug}
+                activeRole={activeRole}
+                quietHoursEnabled={Boolean(activeUserProfile.notifications.quietHoursEnabled)}
+                commsLogs={commsLogsBySlug[activeScopeSlug] ?? []}
+                shareLinks={shareLinksBySlug[activeScopeSlug] ?? []}
+                webhooks={webhooksBySlug[activeScopeSlug] ?? []}
+                webhookDeliveries={webhookDeliveriesBySlug[activeScopeSlug] ?? []}
+                escalationRules={escalationRulesBySlug[activeScopeSlug] ?? DEFAULT_ESCALATION_RULES}
+                onUpdateCommsLogs={(next) =>
+                  setCommsLogsBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onUpdateShareLinks={(next) =>
+                  setShareLinksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onUpdateWebhooks={(next) =>
+                  setWebhooksBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onUpdateWebhookDeliveries={(next) =>
+                  setWebhookDeliveriesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onUpdateEscalationRules={(next) =>
+                  setEscalationRulesBySlug((prev) => ({ ...prev, [activeScopeSlug]: next }))
+                }
+                onEmitEscalationChat={(rule) => {
+                  const current =
+                    chatThreadsBySlug[activeScopeSlug] ??
+                    createSeedChatThreads(activeScopeSlug, activeTenant.branding.displayName);
+                  const first = current[0];
+                  if (!first) return;
+                  const escalationMsg: ChatThread['messages'][number] = {
+                    id: `esc-${Date.now()}`,
+                    threadId: first.id,
+                    senderRole: 'vendor_admin' as WtsPortalRole,
+                    senderLabel: 'Escalation Engine',
+                    body:
+                      locale === 'ar'
+                        ? `تصعيد تلقائي: ${rule.labelAr}`
+                        : `Automated escalation: ${rule.labelEn}`,
+                    messageType: 'escalation' as const,
+                    deliveryState: 'delivered' as const,
+                    readByRoles: ['vendor_admin' as WtsPortalRole],
+                    isCompliancePinned: true,
+                    attachments: [],
+                    revisions: [],
+                    createdAt: new Date().toISOString(),
+                  };
+                  setChatThreadsBySlug((prev) => ({
+                    ...prev,
+                    [activeScopeSlug]: current.map((t) =>
+                      t.id === first.id
+                        ? { ...t, updatedAt: escalationMsg.createdAt, messages: [...t.messages, escalationMsg] }
+                        : t,
+                    ),
+                  }));
+                }}
+                onAudit={(action, resourceId, outcome, reason) =>
+                  handlePortalAuditEvent({
+                    action,
+                    resourceType: 'comms_webhooks',
+                    resourceId,
+                    outcome,
+                    reason,
+                  })
+                }
+              />
+            )}
+            </WorkspaceErrorBoundary>
+          </main>
+        </div>
+
+        {/* Global Firewall-Safe Excel Round-Trip Modal */}
+        {excelModalOpen && (
+          <ExcelRoundTripModal
+            workspace={activeTenant}
+            role={legacyRole}
+            portalRole={activeRole}
+            initialProfile={excelInitialProfile}
+            selectedClientId={activeRole === 'client_portal' ? boundClientId : selectedClientId}
+            selectedSubcontractorId={
+              activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId
+            }
+            selectedSourceId={boundSourceId}
+            selectedBeneficiaryId={boundBeneficiaryId}
+            isWriteBlocked={isWriteBlocked}
+            onImportDeliveries={handleImportDeliveries}
+            onImportBudgetLines={async (lines: ParsedBudgetLineRow[]) => {
+              const clientIdTarget =
+                activeRole === 'client_portal'
+                  ? boundClientId
+                  : selectedClientId !== 'all'
+                    ? selectedClientId
+                    : activeTenant.clients[0]?.clientId;
+              for (const line of lines) {
+                const matchedLta =
+                  LTA_RATES_28.find(
+                    (r) =>
+                      r.lookupKey.toLowerCase() === line.hubDestination.toLowerCase() ||
+                      r.destination.toLowerCase() ===
                       (line.hubDestination.split('|')[1] ?? line.hubDestination).trim().toLowerCase(),
-                ) ?? LTA_RATES_28[0];
+                  ) ?? LTA_RATES_28[0];
 
-              if (INITIAL_STRICT_AUTH && authSession) {
-                await persistTenantMutation('/api/workbooks/v9/budget-lines', 'POST', {
-                  client_id: clientIdTarget || undefined,
-                  facility_name: line.facilityName,
-                  lta_rate_id: matchedLta.id,
-                  hub_destination: line.hubDestination,
-                  monthly_liters: line.monthlyLiters,
-                  duration_months: line.durationMonths,
-                  ...(activeRole === 'vendor_admin'
-                    ? {
+                if (INITIAL_STRICT_AUTH && authSession) {
+                  await persistTenantMutation('/api/workbooks/v9/budget-lines', 'POST', {
+                    client_id: clientIdTarget || undefined,
+                    facility_name: line.facilityName,
+                    lta_rate_id: matchedLta.id,
+                    hub_destination: line.hubDestination,
+                    monthly_liters: line.monthlyLiters,
+                    duration_months: line.durationMonths,
+                    ...(activeRole === 'vendor_admin'
+                      ? {
                         km_asphalt: line.kmAsphalt,
                         km_non_asphalt: line.kmNonAsphalt,
                         km_pumpy: line.kmPumpy,
                       }
-                    : {}),
-                });
-              }
+                      : {}),
+                  });
+                }
 
-              updateActiveTenant((cur) => {
-                const exists = cur.facilities.find(
-                  (f) => f.name.trim().toLowerCase() === line.facilityName.trim().toLowerCase(),
-                );
-                if (exists) {
-                  return {
-                    ...cur,
-                    facilities: cur.facilities.map((f) =>
-                      f.id === exists.id
-                        ? {
+                updateActiveTenant((cur) => {
+                  const exists = cur.facilities.find(
+                    (f) => f.name.trim().toLowerCase() === line.facilityName.trim().toLowerCase(),
+                  );
+                  if (exists) {
+                    return {
+                      ...cur,
+                      facilities: cur.facilities.map((f) =>
+                        f.id === exists.id
+                          ? {
                             ...f,
                             hubFo: matchedLta.hubFo,
                             destination: matchedLta.destination,
@@ -5894,276 +5899,276 @@ export default function App() {
                               activeRole === 'vendor_admin' ? line.kmNonAsphalt : f.kmNonAsphalt,
                             kmPumpy: activeRole === 'vendor_admin' ? line.kmPumpy : f.kmPumpy,
                           }
-                        : f,
-                    ),
+                          : f,
+                      ),
+                    };
+                  }
+                  const nextId = cur.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
+                  return {
+                    ...cur,
+                    facilities: [
+                      ...cur.facilities,
+                      {
+                        id: nextId,
+                        name: line.facilityName,
+                        clientId: clientIdTarget,
+                        hubFo: matchedLta.hubFo,
+                        destination: matchedLta.destination,
+                        ltaRateId: matchedLta.id,
+                        monthlyLiters: line.monthlyLiters,
+                        durationMonths: line.durationMonths,
+                        kmAsphalt: activeRole === 'vendor_admin' ? line.kmAsphalt : 0,
+                        kmNonAsphalt: activeRole === 'vendor_admin' ? line.kmNonAsphalt : 0,
+                        kmPumpy: activeRole === 'vendor_admin' ? line.kmPumpy : 0,
+                        isActive: true,
+                      },
+                    ],
                   };
-                }
-                const nextId = cur.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
-                return {
-                  ...cur,
-                  facilities: [
-                    ...cur.facilities,
-                    {
-                      id: nextId,
-                      name: line.facilityName,
-                      clientId: clientIdTarget,
-                      hubFo: matchedLta.hubFo,
-                      destination: matchedLta.destination,
-                      ltaRateId: matchedLta.id,
-                      monthlyLiters: line.monthlyLiters,
-                      durationMonths: line.durationMonths,
-                      kmAsphalt: activeRole === 'vendor_admin' ? line.kmAsphalt : 0,
-                      kmNonAsphalt: activeRole === 'vendor_admin' ? line.kmNonAsphalt : 0,
-                      kmPumpy: activeRole === 'vendor_admin' ? line.kmPumpy : 0,
-                      isActive: true,
-                    },
-                  ],
-                };
-              });
+                });
+              }
+            }}
+            onImportMonthlyPlans={handleImportMonthlyPlans}
+            onImportWaterQualityTests={handleImportWaterQualityTests}
+            onImportBeneficiaryReceipts={handleImportBeneficiaryReceipts}
+            onGlobalSyncRefresh={async () => {
+              setHydrationTick((n) => n + 1);
+            }}
+            onAuditEvent={(ev) =>
+              handlePortalAuditEvent({
+                action: ev.action,
+                resourceType: 'excel_adapter',
+                resourceId: ev.dataset,
+                outcome: ev.outcome,
+                reason: ev.reason,
+              })
             }
-          }}
-          onImportMonthlyPlans={handleImportMonthlyPlans}
-          onImportWaterQualityTests={handleImportWaterQualityTests}
-          onImportBeneficiaryReceipts={handleImportBeneficiaryReceipts}
-          onGlobalSyncRefresh={async () => {
-            setHydrationTick((n) => n + 1);
-          }}
-          onAuditEvent={(ev) =>
-            handlePortalAuditEvent({
-              action: ev.action,
-              resourceType: 'excel_adapter',
-              resourceId: ev.dataset,
-              outcome: ev.outcome,
-              reason: ev.reason,
-            })
-          }
-          onClose={() => {
-            setExcelModalOpen(false);
-            setExcelInitialProfile('generic_wts');
-          }}
-        />
-      )}
+            onClose={() => {
+              setExcelModalOpen(false);
+              setExcelInitialProfile('generic_wts');
+            }}
+          />
+        )}
 
-      {/* Forced Password Change Gate when must_change_password = TRUE */}
-      {INITIAL_STRICT_AUTH && authSession?.mustChangePassword && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/90 backdrop-blur-md p-4"
-        >
-          <div className="w-full max-w-md rounded-xl border border-amber-700/70 bg-[#0F172A] p-6 space-y-4 text-start shadow-2xl">
-            <div className="space-y-1">
-              <div className="text-xs font-mono text-amber-300 dir-ltr">{authSession.email}</div>
-              <h2 className="text-lg font-semibold text-slate-50">{t('auth.forcePwTitle')}</h2>
-              <p className="text-xs text-slate-400">{t('auth.forcePwSubtitle')}</p>
-            </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setForcePwError(null);
-                if (!forcePwCurrent || !forcePwNew) {
-                  setForcePwError(t('vendorLogin.errorRequired'));
-                  return;
-                }
-                if (forcePwNew !== forcePwConfirm) {
-                  setForcePwError(
-                    locale === 'ar' ? 'تأكيد كلمة المرور غير متطابق.' : 'Password confirmation does not match.',
-                  );
-                  return;
-                }
-                setForcePwSubmitting(true);
-                try {
-                  const res = await changePasswordOnBackend({
-                    currentPassword: forcePwCurrent,
-                    newPassword: forcePwNew,
-                    signOutOtherDevices: true,
-                  });
-                  if (!res.ok) {
-                    setForcePwError(localizeAuthError(res.status, res.error, locale));
+        {/* Forced Password Change Gate when must_change_password = TRUE */}
+        {INITIAL_STRICT_AUTH && authSession?.mustChangePassword && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/90 backdrop-blur-md p-4"
+          >
+            <div className="w-full max-w-md rounded-xl border border-amber-700/70 bg-[#0F172A] p-6 space-y-4 text-start shadow-2xl">
+              <div className="space-y-1">
+                <div className="text-xs font-mono text-amber-300 dir-ltr">{authSession.email}</div>
+                <h2 className="text-lg font-semibold text-slate-50">{t('auth.forcePwTitle')}</h2>
+                <p className="text-xs text-slate-400">{t('auth.forcePwSubtitle')}</p>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setForcePwError(null);
+                  if (!forcePwCurrent || !forcePwNew) {
+                    setForcePwError(t('vendorLogin.errorRequired'));
                     return;
                   }
-                  setForcePwCurrent('');
-                  setForcePwNew('');
-                  setForcePwConfirm('');
-                  setAuthSession((prev) =>
-                    prev
-                      ? {
+                  if (forcePwNew !== forcePwConfirm) {
+                    setForcePwError(
+                      locale === 'ar' ? 'تأكيد كلمة المرور غير متطابق.' : 'Password confirmation does not match.',
+                    );
+                    return;
+                  }
+                  setForcePwSubmitting(true);
+                  try {
+                    const res = await changePasswordOnBackend({
+                      currentPassword: forcePwCurrent,
+                      newPassword: forcePwNew,
+                      signOutOtherDevices: true,
+                    });
+                    if (!res.ok) {
+                      setForcePwError(localizeAuthError(res.status, res.error, locale));
+                      return;
+                    }
+                    setForcePwCurrent('');
+                    setForcePwNew('');
+                    setForcePwConfirm('');
+                    setAuthSession((prev) =>
+                      prev
+                        ? {
                           ...prev,
                           mustChangePassword: false,
                           sessionVersion: res.sessionVersion ?? (prev.sessionVersion ?? 1) + 1,
                         }
-                      : prev,
-                  );
-                } finally {
-                  setForcePwSubmitting(false);
-                }
-              }}
-              className="space-y-3 text-xs"
-            >
-              <div className="space-y-1">
-                <label className="text-slate-300 font-medium">{t('auth.forcePwCurrentLabel')}</label>
-                <input
-                  type="password"
-                  dir="ltr"
-                  required
-                  value={forcePwCurrent}
-                  onChange={(e) => setForcePwCurrent(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-slate-300 font-medium">{t('auth.newPasswordLabel')}</label>
-                <input
-                  type="password"
-                  dir="ltr"
-                  required
-                  minLength={12}
-                  value={forcePwNew}
-                  onChange={(e) => setForcePwNew(e.target.value)}
-                  placeholder={t('users.field.customPasswordPlaceholder')}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-slate-300 font-medium">{t('auth.confirmPasswordLabel')}</label>
-                <input
-                  type="password"
-                  dir="ltr"
-                  required
-                  minLength={12}
-                  value={forcePwConfirm}
-                  onChange={(e) => setForcePwConfirm(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
-                />
-              </div>
-              {forcePwError && (
-                <p role="alert" className="rounded border border-red-900/70 bg-red-950/50 px-3 py-2 text-red-200">
-                  {forcePwError}
-                </p>
-              )}
-              <div className="flex items-center justify-between gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  className="px-3 py-2 rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
-                >
-                  {t('vendorLogin.signOut')}
-                </button>
-                <button
-                  type="submit"
-                  disabled={forcePwSubmitting}
-                  className="px-4 py-2 rounded font-medium text-white disabled:opacity-60"
-                  style={{ backgroundColor: 'var(--brand-primary)' }}
-                >
-                  {t('auth.forcePwSubmit')}
-                </button>
-              </div>
-            </form>
+                        : prev,
+                    );
+                  } finally {
+                    setForcePwSubmitting(false);
+                  }
+                }}
+                className="space-y-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <label className="text-slate-300 font-medium">{t('auth.forcePwCurrentLabel')}</label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    required
+                    value={forcePwCurrent}
+                    onChange={(e) => setForcePwCurrent(e.target.value)}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-300 font-medium">{t('auth.newPasswordLabel')}</label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    required
+                    minLength={12}
+                    value={forcePwNew}
+                    onChange={(e) => setForcePwNew(e.target.value)}
+                    placeholder={t('users.field.customPasswordPlaceholder')}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-300 font-medium">{t('auth.confirmPasswordLabel')}</label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    required
+                    minLength={12}
+                    value={forcePwConfirm}
+                    onChange={(e) => setForcePwConfirm(e.target.value)}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                  />
+                </div>
+                {forcePwError && (
+                  <p role="alert" className="rounded border border-red-900/70 bg-red-950/50 px-3 py-2 text-red-200">
+                    {forcePwError}
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="px-3 py-2 rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
+                  >
+                    {t('vendorLogin.signOut')}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={forcePwSubmitting}
+                    className="px-4 py-2 rounded font-medium text-white disabled:opacity-60"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    {t('auth.forcePwSubmit')}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* User Profile, Password Reset, TOTP MFA & Glass Theme Drawer (all portals) */}
-      <ProfileSecurityDrawer
-        open={profileDrawerOpen}
-        onClose={() => setProfileDrawerOpen(false)}
-        initialTab={profileDrawerTab}
-        profile={activeUserProfile}
-        mfaEnabled={Boolean(authSession?.mfaEnabled)}
-        requireMfa={Boolean(authSession?.requireMfa)}
-        onMfaStatusChange={(enabled) => {
-          setAuthSession((prev) => (prev ? { ...prev, mfaEnabled: enabled } : prev));
-        }}
-        onSaveProfile={(nextProfile) => {
-          saveLocalUserProfile(nextProfile);
-          setProfileVersion((v) => v + 1);
-        }}
-        themePref={activeThemePref}
-        tenantDefaultColors={{
-          primary: activeTenant.branding.primaryColor,
-          secondary: activeTenant.branding.secondaryColor,
-          accent: activeTenant.branding.accentColor,
-        }}
-        onChangeThemePref={(nextPref) => {
-          saveUserThemePreference(activeScopeSlug, activeUserScopeId, nextPref);
-          setThemePrefVersion((v) => v + 1);
-        }}
-        onAudit={(action, resourceId, outcome, reason) =>
-          handlePortalAuditEvent({
-            action,
-            resourceType: 'user_profiles',
-            resourceId,
-            outcome,
-            reason,
-          })
-        }
-      />
+        {/* User Profile, Password Reset, TOTP MFA & Glass Theme Drawer (all portals) */}
+        <ProfileSecurityDrawer
+          open={profileDrawerOpen}
+          onClose={() => setProfileDrawerOpen(false)}
+          initialTab={profileDrawerTab}
+          profile={activeUserProfile}
+          mfaEnabled={Boolean(authSession?.mfaEnabled)}
+          requireMfa={Boolean(authSession?.requireMfa)}
+          onMfaStatusChange={(enabled) => {
+            setAuthSession((prev) => (prev ? { ...prev, mfaEnabled: enabled } : prev));
+          }}
+          onSaveProfile={(nextProfile) => {
+            saveLocalUserProfile(nextProfile);
+            setProfileVersion((v) => v + 1);
+          }}
+          themePref={activeThemePref}
+          tenantDefaultColors={{
+            primary: activeTenant.branding.primaryColor,
+            secondary: activeTenant.branding.secondaryColor,
+            accent: activeTenant.branding.accentColor,
+          }}
+          onChangeThemePref={(nextPref) => {
+            saveUserThemePreference(activeScopeSlug, activeUserScopeId, nextPref);
+            setThemePrefVersion((v) => v + 1);
+          }}
+          onAudit={(action, resourceId, outcome, reason) =>
+            handlePortalAuditEvent({
+              action,
+              resourceType: 'user_profiles',
+              resourceId,
+              outcome,
+              reason,
+            })
+          }
+        />
 
-      {/* Role-Scoped Command Palette (Ctrl/Cmd+K) */}
-      <CommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        actions={[
-          ...visibleNavItems.map<CommandPaletteAction>((item) => ({
-            id: `nav-${item.id}`,
-            labelEn: t(`nav.${item.id}`),
-            labelAr: t(`nav.${item.id}`),
-            groupEn: item.group,
-            groupAr: item.group,
-            keywords: item.label,
-            onSelect: () => setActiveTab(item.id),
-          })),
-          {
-            id: 'act-profile',
-            labelEn: 'Profile & Account Settings',
-            labelAr: 'الملف الشخصي وإعدادات الحساب',
-            groupEn: 'Account',
-            groupAr: 'الحساب',
-            onSelect: () => {
-              setProfileDrawerTab('profile');
-              setProfileDrawerOpen(true);
+        {/* Role-Scoped Command Palette (Ctrl/Cmd+K) */}
+        <CommandPalette
+          open={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          actions={[
+            ...visibleNavItems.map<CommandPaletteAction>((item) => ({
+              id: `nav-${item.id}`,
+              labelEn: t(`nav.${item.id}`),
+              labelAr: t(`nav.${item.id}`),
+              groupEn: item.group,
+              groupAr: item.group,
+              keywords: item.label,
+              onSelect: () => setActiveTab(item.id),
+            })),
+            {
+              id: 'act-profile',
+              labelEn: 'Profile & Account Settings',
+              labelAr: 'الملف الشخصي وإعدادات الحساب',
+              groupEn: 'Account',
+              groupAr: 'الحساب',
+              onSelect: () => {
+                setProfileDrawerTab('profile');
+                setProfileDrawerOpen(true);
+              },
             },
-          },
-          {
-            id: 'act-security',
-            labelEn: 'Password & Self-Service Reset',
-            labelAr: 'كلمة المرور وإعادة التعيين',
-            groupEn: 'Account',
-            groupAr: 'الحساب',
-            onSelect: () => {
-              setProfileDrawerTab('security');
-              setProfileDrawerOpen(true);
+            {
+              id: 'act-security',
+              labelEn: 'Password & Self-Service Reset',
+              labelAr: 'كلمة المرور وإعادة التعيين',
+              groupEn: 'Account',
+              groupAr: 'الحساب',
+              onSelect: () => {
+                setProfileDrawerTab('security');
+                setProfileDrawerOpen(true);
+              },
             },
-          },
-          {
-            id: 'act-theme',
-            labelEn: 'Glass Theme & Personal Colors',
-            labelAr: 'المظهر الزجاجي والألوان الشخصية',
-            groupEn: 'Appearance',
-            groupAr: 'المظهر',
-            onSelect: () => {
-              setProfileDrawerTab('theme');
-              setProfileDrawerOpen(true);
+            {
+              id: 'act-theme',
+              labelEn: 'Glass Theme & Personal Colors',
+              labelAr: 'المظهر الزجاجي والألوان الشخصية',
+              groupEn: 'Appearance',
+              groupAr: 'المظهر',
+              onSelect: () => {
+                setProfileDrawerTab('theme');
+                setProfileDrawerOpen(true);
+              },
             },
-          },
-          {
-            id: 'act-lang',
-            labelEn: locale === 'en' ? 'Switch Language to Arabic' : 'Switch Language to English',
-            labelAr: locale === 'en' ? 'تبديل اللغة إلى العربية' : 'تبديل اللغة إلى الإنجليزية',
-            groupEn: 'Preferences',
-            groupAr: 'التفضيلات',
-            onSelect: () => setLocale(locale === 'en' ? 'ar' : 'en'),
-          },
-          {
-            id: 'act-excel',
-            labelEn: 'Open Excel Round-Trip Sync',
-            labelAr: 'فتح مزامنة إكسل',
-            groupEn: 'Tools',
-            groupAr: 'الأدوات',
-            onSelect: () => setExcelModalOpen(true),
-          },
-        ]}
-      />
+            {
+              id: 'act-lang',
+              labelEn: locale === 'en' ? 'Switch Language to Arabic' : 'Switch Language to English',
+              labelAr: locale === 'en' ? 'تبديل اللغة إلى العربية' : 'تبديل اللغة إلى الإنجليزية',
+              groupEn: 'Preferences',
+              groupAr: 'التفضيلات',
+              onSelect: () => setLocale(locale === 'en' ? 'ar' : 'en'),
+            },
+            {
+              id: 'act-excel',
+              labelEn: 'Open Excel Round-Trip Sync',
+              labelAr: 'فتح مزامنة إكسل',
+              groupEn: 'Tools',
+              groupAr: 'الأدوات',
+              onSelect: () => setExcelModalOpen(true),
+            },
+          ]}
+        />
       </div>
     </div>
   );

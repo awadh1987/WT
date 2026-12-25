@@ -1049,6 +1049,161 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         )
         self.assertEqual(r_cli_forbid.status_code, 403)
 
+    def test_11_clean_sheet_3mode_import_protection_and_snapshot_rollback(self):
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-CLN", "client_name": "Clean Client"}
+        ).json()["client_id"]
+        bl_open = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "Open Clinic", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 10},
+        ).json()
+        fac_open_id = bl_open["facility_id"]
+
+        # Seed 2 deliveries: one open/pending (May 2026), one verified/POD-signed (May 2026), and one in closed period (Jan 2026)
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-05-05', 10, 10, 10000, 1, 'WB-OPEN-1', 1, 0, 'Pending')
+            """,
+            {"cid": c1_id, "fid": fac_open_id},
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-05-06', 15, 15, 15000, 1, 'WB-SIGNED-1', 1, 1, 'Verified')
+            """,
+            {"cid": c1_id, "fid": fac_open_id},
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-01-15', 20, 20, 20000, 2, 'WB-CLOSED-1', 1, 0, 'Pending')
+            """,
+            {"cid": c1_id, "fid": fac_open_id},
+        )
+        self.tdb.commit()
+
+        # Close Jan 2026 period
+        self.assertEqual(
+            self.client.post(
+                "/api/workbooks/period-locks/2026-01/close",
+                headers=self.admin_headers,
+                json={"reason": "Close Jan 2026"},
+            ).status_code,
+            200,
+        )
+
+        # 1. Clean Sheet preview & execution on daily_delivery_log: archives ONLY open pending row; preserves signed POD + closed period!
+        r_prev = self.client.get("/api/workbook/clean-sheet/preview?sheet_key=daily_delivery_log", headers=self.admin_headers)
+        self.assertEqual(r_prev.status_code, 200, r_prev.text)
+        self.assertEqual(r_prev.json()["archivable_count"], 1)
+        self.assertEqual(r_prev.json()["protected_count"], 2)
+
+        r_clean = self.client.post(
+            "/api/workbook/clean-sheet",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-clean-dl-1"},
+            json={"sheet_key": "daily_delivery_log", "reason": "Clean draft deliveries"},
+        )
+        self.assertEqual(r_clean.status_code, 200, r_clean.text)
+        clean_res = r_clean.json()
+        self.assertEqual(clean_res["archived_count"], 1)
+        self.assertEqual(clean_res["protected_count"], 2)
+        snap_id = clean_res["snapshot_id"]
+        self.assertTrue(snap_id and snap_id.startswith("snap-"))
+
+        active_after_clean = self.tdb.fetch_all("SELECT waybill_no FROM daily_deliveries WHERE deleted_at IS NULL")
+        active_wbs = {r["waybill_no"] for r in active_after_clean}
+        self.assertEqual(active_wbs, {"WB-SIGNED-1", "WB-CLOSED-1"})
+
+        # 2. List snapshots & 1-Click Rollback restores WB-OPEN-1 back to active!
+        r_snaps = self.client.get("/api/workbook/snapshots", headers=self.admin_headers)
+        self.assertEqual(r_snaps.status_code, 200)
+        self.assertTrue(any(s["id"] == snap_id for s in r_snaps.json()["snapshots"]))
+
+        r_restore = self.client.post(
+            f"/api/workbook/snapshots/{snap_id}/restore",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-snap-res-1"},
+        )
+        self.assertEqual(r_restore.status_code, 200, r_restore.text)
+        active_after_restore = {r["waybill_no"] for r in self.tdb.fetch_all("SELECT waybill_no FROM daily_deliveries WHERE deleted_at IS NULL")}
+        self.assertEqual(active_after_restore, {"WB-OPEN-1", "WB-SIGNED-1", "WB-CLOSED-1"})
+
+        # 3. 3-Mode Universal Import (append_only -> merge_update -> clean_replace + rollback) on Water Sources CSV
+        csv_v1 = (
+            "Code,Water Source Name,Governorate,Daily Capacity (m3),Cost (USD/m3)\n"
+            "WS-M1,Well Alpha,Aden,300,0.70\n"
+            "WS-M2,Well Beta,Abyan,400,0.80\n"
+        ).encode("utf-8")
+        r_imp1 = self.client.post(
+            "/api/workbook/universal-import?import_mode=merge_update",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-3m-1"},
+            files={"file": ("ws_v1.csv", csv_v1, "text/csv")},
+        )
+        self.assertEqual(r_imp1.status_code, 200, r_imp1.text)
+        self.assertEqual(r_imp1.json()["import_mode"], "merge_update")
+        self.assertIsNotNone(r_imp1.json()["snapshot_id"])
+
+        # append_only: WS-M1 exists (must NOT overwrite 300 -> 999!), WS-M3 is new (inserted!)
+        csv_append = (
+            "Code,Water Source Name,Governorate,Daily Capacity (m3),Cost (USD/m3)\n"
+            "WS-M1,Well Alpha Modified,Aden,999,0.70\n"
+            "WS-M3,Well Gamma,Lahj,500,0.90\n"
+        ).encode("utf-8")
+        r_imp_app = self.client.post(
+            "/api/workbook/universal-import?import_mode=append_only",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-3m-append"},
+            files={"file": ("ws_app.csv", csv_append, "text/csv")},
+        )
+        self.assertEqual(r_imp_app.status_code, 200, r_imp_app.text)
+        self.assertEqual(r_imp_app.json()["per_sheet"][0]["skipped_existing"], 1)
+        self.assertEqual(r_imp_app.json()["per_sheet"][0]["imported"], 1)
+        self.assertEqual(float(self.tdb.fetch_one("SELECT daily_capacity_m3 FROM water_sources WHERE code = 'WS-M1'")["daily_capacity_m3"]), 300.0)
+
+        # clean_replace: archives WS-M1/M2/M3 and loads ONLY WS-FRESH, with snapshot_id for 1-click rollback!
+        csv_clean = (
+            "Code,Water Source Name,Governorate,Daily Capacity (m3),Cost (USD/m3)\n"
+            "WS-FRESH,Fresh Borehole,Aden,750,0.65\n"
+        ).encode("utf-8")
+        r_imp_cr = self.client.post(
+            "/api/workbook/universal-import?import_mode=clean_replace",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-3m-cr"},
+            files={"file": ("ws_cr.csv", csv_clean, "text/csv")},
+        )
+        self.assertEqual(r_imp_cr.status_code, 200, r_imp_cr.text)
+        cr_snap_id = r_imp_cr.json()["snapshot_id"]
+        active_ws = {r["code"] for r in self.tdb.fetch_all("SELECT code FROM water_sources WHERE deleted_at IS NULL")}
+        self.assertEqual(active_ws, {"WS-FRESH"})
+
+        # 1-Click Rollback of clean_replace restores WS-M1, WS-M2, WS-M3 and archives WS-FRESH!
+        r_cr_rb = self.client.post(
+            f"/api/workbook/snapshots/{cr_snap_id}/restore",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-3m-cr-rb"},
+        )
+        self.assertEqual(r_cr_rb.status_code, 200, r_cr_rb.text)
+        restored_ws = {r["code"] for r in self.tdb.fetch_all("SELECT code FROM water_sources WHERE deleted_at IS NULL")}
+        self.assertEqual(restored_ws, {"WS-M1", "WS-M2", "WS-M3"})
+
+        # 4. Strict RBAC 403 for non-admin on Clean Sheet, Snapshots, and clean_replace
+        _, cli_tok = self._create_and_login_user(role="client_portal", email="cli_cln@org.ye", full_name="Cli Cln", client_id=c1_id)
+        self.assertEqual(self.client.get("/api/workbook/snapshots", headers=self._auth_headers(cli_tok)).status_code, 403)
+        self.assertEqual(
+            self.client.post(
+                "/api/workbook/clean-sheet",
+                headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-cli-cln-403"},
+                json={"sheet_key": "budget_breakdown"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/workbook/universal-import?import_mode=clean_replace",
+                headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-cli-cr-403"},
+                files={"file": ("ws_cr.csv", csv_clean, "text/csv")},
+            ).status_code,
+            403,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

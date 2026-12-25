@@ -6568,6 +6568,7 @@ async def universal_workbook_import_endpoint(
     column_overrides: Optional[str] = Query(default=None),
     client_id: Optional[str] = Query(default=None),
     subcontractor_id: Optional[str] = Query(default=None),
+    import_mode: str = Query(default="merge_update"),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
@@ -6581,6 +6582,7 @@ async def universal_workbook_import_endpoint(
         "selected_sheets": sheet_list,
         "client_id": client_id,
         "subcontractor_id": subcontractor_id,
+        "import_mode": import_mode,
     }
     return _run_idempotent(
         request,
@@ -6600,6 +6602,99 @@ async def universal_workbook_import_endpoint(
             column_overrides=ovr,
             client_id=client_id,
             subcontractor_id=subcontractor_id,
+            import_mode=import_mode,
+        ),
+    )
+
+
+class CleanSheetPayload(BaseModel):
+    sheet_key: str
+    reason: str = ""
+
+
+@app.get("/api/workbook/clean-sheet/preview")
+def workbook_clean_sheet_preview_endpoint(
+    request: Request,
+    sheet_key: str = Query(...),
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wb_svc.preview_clean_workbook_sheet(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        sheet_key=sheet_key,
+    )
+
+
+@app.post("/api/workbook/clean-sheet")
+def workbook_clean_sheet_endpoint(
+    payload: CleanSheetPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbook/clean-sheet",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.clean_workbook_sheet(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            sheet_key=payload.sheet_key,
+            reason=payload.reason,
+            create_snapshot=True,
+        ),
+    )
+
+
+@app.get("/api/workbook/snapshots")
+def workbook_list_snapshots_endpoint(
+    request: Request,
+    limit: int = Query(default=25, ge=1, le=100),
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "snapshots": wb_svc.list_workbook_snapshots(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            limit=limit,
+        )
+    }
+
+
+@app.post("/api/workbook/snapshots/{snapshot_id}/restore")
+def workbook_restore_snapshot_endpoint(
+    snapshot_id: str,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/workbook/snapshots/{snapshot_id}/restore",
+        payload={"snapshot_id": snapshot_id},
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.restore_workbook_snapshot(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            snapshot_id=snapshot_id,
         ),
     )
 
