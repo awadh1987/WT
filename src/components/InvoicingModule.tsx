@@ -20,6 +20,7 @@ import {
 } from '../utils/erpLogic';
 import { buildPrintableReceiptHtml, formatCurrencyAmount, getPaymentMethodDisplayLabel } from '../utils/fxAndWallets';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
+import { AttachmentChipBar } from './AttachmentChipBar';
 import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
 
 interface InvoicingModuleProps {
@@ -696,10 +697,42 @@ export function InvoicingModule({
                   visibleClientInvoices.map((inv) => {
                     const remaining = Math.max(0, inv.totalUsd - inv.paidUsd);
                     const clObj = clientMap.get(inv.clientId ?? '');
+                    const periodDels = workspace.deliveries.filter(
+                      (d) =>
+                        !d.deletedAt &&
+                        d.deliveryDate >= inv.periodStart &&
+                        d.deliveryDate <= inv.periodEnd &&
+                        (!inv.clientId || d.clientId === inv.clientId),
+                    );
+                    const missingPodCount = periodDels.filter((d) => d.podSigned === false).length;
+                    const frcBadCount = periodDels.filter((d) => {
+                      const val = d.frcChlorinePpm ?? d.frcMgL;
+                      return val !== null && val !== undefined && (val < 0.2 || val > 0.5);
+                    }).length;
+                    const vaultRole =
+                      role === 'wac_admin'
+                        ? 'vendor_admin'
+                        : role === 'client_who'
+                          ? 'client_portal'
+                          : 'subcontractor_portal';
                     return (
                       <tr key={inv.id} className="hover:bg-slate-800/30">
-                        <td className="py-3 px-4 font-mono font-medium text-slate-100 whitespace-nowrap">
-                          {inv.invoiceNo}
+                        <td className="py-3 px-4 font-mono font-medium text-slate-100">
+                          <div className="whitespace-nowrap">{inv.invoiceNo}</div>
+                          <div className="mt-1">
+                            <AttachmentChipBar
+                              entityType="client_invoice"
+                              entityId={inv.id}
+                              role={vaultRole}
+                              defaultDocType="client_invoice"
+                              requirePod
+                              requireFrc
+                              missingPodRecordCount={missingPodCount}
+                              frcOutOfSpecCount={frcBadCount}
+                              ownerClientId={inv.clientId}
+                              compact
+                            />
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-slate-300">
                           {inv.clientName}
@@ -809,15 +842,43 @@ export function InvoicingModule({
                     const netPayable = inv.netPayableUsd ?? inv.totalUsd;
                     const remaining = Math.max(0, netPayable - inv.paidUsd);
                     const vendorDisplay = inv.vendorName ?? inv.subcontractorName;
+                    const periodDels = workspace.deliveries.filter(
+                      (d) =>
+                        !d.deletedAt &&
+                        d.deliveryDate >= inv.periodStart &&
+                        d.deliveryDate <= inv.periodEnd &&
+                        (!inv.subcontractorId || d.subcontractorId === inv.subcontractorId),
+                    );
+                    const missingPodCount = periodDels.filter((d) => d.podSigned === false).length;
+                    const frcBadCount = periodDels.filter((d) => {
+                      const val = d.frcChlorinePpm ?? d.frcMgL;
+                      return val !== null && val !== undefined && (val < 0.2 || val > 0.5);
+                    }).length;
+                    const vaultRole =
+                      role === 'wac_admin' ? 'vendor_admin' : 'subcontractor_portal';
                     return (
                       <tr key={inv.id} className="hover:bg-slate-800/30">
-                        <td className="py-2.5 px-3 max-w-[205px]" title={vendorDisplay}>
+                        <td className="py-2.5 px-3 max-w-[260px]" title={vendorDisplay}>
                           <div className="font-mono font-medium text-slate-100 whitespace-nowrap">
                             {inv.invoiceNo}
                           </div>
                           <div className="text-[10px] text-slate-400 truncate">
                             {inv.vendorCode ? `${inv.vendorCode} · ` : ''}
                             {vendorDisplay}
+                          </div>
+                          <div className="mt-1">
+                            <AttachmentChipBar
+                              entityType="subcontractor_invoice"
+                              entityId={inv.id}
+                              role={vaultRole}
+                              defaultDocType="payment_certificate"
+                              requirePod
+                              requireFrc
+                              missingPodRecordCount={missingPodCount}
+                              frcOutOfSpecCount={frcBadCount}
+                              ownerSubcontractorId={inv.subcontractorId}
+                              compact
+                            />
                           </div>
                         </td>
                         <td className="py-2.5 px-2 font-mono text-[10px] text-slate-400 whitespace-nowrap leading-tight">

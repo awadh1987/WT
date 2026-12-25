@@ -18,6 +18,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
+import { AttachmentChipBar } from './AttachmentChipBar';
 import {
   AmendFieldSpec,
   RestoreRowButton,
@@ -1038,6 +1039,16 @@ export function FacilitiesAndRates({
                                 <History className="w-3 h-3 text-slate-400" aria-hidden="true" />
                                 {t('rowActions.history')}
                               </button>
+                            </div>
+                            <div className="mt-1 flex justify-end">
+                              <AttachmentChipBar
+                                entityType="facility"
+                                entityId={String(origFac.id)}
+                                role={role === 'wac_admin' ? 'vendor_admin' : 'client_portal'}
+                                defaultDocType="contract"
+                                ownerClientId={origFac.clientId}
+                                compact
+                              />
                             </div>
                           </td>
                         </tr>

@@ -88,6 +88,8 @@ def _build_chart_db() -> DBAdapter:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             subcontractor_id TEXT NOT NULL,
             facility_id INTEGER NOT NULL,
+            cost_rate_usd REAL NOT NULL DEFAULT 0,
+            rate_type TEXT NOT NULL DEFAULT 'per_m3',
             water_cost_m3 REAL NOT NULL DEFAULT 0,
             asphalt_km_rate REAL NOT NULL DEFAULT 0,
             non_asphalt_km_rate REAL NOT NULL DEFAULT 0,

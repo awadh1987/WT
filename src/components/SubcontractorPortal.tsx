@@ -32,6 +32,7 @@ import {
 
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
+import { AttachmentChipBar } from './AttachmentChipBar';
 
 interface SubcontractorPortalProps {
   subcontractor: Subcontractor | undefined;
@@ -293,8 +294,20 @@ export function SubcontractorPortal({
           </div>
           <h2 className="text-2xl font-semibold text-slate-50">{subcontractor.vendorName}</h2>
           <p className="text-xs text-slate-400">
-            Zero-knowledge haulage portal — client identities, LTA contracts, and margins are stripped.
+            Zero-knowledge haulage portal — client identities, LTA contracts, and margins are stripped
           </p>
+          <div className="mt-2">
+            <AttachmentChipBar
+              entityType="subcontractor_invoice"
+              entityId={subcontractor.subcontractorId}
+              role="subcontractor_portal"
+              defaultDocType="pod"
+              requirePod
+              requireFrc
+              ownerSubcontractorId={subcontractor.subcontractorId}
+              compact
+            />
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {onOpenExcelAdapter && (

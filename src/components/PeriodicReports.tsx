@@ -407,11 +407,10 @@ export function PeriodicReports({
                   setGranularity(opt.key);
                   setSelectedPeriodKey(null);
                 }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
-                  granularity === opt.key
-                    ? 'text-white'
-                    : 'text-slate-300 hover:text-white'
-                }`}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${granularity === opt.key
+                  ? 'text-white'
+                  : 'text-slate-300 hover:text-white'
+                  }`}
                 style={
                   granularity === opt.key
                     ? { backgroundColor: 'var(--brand-primary)' }
@@ -504,9 +503,8 @@ export function PeriodicReports({
             <div className="text-xs text-slate-400">Gross Margin ({year})</div>
             <div
               dir="ltr"
-              className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${
-                (totals.grossMarginUsd ?? 0) < 0 ? 'text-red-400' : 'text-emerald-400'
-              }`}
+              className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${(totals.grossMarginUsd ?? 0) < 0 ? 'text-red-400' : 'text-emerald-400'
+                }`}
             >
               {formatUsd(totals.grossMarginUsd ?? 0)}
             </div>
@@ -615,9 +613,8 @@ export function PeriodicReports({
                       <div
                         key={del.id}
                         onClick={() => setSelectedDeliveryId(del.id)}
-                        className={`py-2 px-2 rounded flex flex-wrap items-center justify-between gap-2 cursor-pointer ${
-                          isSelected ? 'bg-sky-950/40 border border-sky-800/60' : 'hover:bg-slate-800/40'
-                        } ${isDel ? 'opacity-60 line-through' : ''}`}
+                        className={`py-2 px-2 rounded flex flex-wrap items-center justify-between gap-2 cursor-pointer ${isSelected ? 'bg-sky-950/40 border border-sky-800/60' : 'hover:bg-slate-800/40'
+                          } ${isDel ? 'opacity-60 line-through' : ''}`}
                       >
                         <div className="min-w-0">
                           <span className="font-mono text-slate-200">{del.deliveryDate}</span>
@@ -842,9 +839,8 @@ export function PeriodicReports({
                     {showMargin && (
                       <td
                         dir="ltr"
-                        className={`py-2.5 px-4 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
-                          (r.grossMarginUsd ?? 0) < 0 ? 'text-red-400' : 'text-emerald-400'
-                        }`}
+                        className={`py-2.5 px-4 text-right font-mono tabular-nums font-medium whitespace-nowrap ${(r.grossMarginUsd ?? 0) < 0 ? 'text-red-400' : 'text-emerald-400'
+                          }`}
                       >
                         {formatUsd(r.grossMarginUsd ?? 0)}
                         <span className="ml-1.5 text-[10px] opacity-80">

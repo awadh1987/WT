@@ -27,6 +27,7 @@ import {
   RowSoftDeleteModal,
   restoreWorkbookEntityRequest,
 } from './ui/RowAuditActionModals';
+import { AttachmentChipBar } from './AttachmentChipBar';
 
 interface NativeWaybillRecord {
   id: number;
@@ -1028,6 +1029,23 @@ export function WaybillTripLog({
                             <History className="w-3 h-3" />
                           </button>
                         )}
+                      </div>
+                      <div className="mt-1">
+                        <AttachmentChipBar
+                          entityType="waybill"
+                          entityId={String(row.nativeId ?? row.waybillRef)}
+                          role={scope.role}
+                          defaultDocType="pod"
+                          requirePod
+                          requireFrc
+                          missingPodRecordCount={row.podSigned ? 0 : 1}
+                          frcOutOfSpecCount={row.frcInSpec === false ? 1 : 0}
+                          ownerClientId={scope.clientId}
+                          ownerSubcontractorId={scope.subcontractorId}
+                          ownerSourceId={scope.sourceId}
+                          ownerBeneficiaryId={scope.beneficiaryId ? String(scope.beneficiaryId) : undefined}
+                          compact
+                        />
                       </div>
                     </td>
                   </tr>

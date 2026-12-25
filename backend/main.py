@@ -13,7 +13,7 @@ import re
 from datetime import date
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +21,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 import comms_chat_webhooks_service as comms_svc
 import data_control_service as dc_svc
+import document_vault_service as doc_svc
 import erp_service as svc
 import excel_service as excel_svc
 import idempotency as idem
@@ -514,6 +515,8 @@ def _run_master_migrations_on_startup():
                         tdb = tenant_manager.get_tenant_db(str(t["db_name"]))
                         try:
                             dc_svc.ensure_tenant_schema_upgrades(tdb)
+                            wb_svc.ensure_workbooks_schema(tdb)
+                            doc_svc.ensure_document_vault_schema(tdb)
                         finally:
                             if tenant_manager._custom_tenant_factory is None:
                                 tdb.close()
@@ -5539,6 +5542,237 @@ def workbook_entity_history(
         actor,
         entity_type=entity_type,
         entity_id=entity_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Party-Scoped Evidence & Document Vault API
+# ---------------------------------------------------------------------------
+
+
+class DocumentVerifyPayload(BaseModel):
+    status: str = Field(..., min_length=6, max_length=24)
+    rejection_reason: Optional[str] = Field(None, max_length=500)
+
+
+class DocumentSoftDeletePayload(BaseModel):
+    reason: Optional[str] = Field("", max_length=500)
+    admin_override: bool = False
+
+
+@app.post("/api/documents/upload", status_code=201)
+async def documents_upload(
+    request: Request,
+    entity_type: str = Form(...),
+    entity_id: str = Form(...),
+    doc_type: str = Form(...),
+    title: str = Form(""),
+    owner_client_id: Optional[str] = Form(None),
+    owner_subcontractor_id: Optional[str] = Form(None),
+    owner_source_id: Optional[str] = Form(None),
+    owner_beneficiary_id: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read()
+    tenant_slug = str(tenant.get("slug") or "default")
+    fingerprint_payload = {
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "doc_type": doc_type,
+        "title": title,
+        "file_name": file.filename or "document",
+        "size": len(content),
+    }
+    return idem.execute_idempotent(
+        tenant_db,
+        request=request,
+        actor=actor,
+        endpoint="POST:/api/documents/upload",
+        payload=fingerprint_payload,
+        status_code=201,
+        handler=lambda: doc_svc.upload_document(
+            tenant_db,
+            actor,
+            tenant_slug=tenant_slug,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            doc_type=doc_type,
+            title=title,
+            file_name=file.filename or "document",
+            mime_type=file.content_type or "application/octet-stream",
+            content=content,
+            owner_client_id=owner_client_id,
+            owner_subcontractor_id=owner_subcontractor_id,
+            owner_source_id=owner_source_id,
+            owner_beneficiary_id=owner_beneficiary_id,
+        ),
+    )
+
+
+@app.get("/api/documents")
+def documents_list(
+    request: Request,
+    entity_type: Optional[str] = Query(None),
+    entity_id: Optional[str] = Query(None),
+    doc_type: Optional[str] = Query(None),
+    verification_status: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return doc_svc.list_documents(
+        tenant_db,
+        actor,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        doc_type=doc_type,
+        verification_status=verification_status,
+        include_deleted=include_deleted,
+    )
+
+
+@app.get("/api/documents/bundle")
+def documents_bundle(
+    request: Request,
+    entity_type: Optional[str] = Query(None),
+    entity_id: Optional[str] = Query(None),
+    doc_type: Optional[str] = Query(None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    tenant_slug = str(tenant.get("slug") or "default")
+    zip_bytes, _manifest = doc_svc.build_documents_bundle_zip(
+        tenant_db,
+        actor,
+        tenant_slug=tenant_slug,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        doc_type=doc_type,
+    )
+    bundle_name = f"{tenant_slug}-evidence-bundle.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{bundle_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/documents/{doc_id}/download")
+def documents_download(
+    doc_id: str,
+    request: Request,
+    inline: bool = Query(False),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    tenant_slug = str(tenant.get("slug") or "default")
+    data, meta = doc_svc.download_document(
+        tenant_db,
+        actor,
+        tenant_slug=tenant_slug,
+        doc_id=doc_id,
+    )
+    disp = "inline" if inline else "attachment"
+    return Response(
+        content=data,
+        media_type=meta["mime_type"],
+        headers={
+            "Content-Disposition": f'{disp}; filename="{meta["file_name"]}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/documents/{doc_id}/verify")
+def documents_verify(
+    doc_id: str,
+    payload: DocumentVerifyPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return idem.execute_idempotent(
+        tenant_db,
+        request=request,
+        actor=actor,
+        endpoint=f"POST:/api/documents/{doc_id}/verify",
+        payload=payload.model_dump(),
+        handler=lambda: doc_svc.verify_document(
+            tenant_db,
+            actor,
+            doc_id=doc_id,
+            status=payload.status,
+            rejection_reason=payload.rejection_reason,
+        ),
+    )
+
+
+@app.post("/api/documents/{doc_id}/replace", status_code=201)
+async def documents_replace(
+    doc_id: str,
+    request: Request,
+    reason: str = Form(...),
+    title: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read()
+    tenant_slug = str(tenant.get("slug") or "default")
+    return idem.execute_idempotent(
+        tenant_db,
+        request=request,
+        actor=actor,
+        endpoint=f"POST:/api/documents/{doc_id}/replace",
+        payload={"doc_id": doc_id, "reason": reason, "title": title, "file_name": file.filename, "size": len(content)},
+        status_code=201,
+        handler=lambda: doc_svc.replace_document(
+            tenant_db,
+            actor,
+            tenant_slug=tenant_slug,
+            doc_id=doc_id,
+            reason=reason,
+            title=title,
+            file_name=file.filename or "replacement",
+            mime_type=file.content_type or "application/octet-stream",
+            content=content,
+        ),
+    )
+
+
+@app.post("/api/documents/{doc_id}/delete")
+def documents_soft_delete(
+    doc_id: str,
+    payload: DocumentSoftDeletePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return doc_svc.soft_delete_document(
+        tenant_db,
+        actor,
+        doc_id=doc_id,
+        reason=payload.reason or "",
+        admin_override=payload.admin_override,
+    )
+
+
+@app.post("/api/documents/{doc_id}/restore")
+def documents_restore(
+    doc_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return doc_svc.restore_document(
+        tenant_db,
+        actor,
+        doc_id=doc_id,
     )
 
 

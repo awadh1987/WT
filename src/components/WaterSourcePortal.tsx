@@ -20,6 +20,7 @@ import {
   projectWaterSourceForRole,
 } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
+import { AttachmentChipBar } from './AttachmentChipBar';
 
 interface WaterSourcePortalProps {
   source: WaterSource | undefined;
@@ -202,6 +203,17 @@ export function WaterSourcePortal({
                 Permit: {projectedSource.authorityApprovalNo ?? 'Pending'}
               </span>
             </p>
+            <div className="pt-1.5">
+              <AttachmentChipBar
+                entityType="water_source"
+                entityId={source?.id ?? projectedSource.id ?? 'source'}
+                role="water_source_portal"
+                defaultDocType="frc_slip"
+                requireFrc
+                ownerSourceId={source?.id ?? projectedSource.id}
+                compact
+              />
+            </div>
           </div>
           <div className="flex items-center gap-6 shrink-0">
             <div className="text-end">

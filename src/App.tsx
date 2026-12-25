@@ -14,6 +14,7 @@ import {
   Droplets,
   FileSpreadsheet,
   FileText,
+  FolderLock,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -38,6 +39,7 @@ import { BillingGateBanner } from './components/BillingGateBanner';
 import { ClientPortal } from './components/ClientPortal';
 import { DataControlPanel } from './components/DataControlPanel';
 import { DeliveryMatrix365 } from './components/DeliveryMatrix365';
+import { EvidenceVaultPanel } from './components/EvidenceVaultPanel';
 import type { PaymentSubmitPayload } from './components/PaymentModal';
 import { SettingsControlPanel } from './components/SettingsControlPanel';
 import { BrandedSuspenseFallback } from './components/ui/BrandedProcessingOverlay';
@@ -192,6 +194,7 @@ type PortalTab =
   | 'year-calendar'
   | 'facilities'
   | 'data-control'
+  | 'evidence-vault'
   | 'settings'
   | 'client-invoices'
   | 'sub-invoices'
@@ -322,6 +325,13 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     label: 'Forms (F-01 to F-09)',
     group: 'governance',
     icon: FileText,
+    roles: WTS_PORTAL_ROLES,
+  },
+  {
+    id: 'evidence-vault',
+    label: 'Evidence & Document Vault',
+    group: 'governance',
+    icon: FolderLock,
     roles: WTS_PORTAL_ROLES,
   },
   {
@@ -4336,6 +4346,18 @@ export default function App() {
             <DataControlPanel
               key={`dc-${activeTenant.info.slug}`}
               tenantSlug={activeTenant.info.slug || 'default'}
+            />
+          )}
+
+          {activeTab === 'evidence-vault' && (
+            <EvidenceVaultPanel
+              key={`vault-${activeTenant.info.slug}-${activeRole}`}
+              role={activeRole}
+              tenantSlug={activeTenant.info.slug || 'default'}
+              boundClientId={activeRole === 'client_portal' ? boundClientId : undefined}
+              boundSubcontractorId={activeRole === 'subcontractor_portal' ? boundSubcontractorId : undefined}
+              boundSourceId={activeRole === 'water_source_portal' ? boundSourceId : undefined}
+              boundBeneficiaryId={activeRole === 'beneficiary_portal' ? boundBeneficiaryId : undefined}
             />
           )}
 

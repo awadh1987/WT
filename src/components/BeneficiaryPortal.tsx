@@ -12,6 +12,7 @@ import { DispatchTrip, HealthFacility, MonthlyPlan } from '../types/erp';
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { projectTripForBeneficiary } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
+import { AttachmentChipBar } from './AttachmentChipBar';
 
 interface BeneficiaryPortalProps {
   facility: HealthFacility | undefined;
@@ -192,6 +193,17 @@ export function BeneficiaryPortal({
               </button>
             </div>
           )}
+          <div className="pt-2 border-t border-slate-800/80">
+            <AttachmentChipBar
+              entityType="beneficiary_receipt"
+              entityId={String(facility.id)}
+              role="beneficiary_portal"
+              defaultDocType="pod"
+              requirePod
+              ownerBeneficiaryId={String(facility.id)}
+              compact
+            />
+          </div>
         </div>
       </section>
 

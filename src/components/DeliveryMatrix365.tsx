@@ -17,6 +17,7 @@ import { build365DayCalendar, isFrcWithinClientSpec } from '../utils/erpLogic';
 import { resolveScopedFacilities } from '../utils/workbookFormulas';
 import { ChartMetricUnit, sanitizeBidiText } from '../utils/chartActionState';
 import { ExcelRoundTripModal } from './ExcelRoundTripModal';
+import { AttachmentChipBar } from './AttachmentChipBar';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { ChartActionShell } from './ui/ChartActionShell';
 import {
@@ -774,6 +775,29 @@ export function DeliveryMatrix365({
                   </button>
                 )}
               </div>
+              {selectedCellEntry && selectedCellEntry.id > 0 && (
+                <div className="w-full pt-2 border-t border-slate-800/80">
+                  <AttachmentChipBar
+                    entityType="daily_delivery"
+                    entityId={String(selectedCellEntry.id)}
+                    role={
+                      portalRole ??
+                      (role === 'wac_admin'
+                        ? 'vendor_admin'
+                        : role === 'client_who'
+                          ? 'client_portal'
+                          : 'subcontractor_portal')
+                    }
+                    defaultDocType="pod"
+                    requirePod
+                    requireFrc
+                    missingPodRecordCount={selectedCellEntry.podSigned === false ? 1 : 0}
+                    ownerClientId={selectedCellEntry.clientId}
+                    ownerSubcontractorId={selectedCellEntry.subcontractorId}
+                    compact
+                  />
+                </div>
+              )}
             </div>
           )
         }

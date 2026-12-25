@@ -966,3 +966,54 @@ VALUES (
     'INV-SUB-'
 )
 ON CONFLICT (id) DO NOTHING;
+
+-- ============================================================================
+-- Party-Scoped Evidence & Document Vault
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS document_attachments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    entity_type VARCHAR(64) NOT NULL,
+    entity_id VARCHAR(128) NOT NULL,
+    doc_type VARCHAR(64) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    mime_type VARCHAR(120) NOT NULL,
+    file_size_bytes BIGINT NOT NULL CHECK (file_size_bytes > 0),
+    sha256_hash VARCHAR(64) NOT NULL,
+    storage_key VARCHAR(512) NOT NULL,
+    version INT NOT NULL DEFAULT 1 CHECK (version >= 1),
+    supersedes_doc_id UUID REFERENCES document_attachments(id) ON DELETE SET NULL,
+    verification_status VARCHAR(24) NOT NULL DEFAULT 'pending'
+        CHECK (verification_status IN ('pending', 'verified', 'rejected')),
+    verified_by VARCHAR(255),
+    verified_at TIMESTAMPTZ,
+    rejection_reason TEXT,
+    uploaded_by_role VARCHAR(64) NOT NULL,
+    uploaded_by VARCHAR(255) NOT NULL,
+    owner_client_id VARCHAR(128),
+    owner_subcontractor_id VARCHAR(128),
+    owner_source_id VARCHAR(128),
+    owner_beneficiary_id VARCHAR(128),
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS document_access_audit (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    document_id UUID,
+    action VARCHAR(48) NOT NULL,
+    actor_role VARCHAR(64) NOT NULL,
+    actor_email VARCHAR(255) NOT NULL,
+    outcome VARCHAR(24) NOT NULL DEFAULT 'allowed',
+    detail TEXT,
+    request_id VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_attach_entity ON document_attachments(entity_type, entity_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_doc_attach_sha ON document_attachments(entity_type, entity_id, sha256_hash);
+CREATE INDEX IF NOT EXISTS idx_doc_attach_status ON document_attachments(verification_status, doc_type);
+CREATE INDEX IF NOT EXISTS idx_doc_audit_doc ON document_access_audit(document_id, created_at DESC);
