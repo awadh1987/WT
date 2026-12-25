@@ -48,9 +48,16 @@ CREATE TABLE IF NOT EXISTS users (
     mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     mfa_secret TEXT,
     mfa_enrolled_at TIMESTAMPTZ,
+    require_mfa BOOLEAN NOT NULL DEFAULT FALSE,
+    must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
     password_set_at TIMESTAMPTZ,
     invited_by_link_id UUID,
+    status VARCHAR(24) NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'suspended', 'deactivated')),
+    session_version INT NOT NULL DEFAULT 1,
+    last_login_at TIMESTAMPTZ,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

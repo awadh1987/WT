@@ -110,15 +110,24 @@ import { applyBrandingObject, applyWhiteLabelTheme, fetchPublicTenantInfo } from
 import {
   AuthenticatedSession,
   acceptInviteOnBackend,
+  changePasswordOnBackend,
+  confirmResetPasswordOnBackend,
   fetchCurrentSession,
   inspectInviteOnBackend,
   isStrictAuthRequired,
+  localizeAuthError,
   loginWithCredentials,
   logoutSession,
+  mapBackendAuditLog,
+  mapBackendInvite,
+  mapBackendUser,
   redeemInviteOnBackend,
+  requestForgotPasswordOnBackend,
 } from './services/authService';
+import { applyUpdatedUserToList } from './utils/userGovernance';
 import { useI18n } from './i18n/I18nContext';
 import {
+  AccessAuditLog,
   DailyDelivery,
   DeliveryStatus,
   DispatchTrip,
@@ -129,9 +138,11 @@ import {
   PortalRole,
   TankerF01Status,
   TenantBranding,
+  TenantUser,
   TenantWorkspaceData,
   WaterQualityTest,
   WaterQualityTestType,
+  WaterSource,
   WtsPortalRole,
 } from './types/erp';
 import {
@@ -568,9 +579,15 @@ export default function App() {
   const [gateAlert, setGateAlert] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [pendingInviteRoute, setPendingInviteRoute] = useState<{
-    portalRole: InvitePortalRole;
+    portalRole?: InvitePortalRole;
     token: string;
   } | null>(null);
+  const [pendingResetToken, setPendingResetToken] = useState<string | null>(null);
+  const [forcePwCurrent, setForcePwCurrent] = useState('');
+  const [forcePwNew, setForcePwNew] = useState('');
+  const [forcePwConfirm, setForcePwConfirm] = useState('');
+  const [forcePwError, setForcePwError] = useState<string | null>(null);
+  const [forcePwSubmitting, setForcePwSubmitting] = useState(false);
   const [activeInviteLabel, setActiveInviteLabel] = useState<string | null>(null);
   const [logoError, setLogoError] = useState(false);
   const [provisionedTenants] = useState<ProvisionedTenant[]>(
@@ -898,6 +915,7 @@ export default function App() {
           usersRes,
           billingRes,
           invitesRes,
+          auditRes,
           sourcesRes,
           testsRes,
           tankersRes,
@@ -915,9 +933,10 @@ export default function App() {
           subInvRes,
           paymentsRes,
         ] = await Promise.all([
-          fetch('/api/users', opts).catch(() => null),
+          isAdmin || isClient ? fetch('/api/users', opts).catch(() => null) : Promise.resolve(null),
           isAdmin ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
           isAdmin || isClient ? fetch('/api/invites', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin ? fetch('/api/audit-logs', opts).catch(() => null) : Promise.resolve(null),
           fetch('/api/water-sources', opts).catch(() => null),
           fetch('/api/water-quality-tests', opts).catch(() => null),
           fetch('/api/fleet-tankers', opts).catch(() => null),
@@ -948,6 +967,7 @@ export default function App() {
         const usersJson = await safeJson<{ users?: Array<Record<string, unknown>> }>(usersRes);
         const billingJson = await safeJson<Record<string, unknown>>(billingRes);
         const invitesJson = await safeJson<{ invites?: Array<Record<string, unknown>> }>(invitesRes);
+        const auditJson = await safeJson<{ logs?: Array<Record<string, unknown>> }>(auditRes);
         const sourcesJson = await safeJson<{ water_sources?: Array<Record<string, unknown>> }>(sourcesRes);
         const testsJson = await safeJson<{ tests?: Array<Record<string, unknown>> }>(testsRes);
         const tankersJson = await safeJson<{ tankers?: Array<Record<string, unknown>> }>(tankersRes);
@@ -1182,19 +1202,7 @@ export default function App() {
               }))
             : cur.payments,
           users: usersJson?.users
-            ? usersJson.users.map((u) => ({
-                id: String(u.id ?? ''),
-                email: String(u.email ?? ''),
-                fullName: String(u.full_name ?? u.email ?? ''),
-                role: (normalizeWtsRole(String(u.role ?? 'vendor_admin')) ?? 'vendor_admin') as WtsPortalRole,
-                orgName: String(u.org_name ?? cur.branding.displayName),
-                clientId: u.client_id ? String(u.client_id) : undefined,
-                subcontractorId: u.subcontractor_id ? String(u.subcontractor_id) : undefined,
-                sourceId: u.source_id ? String(u.source_id) : undefined,
-                beneficiaryId: u.beneficiary_id ? Number(u.beneficiary_id) : undefined,
-                isActive: Boolean(u.is_active ?? true),
-                createdAt: String(u.created_at ?? ''),
-              }))
+            ? usersJson.users.map((u) => mapBackendUser(u, cur.branding.displayName))
             : cur.users,
           platformPayments: Array.isArray(billingJson?.payments)
             ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
@@ -1218,8 +1226,33 @@ export default function App() {
                 createdAt: String(p.created_at ?? '').slice(0, 10),
               }))
             : cur.platformPayments,
-          portalInvites: invitesJson?.invites ? (invitesJson.invites as unknown as PortalInviteLink[]) : cur.portalInvites,
-          waterSources: sourcesJson?.water_sources ? (sourcesJson.water_sources as unknown as TenantWorkspaceData['waterSources']) : cur.waterSources,
+          portalInvites: invitesJson?.invites
+            ? invitesJson.invites.map((inv) => mapBackendInvite(inv))
+            : cur.portalInvites,
+          accessAuditLogs: auditJson?.logs
+            ? auditJson.logs.map((l) => mapBackendAuditLog(l))
+            : cur.accessAuditLogs,
+          waterSources: sourcesJson?.water_sources
+            ? sourcesJson.water_sources.map((ws) => ({
+                id: String(ws.id ?? ''),
+                tenantId: String(ws.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+                vendorId: String(ws.vendor_id ?? ''),
+                name: String(ws.name ?? ''),
+                code: String(ws.code ?? ''),
+                governorate: String(ws.governorate ?? ''),
+                district: ws.district ? String(ws.district) : undefined,
+                gpsLat: ws.gps_lat !== undefined && ws.gps_lat !== null ? Number(ws.gps_lat) : undefined,
+                gpsLng: ws.gps_lng !== undefined && ws.gps_lng !== null ? Number(ws.gps_lng) : undefined,
+                ownerName: ws.owner_name ? String(ws.owner_name) : undefined,
+                ownerPhone: ws.owner_phone ? String(ws.owner_phone) : undefined,
+                authorityApprovalNo: ws.authority_approval_no ? String(ws.authority_approval_no) : undefined,
+                dailyCapacityM3: Number(ws.daily_capacity_m3 ?? 0),
+                costPerM3Usd: Number(ws.cost_per_m3_usd ?? 0),
+                approvalStatus: String(ws.approval_status ?? 'pending_test') as WaterSource['approvalStatus'],
+                isBackup: Boolean(ws.is_backup ?? false),
+                createdAt: String(ws.created_at ?? ''),
+              }))
+            : cur.waterSources,
           waterQualityTests: testsJson?.tests ? (testsJson.tests as unknown as TenantWorkspaceData['waterQualityTests']) : cur.waterQualityTests,
           fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
           dispatchTrips: tripsJson?.trips ? (tripsJson.trips as unknown as DispatchTrip[]) : cur.dispatchTrips,
@@ -1454,9 +1487,21 @@ export default function App() {
     setExcelInitialProfile('generic_wts');
   }
 
-  // Redeem hidden invite route (/invite/<portal>/<token> or ?invite=<portal>&token=<token>) strictly in memory
+  // Auto-read ?invite=<token>, /invite/<portal>/<token>, or ?reset_token=<token> from URL
   useEffect(() => {
     if (typeof window === 'undefined' || hostKey === 'root' || !activeTenant) return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const resetTok = searchParams.get('reset_token')?.trim();
+    if (resetTok) {
+      setPendingResetToken(resetTok);
+      try {
+        window.history.replaceState({}, document.title, '/');
+      } catch {
+        // ignore restricted history API errors
+      }
+      return;
+    }
+
     const route = parseInviteRouteFromLocation(window.location.pathname, window.location.search);
     if (!route) return;
 
@@ -1467,7 +1512,7 @@ export default function App() {
     ) {
       const denialAudit = createAuditEntry({
         tenantId: activeTenant.info.tenantId ?? activeSlug,
-        actorRole: route.portalRole,
+        actorRole: route.portalRole ?? 'client_portal',
         action: 'host.cross_tenant_denied',
         resourceType: 'portal_invite_links',
         resourceId: parsedCurrentHost.canonicalHost,
@@ -1492,7 +1537,7 @@ export default function App() {
 
     // Hold invite token in memory for first-login password/MFA acceptance flow on LandingPage
     setPendingInviteRoute(route);
-    if (!INITIAL_STRICT_AUTH) {
+    if (!INITIAL_STRICT_AUTH && route.portalRole) {
       const result = redeemPortalInvite({
         invites: activeTenant.portalInvites ?? [],
         tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
@@ -1518,7 +1563,6 @@ export default function App() {
         setInviteError('error' in result ? result.error : 'Invite redemption failed.');
       }
     } else {
-      // Keep strict auth active while presenting the first-login Accept Invitation form
       void redeemInviteOnBackend;
     }
     // Run once on initial URL load
@@ -1671,7 +1715,14 @@ export default function App() {
     if (!res.ok || !('session' in res)) {
       setAuthSession(null);
       setActiveRole(null);
-      return { ok: false, error: 'error' in res ? res.error : 'Sign-in failed.' };
+      return {
+        ok: false,
+        error: localizeAuthError(
+          'status' in res ? res.status : 401,
+          'error' in res ? res.error : undefined,
+          locale,
+        ),
+      };
     }
 
     if (parsedCurrentHost.requiredRole && parsedCurrentHost.requiredRole !== res.session.role) {
@@ -1680,7 +1731,11 @@ export default function App() {
       setActiveRole(null);
       return {
         ok: false,
-        error: `Host '${parsedCurrentHost.canonicalHost}' is locked to '${parsedCurrentHost.requiredRole}'.`,
+        error: localizeAuthError(
+          403,
+          `Portal subdomain mismatch: Host '${parsedCurrentHost.canonicalHost}' is locked to '${parsedCurrentHost.requiredRole}'.`,
+          locale,
+        ),
       };
     }
 
@@ -1688,15 +1743,39 @@ export default function App() {
     return { ok: true };
   }
 
+  async function handleForgotPassword(
+    email: string,
+  ): Promise<{ ok: boolean; message?: string; error?: string }> {
+    const res = await requestForgotPasswordOnBackend(email);
+    if (!res.ok) {
+      return { ok: false, error: localizeAuthError(res.status, res.error, locale) };
+    }
+    return { ok: true, message: res.message };
+  }
+
+  async function handleResetPassword(params: {
+    token: string;
+    newPassword: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const res = await confirmResetPasswordOnBackend(params);
+    if (!res.ok) {
+      return { ok: false, error: localizeAuthError(res.status, res.error, locale) };
+    }
+    return { ok: true };
+  }
+
   async function handleInspectInvite(params: {
-    portalRole: InvitePortalRole;
+    portalRole?: InvitePortalRole;
     token: string;
   }) {
     if (!INITIAL_STRICT_AUTH) {
       const candidate = (activeTenant?.portalInvites ?? []).find((i) => i.rawToken === params.token);
-      if (!candidate) return { ok: false, error: 'Invite link not found.' };
+      if (!candidate) return { ok: false, error: localizeAuthError(404, 'Invite link not found.', locale) };
       return {
         ok: true,
+        portalRole: candidate.portalRole,
+        partyLabel: candidate.partyLabel,
+        expiresAt: candidate.expiresAt,
         inviteEmail: candidate.inviteEmail,
         emailDomain: candidate.emailDomain,
         requireMfa: candidate.requireMfa,
@@ -1705,10 +1784,13 @@ export default function App() {
     }
     const res = await inspectInviteOnBackend(params);
     if (!res.ok || !res.invite) {
-      return { ok: false, error: res.error ?? 'Invite link is invalid or expired.' };
+      return { ok: false, error: localizeAuthError(401, res.error, locale) };
     }
     return {
       ok: true,
+      portalRole: (res.portalRole ?? res.invite.portal_role) as InvitePortalRole,
+      partyLabel: res.partyLabel ?? res.invite.party_label,
+      expiresAt: res.invite.expires_at,
       inviteEmail: res.invite.invite_email,
       emailDomain: res.invite.email_domain,
       requireMfa: res.invite.require_mfa,
@@ -2010,7 +2092,10 @@ export default function App() {
           onVendorLogin={handleVendorLogin}
           onAcceptInvite={handleAcceptInvite}
           onInspectInvite={handleInspectInvite}
+          onForgotPassword={handleForgotPassword}
+          onResetPassword={handleResetPassword}
           pendingInvite={pendingInviteRoute}
+          pendingResetToken={pendingResetToken}
           strictAuth={INITIAL_STRICT_AUTH}
           allowDemoBypass={!INITIAL_STRICT_AUTH && isPreviewHostMode}
           onOpenVendorRegistration={
@@ -2921,16 +3006,20 @@ export default function App() {
   const boundBeneficiaryId =
     selectedBeneficiaryId || activeTenant.facilities[0]?.id || 0;
 
-  function handleCreatePortalUser(payload: {
+  async function handleCreatePortalUser(payload: {
     role: WtsPortalRole;
     fullName: string;
     email: string;
     orgName: string;
+    password?: string;
+    generateTempPassword?: boolean;
+    mustChangePassword?: boolean;
+    requireMfa?: boolean;
     clientId?: string;
     subcontractorId?: string;
     sourceId?: string;
     beneficiaryId?: number;
-  }): { ok: boolean; error?: string } {
+  }): Promise<{ ok: boolean; user?: TenantUser; temporaryPassword?: string; error?: string }> {
     const actorClient = activeRole === 'client_portal' ? boundClientId : undefined;
     if (!canProvisionPortalRole(activeRole!, actorClient, payload.role, payload.clientId)) {
       updateActiveTenant((cur) => ({
@@ -2948,32 +3037,72 @@ export default function App() {
           ...(cur.accessAuditLogs ?? []),
         ],
       }));
-      return { ok: false, error: 'You are not authorized to provision this portal role.' };
+      return { ok: false, error: localizeAuthError(403, undefined, locale) };
     }
+
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/users', 'POST', {
+          role: payload.role,
+          full_name: payload.fullName,
+          email: payload.email,
+          org_name: payload.orgName,
+          password: payload.password || undefined,
+          generate_temp_password: payload.generateTempPassword ?? !payload.password,
+          must_change_password: payload.mustChangePassword ?? true,
+          require_mfa: Boolean(payload.requireMfa),
+          client_id: payload.clientId || undefined,
+          subcontractor_id: payload.subcontractorId || undefined,
+          source_id: payload.sourceId || undefined,
+          beneficiary_id: payload.beneficiaryId,
+        });
+        if (saved) {
+          const mapped = mapBackendUser(saved, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+          return {
+            ok: true,
+            user: mapped,
+            temporaryPassword: saved.temporary_password ? String(saved.temporary_password) : undefined,
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : localizeAuthError(500, undefined, locale),
+        };
+      }
+    }
+
+    const createdLocal: TenantUser = {
+      id: `usr-${Date.now()}`,
+      email: payload.email,
+      fullName: payload.fullName,
+      role: payload.role,
+      orgName: payload.orgName,
+      clientId: payload.clientId,
+      subcontractorId: payload.subcontractorId,
+      sourceId: payload.sourceId,
+      beneficiaryId: payload.beneficiaryId,
+      isActive: true,
+      status: 'active',
+      mustChangePassword: payload.mustChangePassword ?? true,
+      requireMfa: Boolean(payload.requireMfa),
+      sessionVersion: 1,
+      createdAt: new Date().toISOString(),
+    };
     updateActiveTenant((cur) => ({
       ...cur,
-      users: [
-        {
-          id: `usr-${Date.now()}`,
-          email: payload.email,
-          fullName: payload.fullName,
-          role: payload.role,
-          orgName: payload.orgName,
-          clientId: payload.clientId,
-          subcontractorId: payload.subcontractorId,
-          sourceId: payload.sourceId,
-          beneficiaryId: payload.beneficiaryId,
-          isActive: true,
-          createdAt: new Date().toISOString(),
-        },
-        ...(cur.users ?? []),
-      ],
+      users: [createdLocal, ...(cur.users ?? [])],
       accessAuditLogs: [
         createAuditEntry({
           tenantId: cur.info.tenantId ?? cur.info.slug ?? 'tenant',
           actorRole: activeRole!,
           action: 'user.create',
           resourceType: 'user',
+          resourceId: createdLocal.id,
           targetRole: payload.role,
           outcome: 'allowed',
           reason: `Provisioned ${payload.email}`,
@@ -2981,16 +3110,223 @@ export default function App() {
         ...(cur.accessAuditLogs ?? []),
       ],
     }));
-    return { ok: true };
+    return { ok: true, user: createdLocal };
   }
 
-  function handleToggleUserActive(userId: string) {
+  async function handleUpdatePortalUserRoleScope(
+    userId: string,
+    payload: {
+      fullName?: string;
+      orgName?: string;
+      role: WtsPortalRole;
+      clientId?: string | null;
+      subcontractorId?: string | null;
+      sourceId?: string | null;
+      beneficiaryId?: number | null;
+      requireMfa?: boolean;
+    },
+  ): Promise<{ ok: boolean; user?: TenantUser; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await persistTenantMutation<{ user?: Record<string, unknown> }>(
+          `/api/users/${encodeURIComponent(userId)}`,
+          'PATCH',
+          {
+            full_name: payload.fullName,
+            org_name: payload.orgName,
+            role: payload.role,
+            client_id: payload.clientId ?? null,
+            subcontractor_id: payload.subcontractorId ?? null,
+            source_id: payload.sourceId ?? null,
+            beneficiary_id: payload.beneficiaryId ?? null,
+            require_mfa: payload.requireMfa,
+          },
+        );
+        if (res?.user) {
+          const mapped = mapBackendUser(res.user, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+          return { ok: true, user: mapped };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
     updateActiveTenant((cur) => ({
       ...cur,
       users: (cur.users ?? []).map((u) =>
-        u.id === userId ? { ...u, isActive: !u.isActive } : u,
+        u.id === userId
+          ? {
+              ...u,
+              fullName: payload.fullName ?? u.fullName,
+              orgName: payload.orgName ?? u.orgName,
+              role: payload.role,
+              clientId: payload.clientId ?? undefined,
+              subcontractorId: payload.subcontractorId ?? undefined,
+              sourceId: payload.sourceId ?? undefined,
+              beneficiaryId: payload.beneficiaryId ?? undefined,
+              requireMfa: payload.requireMfa ?? u.requireMfa,
+            }
+          : u,
       ),
     }));
+    return { ok: true };
+  }
+
+  async function handleUpdatePortalUserStatus(
+    userId: string,
+    status: 'active' | 'suspended' | 'deactivated',
+  ): Promise<{ ok: boolean; user?: TenantUser; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await persistTenantMutation<{ user?: Record<string, unknown> }>(
+          `/api/users/${encodeURIComponent(userId)}/status`,
+          'PATCH',
+          { status },
+        );
+        if (res?.user) {
+          const mapped = mapBackendUser(res.user, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+          return { ok: true, user: mapped };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      users: (cur.users ?? []).map((u) =>
+        u.id === userId ? { ...u, status, isActive: status === 'active' } : u,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleResetPortalUserPassword(
+    userId: string,
+  ): Promise<{ ok: boolean; temporaryPassword?: string; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await persistTenantMutation<{
+          temporary_password?: string;
+          user?: Record<string, unknown>;
+        }>(`/api/users/${encodeURIComponent(userId)}/reset-password`, 'POST', {
+          must_change_password: true,
+        });
+        if (res?.user) {
+          const mapped = mapBackendUser(res.user, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+        }
+        return { ok: true, temporaryPassword: res?.temporary_password };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
+    return { ok: true, temporaryPassword: 'TempReset!2026#' };
+  }
+
+  async function handleUpdatePortalUserMfa(
+    userId: string,
+    action: 'require' | 'optional' | 'reset',
+  ): Promise<{ ok: boolean; user?: TenantUser; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await persistTenantMutation<{ user?: Record<string, unknown> }>(
+          `/api/users/${encodeURIComponent(userId)}/mfa`,
+          'POST',
+          { action },
+        );
+        if (res?.user) {
+          const mapped = mapBackendUser(res.user, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+          return { ok: true, user: mapped };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      users: (cur.users ?? []).map((u) =>
+        u.id === userId
+          ? {
+              ...u,
+              requireMfa: action === 'require' ? true : action === 'optional' ? false : u.requireMfa,
+              mfaEnabled: action === 'reset' ? false : u.mfaEnabled,
+            }
+          : u,
+      ),
+    }));
+    return { ok: true };
+  }
+
+  async function handleRevokePortalUserSessions(
+    userId: string,
+  ): Promise<{ ok: boolean; sessionVersion?: number; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await persistTenantMutation<{
+          session_version?: number;
+          user?: Record<string, unknown>;
+        }>(`/api/users/${encodeURIComponent(userId)}/revoke-sessions`, 'POST', {});
+        if (res?.user) {
+          const mapped = mapBackendUser(res.user, activeTenant!.branding.displayName);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            users: applyUpdatedUserToList(cur.users ?? [], mapped),
+          }));
+        }
+        return { ok: true, sessionVersion: res?.session_version };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
+    return { ok: true };
+  }
+
+  async function handleFetchPortalUserAuditLogs(
+    userId: string,
+  ): Promise<{ ok: boolean; logs?: AccessAuditLog[]; error?: string }> {
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const res = await fetch(`/api/users/${encodeURIComponent(userId)}/audit-logs`, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          return { ok: false, error: localizeAuthError(res.status, body.detail, locale) };
+        }
+        const data = (await res.json()) as { logs?: Array<Record<string, unknown>> };
+        return { ok: true, logs: (data.logs ?? []).map(mapBackendAuditLog) };
+      } catch {
+        return { ok: false, error: t('feedback.error') };
+      }
+    }
+    return {
+      ok: true,
+      logs: (activeTenant?.accessAuditLogs ?? []).filter(
+        (l) => l.resourceId === userId || l.actorUserId === userId,
+      ),
+    };
+  }
+
+  async function handleToggleUserActive(userId: string) {
+    const existing = (activeTenant?.users ?? []).find((u) => u.id === userId);
+    const nextStatus = existing?.isActive ? 'suspended' : 'active';
+    await handleUpdatePortalUserStatus(userId, nextStatus);
   }
 
   function handleSubmitLabTest(payload: {
@@ -3460,19 +3796,49 @@ export default function App() {
     }
   }
 
-  function handleCreateInvite(payload: CreateInviteFormPayload): {
+  async function handleCreateInvite(payload: CreateInviteFormPayload): Promise<{
     ok: boolean;
     invite?: PortalInviteLink;
     error?: string;
-  } {
+  }> {
     try {
       setGateAlert(null);
       enforceBillingGate();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      const msg = err instanceof Error ? err.message : t('users.feedback.writeBlocked');
       setGateAlert(msg);
       return { ok: false, error: msg };
     }
+
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>('/api/invites', 'POST', {
+          portal_role: payload.portalRole,
+          label: payload.label,
+          invite_email: payload.inviteEmail,
+          email_domain: payload.emailDomain,
+          require_mfa: Boolean(payload.requireMfa),
+          client_id: payload.clientId,
+          subcontractor_id: payload.subcontractorId,
+          source_id: payload.sourceId,
+          beneficiary_id: payload.beneficiaryId,
+          ttl_hours: payload.ttlHours,
+          single_use: payload.singleUse,
+          max_uses: payload.maxUses,
+        });
+        if (saved) {
+          const mapped = mapBackendInvite(saved);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            portalInvites: [mapped, ...(cur.portalInvites ?? [])],
+          }));
+          return { ok: true, invite: mapped };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
+    }
+
     const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
     const res = createPortalInvite({
       tenantId: activeTenant!.info.tenantId ?? activeTenant!.info.slug ?? hostKey,
@@ -3505,59 +3871,41 @@ export default function App() {
       portalInvites: [res.invite, ...(cur.portalInvites ?? [])],
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
-    if (INITIAL_STRICT_AUTH && authSession) {
-      void persistTenantMutation<{
-        id?: string;
-        invite_token?: string;
-        raw_token?: string;
-        invite_url?: string;
-      }>('/api/invites', 'POST', {
-        portal_role: payload.portalRole,
-        label: payload.label,
-        invite_email: payload.inviteEmail,
-        email_domain: payload.emailDomain,
-        require_mfa: Boolean(payload.requireMfa),
-        client_id: payload.clientId,
-        subcontractor_id: payload.subcontractorId,
-        source_id: payload.sourceId,
-        beneficiary_id: payload.beneficiaryId,
-        ttl_hours: payload.ttlHours,
-        single_use: payload.singleUse,
-        max_uses: payload.maxUses,
-      })
-        .then((saved) => {
-          if (saved?.id) {
-            updateActiveTenant((cur) => ({
-              ...cur,
-              portalInvites: (cur.portalInvites ?? []).map((inv) =>
-                inv.id === res.invite.id
-                  ? {
-                      ...inv,
-                      id: String(saved.id),
-                      rawToken: saved.invite_token ?? saved.raw_token ?? inv.rawToken,
-                      inviteUrl: saved.invite_url ?? inv.inviteUrl,
-                    }
-                  : inv,
-              ),
-            }));
-          }
-        })
-        .catch(() => {});
-    }
     return { ok: true, invite: res.invite };
   }
 
-  function handleResendInvite(
+  async function handleResendInvite(
     inviteId: string,
     ttlHours?: number,
-  ): { ok: boolean; invite?: PortalInviteLink; error?: string } {
+  ): Promise<{ ok: boolean; invite?: PortalInviteLink; error?: string }> {
     try {
       setGateAlert(null);
       enforceBillingGate();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      const msg = err instanceof Error ? err.message : t('users.feedback.writeBlocked');
       setGateAlert(msg);
       return { ok: false, error: msg };
+    }
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>(
+          `/api/invites/${encodeURIComponent(inviteId)}/resend`,
+          'POST',
+          { ttl_hours: ttlHours ?? 72 },
+        );
+        if (saved) {
+          const mapped = mapBackendInvite(saved);
+          updateActiveTenant((cur) => ({
+            ...cur,
+            portalInvites: (cur.portalInvites ?? []).map((inv) =>
+              inv.id === inviteId ? mapped : inv,
+            ),
+          }));
+          return { ok: true, invite: mapped };
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
     }
     const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
     const res = resendPortalInvite({
@@ -3580,46 +3928,39 @@ export default function App() {
       portalInvites: res.invites,
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
-    if (INITIAL_STRICT_AUTH && authSession) {
-      void persistTenantMutation<{
-        invite_token?: string;
-        invite_url?: string;
-        expires_at?: string;
-        resend_count?: number;
-      }>(`/api/invites/${encodeURIComponent(inviteId)}/resend`, 'POST', {
-        ttl_hours: ttlHours ?? 72,
-      })
-        .then((saved) => {
-          if (saved?.invite_token) {
-            updateActiveTenant((cur) => ({
-              ...cur,
-              portalInvites: (cur.portalInvites ?? []).map((inv) =>
-                inv.id === inviteId
-                  ? {
-                      ...inv,
-                      rawToken: saved.invite_token ?? inv.rawToken,
-                      inviteUrl: saved.invite_url ?? inv.inviteUrl,
-                      expiresAt: saved.expires_at ?? inv.expiresAt,
-                      resendCount: saved.resend_count ?? inv.resendCount,
-                    }
-                  : inv,
-              ),
-            }));
-          }
-        })
-        .catch(() => {});
-    }
     return { ok: true, invite: res.invite };
   }
 
-  function handleRevokeInvite(inviteId: string): { ok: boolean; error?: string } {
+  async function handleRevokeInvite(inviteId: string): Promise<{ ok: boolean; error?: string }> {
     try {
       setGateAlert(null);
       enforceBillingGate();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      const msg = err instanceof Error ? err.message : t('users.feedback.writeBlocked');
       setGateAlert(msg);
       return { ok: false, error: msg };
+    }
+    if (INITIAL_STRICT_AUTH && authSession) {
+      try {
+        const saved = await persistTenantMutation<Record<string, unknown>>(
+          `/api/invites/${encodeURIComponent(inviteId)}/revoke`,
+          'POST',
+          {},
+        );
+        updateActiveTenant((cur) => ({
+          ...cur,
+          portalInvites: (cur.portalInvites ?? []).map((inv) =>
+            inv.id === inviteId
+              ? saved
+                ? mapBackendInvite(saved)
+                : { ...inv, status: 'revoked' as const }
+              : inv,
+          ),
+        }));
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : t('feedback.error') };
+      }
     }
     const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
     const res = revokePortalInvite({
@@ -3641,9 +3982,6 @@ export default function App() {
       portalInvites: res.invites,
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
-    if (INITIAL_STRICT_AUTH && authSession) {
-      void persistTenantMutation(`/api/invites/${encodeURIComponent(inviteId)}/revoke`, 'POST', {}).catch(() => {});
-    }
     return { ok: true };
   }
 
@@ -4201,6 +4539,12 @@ export default function App() {
               onOpenExcelAdapter={handleOpenExcelAdapter}
               onCreateUser={handleCreatePortalUser}
               onToggleUserActive={handleToggleUserActive}
+              onUpdateUserRoleScope={handleUpdatePortalUserRoleScope}
+              onUpdateUserStatus={handleUpdatePortalUserStatus}
+              onResetUserPassword={handleResetPortalUserPassword}
+              onUpdateUserMfa={handleUpdatePortalUserMfa}
+              onRevokeUserSessions={handleRevokePortalUserSessions}
+              onFetchUserAuditLogs={handleFetchPortalUserAuditLogs}
               onDispatchTrip={handleDispatchTrip}
               onCloseCapa={handleCloseCapa}
               onReactivateSource={handleReactivateSource}
@@ -4284,6 +4628,8 @@ export default function App() {
                     'Beneficiary Facility',
                   clientId: payload.clientId,
                   beneficiaryId: payload.beneficiaryId,
+                  generateTempPassword: payload.generateTempPassword ?? true,
+                  mustChangePassword: payload.mustChangePassword ?? true,
                 })
               }
               onToggleGreenLight={handleToggleGreenLight}
@@ -4842,12 +5188,136 @@ export default function App() {
         />
       )}
 
-      {/* User Profile, Password Reset & Glass Theme Drawer (all portals) */}
+      {/* Forced Password Change Gate when must_change_password = TRUE */}
+      {INITIAL_STRICT_AUTH && authSession?.mustChangePassword && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/90 backdrop-blur-md p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-amber-700/70 bg-[#0F172A] p-6 space-y-4 text-start shadow-2xl">
+            <div className="space-y-1">
+              <div className="text-xs font-mono text-amber-300 dir-ltr">{authSession.email}</div>
+              <h2 className="text-lg font-semibold text-slate-50">{t('auth.forcePwTitle')}</h2>
+              <p className="text-xs text-slate-400">{t('auth.forcePwSubtitle')}</p>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setForcePwError(null);
+                if (!forcePwCurrent || !forcePwNew) {
+                  setForcePwError(t('vendorLogin.errorRequired'));
+                  return;
+                }
+                if (forcePwNew !== forcePwConfirm) {
+                  setForcePwError(
+                    locale === 'ar' ? 'تأكيد كلمة المرور غير متطابق.' : 'Password confirmation does not match.',
+                  );
+                  return;
+                }
+                setForcePwSubmitting(true);
+                try {
+                  const res = await changePasswordOnBackend({
+                    currentPassword: forcePwCurrent,
+                    newPassword: forcePwNew,
+                    signOutOtherDevices: true,
+                  });
+                  if (!res.ok) {
+                    setForcePwError(localizeAuthError(res.status, res.error, locale));
+                    return;
+                  }
+                  setForcePwCurrent('');
+                  setForcePwNew('');
+                  setForcePwConfirm('');
+                  setAuthSession((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          mustChangePassword: false,
+                          sessionVersion: res.sessionVersion ?? (prev.sessionVersion ?? 1) + 1,
+                        }
+                      : prev,
+                  );
+                } finally {
+                  setForcePwSubmitting(false);
+                }
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div className="space-y-1">
+                <label className="text-slate-300 font-medium">{t('auth.forcePwCurrentLabel')}</label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  required
+                  value={forcePwCurrent}
+                  onChange={(e) => setForcePwCurrent(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-medium">{t('auth.newPasswordLabel')}</label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  required
+                  minLength={12}
+                  value={forcePwNew}
+                  onChange={(e) => setForcePwNew(e.target.value)}
+                  placeholder={t('users.field.customPasswordPlaceholder')}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-medium">{t('auth.confirmPasswordLabel')}</label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  required
+                  minLength={12}
+                  value={forcePwConfirm}
+                  onChange={(e) => setForcePwConfirm(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                />
+              </div>
+              {forcePwError && (
+                <p role="alert" className="rounded border border-red-900/70 bg-red-950/50 px-3 py-2 text-red-200">
+                  {forcePwError}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="px-3 py-2 rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
+                >
+                  {t('vendorLogin.signOut')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={forcePwSubmitting}
+                  className="px-4 py-2 rounded font-medium text-white disabled:opacity-60"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  {t('auth.forcePwSubmit')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* User Profile, Password Reset, TOTP MFA & Glass Theme Drawer (all portals) */}
       <ProfileSecurityDrawer
         open={profileDrawerOpen}
         onClose={() => setProfileDrawerOpen(false)}
         initialTab={profileDrawerTab}
         profile={activeUserProfile}
+        mfaEnabled={Boolean(authSession?.mfaEnabled)}
+        requireMfa={Boolean(authSession?.requireMfa)}
+        onMfaStatusChange={(enabled) => {
+          setAuthSession((prev) => (prev ? { ...prev, mfaEnabled: enabled } : prev));
+        }}
         onSaveProfile={(nextProfile) => {
           saveLocalUserProfile(nextProfile);
           setProfileVersion((v) => v + 1);

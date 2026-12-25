@@ -211,14 +211,21 @@ describe('Phase 7: Domain Hierarchy, Home Lock & Hidden Portal Invites', () => {
     }
   });
 
-  it('parses both path and query invite routes', () => {
+  it('parses path, dual-param query, and compact ?invite=<token> routes', () => {
     const fromPath = parseInviteRouteFromLocation('/invite/beneficiary_portal/abc123', '');
     assert.deepEqual(fromPath, { portalRole: 'beneficiary_portal', token: 'abc123' });
 
     const fromQuery = parseInviteRouteFromLocation('/', '?invite=client_portal&token=xyz789');
     assert.deepEqual(fromQuery, { portalRole: 'client_portal', token: 'xyz789' });
 
+    // Compact ?invite=<signed-jwt> auto-detects portal_role from JWT payload when present
+    const payloadB64 = Buffer.from(JSON.stringify({ portal_role: 'subcontractor_portal' })).toString('base64url');
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${payloadB64}.sig123`;
+    const fromCompact = parseInviteRouteFromLocation('/', `?invite=${fakeJwt}`);
+    assert.deepEqual(fromCompact, { portalRole: 'subcontractor_portal', token: fakeJwt });
+
     assert.equal(parseInviteRouteFromLocation('/invite/vendor_admin/nope', ''), null);
+    assert.equal(parseInviteRouteFromLocation('/', '?invite=vendor_admin'), null);
   });
 
   it('restores the 5-card portal selector in LandingPage.tsx without unauthenticated bypass', () => {

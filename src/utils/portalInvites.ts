@@ -473,6 +473,7 @@ export function createPortalInvite(params: {
   const targetHost = buildPortalSubdomain(params.tenantSlug, params.portalRole, rootDomain);
   const invitePath = `/invite/${params.portalRole}/${rawToken}`;
   const previewPath = `/?invite=${encodeURIComponent(params.portalRole)}&token=${encodeURIComponent(rawToken)}`;
+  const queryInviteUrl = `https://${params.tenantSlug.trim().toLowerCase()}.${rootDomain}/?invite=${encodeURIComponent(rawToken)}`;
   const inviteId = `inv-${nowMs}-${rawToken.slice(0, 6)}`;
   const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
   const nowIso = new Date(nowMs).toISOString();
@@ -486,6 +487,7 @@ export function createPortalInvite(params: {
     label: params.label.trim() || `${params.portalRole} Access Link`,
     targetHost,
     inviteUrl: `https://${targetHost}${invitePath}`,
+    queryInviteUrl,
     invitePath,
     previewPath,
     inviteEmail: cleanEmail,
@@ -707,10 +709,30 @@ export function redeemPortalInvite(params: {
   };
 }
 
+function tryExtractRoleFromJwtToken(rawToken: string): InvitePortalRole | undefined {
+  const parts = rawToken.split('.');
+  if (parts.length !== 3) return undefined;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const decoded =
+      typeof globalThis.atob === 'function'
+        ? globalThis.atob(b64 + pad)
+        : Buffer.from(b64 + pad, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { portal_role?: string };
+    if (payload.portal_role && INVITE_PORTAL_ROLES.includes(payload.portal_role as InvitePortalRole)) {
+      return payload.portal_role as InvitePortalRole;
+    }
+  } catch {
+    // Ignore non-JWT or malformed payloads; backend /api/invites/inspect validates authoritatively
+  }
+  return undefined;
+}
+
 export function parseInviteRouteFromLocation(
   pathname: string,
   search: string,
-): { portalRole: InvitePortalRole; token: string } | null {
+): { portalRole?: InvitePortalRole; token: string } | null {
   const pathMatch = pathname.match(/^\/invite\/([a-z_]+)\/([a-zA-Z0-9._-]+)$/);
   if (pathMatch) {
     const role = pathMatch[1] as InvitePortalRole;
@@ -719,10 +741,15 @@ export function parseInviteRouteFromLocation(
     }
   }
   const params = new URLSearchParams(search);
-  const queryRole = params.get('invite') as InvitePortalRole | null;
-  const queryToken = params.get('token');
-  if (queryRole && queryToken && INVITE_PORTAL_ROLES.includes(queryRole)) {
-    return { portalRole: queryRole, token: queryToken };
+  const queryInvite = params.get('invite')?.trim() || '';
+  const queryToken = params.get('token')?.trim() || '';
+  if (queryInvite && queryToken && INVITE_PORTAL_ROLES.includes(queryInvite as InvitePortalRole)) {
+    return { portalRole: queryInvite as InvitePortalRole, token: queryToken };
+  }
+  // Support compact signed invite links: ?invite=<token>
+  if (queryInvite && !queryToken && !INVITE_PORTAL_ROLES.includes(queryInvite as InvitePortalRole) && queryInvite !== 'vendor_admin') {
+    const inferredRole = tryExtractRoleFromJwtToken(queryInvite);
+    return inferredRole ? { portalRole: inferredRole, token: queryInvite } : { token: queryInvite };
   }
   return null;
 }
@@ -781,6 +808,9 @@ export function resendPortalInvite(params: {
     invitePath,
     previewPath,
     inviteUrl: `https://${target.targetHost}${invitePath}`,
+    queryInviteUrl: target.queryInviteUrl
+      ? target.queryInviteUrl.replace(/\?invite=.*$/, `?invite=${encodeURIComponent(rawToken)}`)
+      : `https://${target.targetHost}/?invite=${encodeURIComponent(rawToken)}`,
     status: 'active',
     expiresAt,
     resendCount: (target.resendCount ?? 0) + 1,

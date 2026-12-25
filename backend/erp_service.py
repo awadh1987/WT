@@ -532,8 +532,10 @@ def authenticate_tenant_user(
     password: str,
     mfa_code: Optional[str] = None,
     selected_portal: Optional[str] = None,
+    ip_address: Optional[str] = None,
 ) -> dict[str, Any]:
     from auth import verify_totp_code
+    import wts_five_portal_service as wts_svc
 
     clean_email = (email or "").strip().lower()
     if not clean_email or not password or not str(password).strip():
@@ -542,40 +544,74 @@ def authenticate_tenant_user(
     try:
         user = tenant_db.fetch_one(
             """
-            SELECT id, email, password_hash, full_name, role, org_name, is_active,
+            SELECT id, email, password_hash, full_name, role, org_name, is_active, status,
                    vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
-                   mfa_enabled, mfa_secret
+                   mfa_enabled, mfa_secret, require_mfa, must_change_password, session_version,
+                   last_login_at
             FROM users
             WHERE lower(email) = :email
             """,
             {"email": clean_email},
         )
     except Exception:
-        # Clear aborted PostgreSQL transaction state (InFailedSqlTransaction)
-        # before retrying legacy SELECT on pre-MFA tenant schemas.
         try:
             tenant_db.rollback()
         except Exception:
             pass
         user = tenant_db.fetch_one(
-            """
-            SELECT id, email, password_hash, full_name, role, org_name, is_active,
-                   vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
-            FROM users
-            WHERE lower(email) = :email
-            """,
+            "SELECT * FROM users WHERE lower(email) = :email",
             {"email": clean_email},
         )
-    if not user or not user.get("is_active"):
+
+    if not user:
         raise ServiceError(401, "Invalid email or password.")
 
     stored_hash = str(user.get("password_hash") or "")
     if not stored_hash.startswith("scrypt$") or not verify_password_scrypt(password, stored_hash):
         raise ServiceError(401, "Invalid email or password.")
 
+    user_status = str(user.get("status") or ("active" if user.get("is_active") else "suspended")).strip().lower()
+    if not user.get("is_active") or user_status != "active":
+        try:
+            wts_svc.log_access_audit(
+                tenant_db,
+                tenant_id=str(tenant["id"]),
+                actor={"sub": str(user["id"]), "role": str(user["role"])},
+                action="auth.login_denied",
+                resource_type="user",
+                resource_id=str(user["id"]),
+                outcome="denied",
+                reason=f"Login blocked for {user_status} account.",
+                ip_address=ip_address,
+            )
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+        raise ServiceError(403, f"Account is {user_status}. Contact your workspace administrator.")
+
     canonical_role = normalize_role(str(user["role"]))
     expected_host_role = infer_portal_role_from_host(incoming_host)
     if expected_host_role is not None and canonical_role != expected_host_role:
+        try:
+            wts_svc.log_access_audit(
+                tenant_db,
+                tenant_id=str(tenant["id"]),
+                actor={"sub": str(user["id"]), "role": canonical_role},
+                action="auth.login_denied",
+                resource_type="user",
+                resource_id=str(user["id"]),
+                target_role=expected_host_role,
+                outcome="denied",
+                reason=f"Host '{incoming_host}' permits only '{expected_host_role}', not '{canonical_role}'.",
+                ip_address=ip_address,
+            )
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
         raise ServiceError(
             403,
             f"Portal subdomain mismatch: host '{incoming_host}' permits only '{expected_host_role}'.",
@@ -584,6 +620,24 @@ def authenticate_tenant_user(
     if selected_portal:
         wanted_role = normalize_role(str(selected_portal))
         if wanted_role and canonical_role != wanted_role:
+            try:
+                wts_svc.log_access_audit(
+                    tenant_db,
+                    tenant_id=str(tenant["id"]),
+                    actor={"sub": str(user["id"]), "role": canonical_role},
+                    action="auth.login_denied",
+                    resource_type="user",
+                    resource_id=str(user["id"]),
+                    target_role=wanted_role,
+                    outcome="denied",
+                    reason=f"Account role '{canonical_role}' attempted login to '{wanted_role}'.",
+                    ip_address=ip_address,
+                )
+            except Exception:
+                try:
+                    tenant_db.rollback()
+                except Exception:
+                    pass
             raise ServiceError(
                 403,
                 f"Portal access denied: account role '{canonical_role}' cannot enter '{wanted_role}'.",
@@ -596,20 +650,73 @@ def authenticate_tenant_user(
         if not verify_totp_code(str(user["mfa_secret"]), mfa_code):
             raise ServiceError(401, "Invalid MFA verification code.")
 
-    session_version: Optional[int] = None
+    user_sv = int(user.get("session_version") or 1)
+    profile_sv = 1
     try:
-        prof = tenant_db.fetch_one(
-            "SELECT session_version FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
-            {"uid": str(user["id"]), "tid": str(tenant["id"])},
+        has_profiles = (
+            bool(
+                tenant_db.fetch_one(
+                    "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_profiles' LIMIT 1"
+                )
+            )
+            if getattr(tenant_db, "is_sqlalchemy", False)
+            else bool(
+                tenant_db.fetch_one(
+                    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'user_profiles' LIMIT 1"
+                )
+            )
         )
-        if prof and prof.get("session_version") is not None:
-            session_version = int(prof["session_version"])
+        if has_profiles:
+            prof = tenant_db.fetch_one(
+                "SELECT session_version FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
+                {"uid": str(user["id"]), "tid": str(tenant["id"])},
+            )
+            if prof and prof.get("session_version") is not None:
+                profile_sv = int(prof["session_version"])
+    except Exception:
+        if getattr(tenant_db, "is_sqlalchemy", False):
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+    effective_sv = max(user_sv, profile_sv)
+
+    must_change_password = bool(user.get("must_change_password", False))
+    require_mfa = bool(user.get("require_mfa", False))
+
+    if "last_login_at" in user:
+        try:
+            tenant_db.execute(
+                "UPDATE users SET last_login_at = :now WHERE id = :uid",
+                {"now": datetime.now(timezone.utc).isoformat(), "uid": str(user["id"])},
+            )
+            tenant_db.commit()
+        except Exception:
+            if getattr(tenant_db, "is_sqlalchemy", False):
+                try:
+                    tenant_db.rollback()
+                except Exception:
+                    pass
+
+    try:
+        wts_svc.log_access_audit(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor={"sub": str(user["id"]), "role": canonical_role},
+            action="auth.login",
+            resource_type="user",
+            resource_id=str(user["id"]),
+            target_role=canonical_role,
+            outcome="allowed",
+            reason=f"Signed in on {incoming_host}",
+            ip_address=ip_address,
+            metadata={"host": incoming_host, "mfa_verified": mfa_enabled, "must_change_password": must_change_password},
+        )
     except Exception:
         try:
             tenant_db.rollback()
         except Exception:
             pass
-        session_version = None
 
     token = create_host_bound_token(
         user_id=str(user["id"]),
@@ -624,11 +731,13 @@ def authenticate_tenant_user(
         subcontractor_id=user.get("subcontractor_id"),
         source_id=user.get("source_id"),
         beneficiary_id=user.get("beneficiary_id"),
-        session_version=session_version,
+        session_version=effective_sv,
     )
     return {
         "access_token": token,
         "token_type": "bearer",
+        "must_change_password": must_change_password,
+        "mfa_required_setup": require_mfa and not mfa_enabled,
         "user": {
             "id": str(user["id"]),
             "email": user["email"],
@@ -636,11 +745,19 @@ def authenticate_tenant_user(
             "role": user["role"],
             "canonical_role": canonical_role,
             "org_name": user["org_name"],
+            "tenant_id": str(tenant["id"]),
             "tenant_slug": tenant["slug"],
-            "vendor_id": user.get("vendor_id"),
-            "client_id": user.get("client_id"),
-            "subcontractor_id": user.get("subcontractor_id"),
-            "source_id": user.get("source_id"),
+            "host": incoming_host,
+            "status": user_status,
+            "is_active": True,
+            "must_change_password": must_change_password,
+            "mfa_enabled": mfa_enabled,
+            "require_mfa": require_mfa,
+            "session_version": effective_sv,
+            "vendor_id": str(user["vendor_id"]) if user.get("vendor_id") else None,
+            "client_id": str(user["client_id"]) if user.get("client_id") else None,
+            "subcontractor_id": str(user["subcontractor_id"]) if user.get("subcontractor_id") else None,
+            "source_id": str(user["source_id"]) if user.get("source_id") else None,
             "beneficiary_id": user.get("beneficiary_id"),
         },
     }

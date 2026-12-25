@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { isStrictAuthRequired } from './authService';
+import {
+  isStrictAuthRequired,
+  localizeAuthError,
+  mapBackendAuditLog,
+  mapBackendInvite,
+  mapBackendUser,
+} from './authService';
 
 describe('Strict Frontend Authentication Gate', () => {
   it('enforces strict auth in production builds and on wts-ye.online subdomains', () => {
@@ -59,5 +65,84 @@ describe('Strict Frontend Authentication Gate', () => {
     assert.equal(billingSrc.includes('Isolated inside tenant_'), false);
     assert.match(billingSrc, /dir="ltr"/);
     assert.match(billingSrc, /role="progressbar"/);
+  });
+
+  it('localizes 401/403/409/500, MFA, suspended, and portal mismatch auth errors in EN and AR', () => {
+    assert.match(localizeAuthError(401, 'MFA verification code required.', 'en'), /6-digit MFA/i);
+    assert.match(localizeAuthError(401, 'MFA verification code required.', 'ar'), /المصادقة الثنائية/);
+    assert.match(localizeAuthError(403, 'Portal access denied', 'ar'), /دور هذا الحساب/);
+    assert.match(localizeAuthError(403, 'Account is suspended.', 'ar'), /موقوف/);
+    assert.match(localizeAuthError(409, 'User already exists', 'ar'), /مسبقاً/);
+    assert.match(localizeAuthError(500, undefined, 'ar'), /خطأ مؤقت/);
+  });
+
+  it('maps backend snake_case user, invite, and audit payloads cleanly to frontend models', () => {
+    const user = mapBackendUser({
+      id: 'u-1',
+      email: 'focal@who.int',
+      full_name: 'Dr. WHO',
+      role: 'client_portal',
+      org_name: 'WHO',
+      client_id: 'cl-1',
+      is_active: true,
+      status: 'active',
+      must_change_password: true,
+      require_mfa: true,
+      mfa_enabled: false,
+      session_version: 3,
+      scope_label: 'WHO — WHO Yemen',
+    });
+    assert.equal(user.mustChangePassword, true);
+    assert.equal(user.requireMfa, true);
+    assert.equal(user.sessionVersion, 3);
+    assert.equal(user.scopeLabel, 'WHO — WHO Yemen');
+
+    const inv = mapBackendInvite(
+      {
+        id: 'inv-1',
+        tenant_id: 't-1',
+        portal_role: 'client_portal',
+        label: 'WHO Invite',
+        target_host: 'c-wac.wts-ye.online',
+        invite_token: 'tok123',
+        query_invite_url: 'https://wac.wts-ye.online/?invite=tok123',
+        require_mfa: true,
+        use_count: 0,
+        max_uses: 1,
+        status: 'active',
+        expires_at: '2026-12-30T00:00:00Z',
+      },
+      'https://wac.wts-ye.online',
+    );
+    assert.equal(inv.portalRole, 'client_portal');
+    assert.equal(inv.queryInviteUrl, 'https://wac.wts-ye.online/?invite=tok123');
+    assert.equal(inv.requireMfa, true);
+
+    const log = mapBackendAuditLog({
+      id: 'l-1',
+      tenant_id: 't-1',
+      actor_role: 'vendor_admin',
+      action: 'user.sessions_revoked',
+      resource_type: 'user',
+      resource_id: 'u-1',
+      outcome: 'allowed',
+      created_at: '2026-12-25T16:00:00Z',
+    });
+    assert.equal(log.action, 'user.sessions_revoked');
+    assert.equal(log.outcome, 'allowed');
+  });
+
+  it('wires Forgot Password, ?invite= inspect preview, forced password change, and TOTP MFA', () => {
+    const landingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/LandingPage.tsx'), 'utf8');
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const drawerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ProfileSecurityDrawer.tsx'), 'utf8');
+    assert.match(landingSrc, /onForgotPassword/);
+    assert.match(landingSrc, /onResetPassword/);
+    assert.match(landingSrc, /auth\.invitePreviewTitle/);
+    assert.match(appSrc, /authSession\?\.mustChangePassword/);
+    assert.match(appSrc, /changePasswordOnBackend/);
+    assert.match(drawerSrc, /\/api\/auth\/change-password/);
+    assert.match(drawerSrc, /sign_out_other_devices/);
+    assert.match(drawerSrc, /setupTotpMfaOnBackend/);
   });
 });

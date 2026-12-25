@@ -27,11 +27,19 @@ import {
   evaluatePasswordStrength,
   sanitizeProfilePatch,
 } from '../utils/userProfileAndAuth';
+import {
+  disableTotpMfaOnBackend,
+  setupTotpMfaOnBackend,
+  verifyTotpMfaOnBackend,
+} from '../services/authService';
 
 interface ProfileSecurityDrawerProps {
   open: boolean;
   onClose: () => void;
   profile: UserProfileRecord;
+  mfaEnabled?: boolean;
+  requireMfa?: boolean;
+  onMfaStatusChange?: (enabled: boolean) => void;
   onSaveProfile: (next: UserProfileRecord) => void;
   themePref: UserThemePreference | null;
   tenantDefaultColors?: { primary: string; secondary: string; accent: string };
@@ -44,6 +52,9 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
   open,
   onClose,
   profile,
+  mfaEnabled = false,
+  requireMfa = false,
+  onMfaStatusChange,
   onSaveProfile,
   themePref,
   tenantDefaultColors,
@@ -84,6 +95,17 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
   const [signOutOthers, setSignOutOthers] = useState(true);
   const [forgotEmail, setForgotEmail] = useState(profile.email);
   const [forgotFeedback, setForgotFeedback] = useState<string | null>(null);
+
+  // TOTP MFA state
+  const [localMfaEnabled, setLocalMfaEnabled] = useState(mfaEnabled);
+  const [mfaSetupSecret, setMfaSetupSecret] = useState('');
+  const [mfaSetupUri, setMfaSetupUri] = useState('');
+  const [mfaVerifyCode, setMfaVerifyCode] = useState('');
+  const [mfaDisablePw, setMfaDisablePw] = useState('');
+
+  useEffect(() => {
+    setLocalMfaEnabled(mfaEnabled);
+  }, [mfaEnabled]);
 
   const strength = useMemo(() => evaluatePasswordStrength(newPw), [newPw]);
 
@@ -218,7 +240,7 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
       try {
         await runWithFeedback(
           async () => {
-            const res = await fetch('/api/profile/change-password', {
+            const res = await fetch('/api/auth/change-password', {
               method: 'POST',
               credentials: 'include',
               headers: {
@@ -229,7 +251,7 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
               body: JSON.stringify({
                 current_password: currentPw,
                 new_password: newPw,
-                sign_out_other_sessions: signOutOthers,
+                sign_out_other_devices: signOutOthers,
               }),
               signal: AbortSignal.timeout(12000),
             });
@@ -292,7 +314,7 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
     await runLocked('profile-reset-req', async () => {
       await runWithFeedback(
         async () => {
-          await fetch('/api/auth/password-reset/request', {
+          await fetch('/api/auth/forgot-password', {
             method: 'POST',
             credentials: 'include',
             headers: {
@@ -599,6 +621,124 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
                   {locale === 'ar' ? 'تحديث كلمة المرور' : 'Update Password'}
                 </ActionButton>
               </form>
+
+              <div className="space-y-3 border-t border-slate-800 pt-5">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  {t('auth.mfaSectionTitle')}
+                </h4>
+                <p className="text-xs text-slate-400">
+                  {localMfaEnabled ? t('auth.mfaStatusEnabled') : t('auth.mfaStatusDisabled')}
+                </p>
+                {requireMfa && (
+                  <p className="text-[11px] text-amber-300">{t('auth.mfaRequiredNotice')}</p>
+                )}
+
+                {!localMfaEnabled ? (
+                  mfaSetupSecret ? (
+                    <div className="space-y-3 rounded-lg border border-slate-700 bg-slate-950/60 p-3 text-xs">
+                      <p className="text-slate-300">{t('auth.mfaScanHint')}</p>
+                      <div className="space-y-1.5">
+                        <code className="block rounded bg-slate-900 px-2.5 py-1.5 font-mono text-sky-300 dir-ltr">
+                          {mfaSetupSecret}
+                        </code>
+                        {mfaSetupUri && (
+                          <code className="block rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[10px] text-slate-400 break-all dir-ltr">
+                            {mfaSetupUri}
+                          </code>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        dir="ltr"
+                        value={mfaVerifyCode}
+                        onChange={(e) => setMfaVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="123456"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono text-white"
+                      />
+                      <ActionButton
+                        type="button"
+                        loading={isLocked('mfa-verify')}
+                        onClick={() => {
+                          void runLocked('mfa-verify', async () => {
+                            setStatusMsg(null);
+                            const res = await verifyTotpMfaOnBackend({
+                              secret: mfaSetupSecret,
+                              code: mfaVerifyCode,
+                            });
+                            if (res.ok) {
+                              setLocalMfaEnabled(true);
+                              setMfaSetupSecret('');
+                              setMfaSetupUri('');
+                              setMfaVerifyCode('');
+                              onMfaStatusChange?.(true);
+                              setStatusMsg({ kind: 'ok', text: t('auth.mfaStatusEnabled') });
+                            } else {
+                              setStatusMsg({ kind: 'err', text: res.error ?? t('feedback.error') });
+                            }
+                          });
+                        }}
+                        className="w-full rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                      >
+                        {t('auth.mfaVerifyBtn')}
+                      </ActionButton>
+                    </div>
+                  ) : (
+                    <ActionButton
+                      type="button"
+                      loading={isLocked('mfa-setup')}
+                      onClick={() => {
+                        void runLocked('mfa-setup', async () => {
+                          setStatusMsg(null);
+                          const res = await setupTotpMfaOnBackend();
+                          if (res.ok && res.secret) {
+                            setMfaSetupSecret(res.secret);
+                            setMfaSetupUri(res.otpauthUri || '');
+                          } else {
+                            setStatusMsg({ kind: 'err', text: res.error ?? t('feedback.error') });
+                          }
+                        });
+                      }}
+                      className="w-full rounded-lg border border-teal-700/80 bg-teal-950/40 py-2 text-xs font-semibold text-teal-200 hover:bg-teal-900/50"
+                    >
+                      {t('auth.mfaStartSetup')}
+                    </ActionButton>
+                  )
+                ) : !requireMfa ? (
+                  <div className="space-y-2">
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={mfaDisablePw}
+                      onChange={(e) => setMfaDisablePw(e.target.value)}
+                      placeholder={locale === 'ar' ? 'كلمة المرور الحالية لتأكيد التعطيل' : 'Current password to disable MFA'}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-white"
+                    />
+                    <ActionButton
+                      type="button"
+                      loading={isLocked('mfa-disable')}
+                      onClick={() => {
+                        void runLocked('mfa-disable', async () => {
+                          setStatusMsg(null);
+                          const res = await disableTotpMfaOnBackend(mfaDisablePw);
+                          if (res.ok) {
+                            setLocalMfaEnabled(false);
+                            setMfaDisablePw('');
+                            onMfaStatusChange?.(false);
+                            setStatusMsg({ kind: 'ok', text: t('auth.mfaStatusDisabled') });
+                          } else {
+                            setStatusMsg({ kind: 'err', text: res.error ?? t('feedback.error') });
+                          }
+                        });
+                      }}
+                      className="w-full rounded-lg border border-rose-800/80 bg-rose-950/40 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-900/50"
+                    >
+                      {t('auth.mfaDisableBtn')}
+                    </ActionButton>
+                  </div>
+                ) : null}
+              </div>
 
               <form
                 onSubmit={handleRequestReset}

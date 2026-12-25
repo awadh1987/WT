@@ -1,19 +1,28 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Banknote,
   Building2,
+  Check,
   CheckCircle2,
+  Copy,
   Droplets,
   FileSpreadsheet,
   FlaskConical,
+  History,
+  KeyRound,
+  Link2,
+  LogOut,
+  Pencil,
   Plus,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Truck,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import {
   AccessAuditLog,
@@ -23,17 +32,21 @@ import {
   PortalInviteLink,
   SettlementLedgerEntry,
   TenantUser,
+  TenantUserStatus,
   TenantWorkspaceData,
   WtsPortalRole,
 } from '../types/erp';
 import {
   WTS_PORTAL_ROLES,
-  WTS_ROLE_LABELS,
   checkSourceApprovalGate,
   checkTankerReadinessGate,
   getBackupFleetStats,
   projectUserSafe,
 } from '../utils/wtsFivePortal';
+import {
+  resolveScopeOptionsForRole,
+  resolveUserScopeLabel,
+} from '../utils/userGovernance';
 import { CreateInviteFormPayload, PortalInvitesManager } from './PortalInvitesManager';
 import { MediaControlPanel } from './MediaControlPanel';
 import { MediaAsset } from '../utils/mediaAndSlides';
@@ -63,12 +76,48 @@ interface VendorControlPlaneProps {
     fullName: string;
     email: string;
     orgName: string;
+    password?: string;
+    generateTempPassword?: boolean;
+    mustChangePassword?: boolean;
+    requireMfa?: boolean;
     clientId?: string;
     subcontractorId?: string;
     sourceId?: string;
     beneficiaryId?: number;
-  }) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  }) =>
+    | { ok: boolean; user?: TenantUser; temporaryPassword?: string; error?: string }
+    | Promise<{ ok: boolean; user?: TenantUser; temporaryPassword?: string; error?: string }>;
   onToggleUserActive: (userId: string) => void | Promise<void>;
+  onUpdateUserRoleScope?: (
+    userId: string,
+    payload: {
+      fullName?: string;
+      orgName?: string;
+      role: WtsPortalRole;
+      clientId?: string | null;
+      subcontractorId?: string | null;
+      sourceId?: string | null;
+      beneficiaryId?: number | null;
+      requireMfa?: boolean;
+    },
+  ) => Promise<{ ok: boolean; user?: TenantUser; error?: string }>;
+  onUpdateUserStatus?: (
+    userId: string,
+    status: TenantUserStatus,
+  ) => Promise<{ ok: boolean; user?: TenantUser; error?: string }>;
+  onResetUserPassword?: (
+    userId: string,
+  ) => Promise<{ ok: boolean; temporaryPassword?: string; error?: string }>;
+  onUpdateUserMfa?: (
+    userId: string,
+    action: 'require' | 'optional' | 'reset',
+  ) => Promise<{ ok: boolean; user?: TenantUser; error?: string }>;
+  onRevokeUserSessions?: (
+    userId: string,
+  ) => Promise<{ ok: boolean; sessionVersion?: number; error?: string }>;
+  onFetchUserAuditLogs?: (
+    userId: string,
+  ) => Promise<{ ok: boolean; logs?: AccessAuditLog[]; error?: string }>;
   onDispatchTrip: (payload: {
     clientId: string;
     contractId: string;
@@ -111,6 +160,12 @@ export function VendorControlPlane({
   onOpenExcelAdapter,
   onCreateUser,
   onToggleUserActive,
+  onUpdateUserRoleScope,
+  onUpdateUserStatus,
+  onResetUserPassword,
+  onUpdateUserMfa,
+  onRevokeUserSessions,
+  onFetchUserAuditLogs,
   onDispatchTrip,
   onCloseCapa,
   onReactivateSource,
@@ -128,12 +183,32 @@ export function VendorControlPlane({
   const [tab, setTab] = useState<ControlTab>('pipeline');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Create user form state
+  // Provisioning mode & direct user form state
+  const [provisionMode, setProvisionMode] = useState<'direct' | 'invite'>('direct');
   const [newRole, setNewRole] = useState<WtsPortalRole>('client_portal');
   const [newFullName, setNewFullName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newOrgName, setNewOrgName] = useState('');
   const [newScopeId, setNewScopeId] = useState('');
+  const [autoGenTempPw, setAutoGenTempPw] = useState(true);
+  const [customTempPw, setCustomTempPw] = useState('');
+  const [mustChangePw, setMustChangePw] = useState(true);
+  const [newRequireMfa, setNewRequireMfa] = useState(false);
+  const [issuedTempSecret, setIssuedTempSecret] = useState<{ email: string; password: string } | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
+  // Edit Role/Scope modal state
+  const [editingUser, setEditingUser] = useState<TenantUser | null>(null);
+  const [editRole, setEditRole] = useState<WtsPortalRole>('client_portal');
+  const [editFullName, setEditFullName] = useState('');
+  const [editOrgName, setEditOrgName] = useState('');
+  const [editScopeId, setEditScopeId] = useState('');
+  const [editRequireMfa, setEditRequireMfa] = useState(false);
+
+  // User Audit History modal state
+  const [auditModalUser, setAuditModalUser] = useState<TenantUser | null>(null);
+  const [userAuditLogs, setUserAuditLogs] = useState<AccessAuditLog[]>([]);
+  const [userAuditLoading, setUserAuditLoading] = useState(false);
 
   // Quick Dispatch state
   const sources = workspace.waterSources ?? [];
@@ -141,11 +216,40 @@ export function VendorControlPlane({
   const tankers = workspace.fleetTankers ?? [];
   const trips = workspace.dispatchTrips ?? [];
   const capas = workspace.capaIncidents ?? [];
-  const users = (workspace.users ?? []).map(projectUserSafe);
+  const users = (workspace.users ?? []).map((u) => ({
+    ...u,
+    ...projectUserSafe(u),
+  }));
   const bankAccounts = workspace.bankAccounts ?? [];
   const settlements = workspace.settlementLedger ?? [];
   const auditLogs = workspace.accessAuditLogs ?? [];
   const portalInvites = workspace.portalInvites ?? [];
+
+  const createScopeRes = useMemo(
+    () => resolveScopeOptionsForRole(newRole, workspace),
+    [newRole, workspace],
+  );
+  const editScopeRes = useMemo(
+    () => resolveScopeOptionsForRole(editRole, workspace),
+    [editRole, workspace],
+  );
+
+  useEffect(() => {
+    if (!createScopeRes.required) {
+      setNewScopeId('');
+    } else if (!createScopeRes.options.some((o) => o.id === newScopeId)) {
+      setNewScopeId(createScopeRes.options[0]?.id ?? '');
+    }
+  }, [createScopeRes, newScopeId]);
+
+  useEffect(() => {
+    if (!editingUser) return;
+    if (!editScopeRes.required) {
+      setEditScopeId('');
+    } else if (!editScopeRes.options.some((o) => o.id === editScopeId)) {
+      setEditScopeId(editScopeRes.options[0]?.id ?? '');
+    }
+  }, [editingUser, editScopeRes, editScopeId]);
 
   const [dispClientId, setDispClientId] = useState(workspace.clients[0]?.clientId ?? '');
   const [dispFacilityId, setDispFacilityId] = useState(String(workspace.facilities[0]?.id ?? ''));
@@ -172,38 +276,190 @@ export function VendorControlPlane({
     e.preventDefault();
     await runLocked('provision-login', async () => {
       setFeedback(null);
+      setIssuedTempSecret(null);
       if (isWriteBlocked) {
-        setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
+        setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
         return;
       }
+      if (createScopeRes.required && !newScopeId) {
+        setFeedback({
+          kind: 'err',
+          text: createScopeRes.emptyHintKey ? t(createScopeRes.emptyHintKey) : t('feedback.error'),
+        });
+        return;
+      }
+      const selectedOpt = createScopeRes.options.find((o) => o.id === newScopeId);
+      const cleanEmail = newEmail.trim().toLowerCase();
       const res = await Promise.resolve(
         onCreateUser({
           role: newRole,
           fullName: newFullName.trim(),
-          email: newEmail.trim().toLowerCase(),
+          email: cleanEmail,
           orgName: newOrgName.trim() || workspace.branding.displayName,
+          password: autoGenTempPw ? undefined : customTempPw,
+          generateTempPassword: autoGenTempPw,
+          mustChangePassword: mustChangePw,
+          requireMfa: newRequireMfa,
           clientId:
-            newRole === 'client_portal' || newRole === 'beneficiary_portal'
-              ? newScopeId || workspace.clients[0]?.clientId
-              : undefined,
-          subcontractorId:
-            newRole === 'subcontractor_portal'
-              ? newScopeId || workspace.subcontractors[0]?.subcontractorId
-              : undefined,
-          sourceId: newRole === 'water_source_portal' ? newScopeId || sources[0]?.id : undefined,
-          beneficiaryId:
-            newRole === 'beneficiary_portal' ? workspace.facilities[0]?.id : undefined,
+            newRole === 'client_portal'
+              ? newScopeId
+              : newRole === 'beneficiary_portal'
+                ? selectedOpt?.clientId
+                : undefined,
+          subcontractorId: newRole === 'subcontractor_portal' ? newScopeId : undefined,
+          sourceId: newRole === 'water_source_portal' ? newScopeId : undefined,
+          beneficiaryId: newRole === 'beneficiary_portal' ? Number(newScopeId) : undefined,
         }),
       );
       if (res.ok) {
         setNewFullName('');
         setNewEmail('');
         setNewOrgName('');
-        setFeedback({ kind: 'ok', text: `Created ${WTS_ROLE_LABELS[newRole].label} login.` });
+        setCustomTempPw('');
+        if (res.temporaryPassword) {
+          setIssuedTempSecret({ email: cleanEmail, password: res.temporaryPassword });
+        }
+        setFeedback({
+          kind: 'ok',
+          text: t('users.feedback.created', {
+            role: t(`role.${newRole}`),
+            email: cleanEmail,
+          }),
+        });
       } else {
-        setFeedback({ kind: 'err', text: res.error ?? 'Could not create user.' });
+        setFeedback({ kind: 'err', text: res.error ?? t('feedback.error') });
       }
     });
+  }
+
+  function openEditUserModal(u: TenantUser) {
+    const role = (u.canonicalRole ?? u.role ?? 'client_portal') as WtsPortalRole;
+    setEditingUser(u);
+    setEditRole(role);
+    setEditFullName(u.fullName);
+    setEditOrgName(u.orgName);
+    setEditRequireMfa(Boolean(u.requireMfa));
+    if (role === 'client_portal') setEditScopeId(u.clientId ?? '');
+    else if (role === 'subcontractor_portal') setEditScopeId(u.subcontractorId ?? '');
+    else if (role === 'water_source_portal') setEditScopeId(u.sourceId ?? '');
+    else if (role === 'beneficiary_portal') setEditScopeId(u.beneficiaryId ? String(u.beneficiaryId) : '');
+    else setEditScopeId('');
+  }
+
+  async function handleSaveEditUser(e: FormEvent) {
+    e.preventDefault();
+    if (!editingUser || !onUpdateUserRoleScope) return;
+    await runLocked(`edit-user:${editingUser.id}`, async () => {
+      setFeedback(null);
+      if (editScopeRes.required && !editScopeId) {
+        setFeedback({
+          kind: 'err',
+          text: editScopeRes.emptyHintKey ? t(editScopeRes.emptyHintKey) : t('feedback.error'),
+        });
+        return;
+      }
+      const selectedOpt = editScopeRes.options.find((o) => o.id === editScopeId);
+      const res = await onUpdateUserRoleScope(editingUser.id, {
+        fullName: editFullName.trim(),
+        orgName: editOrgName.trim(),
+        role: editRole,
+        clientId:
+          editRole === 'client_portal'
+            ? editScopeId
+            : editRole === 'beneficiary_portal'
+              ? (selectedOpt?.clientId ?? null)
+              : null,
+        subcontractorId: editRole === 'subcontractor_portal' ? editScopeId : null,
+        sourceId: editRole === 'water_source_portal' ? editScopeId : null,
+        beneficiaryId: editRole === 'beneficiary_portal' && editScopeId ? Number(editScopeId) : null,
+        requireMfa: editRequireMfa,
+      });
+      if (res.ok) {
+        setFeedback({
+          kind: 'ok',
+          text: t('users.feedback.updated', { email: editingUser.email }),
+        });
+        setEditingUser(null);
+      } else {
+        setFeedback({ kind: 'err', text: res.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleStatusAction(u: TenantUser, nextStatus: TenantUserStatus) {
+    await runLocked(`status-user:${u.id}`, async () => {
+      setFeedback(null);
+      if (onUpdateUserStatus) {
+        const res = await onUpdateUserStatus(u.id, nextStatus);
+        setFeedback(
+          res.ok
+            ? { kind: 'ok', text: t('users.feedback.statusChanged', { status: t(`users.status.${nextStatus}`) }) }
+            : { kind: 'err', text: res.error ?? t('feedback.error') },
+        );
+      } else {
+        await Promise.resolve(onToggleUserActive(u.id));
+      }
+    });
+  }
+
+  async function handleResetPwAction(u: TenantUser) {
+    if (!onResetUserPassword) return;
+    await runLocked(`reset-pw:${u.id}`, async () => {
+      setFeedback(null);
+      const res = await onResetUserPassword(u.id);
+      if (res.ok) {
+        if (res.temporaryPassword) {
+          setIssuedTempSecret({ email: u.email, password: res.temporaryPassword });
+        }
+        setFeedback({ kind: 'ok', text: t('users.feedback.passwordReset') });
+      } else {
+        setFeedback({ kind: 'err', text: res.error ?? t('feedback.error') });
+      }
+    });
+  }
+
+  async function handleMfaAction(u: TenantUser, action: 'require' | 'optional' | 'reset') {
+    if (!onUpdateUserMfa) return;
+    await runLocked(`mfa-user:${u.id}`, async () => {
+      setFeedback(null);
+      const res = await onUpdateUserMfa(u.id, action);
+      setFeedback(
+        res.ok
+          ? { kind: 'ok', text: t('users.feedback.mfaUpdated') }
+          : { kind: 'err', text: res.error ?? t('feedback.error') },
+      );
+    });
+  }
+
+  async function handleRevokeSessionsAction(u: TenantUser) {
+    if (!onRevokeUserSessions) return;
+    await runLocked(`revoke-sess:${u.id}`, async () => {
+      setFeedback(null);
+      const res = await onRevokeUserSessions(u.id);
+      setFeedback(
+        res.ok
+          ? {
+              kind: 'ok',
+              text: t('users.feedback.sessionsRevoked', { ver: String(res.sessionVersion ?? (u.sessionVersion ?? 1) + 1) }),
+            }
+          : { kind: 'err', text: res.error ?? t('feedback.error') },
+      );
+    });
+  }
+
+  async function openUserAuditHistory(u: TenantUser) {
+    setAuditModalUser(u);
+    setUserAuditLoading(true);
+    try {
+      if (onFetchUserAuditLogs) {
+        const res = await onFetchUserAuditLogs(u.id);
+        setUserAuditLogs(res.ok && res.logs ? res.logs : []);
+      } else {
+        setUserAuditLogs(auditLogs.filter((l) => l.resourceId === u.id || l.actorUserId === u.id));
+      }
+    } finally {
+      setUserAuditLoading(false);
+    }
   }
 
   async function handleDispatchSubmit(e: FormEvent) {
@@ -416,146 +672,632 @@ export function VendorControlPlane({
 
       {/* TAB: Users & RBAC */}
       {tab === 'users' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-8 rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-2">
-              <Users className="w-4 h-4 text-sky-400" aria-hidden="true" />
-              <h3 className="text-sm font-semibold text-slate-100">Scoped Portal Users</h3>
+        <div className="space-y-6">
+          {issuedTempSecret && (
+            <div className="rounded-lg border border-emerald-700/80 bg-emerald-950/40 p-4 space-y-2 text-xs text-start">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-emerald-200 flex items-center gap-2">
+                  <KeyRound className="w-4 h-4" aria-hidden="true" />
+                  <span>{t('users.tempPasswordBannerTitle')}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIssuedTempSecret(null)}
+                  className="text-slate-400 hover:text-slate-200"
+                  aria-label={t('common.dismiss')}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-emerald-300/90">
+                {t('users.tempPasswordBannerDesc', { email: issuedTempSecret.email })}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="px-3 py-1.5 rounded bg-slate-950 border border-emerald-800/70 font-mono text-sm text-emerald-200 dir-ltr">
+                  {issuedTempSecret.password}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(issuedTempSecret.password);
+                    setCopiedSecret(true);
+                    window.setTimeout(() => setCopiedSecret(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-emerald-700/80 text-emerald-100 hover:bg-emerald-900/40"
+                >
+                  {copiedSecret ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedSecret ? t('invites.copied') : t('users.copyPassword')}
+                </button>
+              </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
-                  <tr>
-                    <th className="py-2.5 px-4 font-medium">User</th>
-                    <th className="py-2.5 px-4 font-medium">Portal Role</th>
-                    <th className="py-2.5 px-4 font-medium">Scope Binding</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/80">
-                  {users.map((u) => (
-                    <tr key={u.id} className="hover:bg-slate-800/30">
-                      <td className="py-2.5 px-4">
-                        <div className="text-slate-100 font-medium">{u.fullName}</div>
-                        <div className="font-mono text-[11px] text-slate-500">{u.email}</div>
-                      </td>
-                      <td className="py-2.5 px-4 text-slate-300 whitespace-nowrap">
-                        {u.canonicalRole ? WTS_ROLE_LABELS[u.canonicalRole].shortLabel : u.role}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                        {u.clientId || u.subcontractorId || u.sourceId || u.vendorId || 'tenant'}
-                        {u.beneficiaryId ? ` / site #${u.beneficiaryId}` : ''}
-                      </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => onToggleUserActive(u.id)}
-                          className={`px-2 py-0.5 rounded text-[10px] border ${
-                            u.isActive
-                              ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
-                              : 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
-                        >
-                          {u.isActive ? 'Active' : 'Suspended'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          )}
+
+          {/* Dual Provisioning Mode Switcher: Create User Directly OR Send Signed Invite */}
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                {provisionMode === 'invite' ? (
+                  <Link2 className="w-4 h-4 text-sky-400" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="w-4 h-4 text-sky-400" aria-hidden="true" />
+                )}
+                <span>{t('users.createTitle')}</span>
+              </h3>
+              <div
+                className="inline-flex rounded-md border border-slate-700 bg-[#0B1120] p-0.5 text-xs"
+                role="tablist"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={provisionMode === 'invite'}
+                  onClick={() => setProvisionMode('invite')}
+                  className={`px-3 py-1.5 rounded transition-colors ${
+                    provisionMode === 'invite'
+                      ? 'bg-slate-800 text-white font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t('users.modeInvite')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={provisionMode === 'direct'}
+                  onClick={() => setProvisionMode('direct')}
+                  className={`px-3 py-1.5 rounded transition-colors ${
+                    provisionMode === 'direct'
+                      ? 'bg-slate-800 text-white font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t('users.modeDirect')}
+                </button>
+              </div>
             </div>
+
+            {provisionMode === 'invite' && onCreateInvite && onRevokeInvite ? (
+              <PortalInvitesManager
+                workspace={workspace}
+                actorRole="vendor_admin"
+                invites={portalInvites}
+                isWriteBlocked={isWriteBlocked}
+                onCreateInvite={onCreateInvite}
+                onRevokeInvite={onRevokeInvite}
+                onResendInvite={onResendInvite}
+                onOpenPreviewInvite={onOpenPreviewInvite}
+              />
+            ) : (
+              <form onSubmit={handleUserSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+                <div className="md:col-span-3 space-y-1 text-start">
+                  <label htmlFor="create-user-role" className="text-slate-300 font-medium">
+                    {t('users.field.role')}
+                  </label>
+                  <select
+                    id="create-user-role"
+                    value={newRole}
+                    onChange={(e) => {
+                      setNewRole(e.target.value as WtsPortalRole);
+                      setNewScopeId('');
+                    }}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                  >
+                    {WTS_PORTAL_ROLES.map((r) => (
+                      <option key={r} value={r}>
+                        {t(`role.${r}`)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="md:col-span-3 space-y-1 text-start">
+                  <label htmlFor="create-user-scope" className="text-slate-300 font-medium">
+                    {t(createScopeRes.fieldLabelKey)}
+                  </label>
+                  {!createScopeRes.required ? (
+                    <div className="px-3 py-2 rounded bg-[#0B1120]/60 border border-slate-800 text-slate-400">
+                      {t('role.vendor_admin')}
+                    </div>
+                  ) : (
+                    <select
+                      id="create-user-scope"
+                      value={newScopeId}
+                      onChange={(e) => setNewScopeId(e.target.value)}
+                      disabled={createScopeRes.options.length === 0}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 disabled:opacity-50"
+                    >
+                      {createScopeRes.options.length === 0 ? (
+                        <option value="">—</option>
+                      ) : (
+                        createScopeRes.options.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  )}
+                </div>
+
+                <div className="md:col-span-3 space-y-1 text-start">
+                  <label htmlFor="create-user-name" className="text-slate-300 font-medium">
+                    {t('users.field.fullName')}
+                  </label>
+                  <input
+                    id="create-user-name"
+                    required
+                    placeholder={t('users.field.fullNamePlaceholder')}
+                    value={newFullName}
+                    onChange={(e) => setNewFullName(e.target.value)}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                  />
+                </div>
+
+                <div className="md:col-span-3 space-y-1 text-start">
+                  <label htmlFor="create-user-email" className="text-slate-300 font-medium">
+                    {t('users.field.email')}
+                  </label>
+                  <input
+                    id="create-user-email"
+                    type="email"
+                    dir="ltr"
+                    required
+                    placeholder={t('users.field.emailPlaceholder')}
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                  />
+                </div>
+
+                <div className="md:col-span-3 space-y-1 text-start">
+                  <label htmlFor="create-user-org" className="text-slate-300 font-medium">
+                    {t('users.field.orgName')}
+                  </label>
+                  <input
+                    id="create-user-org"
+                    placeholder={t('users.field.orgNamePlaceholder')}
+                    value={newOrgName}
+                    onChange={(e) => setNewOrgName(e.target.value)}
+                    className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                  />
+                </div>
+
+                <div className="md:col-span-4 space-y-1 text-start">
+                  <label className="text-slate-300 font-medium block">
+                    {t('users.field.passwordMode')}
+                  </label>
+                  <div className="space-y-1.5">
+                    <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoGenTempPw}
+                        onChange={(e) => setAutoGenTempPw(e.target.checked)}
+                        className="rounded border-slate-600 bg-[#0B1120]"
+                      />
+                      <span>{t('users.field.autoGeneratePassword')}</span>
+                    </label>
+                    {!autoGenTempPw && (
+                      <input
+                        type="password"
+                        dir="ltr"
+                        required
+                        minLength={12}
+                        placeholder={t('users.field.customPasswordPlaceholder')}
+                        value={customTempPw}
+                        onChange={(e) => setCustomTempPw(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="md:col-span-3 flex flex-col justify-center gap-1.5 text-start">
+                  <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mustChangePw}
+                      onChange={(e) => setMustChangePw(e.target.checked)}
+                      className="rounded border-slate-600 bg-[#0B1120]"
+                    />
+                    <span>{t('users.field.mustChangePassword')}</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newRequireMfa}
+                      onChange={(e) => setNewRequireMfa(e.target.checked)}
+                      className="rounded border-slate-600 bg-[#0B1120]"
+                    />
+                    <span>{t('users.field.requireMfa')}</span>
+                  </label>
+                </div>
+
+                <div className="md:col-span-2 flex items-end">
+                  <ActionButton
+                    type="submit"
+                    disabled={isWriteBlocked || (createScopeRes.required && createScopeRes.options.length === 0)}
+                    loading={isLocked('provision-login')}
+                    loadingLabel={t('users.btn.creating')}
+                    className="w-full py-2.5 rounded font-medium text-white"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    {t('users.btn.createUser')}
+                  </ActionButton>
+                </div>
+
+                {createScopeRes.emptyHintKey ? (
+                  <div className="md:col-span-12 rounded-md border border-amber-800/70 bg-amber-950/40 px-3 py-2 text-amber-200 flex items-start gap-2 text-start">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{t(createScopeRes.emptyHintKey)}</span>
+                  </div>
+                ) : !createScopeRes.required ? (
+                  <p className="md:col-span-12 text-[11px] text-slate-400 text-start">
+                    {t('users.scopeNoneNeeded')}
+                  </p>
+                ) : null}
+              </form>
+            )}
           </section>
 
-          <section className="lg:col-span-4 rounded-lg border border-slate-800 bg-[#0F172A] p-5 space-y-4">
-            <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-              <UserPlus className="w-4 h-4 text-sky-400" aria-hidden="true" />
-              Create Portal User
-            </h3>
-            <form onSubmit={handleUserSubmit} className="space-y-3 text-xs">
-              <select
-                value={newRole}
-                onChange={(e) => {
-                  setNewRole(e.target.value as WtsPortalRole);
-                  setNewScopeId('');
-                }}
-                className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-              >
-                {WTS_PORTAL_ROLES.map((r) => (
-                  <option key={r} value={r}>
-                    {WTS_ROLE_LABELS[r].label}
-                  </option>
-                ))}
-              </select>
-              <input
-                required
-                placeholder="Full Name"
-                value={newFullName}
-                onChange={(e) => setNewFullName(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-              />
-              <input
-                type="email"
-                required
-                placeholder="user@company.com"
-                value={newEmail}
-                onChange={(e) => setNewEmail(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-              />
-              <input
-                placeholder="Organization Name"
-                value={newOrgName}
-                onChange={(e) => setNewOrgName(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-              />
-              {newRole === 'client_portal' || newRole === 'beneficiary_portal' ? (
-                <select
-                  value={newScopeId}
-                  onChange={(e) => setNewScopeId(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-                >
-                  {workspace.clients.map((c) => (
-                    <option key={c.clientId} value={c.clientId}>
-                      {c.clientCode} — {c.clientName}
-                    </option>
-                  ))}
-                </select>
-              ) : newRole === 'subcontractor_portal' ? (
-                <select
-                  value={newScopeId}
-                  onChange={(e) => setNewScopeId(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-                >
-                  {workspace.subcontractors.map((s) => (
-                    <option key={s.subcontractorId} value={s.subcontractorId}>
-                      {s.vendorCode} — {s.vendorName}
-                    </option>
-                  ))}
-                </select>
-              ) : newRole === 'water_source_portal' ? (
-                <select
-                  value={newScopeId}
-                  onChange={(e) => setNewScopeId(e.target.value)}
-                  className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-                >
-                  {sources.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.code} — {s.name}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-              <ActionButton
-                type="submit"
-                disabled={isWriteBlocked}
-                loading={isLocked('provision-login')}
-                loadingLabel="Provisioning..."
-                className="w-full py-2.5 rounded font-medium text-white"
-                style={{ backgroundColor: 'var(--brand-primary)' }}
-              >
-                Provision Login
-              </ActionButton>
-            </form>
+          {/* Scoped Portal Users Governance Table */}
+          <section className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-start">
+                <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                  <Users className="w-4 h-4 text-sky-400" aria-hidden="true" />
+                  <span>{t('users.scopedTitle')} ({users.length})</span>
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">{t('users.scopedSubtitle')}</p>
+              </div>
+            </div>
+            {users.length === 0 ? (
+              <div className="p-6 text-xs text-slate-400 text-start">{t('users.emptyList')}</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-start text-xs">
+                  <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('users.col.user')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('users.col.role')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('users.col.scope')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('users.col.security')}</th>
+                      <th className="py-2.5 px-4 font-medium text-start">{t('users.col.status')}</th>
+                      <th className="py-2.5 px-4 font-medium text-end">{t('users.col.actions')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {users.map((u) => {
+                      const status: TenantUserStatus = u.status ?? (u.isActive ? 'active' : 'suspended');
+                      const canonical = (u.canonicalRole ?? u.role) as WtsPortalRole;
+                      return (
+                        <tr key={u.id} className="hover:bg-slate-800/30 align-top">
+                          <td className="py-3 px-4">
+                            <div className="text-slate-100 font-medium">{u.fullName}</div>
+                            <div className="font-mono text-[11px] text-slate-400 dir-ltr text-start">
+                              {u.email}
+                            </div>
+                            <div className="text-[10px] text-slate-500">{u.orgName}</div>
+                          </td>
+                          <td className="py-3 px-4 text-slate-200 whitespace-nowrap">
+                            {t(`role.${canonical}`)}
+                          </td>
+                          <td className="py-3 px-4 text-[11px] text-slate-300">
+                            {resolveUserScopeLabel(u, workspace)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex flex-wrap gap-1">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                  u.mfaEnabled
+                                    ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                                    : u.requireMfa
+                                      ? 'bg-amber-950/60 text-amber-300 border-amber-800/70'
+                                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                                }`}
+                              >
+                                {u.mfaEnabled
+                                  ? t('users.badge.mfaOn')
+                                  : u.requireMfa
+                                    ? t('users.badge.mfaRequired')
+                                    : t('users.badge.mfaOff')}
+                              </span>
+                              {u.mustChangePassword && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] border bg-amber-950/60 text-amber-200 border-amber-800/70">
+                                  {t('users.badge.mustChangePw')}
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-900 border border-slate-700 text-slate-400 font-mono dir-ltr">
+                                {t('users.badge.sessionVer', { ver: String(u.sessionVersion ?? 1) })}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] border ${
+                                status === 'active'
+                                  ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                                  : status === 'suspended'
+                                    ? 'bg-amber-950/60 text-amber-300 border-amber-800/70'
+                                    : 'bg-red-950/60 text-red-300 border-red-800/70'
+                              }`}
+                            >
+                              {t(`users.status.${status}`)}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-end">
+                            <div className="flex flex-wrap justify-end gap-1">
+                              {onUpdateUserRoleScope && (
+                                <button
+                                  type="button"
+                                  disabled={isWriteBlocked}
+                                  onClick={() => openEditUserModal(u)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[10px]"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  {t('users.btn.editScope')}
+                                </button>
+                              )}
+                              {status !== 'active' ? (
+                                <button
+                                  type="button"
+                                  disabled={isWriteBlocked}
+                                  onClick={() => void handleStatusAction(u, 'active')}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-700/80 text-emerald-200 hover:bg-emerald-950/50 text-[10px]"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  {t('users.btn.activate')}
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isWriteBlocked}
+                                    onClick={() => void handleStatusAction(u, 'suspended')}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-700/80 text-amber-200 hover:bg-amber-950/50 text-[10px]"
+                                  >
+                                    <ShieldOff className="w-3 h-3" />
+                                    {t('users.btn.suspend')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isWriteBlocked}
+                                    onClick={() => void handleStatusAction(u, 'deactivated')}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-800/80 text-red-200 hover:bg-red-950/50 text-[10px]"
+                                  >
+                                    <X className="w-3 h-3" />
+                                    {t('users.btn.deactivate')}
+                                  </button>
+                                </>
+                              )}
+                              {onResetUserPassword && (
+                                <button
+                                  type="button"
+                                  disabled={isWriteBlocked}
+                                  onClick={() => void handleResetPwAction(u)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-700/80 text-sky-200 hover:bg-sky-950/50 text-[10px]"
+                                >
+                                  <KeyRound className="w-3 h-3" />
+                                  {t('users.btn.resetPassword')}
+                                </button>
+                              )}
+                              {onUpdateUserMfa && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isWriteBlocked}
+                                    onClick={() => void handleMfaAction(u, u.requireMfa ? 'optional' : 'require')}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-slate-200 hover:bg-slate-800 text-[10px]"
+                                  >
+                                    <ShieldCheck className="w-3 h-3" />
+                                    {u.requireMfa ? t('users.btn.optionalMfa') : t('users.btn.requireMfa')}
+                                  </button>
+                                  {u.mfaEnabled && (
+                                    <button
+                                      type="button"
+                                      disabled={isWriteBlocked}
+                                      onClick={() => void handleMfaAction(u, 'reset')}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-700/80 text-amber-200 hover:bg-amber-950/50 text-[10px]"
+                                    >
+                                      {t('users.btn.resetMfa')}
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                              {onRevokeUserSessions && (
+                                <button
+                                  type="button"
+                                  disabled={isWriteBlocked}
+                                  onClick={() => void handleRevokeSessionsAction(u)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-800/80 text-rose-200 hover:bg-rose-950/50 text-[10px]"
+                                >
+                                  <LogOut className="w-3 h-3" />
+                                  {t('users.btn.revokeSessions')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void openUserAuditHistory(u)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 text-[10px]"
+                              >
+                                <History className="w-3 h-3" />
+                                {t('users.btn.auditHistory')}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
+
+          {/* Edit Role & Scope Modal */}
+          {editingUser && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+              <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] p-5 space-y-4 text-xs text-start">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-100">{t('users.editModalTitle')}</h4>
+                    <p className="font-mono text-[11px] text-slate-400 dir-ltr">{editingUser.email}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditingUser(null)}
+                    className="p-1 rounded text-slate-400 hover:text-slate-100"
+                    aria-label={t('common.close')}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <form onSubmit={handleSaveEditUser} className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-slate-300 font-medium">{t('users.field.fullName')}</label>
+                      <input
+                        required
+                        value={editFullName}
+                        onChange={(e) => setEditFullName(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-slate-300 font-medium">{t('users.field.orgName')}</label>
+                      <input
+                        required
+                        value={editOrgName}
+                        onChange={(e) => setEditOrgName(e.target.value)}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-slate-300 font-medium">{t('users.field.role')}</label>
+                    <select
+                      value={editRole}
+                      onChange={(e) => {
+                        setEditRole(e.target.value as WtsPortalRole);
+                        setEditScopeId('');
+                      }}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                    >
+                      {WTS_PORTAL_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {t(`role.${r}`)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {editScopeRes.required && (
+                    <div className="space-y-1">
+                      <label className="text-slate-300 font-medium">{t(editScopeRes.fieldLabelKey)}</label>
+                      <select
+                        value={editScopeId}
+                        onChange={(e) => setEditScopeId(e.target.value)}
+                        disabled={editScopeRes.options.length === 0}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 disabled:opacity-50"
+                      >
+                        {editScopeRes.options.length === 0 ? (
+                          <option value="">—</option>
+                        ) : (
+                          editScopeRes.options.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      {editScopeRes.emptyHintKey && (
+                        <p className="text-[11px] text-amber-300">{t(editScopeRes.emptyHintKey)}</p>
+                      )}
+                    </div>
+                  )}
+                  <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editRequireMfa}
+                      onChange={(e) => setEditRequireMfa(e.target.checked)}
+                      className="rounded border-slate-600 bg-[#0B1120]"
+                    />
+                    <span>{t('users.field.requireMfa')}</span>
+                  </label>
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setEditingUser(null)}
+                      className="px-3 py-1.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800"
+                    >
+                      {t('common.cancel')}
+                    </button>
+                    <ActionButton
+                      type="submit"
+                      loading={isLocked(`edit-user:${editingUser.id}`)}
+                      disabled={editScopeRes.required && editScopeRes.options.length === 0}
+                      className="px-4 py-1.5 rounded text-white font-medium"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      {t('common.save')}
+                    </ActionButton>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* User Audit History Modal */}
+          {auditModalUser && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+              <div className="w-full max-w-2xl max-h-[80vh] flex flex-col rounded-xl border border-slate-700 bg-[#0F172A] overflow-hidden text-xs text-start">
+                <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-100">{t('users.auditModalTitle')}</h4>
+                    <p className="font-mono text-[11px] text-slate-400 dir-ltr">
+                      {auditModalUser.fullName} · {auditModalUser.email}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAuditModalUser(null)}
+                    className="p-1 rounded text-slate-400 hover:text-slate-100"
+                    aria-label={t('common.close')}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-5 divide-y divide-slate-800/80">
+                  {userAuditLoading ? (
+                    <div className="py-6 text-center text-slate-400">{t('feedback.processingTitle')}</div>
+                  ) : userAuditLogs.length === 0 ? (
+                    <div className="py-6 text-center text-slate-400">{t('users.auditEmpty')}</div>
+                  ) : (
+                    userAuditLogs.map((log) => (
+                      <div key={log.id} className="py-2.5 flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-medium text-slate-100 dir-ltr">{log.action}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                log.outcome === 'allowed'
+                                  ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                                  : 'bg-red-950/60 text-red-300 border-red-800/70'
+                              }`}
+                            >
+                              {log.outcome}
+                            </span>
+                          </div>
+                          {log.reason && <div className="text-slate-400">{log.reason}</div>}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500 dir-ltr">
+                          {(log.createdAt || '').slice(0, 19).replace('T', ' ')}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

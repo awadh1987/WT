@@ -505,11 +505,14 @@ export type SubcontractorPayoutStatus = 'pending_proof' | 'verified' | 'paid';
 
 export type AuditOutcome = 'allowed' | 'denied';
 
+export type TenantUserStatus = 'active' | 'suspended' | 'deactivated';
+
 export interface TenantUser {
   id: string;
   email: string;
   fullName: string;
   role: AnyPortalRole;
+  canonicalRole?: WtsPortalRole | null;
   orgName: string;
   vendorId?: string;
   clientId?: string;
@@ -518,6 +521,16 @@ export interface TenantUser {
   beneficiaryId?: number;
   createdByUserId?: string;
   isActive: boolean;
+  status?: TenantUserStatus;
+  mustChangePassword?: boolean;
+  requireMfa?: boolean;
+  mfaEnabled?: boolean;
+  mfaEnrolledAt?: string;
+  sessionVersion?: number;
+  passwordSetAt?: string;
+  lastLoginAt?: string;
+  invitedByLinkId?: string;
+  scopeLabel?: string;
   createdAt: string;
 }
 
@@ -723,8 +736,10 @@ export interface PortalInviteLink {
   label: string;
   targetHost: string;
   inviteUrl: string;
+  queryInviteUrl?: string;
   invitePath: string;
   previewPath: string;
+  partyLabel?: string;
   inviteEmail?: string;
   emailDomain?: string;
   requireMfa?: boolean;

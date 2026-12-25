@@ -675,15 +675,11 @@ def verify_session_against_user_store(
         return dict(claims)
 
     user = tenant_db.fetch_one(
-        """
-        SELECT id, email, full_name, role, is_active,
-               vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
-        FROM users
-        WHERE id = :uid
-        """,
+        "SELECT * FROM users WHERE id = :uid",
         {"uid": sub},
     )
-    if not user or not bool(user.get("is_active")):
+    user_status = str((user or {}).get("status") or ("active" if (user or {}).get("is_active") else "suspended")).strip().lower()
+    if not user or not bool(user.get("is_active")) or user_status != "active":
         raise ServiceError(401, "Invalid or inactive user session.")
 
     token_email = str(claims.get("email") or "").strip().lower()
@@ -695,24 +691,58 @@ def verify_session_against_user_store(
     if db_canonical != token_canonical:
         raise ServiceError(403, "User role has changed; please sign in again.")
 
-    if claims.get("sv") is not None:
-        try:
+    db_user_sv = int(user.get("session_version") or 1)
+    token_sv = int(claims["sv"]) if claims.get("sv") is not None else 1
+    if db_user_sv > token_sv:
+        raise ServiceError(401, "Session has been revoked; please sign in again.")
+
+    try:
+        has_profiles = (
+            bool(
+                tenant_db.fetch_one(
+                    "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_profiles' LIMIT 1"
+                )
+            )
+            if getattr(tenant_db, "is_sqlalchemy", False)
+            else bool(
+                tenant_db.fetch_one(
+                    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'user_profiles' LIMIT 1"
+                )
+            )
+        )
+        if has_profiles:
             prof = tenant_db.fetch_one(
                 "SELECT session_version FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
                 {"uid": sub, "tid": str(tenant_id)},
             )
-            if prof and int(prof.get("session_version") or 1) > int(claims["sv"]):
+            if prof and int(prof.get("session_version") or 1) > token_sv:
                 raise ServiceError(401, "Session has been revoked; please sign in again.")
-        except ServiceError:
-            raise
-        except Exception:
-            # user_profiles table may not exist in minimal tenant schemas
-            pass
+    except ServiceError:
+        raise
+    except Exception:
+        if getattr(tenant_db, "is_sqlalchemy", False):
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
 
     enriched = dict(claims)
+    enriched["id"] = str(user.get("id") or sub)
     enriched["email"] = db_email or token_email
     enriched["full_name"] = str(user.get("full_name") or claims.get("full_name") or "")
+    enriched["org_name"] = str(user.get("org_name") or claims.get("org_name") or "")
     enriched["canonical_role"] = db_canonical
+    enriched["status"] = user_status
+    enriched["is_active"] = bool(user.get("is_active"))
+    enriched["must_change_password"] = bool(user.get("must_change_password", False))
+    enriched["mfa_enabled"] = bool(user.get("mfa_enabled", False))
+    enriched["require_mfa"] = bool(user.get("require_mfa", False))
+    enriched["session_version"] = db_user_sv
+    for scope_key in ("vendor_id", "client_id", "subcontractor_id", "source_id", "beneficiary_id"):
+        if user.get(scope_key) is not None:
+            enriched[scope_key] = (
+                int(user[scope_key]) if scope_key == "beneficiary_id" else str(user[scope_key])
+            )
     return enriched
 
 

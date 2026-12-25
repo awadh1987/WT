@@ -49,11 +49,14 @@ interface LandingPageProps {
     payload: AcceptInviteFormSubmission,
   ) => Promise<{ ok: boolean; error?: string }>;
   onInspectInvite?: (params: {
-    portalRole: InvitePortalRole;
+    portalRole?: InvitePortalRole;
     token: string;
   }) => Promise<{
     ok: boolean;
     error?: string;
+    portalRole?: InvitePortalRole;
+    partyLabel?: string;
+    expiresAt?: string;
     inviteEmail?: string;
     emailDomain?: string;
     requireMfa?: boolean;
@@ -61,7 +64,10 @@ interface LandingPageProps {
     suggestedMfaSecret?: string;
     suggestedOtpauthUri?: string;
   }>;
-  pendingInvite?: { portalRole: InvitePortalRole; token: string } | null;
+  onForgotPassword?: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onResetPassword?: (params: { token: string; newPassword: string }) => Promise<{ ok: boolean; error?: string }>;
+  pendingInvite?: { portalRole?: InvitePortalRole; token: string } | null;
+  pendingResetToken?: string | null;
   allowDemoBypass?: boolean;
   strictAuth?: boolean;
   onOpenVendorRegistration?: (initialTab?: 'login' | 'register') => void;
@@ -80,7 +86,10 @@ export function LandingPage({
   onVendorLogin,
   onAcceptInvite,
   onInspectInvite,
+  onForgotPassword,
+  onResetPassword,
   pendingInvite,
+  pendingResetToken,
   allowDemoBypass = false,
   strictAuth = true,
   onOpenVendorRegistration,
@@ -96,12 +105,24 @@ export function LandingPage({
   const [selectedPortal, setSelectedPortal] = useState<WtsPortalRole>(
     pendingInvite?.portalRole ?? 'vendor_admin',
   );
-  const [authTab, setAuthTab] = useState<'login' | 'invite'>(pendingInvite ? 'invite' : 'login');
+  const [authTab, setAuthTab] = useState<'login' | 'invite' | 'forgot'>(
+    pendingInvite ? 'invite' : pendingResetToken ? 'forgot' : 'login',
+  );
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginMfaCode, setLoginMfaCode] = useState('');
   const [loginSubmitting, setLoginSubmitting] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+
+  // Forgot & Reset Password State
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotSubmitting, setForgotSubmitting] = useState(false);
+  const [forgotMessage, setForgotMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [resetToken, setResetToken] = useState(pendingResetToken ?? '');
+  const [resetNewPw, setResetNewPw] = useState('');
+  const [resetConfirmPw, setResetConfirmPw] = useState('');
+  const [resetSubmitting, setResetSubmitting] = useState(false);
+  const [resetMessage, setResetMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Vendor-Issued Invite Acceptance + First-Login Password / MFA Setup State
   const [inviteToken, setInviteToken] = useState(pendingInvite?.token ?? '');
@@ -111,36 +132,133 @@ export function LandingPage({
   const [inviteEnableMfa, setInviteEnableMfa] = useState(false);
   const [inviteRequireMfa, setInviteRequireMfa] = useState(false);
   const [inviteMfaSecret, setInviteMfaSecret] = useState('');
+  const [inviteOtpauthUri, setInviteOtpauthUri] = useState('');
   const [inviteMfaCode, setInviteMfaCode] = useState('');
   const [inviteBoundDomain, setInviteBoundDomain] = useState<string | undefined>(undefined);
   const [inviteBoundEmail, setInviteBoundEmail] = useState<string | undefined>(undefined);
+  const [invitePreview, setInvitePreview] = useState<{
+    portalRole: InvitePortalRole;
+    label?: string;
+    partyLabel?: string;
+    expiresAt?: string;
+    requireMfa?: boolean;
+  } | null>(null);
+  const [inviteInspecting, setInviteInspecting] = useState(false);
   const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
+  async function runInspectInvite(tokenVal: string, portalRoleHint?: InvitePortalRole) {
+    if (!onInspectInvite || !tokenVal.trim()) return;
+    setInviteInspecting(true);
+    setInviteError(null);
+    try {
+      const res = await onInspectInvite({ portalRole: portalRoleHint, token: tokenVal.trim() });
+      if (res.ok) {
+        const resolvedRole = res.portalRole ?? portalRoleHint;
+        if (resolvedRole) {
+          setSelectedPortal(resolvedRole);
+        }
+        if (res.inviteEmail) {
+          setInviteEmail(res.inviteEmail);
+          setInviteBoundEmail(res.inviteEmail);
+        }
+        if (res.emailDomain) setInviteBoundDomain(res.emailDomain);
+        if (res.requireMfa) {
+          setInviteRequireMfa(true);
+          setInviteEnableMfa(true);
+        }
+        if (res.suggestedMfaSecret) setInviteMfaSecret(res.suggestedMfaSecret);
+        if (res.suggestedOtpauthUri) setInviteOtpauthUri(res.suggestedOtpauthUri);
+        if (resolvedRole) {
+          setInvitePreview({
+            portalRole: resolvedRole,
+            label: res.label,
+            partyLabel: res.partyLabel,
+            expiresAt: res.expiresAt,
+            requireMfa: res.requireMfa,
+          });
+        }
+      } else if (res.error) {
+        setInvitePreview(null);
+        setInviteError(res.error);
+      }
+    } finally {
+      setInviteInspecting(false);
+    }
+  }
+
   useEffect(() => {
     if (!pendingInvite) return;
-    setSelectedPortal(pendingInvite.portalRole);
+    if (pendingInvite.portalRole) {
+      setSelectedPortal(pendingInvite.portalRole);
+    }
     setAuthTab('invite');
     setInviteToken(pendingInvite.token);
-    if (onInspectInvite) {
-      void onInspectInvite(pendingInvite).then((res) => {
-        if (res.ok) {
-          if (res.inviteEmail) {
-            setInviteEmail(res.inviteEmail);
-            setInviteBoundEmail(res.inviteEmail);
-          }
-          if (res.emailDomain) setInviteBoundDomain(res.emailDomain);
-          if (res.requireMfa) {
-            setInviteRequireMfa(true);
-            setInviteEnableMfa(true);
-          }
-          if (res.suggestedMfaSecret) setInviteMfaSecret(res.suggestedMfaSecret);
-        } else if (res.error) {
-          setInviteError(res.error);
-        }
-      });
+    void runInspectInvite(pendingInvite.token, pendingInvite.portalRole);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingInvite]);
+
+  useEffect(() => {
+    if (!pendingResetToken) return;
+    setAuthTab('forgot');
+    setResetToken(pendingResetToken);
+  }, [pendingResetToken]);
+
+  async function handleForgotRequestSubmit(e: FormEvent) {
+    e.preventDefault();
+    setForgotMessage(null);
+    const clean = forgotEmail.trim().toLowerCase();
+    if (!clean || !clean.includes('@')) {
+      setForgotMessage({ kind: 'err', text: t('vendorLogin.errorRequired') });
+      return;
     }
-  }, [pendingInvite, onInspectInvite]);
+    if (!onForgotPassword) return;
+    setForgotSubmitting(true);
+    try {
+      const res = await onForgotPassword(clean);
+      if (res.ok) {
+        setForgotMessage({
+          kind: 'ok',
+          text: res.message || t('auth.forgotSubtitle'),
+        });
+      } else {
+        setForgotMessage({ kind: 'err', text: res.error ?? t('feedback.error') });
+      }
+    } finally {
+      setForgotSubmitting(false);
+    }
+  }
+
+  async function handleConfirmResetSubmit(e: FormEvent) {
+    e.preventDefault();
+    setResetMessage(null);
+    if (!resetToken.trim() || !resetNewPw) {
+      setResetMessage({ kind: 'err', text: t('vendorLogin.errorRequired') });
+      return;
+    }
+    if (resetNewPw !== resetConfirmPw) {
+      setResetMessage({
+        kind: 'err',
+        text: dir === 'rtl' ? 'تأكيد كلمة المرور غير متطابق.' : 'Password confirmation does not match.',
+      });
+      return;
+    }
+    if (!onResetPassword) return;
+    setResetSubmitting(true);
+    try {
+      const res = await onResetPassword({ token: resetToken.trim(), newPassword: resetNewPw });
+      if (res.ok) {
+        setResetToken('');
+        setResetNewPw('');
+        setResetConfirmPw('');
+        setResetMessage({ kind: 'ok', text: t('auth.resetSuccess') });
+      } else {
+        setResetMessage({ kind: 'err', text: res.error ?? t('feedback.error') });
+      }
+    } finally {
+      setResetSubmitting(false);
+    }
+  }
 
   function focusVendorLoginForm(portal?: WtsPortalRole) {
     if (portal) {
@@ -722,7 +840,112 @@ export function LandingPage({
                 {t('vendorLogin.securityNotice', { host: tenantSubdomain })}
               </p>
 
-              {authTab === 'login' || selectedPortal === 'vendor_admin' ? (
+              {authTab === 'forgot' ? (
+                <div className="space-y-4 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-100">{t('auth.forgotTitle')}</h3>
+                    <button
+                      type="button"
+                      onClick={() => setAuthTab('login')}
+                      className="text-xs text-sky-400 hover:text-sky-300 underline underline-offset-4"
+                    >
+                      {t('auth.backToSignIn')}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-400">{t('auth.forgotSubtitle')}</p>
+                  <form onSubmit={handleForgotRequestSubmit} noValidate className="space-y-3">
+                    <input
+                      id="forgot-password-email"
+                      type="email"
+                      dir="ltr"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder={t('vendorLogin.emailPlaceholder', { host: tenantSubdomain })}
+                      className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 text-start"
+                    />
+                    {forgotMessage && (
+                      <p
+                        role={forgotMessage.kind === 'err' ? 'alert' : 'status'}
+                        className={`text-xs rounded-md px-3 py-2 border ${
+                          forgotMessage.kind === 'ok'
+                            ? 'bg-emerald-950/50 border-emerald-800/70 text-emerald-200'
+                            : 'bg-red-950/50 border-red-900/70 text-red-300'
+                        }`}
+                      >
+                        {forgotMessage.text}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={forgotSubmitting}
+                      className="px-4 py-2 text-xs font-medium text-white rounded-md disabled:opacity-60"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      {t('auth.forgotSubmit')}
+                    </button>
+                  </form>
+
+                  <form
+                    onSubmit={handleConfirmResetSubmit}
+                    noValidate
+                    className="space-y-3 border-t border-slate-800 pt-4"
+                  >
+                    <h4 className="text-xs font-semibold text-slate-200">{t('auth.forgotConfirmTitle')}</h4>
+                    <input
+                      id="reset-password-token"
+                      type="text"
+                      dir="ltr"
+                      required
+                      value={resetToken}
+                      onChange={(e) => setResetToken(e.target.value)}
+                      placeholder={t('auth.resetTokenPlaceholder')}
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 text-start"
+                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <input
+                        id="reset-password-new"
+                        type="password"
+                        dir="ltr"
+                        required
+                        value={resetNewPw}
+                        onChange={(e) => setResetNewPw(e.target.value)}
+                        placeholder={t('auth.newPasswordLabel')}
+                        className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 text-start"
+                      />
+                      <input
+                        id="reset-password-confirm"
+                        type="password"
+                        dir="ltr"
+                        required
+                        value={resetConfirmPw}
+                        onChange={(e) => setResetConfirmPw(e.target.value)}
+                        placeholder={t('auth.confirmPasswordLabel')}
+                        className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 text-start"
+                      />
+                    </div>
+                    {resetMessage && (
+                      <p
+                        role={resetMessage.kind === 'err' ? 'alert' : 'status'}
+                        className={`text-xs rounded-md px-3 py-2 border ${
+                          resetMessage.kind === 'ok'
+                            ? 'bg-emerald-950/50 border-emerald-800/70 text-emerald-200'
+                            : 'bg-red-950/50 border-red-900/70 text-red-300'
+                        }`}
+                      >
+                        {resetMessage.text}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={resetSubmitting}
+                      className="px-4 py-2 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-md disabled:opacity-60"
+                    >
+                      {t('auth.resetSubmit')}
+                    </button>
+                  </form>
+                </div>
+              ) : authTab === 'login' || (selectedPortal === 'vendor_admin' && !invitePreview) ? (
                 <form onSubmit={handleVendorSignInSubmit} noValidate className="space-y-4 pt-1">
                   <div className="space-y-1.5">
                     <label
@@ -817,33 +1040,93 @@ export function LandingPage({
                       <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
                     </button>
 
-                    {allowDemoBypass && !strictAuth && (
-                      <button
-                        type="button"
-                        onClick={() => onEnterPortal(selectedPortal)}
-                        className="text-xs text-slate-400 hover:text-slate-200 underline underline-offset-4"
-                      >
-                        {t('vendorLogin.devPreviewBypass')}
-                      </button>
-                    )}
+                    <div className="flex items-center gap-3">
+                      {onForgotPassword && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotEmail(loginEmail);
+                            setAuthTab('forgot');
+                          }}
+                          className="text-xs text-sky-400 hover:text-sky-300 underline underline-offset-4"
+                        >
+                          {t('auth.forgotLink')}
+                        </button>
+                      )}
+                      {allowDemoBypass && !strictAuth && (
+                        <button
+                          type="button"
+                          onClick={() => onEnterPortal(selectedPortal)}
+                          className="text-xs text-slate-400 hover:text-slate-200 underline underline-offset-4"
+                        >
+                          {t('vendorLogin.devPreviewBypass')}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </form>
               ) : (
                 <form onSubmit={handleAcceptInviteSubmit} noValidate className="space-y-3.5 pt-1">
+                  {invitePreview && (
+                    <div className="rounded-md border border-emerald-800/70 bg-emerald-950/35 p-3 space-y-1 text-xs">
+                      <div className="font-semibold text-emerald-200">{t('auth.invitePreviewTitle')}</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-slate-200">
+                        <div>
+                          <span className="text-slate-400">{t('auth.invitePreviewPortal')}: </span>
+                          <span className="font-medium">{t(`role.${invitePreview.portalRole}`)}</span>
+                        </div>
+                        {invitePreview.partyLabel && (
+                          <div>
+                            <span className="text-slate-400">{t('auth.invitePreviewParty')}: </span>
+                            <span className="font-medium">{invitePreview.partyLabel}</span>
+                          </div>
+                        )}
+                        {invitePreview.expiresAt && (
+                          <div className="dir-ltr text-start">
+                            <span className="text-slate-400">{t('auth.invitePreviewExpires')}: </span>
+                            <span className="font-mono">{invitePreview.expiresAt.slice(0, 16).replace('T', ' ')} UTC</span>
+                          </div>
+                        )}
+                      </div>
+                      {invitePreview.requireMfa && (
+                        <div className="text-[11px] text-amber-300 pt-0.5">
+                          {t('auth.invitePreviewMfaRequired')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="space-y-1">
                     <label htmlFor="invite-accept-token" className="block text-xs font-medium text-slate-300">
                       {t('portalSelector.inviteTokenLabel')}
                     </label>
-                    <input
-                      id="invite-accept-token"
-                      type="text"
-                      dir="ltr"
-                      required
-                      value={inviteToken}
-                      onChange={(e) => setInviteToken(e.target.value)}
-                      placeholder={t('portalSelector.inviteTokenPlaceholder')}
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
-                    />
+                    <div className="flex gap-2">
+                      <input
+                        id="invite-accept-token"
+                        type="text"
+                        dir="ltr"
+                        required
+                        value={inviteToken}
+                        onChange={(e) => setInviteToken(e.target.value)}
+                        placeholder={t('portalSelector.inviteTokenPlaceholder')}
+                        className="flex-1 px-3 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                      />
+                      {onInspectInvite && (
+                        <button
+                          type="button"
+                          disabled={inviteInspecting || !inviteToken.trim()}
+                          onClick={() =>
+                            void runInspectInvite(
+                              inviteToken,
+                              selectedPortal === 'vendor_admin' ? undefined : selectedPortal,
+                            )
+                          }
+                          className="px-3 py-2 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 whitespace-nowrap disabled:opacity-50"
+                        >
+                          {inviteInspecting ? t('auth.inviteInspecting') : t('auth.inviteInspectBtn')}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -914,36 +1197,46 @@ export function LandingPage({
                     </label>
 
                     {(inviteEnableMfa || inviteRequireMfa) && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                        <div className="space-y-1">
-                          <label htmlFor="invite-mfa-secret" className="block text-[11px] text-slate-400">
-                            {t('portalSelector.mfaSecretLabel')}
-                          </label>
-                          <input
-                            id="invite-mfa-secret"
-                            type="text"
-                            dir="ltr"
-                            value={inviteMfaSecret}
-                            onChange={(e) => setInviteMfaSecret(e.target.value.toUpperCase())}
-                            placeholder="BASE32SECRET..."
-                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-sky-300"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label htmlFor="invite-mfa-code" className="block text-[11px] text-slate-400">
-                            {t('portalSelector.mfaCodeLabel')}
-                          </label>
-                          <input
-                            id="invite-mfa-code"
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={6}
-                            dir="ltr"
-                            value={inviteMfaCode}
-                            onChange={(e) => setInviteMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                            placeholder={t('portalSelector.mfaCodePlaceholder')}
-                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-slate-100 tabular-nums"
-                          />
+                      <div className="space-y-2 pt-1">
+                        {inviteOtpauthUri && (
+                          <div className="rounded bg-slate-900/90 border border-slate-700 p-2 text-[11px] space-y-1">
+                            <div className="text-slate-400">{t('auth.mfaScanHint')}</div>
+                            <code className="block font-mono text-[10px] text-sky-300 break-all dir-ltr">
+                              {inviteOtpauthUri}
+                            </code>
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <label htmlFor="invite-mfa-secret" className="block text-[11px] text-slate-400">
+                              {t('portalSelector.mfaSecretLabel')}
+                            </label>
+                            <input
+                              id="invite-mfa-secret"
+                              type="text"
+                              dir="ltr"
+                              value={inviteMfaSecret}
+                              onChange={(e) => setInviteMfaSecret(e.target.value.toUpperCase())}
+                              placeholder="BASE32SECRET..."
+                              className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-sky-300"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor="invite-mfa-code" className="block text-[11px] text-slate-400">
+                              {t('portalSelector.mfaCodeLabel')}
+                            </label>
+                            <input
+                              id="invite-mfa-code"
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={6}
+                              dir="ltr"
+                              value={inviteMfaCode}
+                              onChange={(e) => setInviteMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                              placeholder={t('portalSelector.mfaCodePlaceholder')}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-slate-100 tabular-nums"
+                            />
+                          </div>
                         </div>
                       </div>
                     )}

@@ -143,6 +143,16 @@ def _as_bool(val: Any) -> bool:
 # 1. Access Audit Logging & Denial Helpers
 # ---------------------------------------------------------------------------
 
+def _safe_uuid_for_pg(value: Any) -> Optional[str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except Exception:
+        return None
+
+
 def log_access_audit(
     tenant_db: DBAdapter,
     *,
@@ -158,13 +168,19 @@ def log_access_audit(
     metadata: Optional[Mapping[str, Any]] = None,
 ) -> str:
     log_id = str(uuid.uuid4())
-    actor_user_id = str(actor["sub"]) if actor and actor.get("sub") else None
+    raw_sub = str(actor["sub"]) if actor and actor.get("sub") else None
+    actor_user_id = _safe_uuid_for_pg(raw_sub) if tenant_db.is_sqlalchemy else raw_sub
     actor_role = _actor_role(actor) if actor else "anonymous"
     safe_outcome = "denied" if outcome == "denied" else "allowed"
     meta = dict(metadata or {})
+    if raw_sub and actor_user_id is None:
+        meta.setdefault("actor_subject", raw_sub)
     req_id = get_current_request_id()
     if req_id and "request_id" not in meta:
         meta["request_id"] = req_id
+    safe_tid = _safe_uuid_for_pg(tenant_id) if tenant_db.is_sqlalchemy else str(tenant_id)
+    if tenant_db.is_sqlalchemy and not safe_tid:
+        safe_tid = str(uuid.uuid5(uuid.NAMESPACE_DNS, str(tenant_id or "wts")))
     tenant_db.execute(
         """
         INSERT INTO access_audit_logs (
@@ -178,7 +194,7 @@ def log_access_audit(
         """,
         {
             "id": log_id,
-            "tenant_id": str(tenant_id),
+            "tenant_id": safe_tid,
             "actor_user_id": actor_user_id,
             "actor_role": actor_role or "unknown",
             "action": action[:120],
@@ -510,7 +526,14 @@ def project_settlement_for_role(entry: Mapping[str, Any], role: str) -> dict[str
     raise ServiceError(403, "Access denied.")
 
 
-def project_user_safe(user: Mapping[str, Any]) -> dict[str, Any]:
+def project_user_safe(
+    user: Mapping[str, Any],
+    *,
+    scope_label: Optional[str] = None,
+) -> dict[str, Any]:
+    is_active = _as_bool(user.get("is_active", True))
+    raw_status = str(user.get("status") or "").strip().lower()
+    status = raw_status if raw_status in ("active", "suspended", "deactivated") else ("active" if is_active else "suspended")
     return {
         "id": str(user["id"]),
         "email": user.get("email"),
@@ -518,14 +541,24 @@ def project_user_safe(user: Mapping[str, Any]) -> dict[str, Any]:
         "role": user.get("role"),
         "canonical_role": normalize_role(str(user.get("role") or "")),
         "org_name": user.get("org_name"),
-        "vendor_id": user.get("vendor_id"),
-        "client_id": user.get("client_id"),
-        "subcontractor_id": user.get("subcontractor_id"),
-        "source_id": user.get("source_id"),
-        "beneficiary_id": user.get("beneficiary_id"),
-        "created_by_user_id": user.get("created_by_user_id"),
-        "is_active": _as_bool(user.get("is_active", True)),
-        "created_at": user.get("created_at"),
+        "vendor_id": str(user["vendor_id"]) if user.get("vendor_id") else None,
+        "client_id": str(user["client_id"]) if user.get("client_id") else None,
+        "subcontractor_id": str(user["subcontractor_id"]) if user.get("subcontractor_id") else None,
+        "source_id": str(user["source_id"]) if user.get("source_id") else None,
+        "beneficiary_id": int(user["beneficiary_id"]) if user.get("beneficiary_id") is not None else None,
+        "created_by_user_id": str(user["created_by_user_id"]) if user.get("created_by_user_id") else None,
+        "is_active": is_active,
+        "status": status,
+        "must_change_password": _as_bool(user.get("must_change_password", False)),
+        "require_mfa": _as_bool(user.get("require_mfa", False)),
+        "mfa_enabled": _as_bool(user.get("mfa_enabled", False)),
+        "mfa_enrolled_at": str(user["mfa_enrolled_at"]) if user.get("mfa_enrolled_at") else None,
+        "session_version": int(user.get("session_version") or 1),
+        "password_set_at": str(user["password_set_at"]) if user.get("password_set_at") else None,
+        "last_login_at": str(user["last_login_at"]) if user.get("last_login_at") else None,
+        "invited_by_link_id": str(user["invited_by_link_id"]) if user.get("invited_by_link_id") else None,
+        "scope_label": scope_label,
+        "created_at": str(user["created_at"]) if user.get("created_at") else None,
     }
 
 
@@ -587,6 +620,130 @@ def calculate_chlorination_dosage(
 # 4. Hierarchical User Provisioning
 # ---------------------------------------------------------------------------
 
+def _generate_temporary_password(length: int = 16) -> str:
+    import secrets as _sec
+    import string as _str
+
+    upper = _sec.choice("ABCDEFGHJKLMNPQRSTUVWXYZ")
+    lower = _sec.choice("abcdefghijkmnopqrstuvwxyz")
+    digit = _sec.choice("23456789")
+    symbol = _sec.choice("!@#$%&*?")
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*?"
+    rest = [_sec.choice(alphabet) for _ in range(max(8, length - 4))]
+    chars = [upper, lower, digit, symbol, *rest]
+    _sec.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def _resolve_scope_label(tenant_db: DBAdapter, row: Mapping[str, Any]) -> str:
+    canonical = normalize_role(str(row.get("role") or row.get("portal_role") or ""))
+    try:
+        if canonical == "vendor_admin":
+            return "Prime Vendor Control Plane"
+        if canonical == "client_portal" and row.get("client_id"):
+            c = tenant_db.fetch_one(
+                "SELECT client_code, client_name FROM clients WHERE client_id = :cid",
+                {"cid": str(row["client_id"])},
+            )
+            if c:
+                return f"{c.get('client_code', '')} — {c.get('client_name', '')}".strip(" —")
+        if canonical == "subcontractor_portal" and row.get("subcontractor_id"):
+            s = tenant_db.fetch_one(
+                "SELECT vendor_code, vendor_name FROM subcontractors WHERE subcontractor_id = :sid",
+                {"sid": str(row["subcontractor_id"])},
+            )
+            if s:
+                return f"{s.get('vendor_code', '')} — {s.get('vendor_name', '')}".strip(" —")
+        if canonical == "water_source_portal" and row.get("source_id"):
+            ws = tenant_db.fetch_one(
+                "SELECT code, name FROM water_sources WHERE id = :id",
+                {"id": str(row["source_id"])},
+            )
+            if ws:
+                return f"{ws.get('code', '')} — {ws.get('name', '')}".strip(" —")
+        if canonical == "beneficiary_portal" and row.get("beneficiary_id") is not None:
+            hf = tenant_db.fetch_one(
+                "SELECT facility_code, name, governorate FROM health_facilities WHERE id = :id",
+                {"id": int(row["beneficiary_id"])},
+            )
+            if hf:
+                prefix = f"{hf['facility_code']} — " if hf.get("facility_code") else ""
+                gov = f" ({hf['governorate']})" if hf.get("governorate") else ""
+                return f"{prefix}{hf.get('name', '')}{gov}"
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+    for key in ("client_id", "subcontractor_id", "source_id", "beneficiary_id", "vendor_id"):
+        if row.get(key) not in (None, ""):
+            return str(row[key])
+    return "Tenant Scope"
+
+
+def _sync_profile_session_version(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    user_id: str,
+    session_version: int,
+    password_hash: Optional[str] = None,
+) -> None:
+    try:
+        prof = tenant_db.fetch_one(
+            "SELECT user_id FROM user_profiles WHERE user_id = :uid AND tenant_id = :tid",
+            {"uid": str(user_id), "tid": str(tenant_id)},
+        )
+        if prof:
+            if password_hash is not None:
+                tenant_db.execute(
+                    "UPDATE user_profiles SET session_version = :sv, password_hash = :pw, updated_at = :now WHERE user_id = :uid AND tenant_id = :tid",
+                    {"sv": int(session_version), "pw": password_hash, "now": _now_iso(), "uid": str(user_id), "tid": str(tenant_id)},
+                )
+            else:
+                tenant_db.execute(
+                    "UPDATE user_profiles SET session_version = :sv, updated_at = :now WHERE user_id = :uid AND tenant_id = :tid",
+                    {"sv": int(session_version), "now": _now_iso(), "uid": str(user_id), "tid": str(tenant_id)},
+                )
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+
+
+def _assert_can_manage_target_user(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    target_user: Mapping[str, Any],
+    action: str,
+) -> None:
+    actor_role = _actor_role(actor)
+    if actor_role == "vendor_admin":
+        return
+    if actor_role == "client_portal":
+        actor_client = str(actor.get("client_id") or "").strip()
+        target_client = str(target_user.get("client_id") or "").strip()
+        target_role = normalize_role(str(target_user.get("role") or ""))
+        if (
+            actor_client
+            and target_client == actor_client
+            and target_role in {"client_portal", "beneficiary_portal"}
+        ):
+            return
+    _deny(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action=action,
+        resource_type="user",
+        resource_id=str(target_user.get("id") or ""),
+        reason=f"Role '{actor_role}' is not permitted to perform '{action}' on target user.",
+    )
+
+
 def create_portal_user(
     tenant_db: DBAdapter,
     *,
@@ -594,17 +751,31 @@ def create_portal_user(
     actor: Mapping[str, Any],
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
     target_role = str(payload.get("role", "")).strip()
     canonical_target = normalize_role(target_role)
     email = str(payload.get("email", "")).strip().lower()
     full_name = str(payload.get("full_name", "")).strip()
     org_name = str(payload.get("org_name", "")).strip()
-    password = str(payload.get("password", ""))
-    target_client_id = payload.get("client_id")
-    target_sub_id = payload.get("subcontractor_id")
-    target_source_id = payload.get("source_id")
+    generate_temp = bool(payload.get("generate_temp_password", False))
+    raw_password = str(payload.get("password") or "")
+    temporary_password: Optional[str] = None
+    if generate_temp or not raw_password.strip():
+        temporary_password = _generate_temporary_password()
+        raw_password = temporary_password
+    must_change_password = bool(
+        payload.get("must_change_password")
+        if payload.get("must_change_password") is not None
+        else bool(temporary_password)
+    )
+    require_mfa = bool(payload.get("require_mfa", False))
+    target_client_id = str(payload.get("client_id") or "").strip() or None
+    target_sub_id = str(payload.get("subcontractor_id") or "").strip() or None
+    target_source_id = str(payload.get("source_id") or "").strip() or None
     target_ben_id = payload.get("beneficiary_id")
-    target_vendor_id = payload.get("vendor_id")
+    if target_ben_id in ("", None):
+        target_ben_id = None
+    target_vendor_id = str(payload.get("vendor_id") or "").strip() or None
 
     if canonical_target not in CANONICAL_PORTAL_ROLES:
         raise ServiceError(400, f"Invalid role '{target_role}'.")
@@ -627,7 +798,7 @@ def create_portal_user(
                 resource_id=str(target_ben_id),
                 reason="beneficiary_id does not belong to specified client_id.",
             )
-        target_client_id = target_client_id or fac.get("client_id")
+        target_client_id = target_client_id or (str(fac["client_id"]) if fac.get("client_id") else None)
 
     if not can_provision_role(actor, canonical_target, target_client_id=str(target_client_id) if target_client_id else None):
         _deny(
@@ -643,7 +814,7 @@ def create_portal_user(
     if not email or "@" not in email or not full_name or not org_name:
         raise ServiceError(400, "Valid email, full_name, and org_name are required.")
     try:
-        pw_hash = hash_password_scrypt(password)
+        pw_hash = hash_password_scrypt(raw_password)
     except ValueError as exc:
         raise ServiceError(400, str(exc))
 
@@ -652,17 +823,21 @@ def create_portal_user(
         raise ServiceError(409, "A user with this email already exists.")
 
     uid = str(uuid.uuid4())
+    now_iso = _now_iso()
+    created_by = _safe_uuid_for_pg(actor.get("sub")) if tenant_db.is_sqlalchemy else (str(actor.get("sub")) if actor.get("sub") else None)
     tenant_db.execute(
         """
         INSERT INTO users (
             id, email, password_hash, full_name, role, org_name,
             vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
-            created_by_user_id, is_active
+            created_by_user_id, is_active, status, must_change_password,
+            require_mfa, session_version, password_set_at, updated_at
         )
         VALUES (
             :id, :email, :password_hash, :full_name, :role, :org_name,
             :vendor_id, :client_id, :subcontractor_id, :source_id, :beneficiary_id,
-            :created_by_user_id, TRUE
+            :created_by_user_id, TRUE, 'active', :must_change_password,
+            :require_mfa, 1, :password_set_at, :updated_at
         )
         """,
         {
@@ -677,7 +852,11 @@ def create_portal_user(
             "subcontractor_id": str(target_sub_id) if target_sub_id else None,
             "source_id": str(target_source_id) if target_source_id else None,
             "beneficiary_id": int(target_ben_id) if target_ben_id is not None else None,
-            "created_by_user_id": str(actor.get("sub")) if actor.get("sub") else None,
+            "created_by_user_id": created_by,
+            "must_change_password": bool(must_change_password),
+            "require_mfa": bool(require_mfa),
+            "password_set_at": now_iso,
+            "updated_at": now_iso,
         },
     )
     tenant_db.commit()
@@ -690,10 +869,22 @@ def create_portal_user(
         resource_id=uid,
         target_role=canonical_target,
         outcome="allowed",
-        metadata={"client_id": target_client_id, "beneficiary_id": target_ben_id},
+        reason=f"Created {canonical_target} user '{email}' (must_change_password={must_change_password}, require_mfa={require_mfa}).",
+        metadata={
+            "email": email,
+            "client_id": target_client_id,
+            "subcontractor_id": target_sub_id,
+            "source_id": target_source_id,
+            "beneficiary_id": target_ben_id,
+            "must_change_password": must_change_password,
+            "require_mfa": require_mfa,
+        },
     )
     created = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": uid}) or {}
-    return project_user_safe(created)
+    projected = project_user_safe(created, scope_label=_resolve_scope_label(tenant_db, created))
+    if temporary_password is not None:
+        projected["temporary_password"] = temporary_password
+    return projected
 
 
 def list_portal_users(
@@ -702,10 +893,11 @@ def list_portal_users(
     tenant_id: str,
     actor: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
     role = _actor_role(actor)
     if role == "vendor_admin":
         rows = tenant_db.fetch_all("SELECT * FROM users ORDER BY created_at DESC")
-        return [project_user_safe(r) for r in rows]
+        return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
     if role == "client_portal":
         client_id = str(actor.get("client_id") or "").strip()
         if not client_id:
@@ -718,7 +910,7 @@ def list_portal_users(
             """,
             {"cid": client_id},
         )
-        return [project_user_safe(r) for r in rows]
+        return [project_user_safe(r, scope_label=_resolve_scope_label(tenant_db, r)) for r in rows]
     _deny(
         tenant_db,
         tenant_id=tenant_id,
@@ -728,6 +920,535 @@ def list_portal_users(
         reason=f"Role '{role}' cannot list tenant users.",
     )
     return []
+
+
+def update_portal_user_role_scope(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.role_scope_updated"
+    )
+
+    next_role = normalize_role(str(payload.get("role") or target.get("role") or ""))
+    if next_role not in CANONICAL_PORTAL_ROLES:
+        raise ServiceError(400, f"Invalid role '{next_role}'.")
+
+    next_full_name = str(payload.get("full_name") or target.get("full_name") or "").strip()
+    next_org_name = str(payload.get("org_name") or target.get("org_name") or "").strip()
+    next_client_id = (
+        str(payload["client_id"]).strip() or None
+        if "client_id" in payload
+        else (str(target["client_id"]) if target.get("client_id") else None)
+    )
+    next_sub_id = (
+        str(payload["subcontractor_id"]).strip() or None
+        if "subcontractor_id" in payload
+        else (str(target["subcontractor_id"]) if target.get("subcontractor_id") else None)
+    )
+    next_source_id = (
+        str(payload["source_id"]).strip() or None
+        if "source_id" in payload
+        else (str(target["source_id"]) if target.get("source_id") else None)
+    )
+    next_ben_id = (
+        (int(payload["beneficiary_id"]) if payload["beneficiary_id"] not in (None, "") else None)
+        if "beneficiary_id" in payload
+        else (int(target["beneficiary_id"]) if target.get("beneficiary_id") is not None else None)
+    )
+
+    # Clear unrelated scopes when switching role
+    if next_role == "vendor_admin":
+        next_client_id = next_sub_id = next_source_id = None
+        next_ben_id = None
+    elif next_role == "client_portal":
+        next_sub_id = next_source_id = None
+        next_ben_id = None
+    elif next_role == "subcontractor_portal":
+        next_client_id = next_source_id = None
+        next_ben_id = None
+    elif next_role == "water_source_portal":
+        next_client_id = next_sub_id = None
+        next_ben_id = None
+    elif next_role == "beneficiary_portal":
+        next_sub_id = next_source_id = None
+        if next_ben_id is not None:
+            fac = tenant_db.fetch_one(
+                "SELECT id, client_id FROM health_facilities WHERE id = :id",
+                {"id": next_ben_id},
+            )
+            if not fac:
+                raise ServiceError(404, "Beneficiary facility not found.")
+            if fac.get("client_id"):
+                next_client_id = str(fac["client_id"])
+
+    if not can_provision_role(actor, next_role, target_client_id=next_client_id):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="user.role_scope_updated",
+            resource_type="user",
+            resource_id=user_id,
+            target_role=next_role,
+            reason=f"Role '{_actor_role(actor)}' cannot assign role '{next_role}' with requested scope.",
+        )
+
+    old_role = normalize_role(str(target.get("role") or ""))
+    scope_changed = (
+        old_role != next_role
+        or str(target.get("client_id") or "") != str(next_client_id or "")
+        or str(target.get("subcontractor_id") or "") != str(next_sub_id or "")
+        or str(target.get("source_id") or "") != str(next_source_id or "")
+        or str(target.get("beneficiary_id") or "") != str(next_ben_id or "")
+    )
+    next_sv = int(target.get("session_version") or 1) + (1 if scope_changed else 0)
+    next_require_mfa = (
+        bool(payload["require_mfa"])
+        if payload.get("require_mfa") is not None
+        else _as_bool(target.get("require_mfa", False))
+    )
+    now_iso = _now_iso()
+
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET full_name = :full_name,
+            org_name = :org_name,
+            role = :role,
+            client_id = :client_id,
+            subcontractor_id = :subcontractor_id,
+            source_id = :source_id,
+            beneficiary_id = :beneficiary_id,
+            require_mfa = :require_mfa,
+            session_version = :sv,
+            updated_at = :now
+        WHERE id = :id
+        """,
+        {
+            "full_name": next_full_name or str(target.get("full_name") or ""),
+            "org_name": next_org_name or str(target.get("org_name") or ""),
+            "role": next_role,
+            "client_id": next_client_id,
+            "subcontractor_id": next_sub_id,
+            "source_id": next_source_id,
+            "beneficiary_id": next_ben_id,
+            "require_mfa": bool(next_require_mfa),
+            "sv": next_sv,
+            "now": now_iso,
+            "id": user_id,
+        },
+    )
+    if scope_changed:
+        _sync_profile_session_version(tenant_db, tenant_id=tenant_id, user_id=user_id, session_version=next_sv)
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.role_scope_updated",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=next_role,
+        outcome="allowed",
+        reason=f"Updated role/scope ({old_role} -> {next_role}); sessions_revoked={scope_changed}.",
+        metadata={
+            "previous_role": old_role,
+            "new_role": next_role,
+            "client_id": next_client_id,
+            "subcontractor_id": next_sub_id,
+            "source_id": next_source_id,
+            "beneficiary_id": next_ben_id,
+            "session_version": next_sv,
+        },
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id}) or {}
+    return project_user_safe(updated, scope_label=_resolve_scope_label(tenant_db, updated))
+
+
+def update_portal_user_status(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+    status: str,
+    reason: Optional[str] = None,
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    clean_status = str(status or "").strip().lower()
+    if clean_status not in ("active", "suspended", "deactivated"):
+        raise ServiceError(400, "Status must be 'active', 'suspended', or 'deactivated'.")
+
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.status_changed"
+    )
+    if str(actor.get("sub") or "") == str(user_id) and clean_status != "active":
+        raise ServiceError(400, "You cannot suspend or deactivate your own active administrator account.")
+
+    is_active = clean_status == "active"
+    next_sv = int(target.get("session_version") or 1) + (0 if is_active else 1)
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET status = :status, is_active = :is_active, session_version = :sv, updated_at = :now
+        WHERE id = :id
+        """,
+        {"status": clean_status, "is_active": bool(is_active), "sv": next_sv, "now": now_iso, "id": user_id},
+    )
+    if not is_active:
+        _sync_profile_session_version(tenant_db, tenant_id=tenant_id, user_id=user_id, session_version=next_sv)
+    tenant_db.commit()
+
+    action_name = {
+        "active": "user.activated",
+        "suspended": "user.suspended",
+        "deactivated": "user.deactivated",
+    }[clean_status]
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action=action_name,
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(target.get("role") or "")),
+        outcome="allowed",
+        reason=reason or f"User status changed to '{clean_status}'.",
+        metadata={"status": clean_status, "session_version": next_sv},
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id}) or {}
+    return project_user_safe(updated, scope_label=_resolve_scope_label(tenant_db, updated))
+
+
+def admin_reset_portal_user_password(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+    new_password: Optional[str] = None,
+    must_change_password: bool = True,
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.password_reset"
+    )
+
+    temp_pw = str(new_password).strip() if new_password and str(new_password).strip() else _generate_temporary_password()
+    _validate_strong_password(temp_pw)
+    pw_hash = hash_password_scrypt(temp_pw)
+    next_sv = int(target.get("session_version") or 1) + 1
+    now_iso = _now_iso()
+
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET password_hash = :pw, must_change_password = :mcp, password_set_at = :now,
+            session_version = :sv, updated_at = :now
+        WHERE id = :id
+        """,
+        {"pw": pw_hash, "mcp": bool(must_change_password), "now": now_iso, "sv": next_sv, "id": user_id},
+    )
+    _sync_profile_session_version(
+        tenant_db, tenant_id=tenant_id, user_id=user_id, session_version=next_sv, password_hash=pw_hash
+    )
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.password_reset",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(target.get("role") or "")),
+        outcome="allowed",
+        reason=f"Administrator reset password (must_change_password={must_change_password}); sessions revoked.",
+        metadata={"must_change_password": must_change_password, "session_version": next_sv},
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id}) or {}
+    return {
+        "ok": True,
+        "temporary_password": temp_pw,
+        "must_change_password": bool(must_change_password),
+        "session_version": next_sv,
+        "user": project_user_safe(updated, scope_label=_resolve_scope_label(tenant_db, updated)),
+    }
+
+
+def admin_update_portal_user_mfa(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+    action: str,
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    clean_action = str(action or "").strip().lower()
+    if clean_action not in ("require", "optional", "reset"):
+        raise ServiceError(400, "MFA governance action must be 'require', 'optional', or 'reset'.")
+
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.mfa_updated"
+    )
+
+    now_iso = _now_iso()
+    next_sv = int(target.get("session_version") or 1)
+    if clean_action == "require":
+        tenant_db.execute(
+            "UPDATE users SET require_mfa = TRUE, updated_at = :now WHERE id = :id",
+            {"now": now_iso, "id": user_id},
+        )
+        reason = "Enforced MFA policy for user account."
+    elif clean_action == "optional":
+        tenant_db.execute(
+            "UPDATE users SET require_mfa = FALSE, updated_at = :now WHERE id = :id",
+            {"now": now_iso, "id": user_id},
+        )
+        reason = "Set MFA policy to optional for user account."
+    else:
+        next_sv += 1
+        tenant_db.execute(
+            """
+            UPDATE users
+            SET mfa_enabled = FALSE, mfa_secret = NULL, mfa_enrolled_at = NULL,
+                session_version = :sv, updated_at = :now
+            WHERE id = :id
+            """,
+            {"sv": next_sv, "now": now_iso, "id": user_id},
+        )
+        _sync_profile_session_version(tenant_db, tenant_id=tenant_id, user_id=user_id, session_version=next_sv)
+        reason = "Reset user TOTP MFA enrollment and revoked active sessions."
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.mfa_updated",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(target.get("role") or "")),
+        outcome="allowed",
+        reason=reason,
+        metadata={"mfa_action": clean_action, "session_version": next_sv},
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id}) or {}
+    return project_user_safe(updated, scope_label=_resolve_scope_label(tenant_db, updated))
+
+
+def admin_revoke_portal_user_sessions(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+    reason: Optional[str] = None,
+) -> dict[str, Any]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.sessions_revoked"
+    )
+
+    next_sv = int(target.get("session_version") or 1) + 1
+    now_iso = _now_iso()
+    tenant_db.execute(
+        "UPDATE users SET session_version = :sv, updated_at = :now WHERE id = :id",
+        {"sv": next_sv, "now": now_iso, "id": user_id},
+    )
+    _sync_profile_session_version(tenant_db, tenant_id=tenant_id, user_id=user_id, session_version=next_sv)
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="user.sessions_revoked",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(target.get("role") or "")),
+        outcome="allowed",
+        reason=reason or f"All active sessions revoked (session_version -> {next_sv}).",
+        metadata={"session_version": next_sv},
+    )
+    updated = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id}) or {}
+    return {
+        "ok": True,
+        "session_version": next_sv,
+        "user": project_user_safe(updated, scope_label=_resolve_scope_label(tenant_db, updated)),
+    }
+
+
+def list_portal_user_audit_logs(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    user_id: str,
+) -> list[dict[str, Any]]:
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    target = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not target:
+        raise ServiceError(404, "User not found.")
+    _assert_can_manage_target_user(
+        tenant_db, tenant_id=tenant_id, actor=actor, target_user=target, action="user.audit_read"
+    )
+    safe_tid = _safe_uuid_for_pg(tenant_id) if tenant_db.is_sqlalchemy else str(tenant_id)
+    uid_param = _safe_uuid_for_pg(user_id) if tenant_db.is_sqlalchemy else str(user_id)
+    rows = tenant_db.fetch_all(
+        """
+        SELECT * FROM access_audit_logs
+        WHERE tenant_id = :tid AND (resource_id = :uid_str OR actor_user_id = :uid_val)
+        ORDER BY created_at DESC
+        LIMIT 200
+        """,
+        {"tid": safe_tid, "uid_str": str(user_id), "uid_val": uid_param},
+    )
+    return [dict(r) for r in rows]
+
+
+def setup_user_totp_mfa(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    host: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    from auth import build_totp_uri, generate_totp_secret
+
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    user_id = str(actor.get("sub") or "").strip()
+    user = tenant_db.fetch_one("SELECT id, email, mfa_enabled FROM users WHERE id = :id", {"id": user_id})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+    secret = generate_totp_secret()
+    uri = build_totp_uri(secret=secret, email=str(user["email"]), issuer=f"WTS ERP ({host})")
+    return {
+        "secret": secret,
+        "otpauth_uri": uri,
+        "mfa_enabled": _as_bool(user.get("mfa_enabled", False)),
+    }
+
+
+def verify_user_totp_mfa(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    secret: str,
+    code: str,
+) -> dict[str, Any]:
+    from auth import verify_totp_code
+
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    user_id = str(actor.get("sub") or "").strip()
+    user = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+    cleaned_secret = re.sub(r"[\s-]+", "", str(secret or "").strip().upper())
+    if not cleaned_secret or not verify_totp_code(cleaned_secret, code):
+        log_access_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="auth.mfa_enrolled",
+            resource_type="user",
+            resource_id=user_id,
+            outcome="denied",
+            reason="Invalid 6-digit TOTP code during MFA enrollment.",
+        )
+        raise ServiceError(400, "Invalid 6-digit MFA verification code.")
+
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET mfa_enabled = TRUE, mfa_secret = :secret, mfa_enrolled_at = :now, updated_at = :now
+        WHERE id = :id
+        """,
+        {"secret": cleaned_secret, "now": now_iso, "id": user_id},
+    )
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="auth.mfa_enrolled",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(user.get("role") or "")),
+        outcome="allowed",
+        reason="User enrolled TOTP MFA authenticator.",
+    )
+    return {"ok": True, "mfa_enabled": True, "mfa_enrolled_at": now_iso}
+
+
+def disable_user_totp_mfa(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+    current_password: str,
+) -> dict[str, Any]:
+    from tenant_provisioner import verify_password_scrypt
+
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
+    user_id = str(actor.get("sub") or "").strip()
+    user = tenant_db.fetch_one("SELECT * FROM users WHERE id = :id", {"id": user_id})
+    if not user:
+        raise ServiceError(404, "User account not found.")
+    if _as_bool(user.get("require_mfa", False)):
+        raise ServiceError(403, "MFA is enforced by your workspace administrator and cannot be disabled.")
+    stored_hash = str(user.get("password_hash") or "")
+    if not verify_password_scrypt(current_password or "", stored_hash):
+        raise ServiceError(403, "Current password is incorrect.")
+
+    now_iso = _now_iso()
+    tenant_db.execute(
+        """
+        UPDATE users
+        SET mfa_enabled = FALSE, mfa_secret = NULL, mfa_enrolled_at = NULL, updated_at = :now
+        WHERE id = :id
+        """,
+        {"now": now_iso, "id": user_id},
+    )
+    tenant_db.commit()
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="auth.mfa_disabled",
+        resource_type="user",
+        resource_id=user_id,
+        target_role=normalize_role(str(user.get("role") or "")),
+        outcome="allowed",
+        reason="User disabled TOTP MFA authenticator.",
+    )
+    return {"ok": True, "mfa_enabled": False}
 
 
 # ---------------------------------------------------------------------------
@@ -2548,14 +3269,20 @@ def update_capa_incident(
 # ---------------------------------------------------------------------------
 
 def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
-    """Idempotently add Phase 1 MFA/user and portal invite columns on existing live DBs."""
+    """Idempotently add MFA, governance, session_version, and portal invite columns on existing live DBs."""
     if tenant_db.is_sqlalchemy:
         pg_statements = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enrolled_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set_at TIMESTAMPTZ",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_link_id UUID",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(24) NOT NULL DEFAULT 'active'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INT NOT NULL DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS email_domain VARCHAR(120)",
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS resend_count INT NOT NULL DEFAULT 0",
@@ -2570,8 +3297,14 @@ def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
         "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN mfa_secret TEXT",
         "ALTER TABLE users ADD COLUMN mfa_enrolled_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN password_set_at TIMESTAMPTZ",
         "ALTER TABLE users ADD COLUMN invited_by_link_id UUID",
+        "ALTER TABLE users ADD COLUMN status VARCHAR(24) NOT NULL DEFAULT 'active'",
+        "ALTER TABLE users ADD COLUMN session_version INT NOT NULL DEFAULT 1",
+        "ALTER TABLE users ADD COLUMN last_login_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN updated_at TIMESTAMPTZ",
         "ALTER TABLE portal_invite_links ADD COLUMN email_domain VARCHAR(120)",
         "ALTER TABLE portal_invite_links ADD COLUMN require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE portal_invite_links ADD COLUMN resend_count INT NOT NULL DEFAULT 0",
@@ -2774,16 +3507,16 @@ def create_portal_invite_link(
             "target_host": target_host,
             "invite_email": invite_email,
             "email_domain": email_domain,
-            "require_mfa": 1 if require_mfa else 0,
+            "require_mfa": bool(require_mfa),
             "last_sent_at": now_iso,
             "client_id": client_id,
             "subcontractor_id": subcontractor_id,
             "source_id": source_id,
             "beneficiary_id": beneficiary_id,
-            "single_use": 1 if single_use else 0,
+            "single_use": bool(single_use),
             "max_uses": max_uses,
             "expires_at": expires_iso,
-            "created_by_user_id": str(actor["sub"]) if actor.get("sub") else None,
+            "created_by_user_id": _safe_uuid_for_pg(actor.get("sub")) if tenant_db.is_sqlalchemy else (str(actor["sub"]) if actor.get("sub") else None),
             "created_by_role": actor_role,
             "created_at": now_iso,
         },
@@ -2809,12 +3542,16 @@ def create_portal_invite_link(
         },
     )
 
+    from auth import ROOT_DOMAIN
+
     row = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": invite_id}) or {}
     projected = _project_invite_safe(row)
     # Return raw token & URL ONCE at issuance time only
     projected["invite_token"] = raw_token
     projected["invite_path"] = f"/invite/{portal_role}/{raw_token}"
     projected["invite_url"] = f"https://{target_host}/invite/{portal_role}/{raw_token}"
+    projected["query_invite_url"] = f"https://{tenant_slug}.{ROOT_DOMAIN}/?invite={raw_token}"
+    projected["party_label"] = _resolve_scope_label(tenant_db, row)
     return projected
 
 
@@ -2853,7 +3590,12 @@ def list_portal_invite_links(
             resource_type="portal_invite_links",
             reason=f"Role '{actor_role}' is not permitted to view portal invite links.",
         )
-    return [_project_invite_safe(r) for r in rows]
+    out = []
+    for r in rows:
+        item = _project_invite_safe(r)
+        item["party_label"] = _resolve_scope_label(tenant_db, r)
+        out.append(item)
+    return out
 
 
 def revoke_portal_invite_link(
@@ -2993,7 +3735,10 @@ def redeem_portal_invite_link(
             status_code=403,
         )
 
-    if str(claims.get("portal_role")) != requested_role:
+    claim_role = normalize_role(str(claims.get("portal_role") or ""))
+    if not requested_role:
+        requested_role = claim_role
+    if claim_role != requested_role:
         _deny(
             tenant_db,
             tenant_id=tenant_id,
@@ -3267,11 +4012,15 @@ def resend_portal_invite_link(
         metadata={"expires_at": expires_iso, "resend_count": next_resend_count},
     )
 
+    from auth import ROOT_DOMAIN
+
     updated = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": str(row["id"])}) or {}
     projected = _project_invite_safe(updated)
     projected["invite_token"] = raw_token
     projected["invite_path"] = f"/invite/{portal_role}/{raw_token}"
     projected["invite_url"] = f"https://{target_host}/invite/{portal_role}/{raw_token}"
+    projected["query_invite_url"] = f"https://{tenant_slug}.{ROOT_DOMAIN}/?invite={raw_token}"
+    projected["party_label"] = _resolve_scope_label(tenant_db, updated)
     return projected
 
 
@@ -3280,7 +4029,7 @@ def _validate_invite_row_for_use(
     *,
     tenant_id: str,
     incoming_host: str,
-    portal_role: str,
+    portal_role: Optional[str],
     raw_token: str,
 ) -> tuple[dict[str, Any], str, str]:
     from auth import (
@@ -3292,7 +4041,7 @@ def _validate_invite_row_for_use(
     )
 
     anon_actor = {"sub": None, "role": "anonymous", "canonical_role": "anonymous"}
-    requested_role = normalize_role(portal_role)
+    requested_role = normalize_role(portal_role) if portal_role and str(portal_role).strip() else ""
     clean_host = normalize_host(incoming_host)
 
     if classify_host(clean_host) == "rejected":
@@ -3333,7 +4082,10 @@ def _validate_invite_row_for_use(
             status_code=403,
         )
 
-    if str(claims.get("portal_role")) != requested_role:
+    claim_role = normalize_role(str(claims.get("portal_role") or ""))
+    if not requested_role:
+        requested_role = claim_role
+    if claim_role != requested_role:
         _deny(
             tenant_db,
             tenant_id=tenant_id,
@@ -3433,7 +4185,7 @@ def inspect_portal_invite_link(
     *,
     tenant_id: str,
     incoming_host: str,
-    portal_role: str,
+    portal_role: Optional[str],
     raw_token: str,
 ) -> dict[str, Any]:
     """Read-only invite check for rendering the first-login registration + MFA setup UI."""
@@ -3449,10 +4201,14 @@ def inspect_portal_invite_link(
     )
     suggested_secret = generate_totp_secret()
     email_hint = str(row.get("invite_email") or f"user@{row.get('email_domain') or clean_host}")
+    party_label = _resolve_scope_label(tenant_db, row)
+    safe_invite = _project_invite_safe(row)
+    safe_invite["party_label"] = party_label
     return {
         "valid": True,
-        "invite": _project_invite_safe(row),
+        "invite": safe_invite,
         "portal_role": requested_role,
+        "party_label": party_label,
         "bound_host": clean_host,
         "suggested_mfa_secret": suggested_secret,
         "suggested_otpauth_uri": build_totp_uri(
@@ -3469,7 +4225,7 @@ def accept_portal_invite_and_register(
     tenant_id: str,
     tenant_slug: str,
     incoming_host: str,
-    portal_role: str,
+    portal_role: Optional[str],
     raw_token: str,
     full_name: str,
     email: str,
@@ -3594,14 +4350,18 @@ def accept_portal_invite_and_register(
         INSERT INTO users (
             id, email, password_hash, full_name, role, org_name,
             client_id, subcontractor_id, source_id, beneficiary_id,
-            created_by_user_id, mfa_enabled, mfa_secret, password_set_at,
-            invited_by_link_id, is_active, created_at
+            created_by_user_id, mfa_enabled, mfa_secret, mfa_enrolled_at,
+            require_mfa, must_change_password, password_set_at,
+            invited_by_link_id, status, session_version, is_active,
+            updated_at, created_at
         )
         VALUES (
             :id, :email, :pw_hash, :full_name, :role, :org_name,
             :client_id, :subcontractor_id, :source_id, :beneficiary_id,
-            :created_by, :mfa_enabled, :mfa_secret, :pw_set_at,
-            :invite_id, TRUE, :created_at
+            :created_by, :mfa_enabled, :mfa_secret, :mfa_enrolled_at,
+            :require_mfa, FALSE, :pw_set_at,
+            :invite_id, 'active', 1, TRUE,
+            :updated_at, :created_at
         )
         """,
         {
@@ -3616,10 +4376,13 @@ def accept_portal_invite_and_register(
             "source_id": row.get("source_id"),
             "beneficiary_id": row.get("beneficiary_id"),
             "created_by": row.get("created_by_user_id"),
-            "mfa_enabled": 1 if wants_mfa else 0,
+            "mfa_enabled": bool(wants_mfa),
             "mfa_secret": final_mfa_secret,
+            "mfa_enrolled_at": now_iso if wants_mfa else None,
+            "require_mfa": bool(require_mfa),
             "pw_set_at": now_iso,
             "invite_id": str(row["id"]),
+            "updated_at": now_iso,
             "created_at": now_iso,
         },
     )
@@ -3637,6 +4400,7 @@ def accept_portal_invite_and_register(
         subcontractor_id=str(row["subcontractor_id"]) if row.get("subcontractor_id") else None,
         source_id=str(row["source_id"]) if row.get("source_id") else None,
         beneficiary_id=str(row["beneficiary_id"]) if row.get("beneficiary_id") is not None else None,
+        session_version=1,
     )
 
     log_access_audit(

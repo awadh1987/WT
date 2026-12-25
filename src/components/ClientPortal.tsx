@@ -62,14 +62,26 @@ interface ClientPortalProps {
     beneficiaryId: number;
     fullName: string;
     email: string;
-  }) => { ok: boolean; error?: string };
+    generateTempPassword?: boolean;
+    mustChangePassword?: boolean;
+  }) =>
+    | { ok: boolean; temporaryPassword?: string; error?: string }
+    | Promise<{ ok: boolean; temporaryPassword?: string; error?: string }>;
   onToggleGreenLight: (tripId: string) => { ok: boolean; error?: string };
-  onCreateInvite?: (payload: CreateInviteFormPayload) => {
-    ok: boolean;
-    invite?: PortalInviteLink;
-    error?: string;
-  };
-  onRevokeInvite?: (inviteId: string) => { ok: boolean; error?: string };
+  onCreateInvite?: (payload: CreateInviteFormPayload) =>
+    | {
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }
+    | Promise<{
+        ok: boolean;
+        invite?: PortalInviteLink;
+        error?: string;
+      }>;
+  onRevokeInvite?: (inviteId: string) =>
+    | { ok: boolean; error?: string }
+    | Promise<{ ok: boolean; error?: string }>;
   onResendInvite?: (inviteId: string, ttlHours?: number) =>
     | { ok: boolean; invite?: PortalInviteLink; error?: string }
     | Promise<{ ok: boolean; invite?: PortalInviteLink; error?: string }>;
@@ -104,6 +116,7 @@ export function ClientPortal({
   const [benFullName, setBenFullName] = useState('');
   const [benEmail, setBenEmail] = useState('');
   const [benFacilityId, setBenFacilityId] = useState<string>('');
+  const [issuedTempPassword, setIssuedTempPassword] = useState<{ email: string; password: string } | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const myContracts = useMemo(
@@ -174,31 +187,46 @@ export function ClientPortal({
     );
   }
 
-  function handleProvisionBeneficiary(e: FormEvent) {
+  async function handleProvisionBeneficiary(e: FormEvent) {
     e.preventDefault();
     if (!client) return;
     setFeedback(null);
+    setIssuedTempPassword(null);
     if (isWriteBlocked) {
-      setFeedback({ kind: 'err', text: 'Write actions are blocked while subscription is suspended.' });
+      setFeedback({ kind: 'err', text: t('users.feedback.writeBlocked') });
       return;
     }
     const targetFacId = Number(benFacilityId || myFacilities[0]?.id || 0);
-    const res = onCreateBeneficiaryUser({
-      clientId: client.clientId,
-      beneficiaryId: targetFacId,
-      fullName: benFullName.trim(),
-      email: benEmail.trim().toLowerCase(),
-    });
+    if (!targetFacId) {
+      setFeedback({ kind: 'err', text: t('clientPortal.noFacilitiesHint') });
+      return;
+    }
+    const cleanEmail = benEmail.trim().toLowerCase();
+    const res = await Promise.resolve(
+      onCreateBeneficiaryUser({
+        clientId: client.clientId,
+        beneficiaryId: targetFacId,
+        fullName: benFullName.trim(),
+        email: cleanEmail,
+        generateTempPassword: true,
+        mustChangePassword: true,
+      }),
+    );
     if (res.ok) {
       setBenFullName('');
       setBenEmail('');
-      setShowAddBenUser(false);
+      if (res.temporaryPassword) {
+        setIssuedTempPassword({ email: cleanEmail, password: res.temporaryPassword });
+      }
       setFeedback({
         kind: 'ok',
-        text: 'Beneficiary portal login provisioned and scoped strictly to your client account.',
+        text: t('users.feedback.created', {
+          role: t('role.beneficiary_portal'),
+          email: cleanEmail,
+        }),
       });
     } else {
-      setFeedback({ kind: 'err', text: res.error ?? 'Failed to provision beneficiary user.' });
+      setFeedback({ kind: 'err', text: res.error ?? t('feedback.error') });
     }
   }
 
@@ -300,53 +328,72 @@ export function ClientPortal({
       {/* Beneficiary Provisioning Panel */}
       {showAddBenUser && (
         <section className="rounded-lg border border-slate-700 bg-[#0F172A] p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between text-start">
             <div>
               <h3 className="text-sm font-semibold text-slate-100">
-                Provision Beneficiary Portal Login
+                {t('clientPortal.provisionBeneficiaryTitle')}
               </h3>
               <p className="text-xs text-slate-400">
-                Strictly scoped to facilities under {client.clientCode}. Cross-client provisioning is blocked.
+                {t('clientPortal.provisionBeneficiarySubtitle', { code: client.clientCode })}
               </p>
             </div>
           </div>
-          <form onSubmit={handleProvisionBeneficiary} className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
-            <select
-              value={benFacilityId || String(myFacilities[0]?.id ?? '')}
-              onChange={(e) => setBenFacilityId(e.target.value)}
-              className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-            >
-              {myFacilities.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.facilityCode} — {f.name}
-                </option>
-              ))}
-            </select>
-            <input
-              required
-              placeholder="Focal Point Full Name"
-              value={benFullName}
-              onChange={(e) => setBenFullName(e.target.value)}
-              className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-            />
-            <input
-              type="email"
-              required
-              placeholder="facility.focal@example.org"
-              value={benEmail}
-              onChange={(e) => setBenEmail(e.target.value)}
-              className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
-            />
-            <button
-              type="submit"
-              disabled={isWriteBlocked}
-              className="py-2 px-4 rounded font-medium text-white inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
-              style={{ backgroundColor: 'var(--brand-primary)' }}
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              Create Login
-            </button>
-          </form>
+          {myFacilities.length === 0 ? (
+            <p className="text-xs text-amber-200 bg-amber-950/40 border border-amber-800/70 rounded px-3 py-2 text-start">
+              {t('clientPortal.noFacilitiesHint')}
+            </p>
+          ) : (
+            <form onSubmit={handleProvisionBeneficiary} className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <select
+                value={benFacilityId || String(myFacilities[0]?.id ?? '')}
+                onChange={(e) => setBenFacilityId(e.target.value)}
+                className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+              >
+                {myFacilities.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.facilityCode ? `${f.facilityCode} — ` : ''}{f.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                required
+                placeholder={t('users.field.fullNamePlaceholder')}
+                value={benFullName}
+                onChange={(e) => setBenFullName(e.target.value)}
+                className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+              />
+              <input
+                type="email"
+                dir="ltr"
+                required
+                placeholder={t('users.field.emailPlaceholder')}
+                value={benEmail}
+                onChange={(e) => setBenEmail(e.target.value)}
+                className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 text-start"
+              />
+              <button
+                type="submit"
+                disabled={isWriteBlocked}
+                className="py-2 px-4 rounded font-medium text-white inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                style={{ backgroundColor: 'var(--brand-primary)' }}
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                {t('clientPortal.createLoginBtn')}
+              </button>
+            </form>
+          )}
+
+          {issuedTempPassword && (
+            <div className="rounded-md border border-emerald-700/70 bg-emerald-950/40 p-3 space-y-1.5 text-xs text-start">
+              <div className="font-semibold text-emerald-200">{t('users.tempPasswordBannerTitle')}</div>
+              <p className="text-emerald-300/90">
+                {t('users.tempPasswordBannerDesc', { email: issuedTempPassword.email })}
+              </p>
+              <code className="inline-block px-2.5 py-1 rounded bg-slate-950 border border-emerald-800/70 font-mono text-emerald-200 dir-ltr">
+                {issuedTempPassword.password}
+              </code>
+            </div>
+          )}
 
           <div className="divide-y divide-slate-800/80 text-xs">
             {myBeneficiaryLogins.map((u) => {
@@ -355,11 +402,13 @@ export function ClientPortal({
                 <div key={u.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="font-medium text-slate-100">{u.fullName}</span>{' '}
-                    <span className="font-mono text-slate-400">({u.email})</span>
+                    <span className="font-mono text-slate-400 dir-ltr">({u.email})</span>
                   </div>
                   <div className="text-slate-400">
-                    {fac?.name ?? `Facility #${u.beneficiaryId}`} ·{' '}
-                    <span className="text-emerald-300">{u.isActive ? 'Active' : 'Disabled'}</span>
+                    {fac?.name ?? `#${u.beneficiaryId}`} ·{' '}
+                    <span className={u.isActive ? 'text-emerald-300' : 'text-amber-300'}>
+                      {u.isActive ? t('users.status.active') : t('users.status.suspended')}
+                    </span>
                   </div>
                 </div>
               );

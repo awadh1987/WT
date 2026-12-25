@@ -593,6 +593,7 @@ def login(
             password=payload.password,
             mfa_code=payload.mfa_code,
             selected_portal=payload.selected_portal,
+            ip_address=client_ip,
         )
     except ServiceError as exc:
         if exc.status_code == 401:
@@ -614,7 +615,33 @@ def login(
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    try:
+        tenant = getattr(request.state, "tenant", None)
+        tenant_db = getattr(request.state, "tenant_db", None)
+        if tenant and tenant_db:
+            actor = authenticate_request_context(
+                method="GET",
+                headers=request.headers,
+                cookies=request.cookies,
+                incoming_host=request.state.host,
+                tenant=tenant,
+                tenant_db=tenant_db,
+            )
+            wts.log_access_audit(
+                tenant_db,
+                tenant_id=str(tenant["id"]),
+                actor=actor,
+                action="auth.logout",
+                resource_type="user",
+                resource_id=str(actor.get("sub") or ""),
+                target_role=normalize_role(str(actor.get("canonical_role") or actor.get("role") or "")),
+                outcome="allowed",
+                reason="Signed out cleanly.",
+                ip_address=_extract_client_ip(request),
+            )
+    except Exception:
+        pass
     response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=True, httponly=True)
     return {"logged_out": True}
 
@@ -622,6 +649,187 @@ def logout(response: Response):
 @app.get("/api/auth/me")
 def me(actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES))):
     return {"user": actor}
+
+
+class AuthChangePasswordPayload(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+    new_password: str = Field(..., min_length=1, max_length=200)
+    sign_out_other_devices: bool = True
+
+
+class AuthForgotPasswordPayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+
+
+class AuthResetPasswordPayload(BaseModel):
+    token: str = Field(..., min_length=8, max_length=256)
+    new_password: str = Field(..., min_length=1, max_length=200)
+
+
+class AuthMfaVerifyPayload(BaseModel):
+    secret: str = Field(..., min_length=8, max_length=128)
+    code: str = Field(..., min_length=6, max_length=16)
+
+
+class AuthMfaDisablePayload(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+
+
+def _reissue_session_cookie_after_rotation(
+    *,
+    response: Response,
+    actor: dict[str, Any],
+    tenant: dict[str, Any],
+    host: str,
+    session_version: int,
+) -> str:
+    from auth import create_host_bound_token
+
+    new_token = create_host_bound_token(
+        user_id=str(actor.get("sub") or actor.get("id") or ""),
+        email=str(actor.get("email") or ""),
+        full_name=str(actor.get("full_name") or ""),
+        role=str(actor.get("role") or actor.get("canonical_role") or ""),
+        tenant_id=str(tenant["id"]),
+        tenant_slug=str(tenant["slug"]),
+        host=host,
+        vendor_id=actor.get("vendor_id"),
+        client_id=actor.get("client_id"),
+        subcontractor_id=actor.get("subcontractor_id"),
+        source_id=actor.get("source_id"),
+        beneficiary_id=actor.get("beneficiary_id"),
+        session_version=int(session_version),
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=new_token,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
+    )
+    return new_token
+
+
+@app.post("/api/auth/change-password")
+def auth_change_password(
+    payload: AuthChangePasswordPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    res = media_svc.change_own_password(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        current_password=payload.current_password,
+        new_password=payload.new_password,
+        sign_out_other_devices=payload.sign_out_other_devices,
+    )
+    new_token = _reissue_session_cookie_after_rotation(
+        response=response,
+        actor=actor,
+        tenant=tenant,
+        host=request.state.host,
+        session_version=int(res["session_version"]),
+    )
+    return {**res, "access_token": new_token, "token_type": "bearer"}
+
+
+@app.post("/api/auth/forgot-password")
+def auth_forgot_password(
+    payload: AuthForgotPasswordPayload,
+    request: Request,
+):
+    tenant, tenant_db = require_tenant_context(request)
+    client_ip = _extract_client_ip(request)
+    clean_email = payload.email.strip().lower()
+    known_user_id: Optional[str] = None
+    try:
+        user_row = tenant_db.fetch_one(
+            "SELECT id FROM users WHERE lower(email) = :email AND is_active = TRUE",
+            {"email": clean_email},
+        )
+        if user_row and user_row.get("id"):
+            known_user_id = str(user_row["id"])
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        known_user_id = None
+
+    res = media_svc.request_password_reset(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        host=request.state.host,
+        email=clean_email,
+        known_user_id=known_user_id,
+        rate_limit_key=f"{client_ip}:{clean_email}",
+    )
+    return {"ok": True, "message": res["message"]}
+
+
+@app.post("/api/auth/reset-password")
+def auth_reset_password(
+    payload: AuthResetPasswordPayload,
+    request: Request,
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return media_svc.confirm_password_reset(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        host=request.state.host,
+        raw_token=payload.token,
+        new_password=payload.new_password,
+    )
+
+
+@app.post("/api/auth/mfa/setup")
+def auth_mfa_setup(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.setup_user_totp_mfa(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        host=request.state.host,
+        actor=actor,
+    )
+
+
+@app.post("/api/auth/mfa/verify")
+def auth_mfa_verify(
+    payload: AuthMfaVerifyPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.verify_user_totp_mfa(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        secret=payload.secret,
+        code=payload.code,
+    )
+
+
+@app.post("/api/auth/mfa/disable")
+def auth_mfa_disable(
+    payload: AuthMfaDisablePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.disable_user_totp_mfa(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        current_password=payload.current_password,
+    )
 
 
 @app.get("/api/tenant/announcements")
@@ -1649,12 +1857,44 @@ class PortalUserCreatePayload(BaseModel):
     full_name: str
     role: str
     org_name: str
-    password: str = Field(..., min_length=8)
+    password: Optional[str] = Field(default=None, min_length=8)
+    generate_temp_password: bool = False
+    must_change_password: Optional[bool] = None
+    require_mfa: bool = False
     vendor_id: Optional[str] = None
     client_id: Optional[str] = None
     subcontractor_id: Optional[str] = None
     source_id: Optional[str] = None
     beneficiary_id: Optional[int] = None
+
+
+class PortalUserUpdatePayload(BaseModel):
+    full_name: Optional[str] = Field(default=None, max_length=150)
+    org_name: Optional[str] = Field(default=None, max_length=255)
+    role: Optional[str] = Field(default=None, max_length=48)
+    client_id: Optional[str] = None
+    subcontractor_id: Optional[str] = None
+    source_id: Optional[str] = None
+    beneficiary_id: Optional[int] = None
+    require_mfa: Optional[bool] = None
+
+
+class PortalUserStatusPayload(BaseModel):
+    status: str = Field(..., max_length=24)
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
+class PortalUserResetPasswordPayload(BaseModel):
+    new_password: Optional[str] = Field(default=None, min_length=12, max_length=128)
+    must_change_password: bool = True
+
+
+class PortalUserMfaActionPayload(BaseModel):
+    action: str = Field(..., max_length=24)
+
+
+class PortalUserRevokeSessionsPayload(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=300)
 
 
 class WaterSourceCreatePayload(BaseModel):
@@ -1858,6 +2098,116 @@ def portal_list_users(
 ):
     tenant, tenant_db = require_tenant_context(request)
     return {"users": wts.list_portal_users(tenant_db, tenant_id=str(tenant["id"]), actor=actor)}
+
+
+@app.patch("/api/users/{user_id}")
+def portal_update_user_role_scope(
+    user_id: str,
+    payload: PortalUserUpdatePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "user": wts.update_portal_user_role_scope(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            user_id=user_id,
+            payload=payload.model_dump(exclude_unset=True),
+        )
+    }
+
+
+@app.patch("/api/users/{user_id}/status")
+def portal_update_user_status(
+    user_id: str,
+    payload: PortalUserStatusPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "user": wts.update_portal_user_status(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            user_id=user_id,
+            status=payload.status,
+            reason=payload.reason,
+        )
+    }
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def portal_reset_user_password(
+    user_id: str,
+    request: Request,
+    payload: Optional[PortalUserResetPasswordPayload] = None,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.admin_reset_portal_user_password(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        user_id=user_id,
+        new_password=payload.new_password if payload else None,
+        must_change_password=payload.must_change_password if payload else True,
+    )
+
+
+@app.post("/api/users/{user_id}/mfa")
+def portal_update_user_mfa(
+    user_id: str,
+    payload: PortalUserMfaActionPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "user": wts.admin_update_portal_user_mfa(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            user_id=user_id,
+            action=payload.action,
+        )
+    }
+
+
+@app.post("/api/users/{user_id}/revoke-sessions")
+def portal_revoke_user_sessions(
+    user_id: str,
+    request: Request,
+    payload: Optional[PortalUserRevokeSessionsPayload] = None,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.admin_revoke_portal_user_sessions(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        user_id=user_id,
+        reason=payload.reason if payload else None,
+    )
+
+
+@app.get("/api/users/{user_id}/audit-logs")
+def portal_user_audit_logs(
+    user_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return {
+        "logs": wts.list_portal_user_audit_logs(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            user_id=user_id,
+        )
+    }
 
 
 @app.get("/api/audit-logs")
@@ -2354,12 +2704,12 @@ class PortalInviteResendPayload(BaseModel):
 
 
 class PortalInviteRedeemPayload(BaseModel):
-    portal_role: str
+    portal_role: Optional[str] = None
     token: str
 
 
 class PortalInviteAcceptPayload(BaseModel):
-    portal_role: str
+    portal_role: Optional[str] = None
     token: str
     full_name: str = Field(min_length=2, max_length=150)
     email: str = Field(min_length=5, max_length=255)
@@ -2529,7 +2879,7 @@ def portal_redeem_invite(
             tenant_id=str(tenant["id"]),
             tenant_slug=str(tenant["slug"]),
             incoming_host=request.state.host,
-            portal_role=payload.portal_role,
+            portal_role=payload.portal_role or "",
             raw_token=payload.token,
         ),
     )
@@ -4188,10 +4538,11 @@ def update_my_profile(
 def change_my_password(
     payload: PasswordChangePayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
-    return media_svc.change_own_password(
+    res = media_svc.change_own_password(
         tenant_db,
         tenant_id=str(tenant["id"]),
         actor=actor,
@@ -4199,6 +4550,14 @@ def change_my_password(
         new_password=payload.new_password,
         sign_out_other_devices=payload.sign_out_other_devices,
     )
+    new_token = _reissue_session_cookie_after_rotation(
+        response=response,
+        actor=actor,
+        tenant=tenant,
+        host=request.state.host,
+        session_version=int(res["session_version"]),
+    )
+    return {**res, "access_token": new_token, "token_type": "bearer"}
 
 
 @app.post("/api/auth/password-reset/request")
