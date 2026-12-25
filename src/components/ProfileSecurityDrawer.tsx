@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,9 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { formatApiError, useAsyncLock } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 import {
   GlassElevation,
   THEME_PRESETS,
@@ -48,7 +51,9 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
   onAudit,
   initialTab = 'profile',
 }) => {
-  const { locale, setLocale } = useI18n();
+  const { locale, setLocale, t } = useI18n();
+  const { runWithFeedback } = useProcessingFeedback();
+  const { isLocked, runLocked } = useAsyncLock();
   const [tab, setTab] = useState<'profile' | 'security' | 'theme'>(initialTab);
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [timezone, setTimezone] = useState(profile.timezone);
@@ -60,6 +65,17 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
     Boolean(profile.notifications.quietHoursEnabled),
   );
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setStatusMsg(null);
+      setDisplayName(profile.displayName);
+      setTimezone(profile.timezone);
+      setAvatarInitials(profile.avatarInitials);
+      setForgotEmail(profile.email);
+    }
+  }, [open, initialTab, profile.displayName, profile.timezone, profile.avatarInitials, profile.email]);
 
   // Password & Security state
   const [currentPw, setCurrentPw] = useState('');
@@ -96,29 +112,71 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
 
   if (!open) return null;
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = sanitizeProfilePatch(profile, {
-      displayName,
-      timezone,
-      avatarInitials,
-      locale,
-      notifications: {
-        email: notifEmail,
-        capa: notifCapa,
-        delivery: notifDelivery,
-        quietHoursEnabled,
-      },
-    });
-    onSaveProfile(updated);
-    onAudit?.('profile.update', profile.userId, 'allowed', 'Updated user profile preferences.');
-    setStatusMsg({
-      kind: 'ok',
-      text: locale === 'ar' ? 'تم حفظ الملف الشخصي بنجاح.' : 'Profile saved.',
+    await runLocked('profile-save', async () => {
+      setStatusMsg(null);
+      const updated = sanitizeProfilePatch(profile, {
+        displayName,
+        timezone,
+        avatarInitials,
+        locale,
+        notifications: {
+          email: notifEmail,
+          capa: notifCapa,
+          delivery: notifDelivery,
+          quietHoursEnabled,
+        },
+      });
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await fetch('/api/profile', {
+              method: 'PUT',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              body: JSON.stringify({
+                display_name: updated.displayName,
+                locale: updated.locale,
+                timezone: updated.timezone,
+                avatar_initials: updated.avatarInitials,
+                notifications: updated.notifications,
+                theme: themePref || undefined,
+              }),
+              signal: AbortSignal.timeout(12000),
+            }).catch(() => null);
+            if (res && !res.ok && res.status !== 401 && res.status !== 404) {
+              const body = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+              throw new Error(formatApiError(res.status, body.detail, res.headers.get('x-request-id') || body.request_id));
+            }
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: locale === 'ar' ? 'تم حفظ الملف الشخصي' : 'Profile saved',
+          },
+        );
+        onSaveProfile(updated);
+        onAudit?.('profile.update', profile.userId, 'allowed', 'Updated user profile preferences.');
+        setStatusMsg({
+          kind: 'ok',
+          text: locale === 'ar' ? 'تم حفظ الملف الشخصي بنجاح.' : 'Profile saved.',
+        });
+      } catch (err) {
+        setStatusMsg({
+          kind: 'err',
+          text: err instanceof Error ? err.message : locale === 'ar' ? 'تعذر حفظ الملف الشخصي.' : 'Unable to save profile.',
+        });
+      }
     });
   };
 
-  const handleChangePassword = (e: React.FormEvent) => {
+  const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMsg(null);
     if (!currentPw) {
@@ -156,42 +214,109 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
       });
       return;
     }
-    const nextProfile: UserProfileRecord = {
-      ...profile,
-      sessionVersion: profile.sessionVersion + (signOutOthers ? 1 : 0),
-      updatedAt: new Date().toISOString(),
-    };
-    onSaveProfile(nextProfile);
-    onAudit?.(
-      'auth.password_change',
-      profile.userId,
-      'allowed',
-      `Password rotated (revoked_other_sessions=${signOutOthers}).`,
-    );
-    setCurrentPw('');
-    setNewPw('');
-    setConfirmPw('');
-    setStatusMsg({
-      kind: 'ok',
-      text: signOutOthers
-        ? locale === 'ar'
-          ? 'تم تحديث كلمة المرور وإلغاء الجلسات الأخرى.'
-          : 'Password updated and other device sessions signed out.'
-        : locale === 'ar'
-          ? 'تم تحديث كلمة المرور.'
-          : 'Password updated.',
+    await runLocked('profile-change-pw', async () => {
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await fetch('/api/profile/change-password', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              body: JSON.stringify({
+                current_password: currentPw,
+                new_password: newPw,
+                sign_out_other_sessions: signOutOthers,
+              }),
+              signal: AbortSignal.timeout(12000),
+            });
+            if (!res.ok) {
+              const body = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+              throw new Error(formatApiError(res.status, body.detail, res.headers.get('x-request-id') || body.request_id));
+            }
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: locale === 'ar' ? 'تم تحديث كلمة المرور' : 'Password updated',
+          },
+        );
+        const nextProfile: UserProfileRecord = {
+          ...profile,
+          sessionVersion: profile.sessionVersion + (signOutOthers ? 1 : 0),
+          updatedAt: new Date().toISOString(),
+        };
+        onSaveProfile(nextProfile);
+        onAudit?.(
+          'auth.password_change',
+          profile.userId,
+          'allowed',
+          `Password rotated (revoked_other_sessions=${signOutOthers}).`,
+        );
+        setCurrentPw('');
+        setNewPw('');
+        setConfirmPw('');
+        setStatusMsg({
+          kind: 'ok',
+          text: signOutOthers
+            ? locale === 'ar'
+              ? 'تم تحديث كلمة المرور وإلغاء الجلسات الأخرى.'
+              : 'Password updated and other device sessions signed out.'
+            : locale === 'ar'
+              ? 'تم تحديث كلمة المرور.'
+              : 'Password updated.',
+        });
+      } catch (err) {
+        setStatusMsg({
+          kind: 'err',
+          text: err instanceof Error ? err.message : locale === 'ar' ? 'تعذر تحديث كلمة المرور.' : 'Unable to update password.',
+        });
+      }
     });
   };
 
-  const handleRequestReset = (e: React.FormEvent) => {
+  const handleRequestReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    // Always return non-enumerating message
-    onAudit?.('auth.password_reset_request', profile.userId, 'allowed', 'Non-enumerating reset request.');
-    setForgotFeedback(
-      locale === 'ar'
-        ? 'إذا كان البريد الإلكتروني مسجلاً في مساحة العمل هذه، فسيتم إرسال رابط إعادة تعيين صالح لمرة واحدة (30 دقيقة).'
-        : 'If an account matches that email on this workspace, a single-use reset link (30 min TTL) has been issued.',
-    );
+    const cleanEmail = forgotEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setStatusMsg({
+        kind: 'err',
+        text: locale === 'ar' ? 'أدخل بريداً إلكترونياً صالحاً.' : 'Enter a valid email address.',
+      });
+      return;
+    }
+    await runLocked('profile-reset-req', async () => {
+      await runWithFeedback(
+        async () => {
+          await fetch('/api/auth/password-reset/request', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({ email: cleanEmail }),
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null);
+        },
+        {
+          label: t('feedback.processing'),
+          mode: 'subtle',
+          delayShowMs: 100,
+        },
+      );
+      onAudit?.('auth.password_reset_request', profile.userId, 'allowed', 'Non-enumerating reset request.');
+      setForgotFeedback(
+        locale === 'ar'
+          ? 'إذا كان البريد الإلكتروني مسجلاً في مساحة العمل هذه، فسيتم إرسال رابط إعادة تعيين صالح لمرة واحدة (30 دقيقة).'
+          : 'If an account matches that email on this workspace, a single-use reset link (30 min TTL) has been issued.',
+      );
+    });
   };
 
   const patchTheme = (patch: Partial<UserThemePreference>) => {
@@ -397,12 +522,13 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
                 </div>
               </div>
 
-              <button
+              <ActionButton
                 type="submit"
+                loading={isLocked('profile-save')}
                 className="w-full rounded-lg bg-teal-600 py-2 text-xs font-semibold text-white transition hover:bg-teal-500"
               >
                 {locale === 'ar' ? 'حفظ التغييرات' : 'Save Profile'}
-              </button>
+              </ActionButton>
             </form>
           )}
 
@@ -465,12 +591,13 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
                   />
                   {locale === 'ar' ? 'تسجيل الخروج من جميع الأجهزة الأخرى' : 'Sign out other active devices'}
                 </label>
-                <button
+                <ActionButton
                   type="submit"
+                  loading={isLocked('profile-change-pw')}
                   className="w-full rounded-lg bg-teal-600 py-2 text-xs font-semibold text-white hover:bg-teal-500"
                 >
                   {locale === 'ar' ? 'تحديث كلمة المرور' : 'Update Password'}
-                </button>
+                </ActionButton>
               </form>
 
               <form
@@ -486,12 +613,13 @@ export const ProfileSecurityDrawer: React.FC<ProfileSecurityDrawerProps> = ({
                   onChange={(e) => setForgotEmail(e.target.value)}
                   className="dir-ltr w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-white"
                 />
-                <button
+                <ActionButton
                   type="submit"
+                  loading={isLocked('profile-reset-req')}
                   className="w-full rounded-lg border border-slate-600 bg-slate-900 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-800"
                 >
                   {locale === 'ar' ? 'إرسال رابط إعادة التعيين' : 'Send Single-Use Reset Link'}
-                </button>
+                </ActionButton>
                 {forgotFeedback && (
                   <p className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-2.5 text-[11px] text-sky-200">
                     {forgotFeedback}

@@ -807,21 +807,83 @@ export default function App() {
         const opts: RequestInit = {
           credentials: 'include',
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(12000),
         };
-        const [usersRes, billingRes, invitesRes, sourcesRes, tankersRes, tripsRes, capasRes, settlementsRes] =
-          await Promise.all([
-            fetch('/api/users', opts).catch(() => null),
-            session.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
-            session.role === 'vendor_admin' || session.role === 'client_portal'
-              ? fetch('/api/invites', opts).catch(() => null)
-              : Promise.resolve(null),
-            fetch('/api/water-sources', opts).catch(() => null),
-            fetch('/api/fleet-tankers', opts).catch(() => null),
-            fetch('/api/dispatch-trips', opts).catch(() => null),
-            fetch('/api/capa-incidents', opts).catch(() => null),
-            fetch('/api/settlement-ledger', opts).catch(() => null),
-          ]);
+        const isAdmin = session.role === 'vendor_admin';
+        const isClient = session.role === 'client_portal';
+        const isSub = session.role === 'subcontractor_portal';
+
+        const facilitiesUrl = isAdmin
+          ? '/api/admin/facilities'
+          : isClient
+            ? '/api/client/facilities'
+            : isSub
+              ? '/api/subcontractor/facilities'
+              : null;
+        const deliveriesUrl = isAdmin
+          ? '/api/admin/deliveries'
+          : isClient
+            ? '/api/client/deliveries'
+            : isSub
+              ? '/api/subcontractor/deliveries'
+              : null;
+        const ltaUrl = null;
+        const subRatesUrl = isAdmin
+          ? '/api/admin/subcontractor-rates'
+          : isSub
+            ? '/api/subcontractor/rates'
+            : null;
+        const clientInvUrl = isAdmin ? '/api/admin/client-invoices' : isClient ? '/api/client/invoices' : null;
+        const subInvUrl = isAdmin ? '/api/admin/subcontractor-invoices' : isSub ? '/api/subcontractor/invoices' : null;
+        const paymentsUrl = isAdmin
+          ? '/api/admin/payments'
+          : isClient
+            ? '/api/client/payments'
+            : isSub
+              ? '/api/subcontractor/payouts'
+              : null;
+
+        const [
+          usersRes,
+          billingRes,
+          invitesRes,
+          sourcesRes,
+          testsRes,
+          tankersRes,
+          tripsRes,
+          capasRes,
+          settlementsRes,
+          facilitiesRes,
+          deliveriesRes,
+          ltaRes,
+          subRatesRes,
+          clientsRes,
+          contractsRes,
+          subsRes,
+          clientInvRes,
+          subInvRes,
+          paymentsRes,
+        ] = await Promise.all([
+          fetch('/api/users', opts).catch(() => null),
+          isAdmin ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin || isClient ? fetch('/api/invites', opts).catch(() => null) : Promise.resolve(null),
+          fetch('/api/water-sources', opts).catch(() => null),
+          fetch('/api/water-quality-tests', opts).catch(() => null),
+          fetch('/api/fleet-tankers', opts).catch(() => null),
+          fetch('/api/dispatch-trips', opts).catch(() => null),
+          fetch('/api/capa-incidents', opts).catch(() => null),
+          fetch('/api/settlement-ledger', opts).catch(() => null),
+          facilitiesUrl ? fetch(facilitiesUrl, opts).catch(() => null) : Promise.resolve(null),
+          deliveriesUrl ? fetch(deliveriesUrl, opts).catch(() => null) : Promise.resolve(null),
+          ltaUrl ? fetch(ltaUrl, opts).catch(() => null) : Promise.resolve(null),
+          subRatesUrl ? fetch(subRatesUrl, opts).catch(() => null) : Promise.resolve(null),
+          isAdmin ? fetch('/api/admin/clients', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin ? fetch('/api/admin/contracts', opts).catch(() => null) : Promise.resolve(null),
+          isAdmin ? fetch('/api/admin/subcontractors', opts).catch(() => null) : Promise.resolve(null),
+          clientInvUrl ? fetch(clientInvUrl, opts).catch(() => null) : Promise.resolve(null),
+          subInvUrl ? fetch(subInvUrl, opts).catch(() => null) : Promise.resolve(null),
+          paymentsUrl ? fetch(paymentsUrl, opts).catch(() => null) : Promise.resolve(null),
+        ]);
 
         if (cancelled) return;
         if (usersRes && usersRes.status === 401) {
@@ -829,16 +891,41 @@ export default function App() {
           return;
         }
 
-        const usersJson = usersRes?.ok ? ((await usersRes.json()) as { users?: Array<Record<string, unknown>> }) : null;
-        const billingJson = billingRes?.ok ? ((await billingRes.json()) as Record<string, unknown>) : null;
-        const invitesJson = invitesRes?.ok ? ((await invitesRes.json()) as { invites?: Array<Record<string, unknown>> }) : null;
-        const sourcesJson = sourcesRes?.ok ? ((await sourcesRes.json()) as { water_sources?: Array<Record<string, unknown>> }) : null;
-        const tankersJson = tankersRes?.ok ? ((await tankersRes.json()) as { tankers?: Array<Record<string, unknown>> }) : null;
-        const tripsJson = tripsRes?.ok ? ((await tripsRes.json()) as { trips?: Array<Record<string, unknown>> }) : null;
-        const capasJson = capasRes?.ok ? ((await capasRes.json()) as { incidents?: Array<Record<string, unknown>> }) : null;
-        const settlementsJson = settlementsRes?.ok ? ((await settlementsRes.json()) as { entries?: Array<Record<string, unknown>> }) : null;
+        const safeJson = async <T,>(r: Response | null): Promise<T | null> =>
+          r?.ok ? ((await r.json().catch(() => null)) as T | null) : null;
+
+        const usersJson = await safeJson<{ users?: Array<Record<string, unknown>> }>(usersRes);
+        const billingJson = await safeJson<Record<string, unknown>>(billingRes);
+        const invitesJson = await safeJson<{ invites?: Array<Record<string, unknown>> }>(invitesRes);
+        const sourcesJson = await safeJson<{ water_sources?: Array<Record<string, unknown>> }>(sourcesRes);
+        const testsJson = await safeJson<{ tests?: Array<Record<string, unknown>> }>(testsRes);
+        const tankersJson = await safeJson<{ tankers?: Array<Record<string, unknown>> }>(tankersRes);
+        const tripsJson = await safeJson<{ trips?: Array<Record<string, unknown>> }>(tripsRes);
+        const capasJson = await safeJson<{ incidents?: Array<Record<string, unknown>> }>(capasRes);
+        const settlementsJson = await safeJson<{ entries?: Array<Record<string, unknown>> }>(settlementsRes);
+        const facilitiesJson = await safeJson<Array<Record<string, unknown>> | { facilities?: Array<Record<string, unknown>> }>(facilitiesRes);
+        const deliveriesJson = await safeJson<Array<Record<string, unknown>> | { deliveries?: Array<Record<string, unknown>> }>(deliveriesRes);
+        const ltaJson = await safeJson<Array<Record<string, unknown>> | { rates?: Array<Record<string, unknown>> }>(ltaRes);
+        const subRatesJson = await safeJson<Array<Record<string, unknown>> | { rates?: Array<Record<string, unknown>> }>(subRatesRes);
+        const clientsJson = await safeJson<Array<Record<string, unknown>> | { clients?: Array<Record<string, unknown>> }>(clientsRes);
+        const contractsJson = await safeJson<Array<Record<string, unknown>> | { contracts?: Array<Record<string, unknown>> }>(contractsRes);
+        const subsJson = await safeJson<Array<Record<string, unknown>> | { subcontractors?: Array<Record<string, unknown>> }>(subsRes);
+        const clientInvJson = await safeJson<Array<Record<string, unknown>> | { invoices?: Array<Record<string, unknown>> }>(clientInvRes);
+        const subInvJson = await safeJson<Array<Record<string, unknown>> | { invoices?: Array<Record<string, unknown>> }>(subInvRes);
+        const paymentsJson = await safeJson<Array<Record<string, unknown>> | { payments?: Array<Record<string, unknown>> }>(paymentsRes);
 
         if (cancelled) return;
+
+        const facRows = Array.isArray(facilitiesJson) ? facilitiesJson : facilitiesJson?.facilities;
+        const delRows = Array.isArray(deliveriesJson) ? deliveriesJson : deliveriesJson?.deliveries;
+        void ltaJson;
+        const subRateRows = Array.isArray(subRatesJson) ? subRatesJson : subRatesJson?.rates;
+        const clientRows = Array.isArray(clientsJson) ? clientsJson : clientsJson?.clients;
+        const contractRows = Array.isArray(contractsJson) ? contractsJson : contractsJson?.contracts;
+        const subRows = Array.isArray(subsJson) ? subsJson : subsJson?.subcontractors;
+        const cInvRows = Array.isArray(clientInvJson) ? clientInvJson : clientInvJson?.invoices;
+        const sInvRows = Array.isArray(subInvJson) ? subInvJson : subInvJson?.invoices;
+        const payRows = Array.isArray(paymentsJson) ? paymentsJson : paymentsJson?.payments;
 
         updateActiveTenant((cur) => ({
           ...cur,
@@ -852,6 +939,197 @@ export default function App() {
             planCode:
               (billingJson?.plan_tier as TenantWorkspaceData['info']['planCode']) ?? cur.info.planCode,
           },
+          clients: Array.isArray(clientRows) && clientRows.length > 0
+            ? clientRows.map((c) => ({
+                clientId: String(c.client_id ?? c.id ?? ''),
+                tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+                clientCode: String(c.client_code ?? ''),
+                clientName: String(c.client_name ?? c.name ?? ''),
+                currency: String(c.currency ?? 'USD'),
+                defaultFrcMinPpm: Number(c.default_frc_min_ppm ?? 0.2),
+                defaultFrcMaxPpm: Number(c.default_frc_max_ppm ?? 0.5),
+                status: (String(c.status ?? 'active') as 'active' | 'inactive' | 'archived'),
+              }))
+            : cur.clients,
+          contracts: Array.isArray(contractRows) && contractRows.length > 0
+            ? contractRows.map((c) => ({
+                contractId: String(c.contract_id ?? c.id ?? ''),
+                tenantId: String(c.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+                clientId: String(c.client_id ?? ''),
+                contractRef: String(c.contract_ref ?? c.contract_code ?? ''),
+                contractName: String(c.contract_name ?? c.title ?? c.contract_code ?? ''),
+                currency: String(c.currency ?? 'USD'),
+                annualBudgetCapUsd: Number(c.annual_budget_cap_usd ?? c.budget_cap_usd ?? 0),
+                startDate: String(c.start_date ?? ''),
+                validUntil: String(c.valid_until ?? c.end_date ?? ''),
+                isLocked: Boolean(c.is_locked ?? false),
+                status: (String(c.status ?? 'active') as TenantWorkspaceData['contracts'][number]['status']),
+              }))
+            : cur.contracts,
+          subcontractors: Array.isArray(subRows) && subRows.length > 0
+            ? subRows.map((s) => ({
+                subcontractorId: String(s.subcontractor_id ?? s.id ?? ''),
+                tenantId: String(s.tenant_id ?? cur.info.tenantId ?? cur.info.slug ?? ''),
+                vendorCode: String(s.vendor_code ?? ''),
+                vendorName: String(s.vendor_name ?? s.name ?? ''),
+                contactPerson: String(s.contact_person ?? s.vendor_name ?? ''),
+                phone: String(s.phone ?? s.contact_phone ?? ''),
+                bankDetails: {
+                  bankName: String(s.bank_name ?? 'Local Bank'),
+                  accountName: String(s.vendor_name ?? s.name ?? ''),
+                  accountNumber: String(s.bank_account_ref ?? ''),
+                  ibanOrSwift: '',
+                  currency: 'USD',
+                },
+                taxId: String(s.tax_id ?? ''),
+                status: (String(s.status ?? 'active') as 'active' | 'inactive' | 'suspended'),
+              }))
+            : cur.subcontractors,
+          facilities: Array.isArray(facRows) && facRows.length > 0
+            ? facRows.map((f) => ({
+                id: Number(f.id ?? 0),
+                name: String(f.name ?? ''),
+                hubFo: String(f.hub_fo ?? ''),
+                hubFoOther: f.hub_fo_other ? String(f.hub_fo_other) : undefined,
+                destination: String(f.destination ?? ''),
+                clientId: f.client_id ? String(f.client_id) : undefined,
+                contractId: f.contract_id ? String(f.contract_id) : undefined,
+                ltaRateId: Number(f.lta_rate_id ?? 1),
+                monthlyLiters: Number(f.monthly_liters ?? 0),
+                durationMonths: Number(f.duration_months ?? 1),
+                kmAsphalt: Number(f.km_asphalt ?? 0),
+                kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
+                kmPumpy: Number(f.km_pumpy ?? 0),
+                roadTypeOther: f.road_type_other ? String(f.road_type_other) : undefined,
+                isActive: Boolean(f.is_active ?? true),
+              }))
+            : cur.facilities,
+          subcontractorRates: Array.isArray(subRateRows) && subRateRows.length > 0
+            ? subRateRows.map((sr) => ({
+                id: Number(sr.id ?? 0),
+                subcontractorId: String(sr.subcontractor_id ?? ''),
+                subcontractorName: String(sr.subcontractor_name ?? sr.vendor_name ?? ''),
+                vendorCode: sr.vendor_code ? String(sr.vendor_code) : undefined,
+                vendorName: sr.vendor_name ? String(sr.vendor_name) : undefined,
+                clientId: sr.client_id ? String(sr.client_id) : undefined,
+                contractId: sr.contract_id ? String(sr.contract_id) : undefined,
+                facilityId: Number(sr.facility_id ?? 0),
+                costRateUsd: Number(sr.cost_rate_usd ?? 0),
+                rateType: (String(sr.rate_type ?? 'per_m3') as TenantWorkspaceData['subcontractorRates'][number]['rateType']),
+                waterCostM3: Number(sr.water_cost_m3 ?? 0.75),
+                asphaltKmRate: Number(sr.asphalt_km_rate ?? 0.5),
+                nonAsphaltKmRate: Number(sr.non_asphalt_km_rate ?? 0.58),
+                pumpyKmRate: Number(sr.pumpy_km_rate ?? 0.72),
+              }))
+            : cur.subcontractorRates,
+          deliveries: Array.isArray(delRows) && delRows.length > 0
+            ? delRows.map((d) => ({
+                id: Number(d.id ?? 0),
+                facilityId: Number(d.facility_id ?? 0),
+                clientId: d.client_id ? String(d.client_id) : undefined,
+                contractId: d.contract_id ? String(d.contract_id) : undefined,
+                subcontractorId: d.subcontractor_id ? String(d.subcontractor_id) : undefined,
+                vendorCode: d.vendor_code ? String(d.vendor_code) : undefined,
+                vendorName: d.vendor_name ? String(d.vendor_name) : undefined,
+                deliveryDate: String(d.delivery_date ?? '').slice(0, 10),
+                qtyLiters: Number(d.qty_liters ?? 0),
+                plannedM3: Number(d.planned_m3 ?? 0),
+                deliveredM3: Number(d.delivered_m3 ?? (Number(d.qty_liters ?? 0) / 1000)),
+                tripCount: Number(d.trip_count ?? 1),
+                waybillNo: String(d.waybill_no ?? ''),
+                deliveryNoteRef: d.delivery_note_ref ? String(d.delivery_note_ref) : undefined,
+                truckPlate: String(d.truck_plate ?? ''),
+                driverName: String(d.driver_name ?? ''),
+                frcMgL: d.frc_mg_l !== undefined && d.frc_mg_l !== null ? Number(d.frc_mg_l) : null,
+                tankerClean: d.tanker_clean !== undefined ? Boolean(d.tanker_clean) : true,
+                podSigned: Boolean(d.pod_signed ?? false),
+                status: (String(d.status ?? 'Pending') as DeliveryStatus),
+                remarks: d.remarks ? String(d.remarks) : undefined,
+              }))
+            : cur.deliveries,
+          clientInvoices: Array.isArray(cInvRows) && cInvRows.length > 0
+            ? cInvRows.map((inv) => ({
+                id: String(inv.id ?? ''),
+                invoiceNo: String(inv.invoice_no ?? ''),
+                clientId: inv.client_id ? String(inv.client_id) : undefined,
+                contractId: inv.contract_id ? String(inv.contract_id) : undefined,
+                clientName: String(inv.client_name ?? ''),
+                currency: String(inv.currency ?? 'USD'),
+                periodStart: String(inv.period_start ?? '').slice(0, 10),
+                periodEnd: String(inv.period_end ?? '').slice(0, 10),
+                totalLiters: Number(inv.total_liters ?? 0),
+                totalM3: Number(inv.total_m3 ?? 0),
+                subtotalUsd: Number(inv.subtotal_usd ?? 0),
+                taxUsd: Number(inv.tax_usd ?? 0),
+                totalUsd: Number(inv.total_usd ?? 0),
+                paidUsd: Number(inv.paid_usd ?? 0),
+                dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
+                status: (String(inv.status ?? 'draft') as TenantWorkspaceData['clientInvoices'][number]['status']),
+                notes: inv.notes ? String(inv.notes) : undefined,
+                lines: Array.isArray(inv.lines)
+                  ? (inv.lines as TenantWorkspaceData['clientInvoices'][number]['lines'])
+                  : Array.isArray(inv.line_items)
+                    ? (inv.line_items as TenantWorkspaceData['clientInvoices'][number]['lines'])
+                    : [],
+              }))
+            : cur.clientInvoices,
+          subcontractorInvoices: Array.isArray(sInvRows) && sInvRows.length > 0
+            ? sInvRows.map((inv) => ({
+                id: String(inv.id ?? ''),
+                invoiceNo: String(inv.invoice_no ?? ''),
+                subcontractorId: String(inv.subcontractor_id ?? ''),
+                subcontractorName: String(inv.subcontractor_name ?? inv.vendor_name ?? ''),
+                vendorCode: inv.vendor_code ? String(inv.vendor_code) : undefined,
+                vendorName: inv.vendor_name ? String(inv.vendor_name) : undefined,
+                clientId: inv.client_id ? String(inv.client_id) : undefined,
+                contractId: inv.contract_id ? String(inv.contract_id) : undefined,
+                periodStart: String(inv.period_start ?? '').slice(0, 10),
+                periodEnd: String(inv.period_end ?? '').slice(0, 10),
+                totalLiters: Number(inv.total_liters ?? 0),
+                totalM3: Number(inv.total_m3 ?? 0),
+                grossAmountUsd: Number(inv.gross_payable_usd ?? inv.total_usd ?? 0),
+                retentionUsd: Number(inv.retention_usd ?? 0),
+                penaltiesUsd: Number(inv.penalties_usd ?? 0),
+                advancesUsd: Number(inv.advances_usd ?? 0),
+                netPayableUsd: Number(inv.net_payable_usd ?? inv.total_usd ?? 0),
+                totalUsd: Number(inv.total_usd ?? 0),
+                paidUsd: Number(inv.paid_usd ?? 0),
+                dueDate: String(inv.due_date ?? inv.period_end ?? '').slice(0, 10),
+                status: (String(inv.status ?? 'submitted') as TenantWorkspaceData['subcontractorInvoices'][number]['status']),
+                waybillBundleRef: inv.waybill_bundle_ref ? String(inv.waybill_bundle_ref) : undefined,
+                lines: Array.isArray(inv.lines)
+                  ? (inv.lines as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
+                  : Array.isArray(inv.line_items)
+                    ? (inv.line_items as TenantWorkspaceData['subcontractorInvoices'][number]['lines'])
+                    : [],
+              }))
+            : cur.subcontractorInvoices,
+          payments: Array.isArray(payRows) && payRows.length > 0
+            ? payRows.map((p) => ({
+                id: String(p.id ?? ''),
+                invoiceType: (String(p.invoice_type ?? 'client') as 'client' | 'subcontractor'),
+                invoiceId: String(p.invoice_id ?? ''),
+                invoiceNo: String(p.invoice_no ?? p.invoice_id ?? ''),
+                amountUsd: Number(p.amount_usd ?? 0),
+                currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
+                amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
+                fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
+                fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
+                amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
+                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
+                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+                walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
+                senderName: p.sender_name ? String(p.sender_name) : undefined,
+                senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
+                transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
+                exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
+                referenceNo: String(p.reference_no ?? p.transfer_ref ?? ''),
+                receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
+                paidAt: String(p.paid_at ?? p.created_at ?? '').slice(0, 10),
+                status: (String(p.status ?? 'pending') as 'pending' | 'confirmed' | 'rejected'),
+                notes: p.notes ? String(p.notes) : undefined,
+              }))
+            : cur.payments,
           users: usersJson?.users
             ? usersJson.users.map((u) => ({
                 id: String(u.id ?? ''),
@@ -871,132 +1149,27 @@ export default function App() {
             ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
                 id: String(p.id ?? ''),
                 amountUsd: Number(p.amount_usd ?? 0),
+                currency: (p.currency ? String(p.currency) : 'USD') as InvoicePayment['currency'],
+                amountOriginal: p.amount_original !== undefined ? Number(p.amount_original) : undefined,
+                fxRegime: p.fx_regime ? (String(p.fx_regime) as InvoicePayment['fxRegime']) : undefined,
+                fxRateToUsd: p.fx_rate_to_usd !== undefined ? Number(p.fx_rate_to_usd) : undefined,
+                amountUsdEquivalent: p.amount_usd_equivalent !== undefined ? Number(p.amount_usd_equivalent) : undefined,
                 paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
                 paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
+                walletProvider: p.wallet_provider ? String(p.wallet_provider) : undefined,
+                senderName: p.sender_name ? String(p.sender_name) : undefined,
+                senderPhoneOrWalletId: p.sender_phone_or_wallet_id ? String(p.sender_phone_or_wallet_id) : undefined,
+                transferRef: p.transfer_ref ? String(p.transfer_ref) : undefined,
+                exchangeOffice: p.exchange_office ? String(p.exchange_office) : undefined,
                 paymentRef: String(p.payment_ref ?? ''),
+                receiptAttachmentRef: p.receipt_attachment_ref ? String(p.receipt_attachment_ref) : undefined,
                 status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
                 createdAt: String(p.created_at ?? '').slice(0, 10),
               }))
             : cur.platformPayments,
           portalInvites: invitesJson?.invites ? (invitesJson.invites as unknown as PortalInviteLink[]) : cur.portalInvites,
           waterSources: sourcesJson?.water_sources ? (sourcesJson.water_sources as unknown as TenantWorkspaceData['waterSources']) : cur.waterSources,
-          fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
-          dispatchTrips: tripsJson?.trips ? (tripsJson.trips as unknown as DispatchTrip[]) : cur.dispatchTrips,
-          capaIncidents: capasJson?.incidents ? (capasJson.incidents as unknown as TenantWorkspaceData['capaIncidents']) : cur.capaIncidents,
-          settlementLedger: settlementsJson?.entries ? (settlementsJson.entries as unknown as TenantWorkspaceData['settlementLedger']) : cur.settlementLedger,
-        }));
-      } catch {
-        // Non-fatal; workspace remains clean without fake seed data
-      }
-    }
-
-    void hydrateFromBackend();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authSession, hostKey]);
-
-  // Handle mid-session 401 cleanly without redirect loops
-  useEffect(() => {
-    const onExpired = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ scope?: string; reason?: string }>).detail;
-      if (detail?.scope === 'tenant') {
-        setAuthSession(null);
-        setActiveRole(null);
-        setInviteError(
-          detail.reason || 'Your session expired. Please sign in again to continue.',
-        );
-      }
-    };
-    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
-    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
-  }, []);
-
-  // Hydrate real tenant operational data from FastAPI in strict production mode
-  useEffect(() => {
-    if (!INITIAL_STRICT_AUTH || !authSession || hostKey === 'root') return;
-    const activeAuthSession = authSession;
-    let cancelled = false;
-
-    async function hydrateFromBackend() {
-      try {
-        const opts: RequestInit = {
-          credentials: 'include',
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(10000),
-        };
-        const [usersRes, billingRes, invitesRes, sourcesRes, tankersRes, tripsRes, capasRes, settlementsRes] =
-          await Promise.all([
-            fetch('/api/users', opts).catch(() => null),
-            activeAuthSession.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
-            activeAuthSession.role === 'vendor_admin' || activeAuthSession.role === 'client_portal'
-              ? fetch('/api/invites', opts).catch(() => null)
-              : Promise.resolve(null),
-            fetch('/api/water-sources', opts).catch(() => null),
-            fetch('/api/fleet-tankers', opts).catch(() => null),
-            fetch('/api/dispatch-trips', opts).catch(() => null),
-            fetch('/api/capa-incidents', opts).catch(() => null),
-            fetch('/api/settlement-ledger', opts).catch(() => null),
-          ]);
-
-        if (cancelled) return;
-        if (usersRes && usersRes.status === 401) {
-          emitSessionExpired({ scope: 'tenant' });
-          return;
-        }
-
-        const usersJson = usersRes?.ok ? ((await usersRes.json()) as { users?: Array<Record<string, unknown>> }) : null;
-        const billingJson = billingRes?.ok ? ((await billingRes.json()) as Record<string, unknown>) : null;
-        const invitesJson = invitesRes?.ok ? ((await invitesRes.json()) as { invites?: Array<Record<string, unknown>> }) : null;
-        const sourcesJson = sourcesRes?.ok ? ((await sourcesRes.json()) as { water_sources?: Array<Record<string, unknown>> }) : null;
-        const tankersJson = tankersRes?.ok ? ((await tankersRes.json()) as { tankers?: Array<Record<string, unknown>> }) : null;
-        const tripsJson = tripsRes?.ok ? ((await tripsRes.json()) as { trips?: Array<Record<string, unknown>> }) : null;
-        const capasJson = capasRes?.ok ? ((await capasRes.json()) as { incidents?: Array<Record<string, unknown>> }) : null;
-        const settlementsJson = settlementsRes?.ok ? ((await settlementsRes.json()) as { entries?: Array<Record<string, unknown>> }) : null;
-
-        if (cancelled) return;
-
-        updateActiveTenant((cur) => ({
-          ...cur,
-          info: {
-            ...cur.info,
-            subscriptionStatus:
-              (billingJson?.subscription_status as TenantWorkspaceData['info']['subscriptionStatus']) ??
-              cur.info.subscriptionStatus,
-            gracePeriodEndsAt:
-              (billingJson?.grace_period_ends_at as string | undefined) ?? cur.info.gracePeriodEndsAt,
-            planCode:
-              (billingJson?.plan_tier as TenantWorkspaceData['info']['planCode']) ?? cur.info.planCode,
-          },
-          users: usersJson?.users
-            ? usersJson.users.map((u) => ({
-                id: String(u.id ?? ''),
-                email: String(u.email ?? ''),
-                fullName: String(u.full_name ?? u.email ?? ''),
-                role: (normalizeWtsRole(String(u.role ?? 'vendor_admin')) ?? 'vendor_admin') as WtsPortalRole,
-                orgName: String(u.org_name ?? cur.branding.displayName),
-                clientId: u.client_id ? String(u.client_id) : undefined,
-                subcontractorId: u.subcontractor_id ? String(u.subcontractor_id) : undefined,
-                sourceId: u.source_id ? String(u.source_id) : undefined,
-                beneficiaryId: u.beneficiary_id ? Number(u.beneficiary_id) : undefined,
-                isActive: Boolean(u.is_active ?? true),
-                createdAt: String(u.created_at ?? ''),
-              }))
-            : cur.users,
-          platformPayments: Array.isArray(billingJson?.payments)
-            ? (billingJson.payments as Array<Record<string, unknown>>).map((p) => ({
-                id: String(p.id ?? ''),
-                amountUsd: Number(p.amount_usd ?? 0),
-                paymentMethod: String(p.payment_method ?? 'bank_transfer') as PaymentMethodCode,
-                paymentMethodOther: p.payment_method_other ? String(p.payment_method_other) : undefined,
-                paymentRef: String(p.payment_ref ?? ''),
-                status: String(p.status ?? 'pending') as 'pending' | 'verified' | 'rejected',
-                createdAt: String(p.created_at ?? '').slice(0, 10),
-              }))
-            : cur.platformPayments,
-          portalInvites: invitesJson?.invites ? (invitesJson.invites as unknown as PortalInviteLink[]) : cur.portalInvites,
-          waterSources: sourcesJson?.water_sources ? (sourcesJson.water_sources as unknown as TenantWorkspaceData['waterSources']) : cur.waterSources,
+          waterQualityTests: testsJson?.tests ? (testsJson.tests as unknown as TenantWorkspaceData['waterQualityTests']) : cur.waterQualityTests,
           fleetTankers: tankersJson?.tankers ? (tankersJson.tankers as unknown as TenantWorkspaceData['fleetTankers']) : cur.fleetTankers,
           dispatchTrips: tripsJson?.trips ? (tripsJson.trips as unknown as DispatchTrip[]) : cur.dispatchTrips,
           capaIncidents: capasJson?.incidents ? (capasJson.incidents as unknown as TenantWorkspaceData['capaIncidents']) : cur.capaIncidents,
@@ -1327,9 +1500,9 @@ export default function App() {
     resetPortalState(null);
   }
 
-  function handleSubmitOnboardingRequest(
+  async function handleSubmitOnboardingRequest(
     params: Omit<CreateOnboardingParams, 'existingSlugs'>,
-  ): { ok: true; request: VendorOnboardingRequest } | { ok: false; error: string } {
+  ): Promise<{ ok: true; request: VendorOnboardingRequest } | { ok: false; error: string }> {
     const res = createVendorOnboardingRequest({
       ...params,
       existingSlugs: existingVendorSlugs,
@@ -1342,6 +1515,47 @@ export default function App() {
     }
     if (!res.ok || !('request' in res)) {
       return { ok: false, error: 'error' in res ? res.error : 'Onboarding request failed.' };
+    }
+    if (INITIAL_STRICT_AUTH) {
+      try {
+        const apiRes = await fetch('/api/onboarding/requests', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            org_name: params.orgName,
+            slug: res.request.slug,
+            tax_id: params.taxId,
+            admin_full_name: params.adminFullName,
+            admin_email: params.adminEmail,
+            invite_preference: params.invitePreference,
+            admin_password: params.adminPassword,
+            bank_details: params.bankDetails,
+            logo_url: params.logoUrl,
+            brand_primary: params.brandPrimary,
+            brand_secondary: params.brandSecondary,
+            brand_accent: params.brandAccent,
+            plan_code: params.planCode,
+            billing_cycle: params.billingCycle,
+            billing_cycle_other: params.billingCycleOther,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!apiRes.ok) {
+          const errBody = (await apiRes.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+          const reqId = apiRes.headers.get('x-request-id') || errBody.request_id || undefined;
+          return { ok: false, error: formatApiError(apiRes.status, errBody.detail, reqId) };
+        }
+        const created = (await apiRes.json().catch(() => ({}))) as { id?: string };
+        if (created.id) {
+          res.request.id = String(created.id);
+        }
+      } catch {
+        return { ok: false, error: 'Network error submitting vendor registration request.' };
+      }
     }
     setOnboardingRequests((prev) => [res.request, ...prev]);
     return { ok: true, request: res.request };
@@ -1763,6 +1977,44 @@ export default function App() {
     }));
   }
 
+  async function persistTenantMutation<T = Record<string, unknown>>(
+    url: string,
+    method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    body?: Record<string, unknown>,
+  ): Promise<T | null> {
+    if (!INITIAL_STRICT_AUTH || !authSession) return null;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(method === 'POST' ? { 'Idempotency-Key': createIdempotencyKey(url) } : {}),
+    };
+    const res = await fetch(url, {
+      method,
+      credentials: 'include',
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+      const reqId = res.headers.get('x-request-id') || errBody.request_id || undefined;
+      if (res.status === 401) {
+        emitSessionExpired({ scope: 'tenant' });
+      }
+      const msg = formatApiError(res.status, errBody.detail, reqId);
+      setGateAlert(msg);
+      throw new Error(msg);
+    }
+    const text = await res.text();
+    if (!text) return null;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      return null;
+    }
+  }
+
   function handleUpsertDelivery(payload: Omit<DailyDelivery, 'id'>) {
     try {
       setGateAlert(null);
@@ -1782,6 +2034,46 @@ export default function App() {
           deliveries: [...cur.deliveries, { id: nextId, ...payload }],
         };
       });
+      if (INITIAL_STRICT_AUTH && authSession) {
+        const endpoint =
+          activeRole === 'subcontractor_portal'
+            ? '/api/subcontractor/deliveries'
+            : '/api/admin/deliveries';
+        void persistTenantMutation<{ id?: number }>(endpoint, 'POST', {
+          facility_id: payload.facilityId,
+          delivery_date: payload.deliveryDate,
+          qty_liters: payload.qtyLiters,
+          client_id: payload.clientId,
+          contract_id: payload.contractId,
+          subcontractor_id: payload.subcontractorId,
+          vendor_code: payload.vendorCode,
+          vendor_name: payload.vendorName,
+          planned_m3: payload.plannedM3 ?? 0,
+          delivered_m3: payload.deliveredM3 ?? payload.qtyLiters / 1000,
+          trip_count: payload.tripCount ?? 1,
+          waybill_no: payload.waybillNo,
+          delivery_note_ref: payload.deliveryNoteRef,
+          truck_plate: payload.truckPlate,
+          driver_name: payload.driverName,
+          frc_mg_l: payload.frcMgL,
+          tanker_clean: payload.tankerClean ?? true,
+          pod_signed: payload.podSigned ?? false,
+          remarks: payload.remarks,
+        })
+          .then((saved) => {
+            if (saved?.id) {
+              updateActiveTenant((cur) => ({
+                ...cur,
+                deliveries: cur.deliveries.map((d) =>
+                  d.facilityId === payload.facilityId && d.deliveryDate === payload.deliveryDate
+                    ? { ...d, id: Number(saved.id) }
+                    : d,
+                ),
+              }));
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Write operation blocked.');
     }
@@ -1817,6 +2109,13 @@ export default function App() {
           d.id === deliveryId ? { ...d, status, remarks: remarks ?? d.remarks } : d,
         ),
       }));
+      if (INITIAL_STRICT_AUTH && authSession) {
+        const endpoint =
+          activeRole === 'client_portal'
+            ? `/api/client/deliveries/${deliveryId}/verify`
+            : `/api/admin/deliveries/${deliveryId}/verify`;
+        void persistTenantMutation(endpoint, 'PATCH', { status, remarks }).catch(() => {});
+      }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Verification blocked.');
     }
@@ -1826,12 +2125,29 @@ export default function App() {
     try {
       setGateAlert(null);
       enforceBillingGate();
+      const target = activeTenant!.deliveries.find((d) => d.id === deliveryId);
       updateActiveTenant((cur) => ({
         ...cur,
         deliveries: cur.deliveries.map((d) =>
           d.id === deliveryId ? { ...d, podSigned } : d,
         ),
       }));
+      if (INITIAL_STRICT_AUTH && authSession && target) {
+        const endpoint =
+          activeRole === 'subcontractor_portal'
+            ? '/api/subcontractor/deliveries'
+            : '/api/admin/deliveries';
+        void persistTenantMutation(endpoint, 'POST', {
+          facility_id: target.facilityId,
+          delivery_date: target.deliveryDate,
+          qty_liters: target.qtyLiters,
+          planned_m3: target.plannedM3 ?? 0,
+          delivered_m3: target.deliveredM3 ?? target.qtyLiters / 1000,
+          trip_count: target.tripCount ?? 1,
+          pod_signed: podSigned,
+          remarks: target.remarks,
+        }).catch(() => {});
+      }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'PoD update blocked.');
     }
@@ -1840,13 +2156,15 @@ export default function App() {
   function handleAddFacility(facility: Omit<HealthFacility, 'id' | 'isActive'>) {
     setGateAlert(null);
     enforceBillingGate();
+    const fallbackClient = activeTenant!.clients[0];
+    const targetClientId = facility.clientId ?? fallbackClient?.clientId;
+    const targetContract =
+      activeTenant!.contracts.find((c) => c.contractId === facility.contractId) ??
+      activeTenant!.contracts.find((c) => c.clientId === targetClientId);
+    const tempId = activeTenant!.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
+
     updateActiveTenant((cur) => {
       const nextId = cur.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
-      const fallbackClient = cur.clients[0];
-      const targetClientId = facility.clientId ?? fallbackClient?.clientId;
-      const targetContract =
-        cur.contracts.find((c) => c.contractId === facility.contractId) ??
-        cur.contracts.find((c) => c.clientId === targetClientId);
       const newFacility: HealthFacility = {
         id: nextId,
         isActive: true,
@@ -1882,6 +2200,40 @@ export default function App() {
         ],
       };
     });
+
+    if (INITIAL_STRICT_AUTH && authSession) {
+      const endpoint =
+        activeRole === 'client_portal' ? '/api/client/facilities' : '/api/admin/facilities';
+      const payload: Record<string, unknown> = {
+        name: facility.name,
+        hub_fo: facility.hubFo,
+        hub_fo_other: facility.hubFoOther,
+        destination: facility.destination,
+        client_id: targetClientId,
+        contract_id: targetContract?.contractId,
+        lta_rate_id: facility.ltaRateId,
+        monthly_liters: facility.monthlyLiters,
+        duration_months: facility.durationMonths,
+      };
+      if (activeRole === 'vendor_admin') {
+        payload.km_asphalt = facility.kmAsphalt;
+        payload.km_non_asphalt = facility.kmNonAsphalt;
+        payload.km_pumpy = facility.kmPumpy;
+        payload.road_type_other = facility.roadTypeOther;
+      }
+      void persistTenantMutation<{ id?: number }>(endpoint, 'POST', payload)
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              facilities: cur.facilities.map((f) =>
+                f.id === tempId ? { ...f, id: Number(saved.id) } : f,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function handleGenerateClientInvoice(params: {
@@ -1921,6 +2273,31 @@ export default function App() {
       ...cur,
       clientInvoices: [created, ...cur.clientInvoices],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{ id?: string; invoice_no?: string }>('/api/admin/client-invoices', 'POST', {
+        period_start: params.periodStart,
+        period_end: params.periodEnd,
+        client_id: params.clientId,
+        contract_id: matchedContract?.contractId,
+        client_name: params.clientName || matchedClient?.clientName || 'Client',
+        currency: matchedClient?.currency ?? 'USD',
+        is_credit_adjustment: params.isCreditAdjustment,
+        adjustment_reason: params.adjustmentReason,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              clientInvoices: cur.clientInvoices.map((inv) =>
+                inv.id === created.id
+                  ? { ...inv, id: String(saved.id), invoiceNo: saved.invoice_no ? String(saved.invoice_no) : inv.invoiceNo }
+                  : inv,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function handleUpdateClientInvoiceStatus(invoiceId: string, status: 'issued' | 'void') {
@@ -1932,6 +2309,12 @@ export default function App() {
         inv.id === invoiceId ? { ...inv, status } : inv,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/admin/client-invoices/${encodeURIComponent(invoiceId)}/${status === 'issued' ? 'issue' : 'void'}`,
+        'PATCH',
+      ).catch(() => {});
+    }
   }
 
   function handleSubmitSubInvoice(params: {
@@ -1981,6 +2364,29 @@ export default function App() {
       ...cur,
       subcontractorInvoices: [created, ...cur.subcontractorInvoices],
     }));
+    if (INITIAL_STRICT_AUTH && authSession && activeRole === 'subcontractor_portal') {
+      void persistTenantMutation<{ id?: string }>('/api/subcontractor/invoices', 'POST', {
+        period_start: params.periodStart,
+        period_end: params.periodEnd,
+        client_id: targetClientId,
+        contract_id: matchedContract?.contractId,
+        retention_usd: params.retentionUsd ?? 0,
+        penalties_usd: params.penaltiesUsd ?? 0,
+        advances_usd: params.advancesUsd ?? 0,
+        waybill_bundle_ref: params.waybillBundleRef,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              subcontractorInvoices: cur.subcontractorInvoices.map((inv) =>
+                inv.id === created.id ? { ...inv, id: String(saved.id) } : inv,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
     return created;
   }
 
@@ -1993,6 +2399,13 @@ export default function App() {
         inv.id === invoiceId ? { ...inv, status: decision } : inv,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/admin/subcontractor-invoices/${encodeURIComponent(invoiceId)}/review`,
+        'PATCH',
+        { decision },
+      ).catch(() => {});
+    }
   }
 
   function handleRecordPayment(
@@ -2063,6 +2476,44 @@ export default function App() {
         payments: [newPayment, ...cur.payments],
       };
     });
+
+    if (INITIAL_STRICT_AUTH && authSession) {
+      const endpoint =
+        activeRole === 'client_portal' ? '/api/client/payments' : '/api/admin/payments';
+      void persistTenantMutation<{ id?: string }>(endpoint, 'POST', {
+        invoice_type: params.invoiceType,
+        invoice_id: params.invoiceId,
+        amount_usd: params.amountUsd,
+        currency: params.currency,
+        fx_regime: params.fxRegime,
+        amount_original: params.amountOriginal,
+        payment_method: params.paymentMethod,
+        payment_method_other: params.paymentMethodOther,
+        wallet_provider: params.walletProvider,
+        sender_name: params.senderName,
+        sender_phone_or_wallet_id: params.senderPhoneOrWalletId,
+        transfer_ref: params.transferRef || params.referenceNo,
+        exchange_office: params.exchangeOffice,
+        reference_no: params.referenceNo,
+        receipt_attachment_ref: params.receiptAttachmentRef,
+        receipt_mime: params.receiptMime,
+        receipt_size_bytes: params.receiptSizeBytes,
+        confirm_duplicate_ref: params.confirmDuplicateRef ?? false,
+        auto_confirm: Boolean(isConfirmed),
+        notes: params.notes,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              payments: cur.payments.map((p) =>
+                p.id === newPayment.id ? { ...p, id: String(saved.id) } : p,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function handleDecidePayment(paymentId: string, decision: 'confirmed' | 'rejected') {
@@ -2106,14 +2557,39 @@ export default function App() {
           payments: nextPayments,
         };
       });
+      if (INITIAL_STRICT_AUTH && authSession) {
+        void persistTenantMutation(
+          `/api/admin/payments/${encodeURIComponent(paymentId)}/decision`,
+          'PATCH',
+          { decision },
+        ).catch(() => {});
+      }
     } catch (err) {
       setGateAlert(err instanceof Error ? err.message : 'Payment confirmation blocked.');
     }
   }
 
-  function handleSaveBranding(updated: TenantBranding) {
+  async function handleSaveBranding(updated: TenantBranding) {
     setGateAlert(null);
     enforceBillingGate();
+    if (INITIAL_STRICT_AUTH && authSession) {
+      await persistTenantMutation('/api/admin/branding', 'PUT', {
+        display_name: updated.displayName,
+        logo_url: updated.logoUrl || null,
+        favicon_url: updated.faviconUrl || null,
+        primary_color: updated.primaryColor,
+        secondary_color: updated.secondaryColor,
+        accent_color: updated.accentColor,
+        dark_mode_default: updated.darkModeDefault ?? true,
+        invoice_prefix_client: updated.invoicePrefixClient,
+        invoice_prefix_sub: updated.invoicePrefixSub,
+        tax_id: updated.taxId || null,
+        bank_details_json: updated.bankDetails,
+        footer_text: updated.footerText || null,
+        support_email: updated.supportEmail || null,
+        support_phone: updated.supportPhone || null,
+      });
+    }
     applyBrandingObject(updated);
     setBrandContext({
       brandName: updated.displayName,
@@ -2319,11 +2795,12 @@ export default function App() {
     expiresAt: string;
   }): { ok: boolean; error?: string } {
     const clientTarget = activeTenant!.clients[0]?.clientId ?? '';
+    const tempLabId = `wqt-${Date.now()}`;
     updateActiveTenant((cur) => ({
       ...cur,
       waterQualityTests: [
         {
-          id: `wqt-${Date.now()}`,
+          id: tempLabId,
           sourceId: payload.sourceId,
           clientId: clientTarget,
           contractId: cur.contracts[0]?.contractId,
@@ -2345,6 +2822,33 @@ export default function App() {
         s.id === payload.sourceId ? { ...s, approvalStatus: 'pending_client_approval' } : s,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{ id?: string }>('/api/water-quality-tests', 'POST', {
+        source_id: payload.sourceId,
+        client_id: clientTarget,
+        contract_id: activeTenant!.contracts[0]?.contractId,
+        test_type: payload.testType,
+        ph: payload.ph,
+        turbidity_ntu: payload.turbidityNtu,
+        frc_mg_l: payload.frcMgL,
+        tds: payload.tds,
+        fecal_coliform_cfu: payload.fecalColiformCfu,
+        lab_name: payload.labName,
+        certificate_ref: payload.certificateRef,
+        expires_at: payload.expiresAt,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              waterQualityTests: (cur.waterQualityTests ?? []).map((t) =>
+                t.id === tempLabId ? { ...t, id: String(saved.id) } : t,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2393,6 +2897,13 @@ export default function App() {
         ...(cur.accessAuditLogs ?? []),
       ],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/water-quality-tests/${encodeURIComponent(payload.testId)}/review`,
+        'POST',
+        { decision: payload.decision },
+      ).catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2407,11 +2918,12 @@ export default function App() {
     quarterlyF01Due: string;
     nextSterilizationDue: string;
   }): { ok: boolean; error?: string } {
+    const tempTankerId = `tnk-${Date.now()}`;
     updateActiveTenant((cur) => ({
       ...cur,
       fleetTankers: [
         {
-          id: `tnk-${Date.now()}`,
+          id: tempTankerId,
           subcontractorId: payload.subcontractorId,
           plateNo: payload.plateNo,
           internalCode: payload.internalCode || undefined,
@@ -2427,6 +2939,30 @@ export default function App() {
         ...(cur.fleetTankers ?? []),
       ],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{ id?: string }>('/api/fleet-tankers', 'POST', {
+        subcontractor_id: payload.subcontractorId,
+        plate_no: payload.plateNo,
+        internal_code: payload.internalCode || undefined,
+        capacity_m3: payload.capacityM3,
+        tank_material: payload.tankMaterial,
+        is_backup_fleet: payload.isBackupFleet,
+        quarterly_f01_status: payload.quarterlyF01Status,
+        quarterly_f01_due: payload.quarterlyF01Due,
+        next_sterilization_due: payload.nextSterilizationDue,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              fleetTankers: (cur.fleetTankers ?? []).map((k) =>
+                k.id === tempTankerId ? { ...k, id: String(saved.id) } : k,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2466,6 +3002,23 @@ export default function App() {
           : t,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/dispatch-trips/${encodeURIComponent(payload.tripId)}/f04-f05`,
+        'POST',
+        {
+          f04_ok: payload.f04Ok,
+          volume_loaded_l: payload.volumeLoadedL,
+          chlorine_method: payload.chlorineMethod,
+          chlorine_dosage_g: payload.chlorineDosageG,
+          contact_time_minutes: payload.contactTimeMinutes,
+          source_frc_mg_l: payload.sourceFrcMgL,
+          source_turbidity_ntu: payload.sourceTurbidityNtu,
+          top_hatch_seal_id: payload.topHatchSealId,
+          discharge_valve_seal_id: payload.dischargeValveSealId,
+        },
+      ).catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2515,6 +3068,33 @@ export default function App() {
       ...cur,
       dispatchTrips: [newTrip, ...(cur.dispatchTrips ?? [])],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{ id?: string; waybill_no?: string }>('/api/dispatch-trips', 'POST', {
+        waybill_no: newTrip.waybillNo,
+        client_waybill_ref: newTrip.clientWaybillRef,
+        sub_job_ref: newTrip.subJobRef,
+        source_id: payload.sourceId,
+        subcontractor_id: payload.subcontractorId,
+        tanker_id: payload.tankerId,
+        beneficiary_id: payload.beneficiaryId,
+        client_id: payload.clientId,
+        contract_id: payload.contractId,
+        driver_name: payload.driverName,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              dispatchTrips: (cur.dispatchTrips ?? []).map((t) =>
+                t.id === newTrip.id
+                  ? { ...t, id: String(saved.id), waybillNo: saved.waybill_no ? String(saved.waybill_no) : t.waybillNo }
+                  : t,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2577,6 +3157,23 @@ export default function App() {
         : cur.fleetTankers,
       capaIncidents: [...evaluation.generatedCapas, ...(cur.capaIncidents ?? [])],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/dispatch-trips/${encodeURIComponent(payload.tripId)}/beneficiary-verify`,
+        'POST',
+        {
+          beneficiary_status: payload.decision,
+          seals_intact: payload.sealsIntact,
+          delivery_frc_mg_l: payload.deliveryFrcMgL,
+          delivery_turbidity_ntu: payload.deliveryTurbidityNtu,
+          taste_ok: payload.tasteOk,
+          visual_ok: payload.visualOk,
+          smell_ok: payload.smellOk,
+          volume_received_l: payload.volumeReceivedL,
+          beneficiary_notes: payload.notes,
+        },
+      ).catch(() => {});
+    }
     return { ok: true, capaCreated: evaluation.generatedCapas.length };
   }
 
@@ -2591,6 +3188,13 @@ export default function App() {
         t.id === tripId ? { ...t, clientInvoiceGreenLight: 'green_lit' } : t,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/dispatch-trips/${encodeURIComponent(tripId)}/green-light`,
+        'POST',
+        {},
+      ).catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -2601,6 +3205,13 @@ export default function App() {
         c.id === capaId ? { ...c, status: 'closed', closedAt: new Date().toISOString() } : c,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(
+        `/api/capa-incidents/${encodeURIComponent(capaId)}/update`,
+        'POST',
+        { status: 'closed' },
+      ).catch(() => {});
+    }
   }
 
   function handleReactivateSource(sourceId: string) {
@@ -2613,6 +3224,7 @@ export default function App() {
   }
 
   function handleSettleEntry(entryId: string, action: 'mark_client_paid' | 'mark_sub_paid') {
+    const entry = (activeTenant!.settlementLedger ?? []).find((s) => s.id === entryId);
     updateActiveTenant((cur) => ({
       ...cur,
       settlementLedger: (cur.settlementLedger ?? []).map((s) =>
@@ -2628,6 +3240,13 @@ export default function App() {
           : s,
       ),
     }));
+    if (INITIAL_STRICT_AUTH && authSession && entry?.tripId) {
+      void persistTenantMutation(
+        `/api/dispatch-trips/${encodeURIComponent(entry.tripId)}/settle`,
+        'POST',
+        { action },
+      ).catch(() => {});
+    }
   }
 
   function handleCreateInvite(payload: CreateInviteFormPayload): {
@@ -2673,6 +3292,38 @@ export default function App() {
       portalInvites: [res.invite, ...(cur.portalInvites ?? [])],
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{ id?: string; raw_token?: string; invite_url?: string }>('/api/invites', 'POST', {
+        portal_role: payload.portalRole,
+        label: payload.label,
+        invite_email: payload.inviteEmail,
+        client_id: payload.clientId,
+        subcontractor_id: payload.subcontractorId,
+        source_id: payload.sourceId,
+        beneficiary_id: payload.beneficiaryId,
+        ttl_hours: payload.ttlHours,
+        single_use: payload.singleUse,
+        max_uses: payload.maxUses,
+      })
+        .then((saved) => {
+          if (saved?.id) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              portalInvites: (cur.portalInvites ?? []).map((inv) =>
+                inv.id === res.invite.id
+                  ? {
+                      ...inv,
+                      id: String(saved.id),
+                      rawToken: saved.raw_token ?? inv.rawToken,
+                      inviteUrl: saved.invite_url ?? inv.inviteUrl,
+                    }
+                  : inv,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
     return { ok: true, invite: res.invite };
   }
 
@@ -2705,6 +3356,9 @@ export default function App() {
       portalInvites: res.invites,
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation(`/api/invites/${encodeURIComponent(inviteId)}/revoke`, 'POST', {}).catch(() => {});
+    }
     return { ok: true };
   }
 
@@ -3428,6 +4082,8 @@ export default function App() {
               selectedSubcontractorId={selectedSubcontractorId}
               initialSubTab="sub-rates"
               onAddFacility={handleAddFacility}
+              onUpdateFacility={handleUpdateFacility}
+              onOpenExcelModal={() => handleOpenExcelAdapter('client_budget_v9_2')}
             />
           )}
 

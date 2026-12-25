@@ -467,22 +467,34 @@ export function TenantDetailDrawer({
       setError(null);
       setNotice(null);
       setBusy(true);
-      const res = await saFetch(
-        `/api/platform/tenants/${encodeURIComponent(slug)}/accounting-periods/${encodeURIComponent(periodYyyyMm)}/reopen`,
-        {
-          method: 'POST',
-          idempotencyKey,
-          body: JSON.stringify({ reason: reopenReason.trim() }),
-        },
-      );
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(
+              `/api/platform/tenants/${encodeURIComponent(slug)}/accounting-periods/${encodeURIComponent(periodYyyyMm)}/reopen`,
+              {
+                method: 'POST',
+                idempotencyKey,
+                body: JSON.stringify({ reason: reopenReason.trim() }),
+              },
+            );
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Reopening accounting period ${periodYyyyMm} for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Reopened period ${periodYyyyMm}`,
+          },
+        );
+        setReopenReason('');
+        setNotice(`Reopened accounting period ${periodYyyyMm} for ${slug} (audited in platform & tenant logs).`);
+        await loadCatalogInspector();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to reopen period.');
+      } finally {
+        setBusy(false);
       }
-      setReopenReason('');
-      setNotice(`Reopened accounting period ${periodYyyyMm} for ${slug} (audited in platform & tenant logs).`);
-      await loadCatalogInspector();
     });
   }
 
@@ -532,23 +544,35 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/subscription-status`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          status: nextStatus,
-          reason: statusReason.trim(),
-          grace_until: graceUntil ? `${graceUntil}T23:59:59Z` : undefined,
-        }),
-      });
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/subscription-status`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                status: nextStatus,
+                reason: statusReason.trim(),
+                grace_until: graceUntil ? `${graceUntil}T23:59:59Z` : undefined,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Updating subscription status for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Subscription status updated to ${nextStatus}`,
+          },
+        );
+        setStatusReason('');
+        setNotice(`Subscription status updated to '${nextStatus}' and audit logged.`);
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to update subscription status.');
+      } finally {
+        setBusy(false);
       }
-      setStatusReason('');
-      setNotice(`Subscription status updated to '${nextStatus}' and audit logged.`);
-      await loadDetail();
-      onChanged();
     });
   }
 
@@ -558,27 +582,39 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          plan_tier: planTier,
-          billing_cycle: billingCycle,
-          current_period_end: periodEnd ? `${periodEnd}T23:59:59Z` : undefined,
-          max_facilities_override: maxFacOvr ? Number(maxFacOvr) : null,
-          max_subcontractors_override: maxSubOvr ? Number(maxSubOvr) : null,
-          max_users_override: maxUsrOvr ? Number(maxUsrOvr) : null,
-          max_storage_mb_override: maxStoOvr ? Number(maxStoOvr) : null,
-          reason: 'Updated plan & custom quotas via Super Admin',
-        }),
-      });
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                plan_tier: planTier,
+                billing_cycle: billingCycle,
+                current_period_end: periodEnd ? `${periodEnd}T23:59:59Z` : undefined,
+                max_facilities_override: maxFacOvr ? Number(maxFacOvr) : null,
+                max_subcontractors_override: maxSubOvr ? Number(maxSubOvr) : null,
+                max_users_override: maxUsrOvr ? Number(maxUsrOvr) : null,
+                max_storage_mb_override: maxStoOvr ? Number(maxStoOvr) : null,
+                reason: 'Updated plan & custom quotas via Super Admin',
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Saving plan tier & quotas for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: 'Saved plan tier and quota overrides',
+          },
+        );
+        setNotice('Saved plan tier and quota overrides.');
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save quotas.');
+      } finally {
+        setBusy(false);
       }
-      setNotice('Saved plan tier and quota overrides.');
-      await loadDetail();
-      onChanged();
     });
   }
 
@@ -587,21 +623,33 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          feature_flags: flags,
-          reason: 'Updated tenant feature flags',
-        }),
-      });
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                feature_flags: flags,
+                reason: 'Updated tenant feature flags',
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Updating feature flags for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: 'Feature flags updated',
+          },
+        );
+        setNotice('Feature flags updated and cache invalidated.');
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to update feature flags.');
+      } finally {
+        setBusy(false);
       }
-      setNotice('Feature flags updated and cache invalidated.');
-      await loadDetail();
-      onChanged();
     });
   }
 
@@ -611,26 +659,38 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          org_name: orgName.trim(),
-          logo_url: logoUrl.trim(),
-          favicon_url: faviconUrl.trim(),
-          brand_primary: brandPrimary,
-          brand_secondary: brandSecondary,
-          brand_accent: brandAccent,
-          reason: 'Updated tenant branding via Super Admin',
-        }),
-      });
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                org_name: orgName.trim(),
+                logo_url: logoUrl.trim(),
+                favicon_url: faviconUrl.trim(),
+                brand_primary: brandPrimary,
+                brand_secondary: brandSecondary,
+                brand_accent: brandAccent,
+                reason: 'Updated tenant branding via Super Admin',
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Saving tenant branding for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: 'Tenant branding updated',
+          },
+        );
+        setNotice('Tenant branding updated.');
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save branding.');
+      } finally {
+        setBusy(false);
       }
-      setNotice('Tenant branding updated.');
-      await loadDetail();
-      onChanged();
     });
   }
 
@@ -734,18 +794,31 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch<PlatformBackupRow>(
-        `/api/platform/tenants/${encodeURIComponent(slug)}/backup`,
-        { method: 'POST', idempotencyKey, body: JSON.stringify({ notes: 'Manual Super Admin backup' }) },
-      );
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            const res = await saFetch<PlatformBackupRow>(
+              `/api/platform/tenants/${encodeURIComponent(slug)}/backup`,
+              { method: 'POST', idempotencyKey, body: JSON.stringify({ notes: 'Manual Super Admin backup' }) },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: `Creating PostgreSQL backup for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Backup created for ${slug}`,
+          },
+        );
+        setNotice(`Backup created (${formatBytes(data.file_size_bytes)}).`);
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Backup failed.');
+      } finally {
+        setBusy(false);
       }
-      setNotice(`Backup created (${formatBytes(res.data.file_size_bytes)}).`);
-      await loadDetail();
-      onChanged();
     });
   }
 
@@ -755,19 +828,31 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/archive`, {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({ confirm_slug: confirmSlug.trim(), reason: archiveReason.trim() }),
-      });
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/tenants/${encodeURIComponent(slug)}/archive`, {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({ confirm_slug: confirmSlug.trim(), reason: archiveReason.trim() }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: `Archiving tenant ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Tenant ${slug} soft-archived`,
+          },
+        );
+        setNotice(`Tenant '${slug}' soft-archived (database preserved, logins blocked).`);
+        await loadDetail();
+        onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Archive failed.');
+      } finally {
+        setBusy(false);
       }
-      setNotice(`Tenant '${slug}' soft-archived (database preserved, logins blocked).`);
-      await loadDetail();
-      onChanged();
     });
   }
 

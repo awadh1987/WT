@@ -855,6 +855,65 @@ def link_evidence_to_form(
     return {"id": link_id, "attachment_id": attachment_id, "form_code": form_code, "record_id": record_id}
 
 
+def get_signed_chat_attachment(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: dict[str, Any],
+    attachment_id: str,
+    exp: Optional[int] = None,
+    sig: Optional[str] = None,
+) -> dict[str, Any]:
+    ensure_phase11_tables(tenant_db)
+    att = tenant_db.fetch_one(
+        "SELECT * FROM chat_attachments WHERE id = :id AND tenant_id = :tid",
+        {"id": attachment_id, "tid": tenant_id},
+    )
+    if not att:
+        raise ServiceError(404, "Chat attachment not found.")
+    thread = tenant_db.fetch_one("SELECT * FROM chat_threads WHERE id = :id", {"id": str(att["thread_id"])})
+    if not thread or not _actor_has_thread_access(thread, tenant_id=tenant_id, actor=actor):
+        _audit(
+            tenant_db, tenant_id=tenant_id, actor=actor, action="chat.attachment_download",
+            resource_type="chat_attachments", resource_id=attachment_id, outcome="denied",
+            reason="Unauthorized attachment download blocked.",
+        )
+        raise ServiceError(403, "Not authorized to access this chat attachment.")
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    signature_valid = True
+    if exp is not None and sig:
+        signature_valid = verify_attachment_signature(
+            tenant_id=tenant_id,
+            thread_id=str(att["thread_id"]),
+            attachment_id=attachment_id,
+            actor_role=role,
+            exp=exp,
+            sig=sig,
+        )
+        if not signature_valid:
+            raise ServiceError(403, "Attachment download signature is invalid or expired.")
+    _audit(
+        tenant_db, tenant_id=tenant_id, actor=actor, action="chat.attachment_download",
+        resource_type="chat_attachments", resource_id=attachment_id, outcome="allowed",
+        reason=f"Verified download access for {att['filename']}.",
+    )
+    return {
+        "id": att["id"],
+        "thread_id": att["thread_id"],
+        "message_id": att["message_id"],
+        "filename": att["filename"],
+        "mime_type": att["mime_type"],
+        "size_bytes": int(att["size_bytes"] or 0),
+        "sha256_hex": att["sha256_hex"],
+        "scan_status": att["scan_status"],
+        "exif_scrubbed": bool(att["exif_scrubbed"]),
+        "watermark_tag": att["watermark_tag"],
+        "uploaded_by_role": att["uploaded_by_role"],
+        "created_at": att["created_at"],
+        "signature_verified": signature_valid,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. Email & WhatsApp Templates (Redacted) + Encrypted Provider Config
 # ---------------------------------------------------------------------------

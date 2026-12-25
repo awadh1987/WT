@@ -1220,13 +1220,14 @@ def subcontractor_facilities(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
     return svc.list_facilities(
         tenant_db,
         include_lta_rates=False,
-        subcontractor_id=actor["sub"],
+        subcontractor_id=sub_scope,
         client_id=client_id,
         contract_id=contract_id,
     )
@@ -1237,11 +1238,12 @@ def subcontractor_own_rates(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
     return svc.list_subcontractor_rates(
-        tenant_db, subcontractor_id=actor["sub"], client_id=client_id, contract_id=contract_id
+        tenant_db, subcontractor_id=sub_scope, client_id=client_id, contract_id=contract_id
     )
 
 
@@ -1254,9 +1256,10 @@ def subcontractor_deliveries(
     pod_signed: Optional[bool] = Query(None),
     start_date: Optional[date] = Query(None),
     end_date: Optional[date] = Query(None),
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
     return svc.list_deliveries(
         tenant_db,
         facility_id=facility_id,
@@ -1265,7 +1268,7 @@ def subcontractor_deliveries(
         pod_signed=pod_signed,
         start_date=start_date.isoformat() if start_date else None,
         end_date=end_date.isoformat() if end_date else None,
-        subcontractor_id=actor["sub"],
+        subcontractor_id=sub_scope,
     )
 
 
@@ -1273,7 +1276,7 @@ def subcontractor_deliveries(
 def subcontractor_create_delivery(
     payload: DeliveryCreateRequest,
     request: Request,
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
     return svc.create_delivery(tenant_db, actor=actor, payload=payload.model_dump())
@@ -1284,11 +1287,12 @@ def subcontractor_list_invoices(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
     return svc.list_subcontractor_invoices(
-        tenant_db, subcontractor_id=actor["sub"], client_id=client_id, contract_id=contract_id
+        tenant_db, subcontractor_id=sub_scope, client_id=client_id, contract_id=contract_id
     )
 
 
@@ -1297,10 +1301,11 @@ def subcontractor_submit_invoice(
     payload: SubcontractorInvoiceSubmitRequest,
     request: Request,
     response: Response,
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
     body = payload.model_dump()
     return _run_idempotent(
         request,
@@ -1311,7 +1316,7 @@ def subcontractor_submit_invoice(
         status_code=201,
         master_db=master_db,
         handler=lambda: svc.submit_subcontractor_invoice(
-            tenant_db, subcontractor_id=actor["sub"], payload=body, master_db=master_db
+            tenant_db, subcontractor_id=sub_scope, payload=body, master_db=master_db
         ),
     )
 
@@ -1319,10 +1324,11 @@ def subcontractor_submit_invoice(
 @app.get("/api/subcontractor/payouts")
 def subcontractor_payouts(
     request: Request,
-    actor: dict[str, Any] = Depends(require_roles("subcontractor")),
+    actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.list_invoice_payments(tenant_db, subcontractor_id=actor["sub"])
+    sub_scope = str(actor.get("subcontractor_id") or actor["sub"])
+    return svc.list_invoice_payments(tenant_db, subcontractor_id=sub_scope)
 
 
 # ---------------------------------------------------------------------------
@@ -4290,6 +4296,25 @@ def link_chat_evidence_to_form(
     )
 
 
+@app.get("/api/chat/attachments/{attachment_id}/download")
+def download_chat_attachment_route(
+    attachment_id: str,
+    request: Request,
+    exp: Optional[int] = Query(default=None),
+    sig: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return comms_svc.get_signed_chat_attachment(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        attachment_id=attachment_id,
+        exp=exp,
+        sig=sig,
+    )
+
+
 @app.get("/api/chat/compliance-bundle")
 def export_chat_compliance_bundle(
     request: Request,
@@ -4324,7 +4349,7 @@ def configure_comms_provider(
 def dispatch_comms_notification(
     payload: CommsDispatchPayload,
     request: Request,
-    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     return comms_svc.queue_notification_dispatch(
@@ -4413,7 +4438,7 @@ def dispatch_webhook_route(
     subscription_id: str,
     payload: WebhookTestDispatchPayload,
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     return comms_svc.enqueue_webhook_delivery(

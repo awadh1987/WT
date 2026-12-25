@@ -18,7 +18,7 @@ import { StickySaveBar } from './ui/StickySaveBar';
 interface AdminBrandingProps {
   branding: TenantBranding;
   subdomain: string;
-  onSaveBranding: (updated: TenantBranding) => void;
+  onSaveBranding: (updated: TenantBranding) => void | Promise<void>;
 }
 
 export function AdminBrandingSettings({

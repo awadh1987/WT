@@ -53,13 +53,31 @@ const ITEM_TYPE_LABELS: Record<OperationalItemType, { en: string; ar: string }> 
   invoice_item: { en: 'Invoice Item', ar: 'بند فاتورة' },
 };
 
-const ITEM_STATUS_LABELS: Record<OperationalItemStatus, string> = {
-  draft: 'Draft',
-  active: 'Active',
-  settled: 'Settled',
-  invoiced: 'Invoiced',
-  archived: 'Archived',
+const ITEM_STATUS_LABELS: Record<OperationalItemStatus, { en: string; ar: string }> = {
+  draft: { en: 'Draft', ar: 'مسودة' },
+  active: { en: 'Active', ar: 'نشط' },
+  settled: { en: 'Settled', ar: 'تمت التسوية' },
+  invoiced: { en: 'Invoiced', ar: 'مفوتر' },
+  archived: { en: 'Archived', ar: 'مؤرشف' },
 };
+
+const CANONICAL_UNITS: Array<{ value: string; en: string; ar: string }> = [
+  { value: 'm³', en: 'm³ (Cubic Meter)', ar: 'م³ (متر مكعب)' },
+  { value: 'Liter', en: 'Liter', ar: 'لتر' },
+  { value: 'Trip', en: 'Trip', ar: 'رحلة' },
+  { value: 'KM', en: 'KM (Kilometer)', ar: 'كم (كيلومتر)' },
+  { value: 'Month', en: 'Month', ar: 'شهر' },
+  { value: 'Unit', en: 'Unit', ar: 'وحدة' },
+  { value: 'Day', en: 'Day', ar: 'يوم' },
+];
+
+const YYYY_MM_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function normalizeUnitValue(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'm3') return 'm³';
+  return trimmed;
+}
 
 interface DataControlPanelProps {
   tenantSlug: string;
@@ -169,13 +187,15 @@ export function DataControlPanel({
   const [cCode, setCCode] = useState('');
   const [cName, setCName] = useState('');
   const [cNameAr, setCNameAr] = useState('');
-  const [cUnit, setCUnit] = useState('m3');
+  const [cUnit, setCUnit] = useState('m³');
   const [cQty, setCQty] = useState('100');
   const [cUnitPrice, setCUnitPrice] = useState('1.50');
   const [cCurrency, setCCurrency] = useState<CurrencyCode>('USD');
-  const [cRegime, setCRegime] = useState<FxRegime>('SANAA');
+  const [cRegime, setCRegime] = useState<FxRegime>('STANDARD');
   const [cStatus, setCStatus] = useState<OperationalItemStatus>('active');
   const [cPeriod, setCPeriod] = useState(new Date().toISOString().slice(0, 7));
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteReason, setBulkDeleteReason] = useState('');
 
   // Quick edit form state
   const [eName, setEName] = useState('');
@@ -269,17 +289,45 @@ export function DataControlPanel({
   function openCreateModal() {
     const saved = loadFormDraft<Record<string, string>>(tenantSlug, 'data-control:create-item');
     if (saved?.payload) {
+      const savedCur = (saved.payload.cCurrency as CurrencyCode) || 'USD';
       setCType((saved.payload.cType as OperationalItemType) || 'lta_item');
       setCCode(saved.payload.cCode || '');
       setCName(saved.payload.cName || '');
       setCNameAr(saved.payload.cNameAr || '');
-      setCUnit(saved.payload.cUnit || 'm3');
+      setCUnit(normalizeUnitValue(saved.payload.cUnit));
       setCQty(saved.payload.cQty || '100');
       setCUnitPrice(saved.payload.cUnitPrice || '1.50');
-      setCCurrency((saved.payload.cCurrency as CurrencyCode) || 'USD');
-      setCRegime((saved.payload.cRegime as FxRegime) || 'SANAA');
+      setCCurrency(savedCur);
+      setCRegime(
+        savedCur === 'YER'
+          ? saved.payload.cRegime === 'ADEN'
+            ? 'ADEN'
+            : 'SANAA'
+          : 'STANDARD',
+      );
+      if (saved.payload.cPeriod && YYYY_MM_RE.test(saved.payload.cPeriod)) {
+        setCPeriod(saved.payload.cPeriod);
+      }
     }
     setShowCreate(true);
+  }
+
+  function handleCreateCurrencyChange(nextCur: CurrencyCode) {
+    setCCurrency(nextCur);
+    if (nextCur === 'YER') {
+      setCRegime((prev) => (prev === 'ADEN' ? 'ADEN' : 'SANAA'));
+    } else {
+      setCRegime('STANDARD');
+    }
+  }
+
+  function handleAmendCurrencyChange(nextCur: CurrencyCode) {
+    setACurrency(nextCur);
+    if (nextCur === 'YER') {
+      setARegime((prev) => (prev === 'ADEN' ? 'ADEN' : 'SANAA'));
+    } else {
+      setARegime('STANDARD');
+    }
   }
 
   function openEditModal(item: OperationalItem) {
@@ -290,23 +338,48 @@ export function DataControlPanel({
     setEditTarget(item);
     setEName(item.name);
     setENameAr(item.name_ar || '');
-    setEUnit(item.unit);
+    setEUnit(normalizeUnitValue(item.unit));
     setEDesc(item.description || '');
   }
 
   function openAmendDrawer(item: OperationalItem) {
+    const cur = (item.currency as CurrencyCode) || 'USD';
     setAmendTarget(item);
     setAName(item.name);
     setAQty(String(item.qty));
     setAUnitPrice(String(item.unit_price));
-    setACurrency((item.currency as CurrencyCode) || 'USD');
-    setARegime(item.fx_regime || 'SANAA');
+    setACurrency(cur);
+    setARegime(cur === 'YER' ? (item.fx_regime === 'ADEN' ? 'ADEN' : 'SANAA') : 'STANDARD');
     setAReason('');
     setASupervisorOverride('');
   }
 
   async function handleCreateItem(e: FormEvent) {
     e.preventDefault();
+    const cleanCode = cCode.trim().toUpperCase();
+    const cleanName = cName.trim();
+    const parsedQty = Number(cQty);
+    const parsedPrice = Number(cUnitPrice);
+    if (cleanCode.length < 2) {
+      setError(isAr ? 'كود البند مطلوب (حرفان على الأقل).' : 'Item code is required (at least 2 characters).');
+      return;
+    }
+    if (cleanName.length < 2) {
+      setError(isAr ? 'اسم البند بالإنجليزية مطلوب.' : 'Item Name (EN) is required.');
+      return;
+    }
+    if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+      setError(isAr ? 'الكمية يجب أن تكون رقماً غير سالب.' : 'Quantity must be a valid non-negative number.');
+      return;
+    }
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      setError(isAr ? 'سعر الوحدة يجب أن يكون رقماً غير سالب.' : 'Unit price must be a valid non-negative number.');
+      return;
+    }
+    if (cPeriod && !YYYY_MM_RE.test(cPeriod)) {
+      setError(isAr ? 'صيغة الفترة يجب أن تكون YYYY-MM.' : 'Accounting period must use YYYY-MM format.');
+      return;
+    }
     await runLocked('dc-create', async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
@@ -318,26 +391,35 @@ export function DataControlPanel({
               idempotencyKey,
               body: JSON.stringify({
                 item_type: cType,
-                code: cCode.trim().toUpperCase(),
-                name: cName.trim(),
+                code: cleanCode,
+                name: cleanName,
                 name_ar: cNameAr.trim() || undefined,
-                unit: cUnit.trim() || 'm3',
-                qty: Number(cQty) || 0,
-                unit_price: Number(cUnitPrice) || 0,
+                unit: normalizeUnitValue(cUnit),
+                qty: parsedQty,
+                unit_price: parsedPrice,
                 currency: cCurrency,
-                fx_regime: cCurrency === 'YER' ? cRegime : 'STANDARD',
+                fx_regime: cCurrency === 'YER' ? (cRegime === 'ADEN' ? 'ADEN' : 'SANAA') : 'STANDARD',
                 status: cStatus,
                 accounting_period: cPeriod,
               }),
             });
-            if (!res.ok) throw new Error(res.error);
+            if (!res.ok) {
+              if (res.status === 409) {
+                throw new Error(
+                  isAr
+                    ? `تعذر الإنشاء (409): كود البند ${cleanCode} مستخدم بالفعل أو الفترة المحاسبية مغلقة.`
+                    : `Conflict (409): Item code ${cleanCode} already exists or the accounting period is locked. ${res.error}`,
+                );
+              }
+              throw new Error(res.error);
+            }
             return res.data;
           },
           {
             label: t('feedback.saving'),
             mode: 'blocking',
             delayShowMs: 0,
-            successMessage: `Created item ${cCode.trim().toUpperCase()}`,
+            successMessage: isAr ? `تم إنشاء البند ${cleanCode}` : `Created item ${cleanCode}`,
           },
         );
         clearFormDraft(tenantSlug, 'data-control:create-item');
@@ -345,10 +427,14 @@ export function DataControlPanel({
         setCCode('');
         setCName('');
         setCNameAr('');
-        setNotice(`Created item ${created.code} (v${created.version}).`);
+        setNotice(
+          isAr
+            ? `تم إنشاء البند ${created.code} (الإصدار v${created.version}).`
+            : `Created item ${created.code} (v${created.version}).`,
+        );
         await loadAll();
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to create item.');
+        setError(err instanceof Error ? err.message : isAr ? 'تعذر إنشاء البند.' : 'Unable to create item.');
       }
     });
   }
@@ -629,41 +715,185 @@ export function DataControlPanel({
 
   async function handleSaveGovernanceSettings(e: FormEvent) {
     e.preventDefault();
+    const tolPct = Number(tolPctInput);
+    const tolM3 = Number(tolM3Input);
+    const dualUsd = Number(dualThreshInput);
+    if (!Number.isFinite(tolPct) || tolPct < 0 || !Number.isFinite(tolM3) || tolM3 < 0 || !Number.isFinite(dualUsd) || dualUsd < 0) {
+      setError(isAr ? 'يرجى إدخال قيم رقمية غير سالبة لحدود الضوابط.' : 'Enter valid non-negative numbers for guardrail thresholds.');
+      return;
+    }
     await runLocked('dc-save-settings', async () => {
       setError(null);
-      const res = await dcFetch<TenantErpSettings>('/api/admin/erp-settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          default_currency: displayCurrency,
-          default_fx_regime: displayRegime,
-          reconciliation_tolerance_pct: Number(tolPctInput),
-          reconciliation_tolerance_m3: Number(tolM3Input),
-          dual_approval_threshold_usd: Number(dualThreshInput),
-        }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      setNotice(null);
+      try {
+        const saved = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<TenantErpSettings>('/api/admin/erp-settings', {
+              method: 'PATCH',
+              body: JSON.stringify({
+                default_currency: displayCurrency,
+                default_fx_regime: displayRegime,
+                reconciliation_tolerance_pct: tolPct,
+                reconciliation_tolerance_m3: tolM3,
+                dual_approval_threshold_usd: dualUsd,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: isAr ? 'تم حفظ ضوابط النظام بنجاح' : 'Saved ERP guardrails & FX defaults',
+          },
+        );
+        setErpSettings(saved);
+        setNotice(isAr ? 'تم حفظ ضوابط المطابقة والعملة الافتراضية.' : 'Saved ERP guardrails & FX defaults.');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : isAr ? 'تعذر حفظ الضوابط.' : 'Unable to save guardrails.');
       }
-      setErpSettings(res.data);
-      setNotice('Saved ERP guardrails & FX defaults.');
     });
   }
 
   async function handleClosePeriod(e: FormEvent) {
     e.preventDefault();
+    if (!YYYY_MM_RE.test(closePeriodInput)) {
+      setError(isAr ? 'اختر فترة محاسبية صالحة (YYYY-MM).' : 'Select a valid accounting period (YYYY-MM).');
+      return;
+    }
+    const cleanReason = closePeriodReason.trim();
+    if (cleanReason.length < 3) {
+      setError(isAr ? 'سبب إغلاق الفترة مطلوب (3 أحرف على الأقل).' : 'Period close reason is required (at least 3 characters).');
+      return;
+    }
     await runLocked('dc-close-period', async ({ idempotencyKey }) => {
       setError(null);
-      const res = await dcFetch(`/api/admin/accounting-periods/${encodeURIComponent(closePeriodInput)}/close`, {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({ reason: closePeriodReason.trim() || 'Monthly close' }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      setNotice(null);
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await dcFetch(`/api/admin/accounting-periods/${encodeURIComponent(closePeriodInput)}/close`, {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({ reason: cleanReason }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: isAr ? `تم إغلاق الفترة ${closePeriodInput}` : `Closed period ${closePeriodInput}`,
+          },
+        );
+        setNotice(
+          isAr
+            ? `تم إغلاق الفترة المحاسبية ${closePeriodInput}. أصبحت التعديلات والحذف في هذا الشهر مقفلة.`
+            : `Closed accounting period ${closePeriodInput}. Edits/deletes in this month are now locked.`,
+        );
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : isAr ? 'تعذر إغلاق الفترة.' : 'Unable to close period.');
       }
-      setNotice(`Closed accounting period ${closePeriodInput}. Edits/deletes in this month are now locked.`);
+    });
+  }
+
+  function handleExportSelectedCsv() {
+    const chosen = displayedItems.filter((it) => selectedIds.includes(it.id));
+    if (chosen.length === 0) return;
+    const headers = ['item_type', 'code', 'name', 'name_ar', 'unit', 'qty', 'unit_price', 'currency', 'fx_regime', 'amount_usd_equivalent', 'status', 'version', 'accounting_period'];
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = [
+      headers.join(','),
+      ...chosen.map((it) =>
+        [
+          it.item_type,
+          it.code,
+          it.name,
+          it.name_ar ?? '',
+          it.unit,
+          it.qty,
+          it.unit_price,
+          it.currency,
+          it.fx_regime,
+          it.amount_usd_equivalent,
+          it.status,
+          it.version,
+          it.accounting_period ?? '',
+        ]
+          .map(esc)
+          .join(','),
+      ),
+    ].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${tenantSlug}-selected-items-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice(isAr ? `تم تصدير ${chosen.length} بنداً محدداً إلى CSV.` : `Exported ${chosen.length} selected item(s) to CSV.`);
+  }
+
+  async function handleBulkSoftDelete(e: FormEvent) {
+    e.preventDefault();
+    const reason = bulkDeleteReason.trim();
+    if (reason.length < 3) {
+      setError(isAr ? 'سبب الحذف الجماعي مطلوب (3 أحرف على الأقل).' : 'Bulk delete reason is required (at least 3 characters).');
+      return;
+    }
+    const targets = items.filter((it) => selectedIds.includes(it.id) && !it.deleted_at);
+    if (targets.length === 0) {
+      setBulkDeleteOpen(false);
+      return;
+    }
+    await runLocked('dc-bulk-del', async () => {
+      setError(null);
+      setNotice(null);
+      const failures: string[] = [];
+      let deletedCount = 0;
+      await runWithFeedback(
+        async () => {
+          for (let i = 0; i < targets.length; i++) {
+            const it = targets[i];
+            setProgress(
+              isAr ? `جاري حذف ${it.code} (${i + 1}/${targets.length})...` : `Soft-deleting ${it.code} (${i + 1}/${targets.length})...`,
+              Math.round(((i + 1) / targets.length) * 100),
+            );
+            const res = await dcFetch<OperationalItem>(
+              `/api/data-control/items/${encodeURIComponent(it.id)}/soft-delete`,
+              {
+                method: 'POST',
+                body: JSON.stringify({ version: it.version, reason }),
+              },
+            );
+            if (res.ok) deletedCount += 1;
+            else failures.push(`${it.code}: ${res.error}`);
+          }
+        },
+        {
+          label: t('feedback.deleting'),
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
+      );
+      setBulkDeleteOpen(false);
+      setBulkDeleteReason('');
+      setSelectedIds([]);
+      if (deletedCount > 0) {
+        setNotice(
+          isAr
+            ? `تم الحذف الناعم لـ ${deletedCount} بنداً بنجاح.`
+            : `Soft-deleted ${deletedCount} item(s) successfully.`,
+        );
+      }
+      if (failures.length > 0) {
+        setError(failures.join(' | '));
+      }
       await loadAll();
     });
   }
@@ -850,16 +1080,28 @@ export function DataControlPanel({
       {panelTab === 'catalog' && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3 bg-[#0F172A] border border-slate-800 rounded-lg p-3.5 text-xs">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute start-3 top-2.5" />
+            <div className="relative flex items-center gap-1.5">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute start-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void loadAll()}
                 placeholder={isAr ? 'بحث بالكود أو الاسم...' : 'Search code or name...'}
-                className="w-full ps-8 pe-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                className="w-full ps-8 pe-7 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
               />
+              {searchQ && (
+                <button
+                  type="button"
+                  aria-label={isAr ? 'مسح البحث' : 'Clear search'}
+                  onClick={() => {
+                    setSearchQ('');
+                  }}
+                  className="absolute end-2 top-2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             <select
               value={typeFilter}
@@ -881,7 +1123,7 @@ export function DataControlPanel({
               <option value="all">{isAr ? 'جميع الحالات' : 'All Statuses'}</option>
               {(Object.keys(ITEM_STATUS_LABELS) as OperationalItemStatus[]).map((st) => (
                 <option key={st} value={st}>
-                  {ITEM_STATUS_LABELS[st]}
+                  {isAr ? ITEM_STATUS_LABELS[st].ar : ITEM_STATUS_LABELS[st].en}
                 </option>
               ))}
             </select>
@@ -896,15 +1138,38 @@ export function DataControlPanel({
           </div>
 
           {selectedIds.length > 0 && !readOnly && (
-            <div className="flex items-center justify-between rounded-md border border-sky-800/60 bg-sky-950/30 px-4 py-2 text-xs text-sky-200">
-              <span>{selectedIds.length} item(s) selected</span>
-              <button
-                type="button"
-                onClick={() => setSelectedIds([])}
-                className="text-sky-300 hover:text-white underline"
-              >
-                Clear selection
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-800/60 bg-sky-950/30 px-4 py-2 text-xs text-sky-200">
+              <span className="font-medium">
+                {isAr ? `تم تحديد ${selectedIds.length} بنداً` : `${selectedIds.length} item(s) selected`}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportSelectedCsv}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-100"
+                >
+                  <Download className="w-3 h-3" />
+                  {isAr ? 'تصدير المحدد CSV' : 'Export Selected CSV'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkDeleteReason('');
+                    setBulkDeleteOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-900/70 hover:bg-red-800 text-red-100"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  {isAr ? 'حذف ناعم للمحدد' : 'Soft-Delete Selected'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="text-sky-300 hover:text-white underline px-1"
+                >
+                  {isAr ? 'إلغاء التحديد' : 'Clear selection'}
+                </button>
+              </div>
             </div>
           )}
 
@@ -1078,25 +1343,39 @@ export function DataControlPanel({
       {panelTab === 'approvals' && !readOnly && (
         <div className="space-y-3">
           <div className="text-xs text-slate-400">
-            Amendments exceeding the dual-approval threshold (<span dir="ltr" className="font-mono text-slate-200">${dualThreshold.toFixed(2)} USD</span>) wait here for a second approver.
+            {isAr ? (
+              <>
+                التصحيحات التي تتجاوز عتبة الموافقة المزدوجة (<span dir="ltr" className="font-mono text-slate-200">${dualThreshold.toFixed(2)} USD</span>) تنتظر هنا موافقة مراجع ثانٍ.
+              </>
+            ) : (
+              <>
+                Amendments exceeding the dual-approval threshold (<span dir="ltr" className="font-mono text-slate-200">${dualThreshold.toFixed(2)} USD</span>) wait here for a second approver.
+              </>
+            )}
           </div>
           {pendingAmendments.length === 0 ? (
             <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-8 text-center text-xs text-slate-400">
-              No pending high-value amendments awaiting second approval.
+              {isAr ? 'لا توجد تصحيحات عالية القيمة بانتظار الموافقة الثانية.' : 'No pending high-value amendments awaiting second approval.'}
             </div>
           ) : (
             pendingAmendments.map((am) => (
               <div key={am.id} className="rounded-lg border border-amber-800/60 bg-[#0F172A] p-4 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <span className="font-semibold text-amber-200">Amendment #{am.id.slice(0, 8)}</span>
-                    <span className="ms-2 text-slate-400">by {am.actor_email} · {am.created_at.slice(0, 19)}</span>
+                    <span className="font-semibold text-amber-200">
+                      {isAr ? `تصحيح #${am.id.slice(0, 8)}` : `Amendment #${am.id.slice(0, 8)}`}
+                    </span>
+                    <span className="ms-2 text-slate-400">
+                      {isAr ? 'بواسطة' : 'by'} {am.actor_email} · {am.created_at.slice(0, 19)}
+                    </span>
                   </div>
                   <span dir="ltr" className="font-mono font-semibold text-amber-300">
-                    Delta: {am.delta_usd_equivalent >= 0 ? '+' : ''}${am.delta_usd_equivalent.toFixed(2)} USD
+                    {isAr ? 'الفارق:' : 'Delta:'} {am.delta_usd_equivalent >= 0 ? '+' : ''}${am.delta_usd_equivalent.toFixed(2)} USD
                   </span>
                 </div>
-                <p className="text-slate-300">Reason: {am.reason}</p>
+                <p className="text-slate-300">
+                  {isAr ? 'السبب:' : 'Reason:'} {am.reason}
+                </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-[#0B1120] rounded p-2.5 font-mono text-[11px]">
                   {Object.entries(am.diff || {}).map(([field, change]) => (
                     <div key={field} className="flex justify-between gap-2">
@@ -1108,20 +1387,22 @@ export function DataControlPanel({
                   ))}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <button
+                  <ActionButton
                     type="button"
+                    loading={isLocked(`dc-approve:${am.id}`)}
                     onClick={() => void handleDecideAmendment(am.id, 'approve')}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Approve (Second Checker)
-                  </button>
-                  <button
+                    <CheckCircle2 className="w-3.5 h-3.5" /> {isAr ? 'اعتماد (المراجع الثاني)' : 'Approve (Second Checker)'}
+                  </ActionButton>
+                  <ActionButton
                     type="button"
+                    loading={isLocked(`dc-approve:${am.id}`)}
                     onClick={() => void handleDecideAmendment(am.id, 'reject')}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-red-800 hover:bg-red-700 text-white"
                   >
-                    <XCircle className="w-3.5 h-3.5" /> Reject
-                  </button>
+                    <XCircle className="w-3.5 h-3.5" /> {isAr ? 'رفض' : 'Reject'}
+                  </ActionButton>
                 </div>
               </div>
             ))
@@ -1134,13 +1415,27 @@ export function DataControlPanel({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#0F172A] p-4 text-xs">
             <div>
-              <div className="font-semibold text-slate-100">Waybill-to-Invoice Quantity Reconciliation</div>
+              <div className="font-semibold text-slate-100">
+                {isAr ? 'مطابقة كميات الإرساليات مقابل الفواتير' : 'Waybill-to-Invoice Quantity Reconciliation'}
+              </div>
               <div className="text-slate-400 mt-0.5">
-                Flags mismatches between Dispatched Qty, Delivered/Signed Qty, and Billed Qty exceeding tolerance (
-                <span dir="ltr" className="font-mono text-slate-200">
-                  ±{reconciliation?.tolerance_pct ?? 2}% / ±{reconciliation?.tolerance_m3 ?? 0.5} m³
-                </span>
-                ).
+                {isAr ? (
+                  <>
+                    يكشف فروقات الكميات بين المرسل والمستلم/الموقع والمفوتر التي تتجاوز حد السماح (
+                    <span dir="ltr" className="font-mono text-slate-200">
+                      ±{reconciliation?.tolerance_pct ?? 2}% / ±{reconciliation?.tolerance_m3 ?? 0.5} m³
+                    </span>
+                    ).
+                  </>
+                ) : (
+                  <>
+                    Flags mismatches between Dispatched Qty, Delivered/Signed Qty, and Billed Qty exceeding tolerance (
+                    <span dir="ltr" className="font-mono text-slate-200">
+                      ±{reconciliation?.tolerance_pct ?? 2}% / ±{reconciliation?.tolerance_m3 ?? 0.5} m³
+                    </span>
+                    ).
+                  </>
+                )}
               </div>
             </div>
             <span
@@ -1150,7 +1445,9 @@ export function DataControlPanel({
                   : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800'
               }`}
             >
-              {reconciliation?.mismatch_count ?? 0} Mismatch(es) Flagged
+              {isAr
+                ? `${reconciliation?.mismatch_count ?? 0} فروقات مرصودة`
+                : `${reconciliation?.mismatch_count ?? 0} Mismatch(es) Flagged`}
             </span>
           </div>
 
@@ -1159,12 +1456,12 @@ export function DataControlPanel({
               <table className="w-full text-start border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400">
-                    <th className="py-2.5 px-3 text-start">Facility</th>
-                    <th className="py-2.5 px-3 text-end">Dispatched (m³)</th>
-                    <th className="py-2.5 px-3 text-end">Delivered/Signed (m³)</th>
-                    <th className="py-2.5 px-3 text-end">Billed Client (m³)</th>
-                    <th className="py-2.5 px-3 text-end">Variance (Deliv vs Billed)</th>
-                    <th className="py-2.5 px-3 text-start">Status</th>
+                    <th className="py-2.5 px-3 text-start">{isAr ? 'المرفق الصحي' : 'Facility'}</th>
+                    <th className="py-2.5 px-3 text-end">{isAr ? 'المرسل (م³)' : 'Dispatched (m³)'}</th>
+                    <th className="py-2.5 px-3 text-end">{isAr ? 'المستلم / الموقع (م³)' : 'Delivered/Signed (m³)'}</th>
+                    <th className="py-2.5 px-3 text-end">{isAr ? 'المفوتر للعميل (م³)' : 'Billed Client (m³)'}</th>
+                    <th className="py-2.5 px-3 text-end">{isAr ? 'الفرق (المستلم مقابل المفوتر)' : 'Variance (Deliv vs Billed)'}</th>
+                    <th className="py-2.5 px-3 text-start">{isAr ? 'الحالة' : 'Status'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
@@ -1187,7 +1484,7 @@ export function DataControlPanel({
                   {(!reconciliation || reconciliation.rows.length === 0) && (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-slate-500">
-                        No dispatched/billed quantities found for reconciliation yet.
+                        {isAr ? 'لا توجد كميات مرسلة أو مفوترة للمطابقة حتى الآن.' : 'No dispatched/billed quantities found for reconciliation yet.'}
                       </td>
                     </tr>
                   )}
@@ -1202,20 +1499,22 @@ export function DataControlPanel({
       {panelTab === 'governance' && !readOnly && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <form onSubmit={handleSaveGovernanceSettings} className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-4 text-xs">
-            <h3 className="text-sm font-semibold text-slate-100">Maker-Checker &amp; Reconciliation Thresholds</h3>
+            <h3 className="text-sm font-semibold text-slate-100">
+              {isAr ? 'حدود الموافقة المزدوجة ومطابقة الكميات' : 'Maker-Checker & Reconciliation Thresholds'}
+            </h3>
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-400">Reconciliation Tolerance (%)</span>
-                <input type="number" step="0.1" min="0" value={tolPctInput} onChange={(e) => setTolPctInput(e.target.value)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'نسبة سماح المطابقة (%)' : 'Reconciliation Tolerance (%)'}</span>
+                <input type="number" dir="ltr" step="0.1" min="0" value={tolPctInput} onChange={(e) => setTolPctInput(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Reconciliation Tolerance (m³)</span>
-                <input type="number" step="0.1" min="0" value={tolM3Input} onChange={(e) => setTolM3Input(e.target.value)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'سماح المطابقة (م³)' : 'Reconciliation Tolerance (m³)'}</span>
+                <input type="number" dir="ltr" step="0.1" min="0" value={tolM3Input} onChange={(e) => setTolM3Input(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
             </div>
             <label className="block space-y-1">
-              <span className="text-slate-400">Dual-Approval Threshold (USD Equivalent)</span>
-              <input type="number" step="100" min="0" value={dualThreshInput} onChange={(e) => setDualThreshInput(e.target.value)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+              <span className="text-slate-400">{isAr ? 'عتبة الموافقة المزدوجة (مكافئ USD)' : 'Dual-Approval Threshold (USD Equivalent)'}</span>
+              <input type="number" dir="ltr" step="100" min="0" value={dualThreshInput} onChange={(e) => setDualThreshInput(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
             </label>
             <ActionButton
               type="submit"
@@ -1223,30 +1522,35 @@ export function DataControlPanel({
               className="px-4 py-2 text-xs font-medium text-white rounded-md"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
-              Save ERP Guardrails
+              {isAr ? 'حفظ ضوابط النظام' : 'Save ERP Guardrails'}
             </ActionButton>
           </form>
 
           <div className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-4 text-xs">
             <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
               <Lock className="w-4 h-4 text-amber-400" />
-              Accounting Period Lock
+              {isAr ? 'إغلاق الفترات المحاسبية' : 'Accounting Period Lock'}
             </h3>
             <p className="text-slate-400">
-              Closed months block all item edits, amendments, soft-deletes, deliveries, and invoicing. Only Platform Super Admin can reopen a closed month with an audit entry.
+              {isAr
+                ? 'إغلاق الشهر يمنع أي تعديل أو تصحيح أو حذف ناعم أو فوترة داخل ذلك الشهر. فقط المشرف العام للمنصة يمكنه إعادة فتحه بسجل تدقيقي.'
+                : 'Closed months block all item edits, amendments, soft-deletes, deliveries, and invoicing. Only Platform Super Admin can reopen a closed month with an audit entry.'}
             </p>
             <form onSubmit={handleClosePeriod} className="flex flex-wrap gap-2">
               <input
                 type="month"
+                dir="ltr"
                 value={closePeriodInput}
                 onChange={(e) => setClosePeriodInput(e.target.value)}
                 className="px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100"
               />
               <input
                 type="text"
+                required
+                minLength={3}
                 value={closePeriodReason}
                 onChange={(e) => setClosePeriodReason(e.target.value)}
-                placeholder="Close reason..."
+                placeholder={isAr ? 'سبب الإغلاق...' : 'Close reason...'}
                 className="flex-1 min-w-[160px] px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100"
               />
               <ActionButton
@@ -1254,7 +1558,7 @@ export function DataControlPanel({
                 loading={isLocked('dc-close-period')}
                 className="px-3.5 py-2 rounded bg-amber-700 hover:bg-amber-600 text-white font-medium"
               >
-                Close Period
+                {isAr ? 'إغلاق الفترة' : 'Close Period'}
               </ActionButton>
             </form>
             <div className="space-y-1.5 pt-2 border-t border-slate-800">
@@ -1269,7 +1573,11 @@ export function DataControlPanel({
                   </span>
                 </div>
               ))}
-              {periods.length === 0 && <div className="text-slate-500">No periods closed yet.</div>}
+              {periods.length === 0 && (
+                <div className="text-slate-500">
+                  {isAr ? 'لا توجد فترات مغلقة حالياً.' : 'No periods closed yet.'}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1281,82 +1589,104 @@ export function DataControlPanel({
           <form onSubmit={handleCreateItem} className="w-full max-w-lg rounded-lg border border-slate-700 bg-[#0F172A] p-6 space-y-4 text-xs my-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-50">{isAr ? 'إضافة بند تشغيلي جديد' : 'Create Operational Item'}</h3>
-              <button type="button" onClick={() => setShowCreate(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+              <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={() => setShowCreate(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-400">Item Type</span>
+                <span className="text-slate-400">{isAr ? 'نوع البند' : 'Item Type'}</span>
                 <select value={cType} onChange={(e) => setCType(e.target.value as OperationalItemType)} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100">
                   {(Object.keys(ITEM_TYPE_LABELS) as OperationalItemType[]).map((k) => (
-                    <option key={k} value={k}>{ITEM_TYPE_LABELS[k].en}</option>
+                    <option key={k} value={k}>{isAr ? ITEM_TYPE_LABELS[k].ar : ITEM_TYPE_LABELS[k].en}</option>
                   ))}
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Code *</span>
-                <input type="text" required value={cCode} onChange={(e) => setCCode(e.target.value)} placeholder="e.g. LTA-SAN-01" className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'الكود *' : 'Code *'}</span>
+                <input type="text" dir="ltr" required minLength={2} value={cCode} onChange={(e) => setCCode(e.target.value)} placeholder="e.g. LTA-SAN-01" className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-400">Name (EN) *</span>
-                <input type="text" required value={cName} onChange={(e) => setCName(e.target.value)} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'الاسم (EN) *' : 'Name (EN) *'}</span>
+                <input type="text" required minLength={2} value={cName} onChange={(e) => setCName(e.target.value)} placeholder={isAr ? 'اسم البند بالإنجليزية' : 'Item name in English'} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Name (AR)</span>
-                <input type="text" dir="rtl" value={cNameAr} onChange={(e) => setCNameAr(e.target.value)} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
-              </label>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              <label className="space-y-1">
-                <span className="text-slate-400">Unit</span>
-                <input type="text" value={cUnit} onChange={(e) => setCUnit(e.target.value)} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">Qty</span>
-                <input type="number" dir="ltr" step="0.001" min="0" value={cQty} onChange={(e) => setCQty(e.target.value)} className="w-full px-2.5 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">Unit Price</span>
-                <input type="number" dir="ltr" step="0.0001" min="0" value={cUnitPrice} onChange={(e) => setCUnitPrice(e.target.value)} className="w-full px-2.5 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'الاسم (AR)' : 'Name (AR)'}</span>
+                <input type="text" dir="rtl" value={cNameAr} onChange={(e) => setCNameAr(e.target.value)} placeholder={isAr ? 'اسم البند بالعربية' : 'Arabic display name'} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
             </div>
             <div className="grid grid-cols-3 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-400">Currency</span>
-                <select value={cCurrency} onChange={(e) => setCCurrency(e.target.value as CurrencyCode)} className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                <span className="text-slate-400">{isAr ? 'الوحدة' : 'Unit'}</span>
+                <select value={cUnit} onChange={(e) => setCUnit(e.target.value)} className="w-full px-2.5 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                  {CANONICAL_UNITS.map((u) => (
+                    <option key={u.value} value={u.value}>{isAr ? u.ar : u.en}</option>
+                  ))}
+                  {!CANONICAL_UNITS.some((u) => u.value === cUnit) && cUnit && (
+                    <option value={cUnit}>{cUnit}</option>
+                  )}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">{isAr ? 'الكمية' : 'Qty'}</span>
+                <input type="number" dir="ltr" required step="0.001" min="0" value={cQty} onChange={(e) => setCQty(e.target.value)} className="w-full px-2.5 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">{isAr ? 'سعر الوحدة' : 'Unit Price'}</span>
+                <input type="number" dir="ltr" required step="0.0001" min="0" value={cUnitPrice} onChange={(e) => setCUnitPrice(e.target.value)} className="w-full px-2.5 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+              </label>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <label className="space-y-1">
+                <span className="text-slate-400">{isAr ? 'العملة' : 'Currency'}</span>
+                <select value={cCurrency} onChange={(e) => handleCreateCurrencyChange(e.target.value as CurrencyCode)} className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
                   <option value="USD">USD</option>
                   <option value="YER">YER</option>
                   <option value="SAR">SAR</option>
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">FX Regime</span>
-                <select value={cCurrency === 'YER' ? cRegime : 'STANDARD'} disabled={cCurrency !== 'YER'} onChange={(e) => setCRegime(e.target.value as FxRegime)} className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
-                  <option value="SANAA">SANAA</option>
-                  <option value="ADEN">ADEN</option>
-                  <option value="STANDARD">STANDARD</option>
+                <span className="text-slate-400">{isAr ? 'نظام الصرف' : 'FX Regime'}</span>
+                <select
+                  value={cCurrency === 'YER' ? (cRegime === 'ADEN' ? 'ADEN' : 'SANAA') : 'STANDARD'}
+                  disabled={cCurrency !== 'YER'}
+                  onChange={(e) => setCRegime(e.target.value as FxRegime)}
+                  className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100 disabled:opacity-60"
+                >
+                  {cCurrency === 'YER' ? (
+                    <>
+                      <option value="SANAA">SANAA ({resolveFxRate('YER', 'SANAA', fxRateMap)}/$)</option>
+                      <option value="ADEN">ADEN ({resolveFxRate('YER', 'ADEN', fxRateMap)}/$)</option>
+                    </>
+                  ) : (
+                    <option value="STANDARD">STANDARD</option>
+                  )}
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Period</span>
-                <input type="month" value={cPeriod} onChange={(e) => setCPeriod(e.target.value)} className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'الفترة (YYYY-MM)' : 'Period (YYYY-MM)'}</span>
+                <input type="month" dir="ltr" value={cPeriod} onChange={(e) => setCPeriod(e.target.value)} className="w-full px-2.5 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
             </div>
-            <div dir="ltr" className="rounded bg-[#0B1120] border border-slate-800 px-3 py-2 font-mono tabular-nums text-sky-300">
-              Snapshot USD Equivalent: $
-              {convertCurrencyToUsd(
-                (Number(cQty) || 0) * (Number(cUnitPrice) || 0),
-                cCurrency,
-                cCurrency === 'YER' ? cRegime : 'STANDARD',
-                fxRateMap,
-              ).toFixed(2)}{' '}
-              USD
+            <div className="rounded bg-[#0B1120] border border-slate-800 px-3 py-2 flex items-center justify-between gap-2 text-sky-300">
+              <span>{isAr ? 'المكافئ المثبت بالدولار (لقطة الصرف):' : 'Snapshot USD Equivalent:'}</span>
+              <span dir="ltr" className="font-mono tabular-nums font-semibold">
+                $
+                {convertCurrencyToUsd(
+                  (Number(cQty) || 0) * (Number(cUnitPrice) || 0),
+                  cCurrency,
+                  cCurrency === 'YER' ? (cRegime === 'ADEN' ? 'ADEN' : 'SANAA') : 'STANDARD',
+                  fxRateMap,
+                ).toFixed(2)}{' '}
+                USD
+              </span>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowCreate(false)} className="px-3.5 py-2 rounded bg-slate-800 text-slate-300">Cancel</button>
+              <button type="button" onClick={() => setShowCreate(false)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
               <ActionButton type="submit" loading={isLocked('dc-create')} className="px-4 py-2 rounded text-white" style={{ backgroundColor: 'var(--brand-primary)' }}>
-                Create Item
+                {isAr ? 'إنشاء البند' : 'Create Item'}
               </ActionButton>
             </div>
           </form>
@@ -1368,11 +1698,13 @@ export function DataControlPanel({
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <form onSubmit={handleSaveEdit} className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0F172A] p-6 space-y-4 text-xs">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-50">Edit Metadata · {editTarget.code} (v{editTarget.version})</h3>
-              <button type="button" onClick={() => setEditTarget(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+              <h3 className="text-base font-semibold text-slate-50">
+                {isAr ? `تعديل البيانات الوصفية · ${editTarget.code} (v${editTarget.version})` : `Edit Metadata · ${editTarget.code} (v${editTarget.version})`}
+              </h3>
+              <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={() => setEditTarget(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
             </div>
             <p className="text-[11px] text-slate-400">
-              Minor typo/label fixes save directly. To modify Qty, Unit Price, or Currency, use{' '}
+              {isAr ? 'التعديلات البسيطة للأسماء تحفظ مباشرة. لتعديل الكمية أو السعر أو العملة استخدم ' : 'Minor typo/label fixes save directly. To modify Qty, Unit Price, or Currency, use '}
               <button
                 type="button"
                 onClick={() => {
@@ -1382,32 +1714,41 @@ export function DataControlPanel({
                 }}
                 className="text-amber-300 underline"
               >
-                Formal Amend
+                {isAr ? 'التصحيح الرسمي' : 'Formal Amend'}
               </button>
               .
             </p>
             <label className="block space-y-1">
-              <span className="text-slate-400">Name (EN)</span>
+              <span className="text-slate-400">{isAr ? 'الاسم (EN) *' : 'Name (EN) *'}</span>
               <input type="text" required value={eName} onChange={(e) => setEName(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
             </label>
             <label className="block space-y-1">
-              <span className="text-slate-400">Name (AR)</span>
+              <span className="text-slate-400">{isAr ? 'الاسم (AR)' : 'Name (AR)'}</span>
               <input type="text" dir="rtl" value={eNameAr} onChange={(e) => setENameAr(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
             </label>
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-slate-400">Unit</span>
-                <input type="text" value={eUnit} onChange={(e) => setEUnit(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'الوحدة' : 'Unit'}</span>
+                <select value={eUnit} onChange={(e) => setEUnit(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                  {CANONICAL_UNITS.map((u) => (
+                    <option key={u.value} value={u.value}>{isAr ? u.ar : u.en}</option>
+                  ))}
+                  {!CANONICAL_UNITS.some((u) => u.value === eUnit) && eUnit && (
+                    <option value={eUnit}>{eUnit}</option>
+                  )}
+                </select>
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Description</span>
+                <span className="text-slate-400">{isAr ? 'الوصف' : 'Description'}</span>
                 <input type="text" value={eDesc} onChange={(e) => setEDesc(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setEditTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 text-slate-300">Cancel</button>
+              <button type="button" onClick={() => setEditTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
               <ActionButton type="submit" loading={isLocked(`dc-edit:${editTarget.id}`)} className="px-4 py-2 rounded text-white" style={{ backgroundColor: 'var(--brand-primary)' }}>
-                Save Metadata
+                {isAr ? 'حفظ البيانات' : 'Save Metadata'}
               </ActionButton>
             </div>
           </form>
@@ -1422,60 +1763,74 @@ export function DataControlPanel({
               <div>
                 <h3 className="text-base font-semibold text-amber-200 flex items-center gap-2">
                   <FileDiff className="w-4 h-4" />
-                  Formal Amendment · {amendTarget.code}
+                  {isAr ? `تصحيح رسمي · ${amendTarget.code}` : `Formal Amendment · ${amendTarget.code}`}
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Creates an immutable audit record with before/after diff &amp; FX snapshot (v{amendTarget.version} → v{amendTarget.version + 1}).
+                  {isAr
+                    ? `ينشئ سجل تدقيق غير قابل للتغيير مع الفروقات ولقطة الصرف (v${amendTarget.version} ← v${amendTarget.version + 1}).`
+                    : `Creates an immutable audit record with before/after diff & FX snapshot (v${amendTarget.version} → v${amendTarget.version + 1}).`}
                 </p>
               </div>
-              <button type="button" onClick={() => setAmendTarget(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+              <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={() => setAmendTarget(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1 col-span-2">
-                <span className="text-slate-400">Item Name</span>
-                <input type="text" value={aName} onChange={(e) => setAName(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'اسم البند' : 'Item Name'}</span>
+                <input type="text" required value={aName} onChange={(e) => setAName(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">New Quantity ({amendTarget.unit})</span>
-                <input type="number" dir="ltr" step="0.001" min="0" value={aQty} onChange={(e) => setAQty(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? `الكمية الجديدة (${amendTarget.unit})` : `New Quantity (${amendTarget.unit})`}</span>
+                <input type="number" dir="ltr" required step="0.001" min="0" value={aQty} onChange={(e) => setAQty(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">New Unit Price</span>
-                <input type="number" dir="ltr" step="0.0001" min="0" value={aUnitPrice} onChange={(e) => setAUnitPrice(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                <span className="text-slate-400">{isAr ? 'سعر الوحدة الجديد' : 'New Unit Price'}</span>
+                <input type="number" dir="ltr" required step="0.0001" min="0" value={aUnitPrice} onChange={(e) => setAUnitPrice(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">Currency</span>
-                <select value={aCurrency} onChange={(e) => setACurrency(e.target.value as CurrencyCode)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                <span className="text-slate-400">{isAr ? 'العملة' : 'Currency'}</span>
+                <select value={aCurrency} onChange={(e) => handleAmendCurrencyChange(e.target.value as CurrencyCode)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
                   <option value="USD">USD</option>
                   <option value="YER">YER</option>
                   <option value="SAR">SAR</option>
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-slate-400">FX Regime</span>
-                <select value={aCurrency === 'YER' ? aRegime : 'STANDARD'} disabled={aCurrency !== 'YER'} onChange={(e) => setARegime(e.target.value as FxRegime)} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
-                  <option value="SANAA">SANAA</option>
-                  <option value="ADEN">ADEN</option>
-                  <option value="STANDARD">STANDARD</option>
+                <span className="text-slate-400">{isAr ? 'نظام الصرف' : 'FX Regime'}</span>
+                <select
+                  value={aCurrency === 'YER' ? (aRegime === 'ADEN' ? 'ADEN' : 'SANAA') : 'STANDARD'}
+                  disabled={aCurrency !== 'YER'}
+                  onChange={(e) => setARegime(e.target.value as FxRegime)}
+                  className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100 disabled:opacity-60"
+                >
+                  {aCurrency === 'YER' ? (
+                    <>
+                      <option value="SANAA">SANAA ({resolveFxRate('YER', 'SANAA', fxRateMap)}/$)</option>
+                      <option value="ADEN">ADEN ({resolveFxRate('YER', 'ADEN', fxRateMap)}/$)</option>
+                    </>
+                  ) : (
+                    <option value="STANDARD">STANDARD</option>
+                  )}
                 </select>
               </label>
             </div>
 
             {/* Live Before / After Diff Preview */}
             <div className="rounded-md border border-slate-800 bg-[#0B1120] p-3 space-y-2">
-              <div className="text-[11px] font-semibold text-slate-300">Live Before / After Diff Preview</div>
+              <div className="text-[11px] font-semibold text-slate-300">
+                {isAr ? 'معاينة الفروقات (قبل / بعد)' : 'Live Before / After Diff Preview'}
+              </div>
               <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
-                <span className="text-slate-500">Field</span>
-                <span className="text-slate-500">Before</span>
-                <span className="text-slate-500">After</span>
-                <span className="text-slate-400">Qty</span>
+                <span className="text-slate-500">{isAr ? 'الحقل' : 'Field'}</span>
+                <span className="text-slate-500">{isAr ? 'قبل' : 'Before'}</span>
+                <span className="text-slate-500">{isAr ? 'بعد' : 'After'}</span>
+                <span className="text-slate-400">{isAr ? 'الكمية' : 'Qty'}</span>
                 <span dir="ltr" className="text-slate-300 tabular-nums">{amendTarget.qty}</span>
                 <span dir="ltr" className="text-amber-300 tabular-nums">{aQty}</span>
-                <span className="text-slate-400">Unit Price</span>
+                <span className="text-slate-400">{isAr ? 'السعر' : 'Unit Price'}</span>
                 <span dir="ltr" className="text-slate-300 tabular-nums">{amendTarget.unit_price} {amendTarget.currency}</span>
                 <span dir="ltr" className="text-amber-300 tabular-nums">{aUnitPrice} {aCurrency}</span>
-                <span className="text-slate-400">USD Delta</span>
+                <span className="text-slate-400">{isAr ? 'فارق USD' : 'USD Delta'}</span>
                 <span dir="ltr" className="text-slate-300 tabular-nums">${amendTarget.amount_usd_equivalent.toFixed(2)}</span>
                 <span dir="ltr" className={`font-semibold tabular-nums ${amendPreviewDeltaUsd >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
                   {amendPreviewDeltaUsd >= 0 ? '+' : ''}${amendPreviewDeltaUsd.toFixed(2)}
@@ -1487,37 +1842,46 @@ export function DataControlPanel({
               <div className="rounded-md border border-amber-700/70 bg-amber-950/40 p-3 space-y-2 text-amber-200">
                 <div className="flex items-center gap-1.5 font-semibold">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                  High-Value Dual-Approval Threshold Triggered (${dualThreshold.toFixed(2)}+)
+                  {isAr
+                    ? `تم تجاوز عتبة الموافقة المزدوجة ($${dualThreshold.toFixed(2)}+)`
+                    : `High-Value Dual-Approval Threshold Triggered ($${dualThreshold.toFixed(2)}+)`}
                 </div>
                 <p className="text-[11px]">
-                  Submitting without a supervisor override reason will queue this amendment for a second approver.
+                  {isAr
+                    ? 'الإرسال بدون سبب تجاوز إشرافي سيضع التصحيح في طابور الموافقة الثانية.'
+                    : 'Submitting without a supervisor override reason will queue this amendment for a second approver.'}
                 </p>
                 <input
                   type="text"
                   value={aSupervisorOverride}
                   onChange={(e) => setASupervisorOverride(e.target.value)}
-                  placeholder="Optional: Supervisor override reason to apply immediately"
+                  placeholder={isAr ? 'اختياري: سبب التجاوز الإشرافي للتنفيذ الفوري' : 'Optional: Supervisor override reason to apply immediately'}
                   className="w-full px-2.5 py-1.5 bg-[#0B1120] border border-amber-700/60 rounded text-slate-100"
                 />
               </div>
             )}
 
             <label className="block space-y-1">
-              <span className="text-slate-300 font-medium">Mandatory Amendment Reason *</span>
+              <span className="text-slate-300 font-medium">{isAr ? 'سبب التصحيح الإلزامي *' : 'Mandatory Amendment Reason *'}</span>
               <textarea
                 rows={3}
                 required
+                minLength={3}
                 value={aReason}
                 onChange={(e) => setAReason(e.target.value)}
-                placeholder="Explain why qty, rate, or currency is being amended..."
+                placeholder={isAr ? 'اشرح سبب تعديل الكمية أو السعر أو العملة...' : 'Explain why qty, rate, or currency is being amended...'}
                 className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100"
               />
             </label>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setAmendTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 text-slate-300">Cancel</button>
+              <button type="button" onClick={() => setAmendTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
               <ActionButton type="submit" loading={isLocked(`dc-amend:${amendTarget.id}`)} className="px-4 py-2 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium">
-                {amendExceedsDualThreshold && !aSupervisorOverride.trim() ? 'Submit for Dual Approval' : 'Record Formal Amendment'}
+                {amendExceedsDualThreshold && !aSupervisorOverride.trim()
+                  ? isAr ? 'إرسال للموافقة المزدوجة' : 'Submit for Dual Approval'
+                  : isAr ? 'تسجيل التصحيح الرسمي' : 'Record Formal Amendment'}
               </ActionButton>
             </div>
           </form>
@@ -1528,26 +1892,68 @@ export function DataControlPanel({
       {deleteTarget && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <form onSubmit={handleSoftDelete} className="w-full max-w-md rounded-lg border border-red-900/70 bg-[#0F172A] p-6 space-y-4 text-xs">
-            <h3 className="text-base font-semibold text-red-300">Soft-Delete {deleteTarget.code}?</h3>
+            <h3 className="text-base font-semibold text-red-300">
+              {isAr ? `حذف ناعم للبند ${deleteTarget.code}؟` : `Soft-Delete ${deleteTarget.code}?`}
+            </h3>
             <p className="text-slate-300">
-              Soft-deleted items remain auditable and can be restored. Posted invoices and settled trips are protected by referential integrity checks.
+              {isAr
+                ? 'تبقى البنود المحذوفة ناعماً في سجل التدقيق ويمكن استعادتها. الفواتير المرحلة والرحلات المسوّاة محمية ضد الحذف.'
+                : 'Soft-deleted items remain auditable and can be restored. Posted invoices and settled trips are protected by referential integrity checks.'}
             </p>
             <label className="block space-y-1">
-              <span className="text-slate-400">Delete Reason *</span>
+              <span className="text-slate-400">{isAr ? 'سبب الحذف *' : 'Delete Reason *'}</span>
               <input
                 type="text"
                 required
                 minLength={3}
                 value={deleteReason}
                 onChange={(e) => setDeleteReason(e.target.value)}
-                placeholder="e.g. Duplicate draft entry"
+                placeholder={isAr ? 'مثال: إدخال مسودة مكرر' : 'e.g. Duplicate draft entry'}
                 className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100"
               />
             </label>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setDeleteTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 text-slate-300">Cancel</button>
+              <button type="button" onClick={() => setDeleteTarget(null)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
               <ActionButton type="submit" loading={isLocked(`dc-del:${deleteTarget.id}`)} className="px-4 py-2 rounded bg-red-700 hover:bg-red-600 text-white font-medium">
-                Confirm Soft-Delete
+                {isAr ? 'تأكيد الحذف الناعم' : 'Confirm Soft-Delete'}
+              </ActionButton>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* BULK SOFT DELETE MODAL */}
+      {bulkDeleteOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form onSubmit={handleBulkSoftDelete} className="w-full max-w-md rounded-lg border border-red-900/70 bg-[#0F172A] p-6 space-y-4 text-xs">
+            <h3 className="text-base font-semibold text-red-300">
+              {isAr ? `حذف ناعم جماعي (${selectedIds.length} بنود)؟` : `Bulk Soft-Delete ${selectedIds.length} Item(s)?`}
+            </h3>
+            <p className="text-slate-300">
+              {isAr
+                ? 'سيتم الحذف الناعم لكل بند محدد مع تسجيل السبب في سجل التدقيق. البنود المفوترة أو المسوّاة ستُحمى تلقائياً.'
+                : 'Each selected active item will be soft-deleted with an audit entry. Posted invoices and settled trips remain protected.'}
+            </p>
+            <label className="block space-y-1">
+              <span className="text-slate-400">{isAr ? 'سبب الحذف الجماعي *' : 'Bulk Delete Reason *'}</span>
+              <input
+                type="text"
+                required
+                minLength={3}
+                value={bulkDeleteReason}
+                onChange={(e) => setBulkDeleteReason(e.target.value)}
+                placeholder={isAr ? 'مثال: تنظيف مسودات غير مستخدمة' : 'e.g. Cleanup obsolete drafts'}
+                className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setBulkDeleteOpen(false)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <ActionButton type="submit" loading={isLocked('dc-bulk-del')} className="px-4 py-2 rounded bg-red-700 hover:bg-red-600 text-white font-medium">
+                {isAr ? 'تأكيد الحذف الجماعي' : 'Confirm Bulk Soft-Delete'}
               </ActionButton>
             </div>
           </form>
@@ -1559,11 +1965,15 @@ export function DataControlPanel({
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex justify-end">
           <div className="w-full max-w-lg h-full overflow-y-auto bg-[#0F172A] border-s border-slate-700 p-6 space-y-4 text-xs">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-100">Audit &amp; Amendment History · {historyData.item.code}</h3>
-              <button type="button" onClick={() => setHistoryData(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+              <h3 className="text-base font-semibold text-slate-100">
+                {isAr ? `سجل التدقيق والتصحيحات · ${historyData.item.code}` : `Audit & Amendment History · ${historyData.item.code}`}
+              </h3>
+              <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={() => setHistoryData(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
             </div>
             <div className="space-y-3">
-              <h4 className="font-semibold text-slate-300">Immutable Amendments ({historyData.amendments.length})</h4>
+              <h4 className="font-semibold text-slate-300">
+                {isAr ? `التصحيحات الرسمية (${historyData.amendments.length})` : `Immutable Amendments (${historyData.amendments.length})`}
+              </h4>
               {historyData.amendments.map((a) => (
                 <div key={a.id} className="rounded border border-slate-800 bg-[#0B1120] p-3 space-y-1.5">
                   <div className="flex justify-between font-mono text-[11px]">
@@ -1572,14 +1982,18 @@ export function DataControlPanel({
                   </div>
                   <div className="text-slate-200">{a.reason}</div>
                   <div className="text-[11px] text-slate-400">
-                    Actor: {a.actor_email} · Delta: <span dir="ltr" className="font-mono">${a.delta_usd_equivalent.toFixed(2)}</span>
+                    {isAr ? 'المنفذ:' : 'Actor:'} {a.actor_email} · {isAr ? 'الفارق:' : 'Delta:'} <span dir="ltr" className="font-mono">${a.delta_usd_equivalent.toFixed(2)}</span>
                   </div>
                   <pre dir="ltr" className="text-[10px] font-mono bg-slate-950/70 p-2 rounded overflow-x-auto text-slate-300">
                     {JSON.stringify(a.diff, null, 2)}
                   </pre>
                 </div>
               ))}
-              {historyData.amendments.length === 0 && <div className="text-slate-500">No formal amendments recorded yet.</div>}
+              {historyData.amendments.length === 0 && (
+                <div className="text-slate-500">
+                  {isAr ? 'لم يتم تسجيل تصحيحات رسمية بعد.' : 'No formal amendments recorded yet.'}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1590,8 +2004,10 @@ export function DataControlPanel({
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
           <div className="w-full max-w-2xl rounded-lg border border-slate-700 bg-[#0F172A] p-6 space-y-4 text-xs my-auto">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-50">Validated CSV Import with Dry-Run Preview</h3>
-              <button type="button" onClick={() => setShowImport(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+              <h3 className="text-base font-semibold text-slate-50">
+                {isAr ? 'استيراد CSV مُحقق مع معاينة تجريبية' : 'Validated CSV Import with Dry-Run Preview'}
+              </h3>
+              <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={() => setShowImport(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
             </div>
             <textarea
               rows={6}
@@ -1606,14 +2022,14 @@ export function DataControlPanel({
             {importPreview && (
               <div className="rounded border border-slate-800 bg-[#0B1120] p-3 space-y-2">
                 <div className="flex gap-4 font-mono">
-                  <span className="text-slate-300">Total: {importPreview.total_rows}</span>
-                  <span className="text-emerald-300">Valid: {importPreview.valid_rows}</span>
-                  <span className="text-red-300">Invalid: {importPreview.invalid_rows}</span>
+                  <span className="text-slate-300">{isAr ? 'الإجمالي:' : 'Total:'} {importPreview.total_rows}</span>
+                  <span className="text-emerald-300">{isAr ? 'صالح:' : 'Valid:'} {importPreview.valid_rows}</span>
+                  <span className="text-red-300">{isAr ? 'غير صالح:' : 'Invalid:'} {importPreview.invalid_rows}</span>
                 </div>
                 <div className="max-h-40 overflow-y-auto space-y-1">
                   {importPreview.preview.map((r) => (
                     <div key={r.row_index} className={`px-2 py-1 rounded text-[11px] flex justify-between ${r.valid ? 'bg-emerald-950/30 text-emerald-200' : 'bg-red-950/40 text-red-200'}`}>
-                      <span>Row {r.row_index}: {r.code} — {r.name}</span>
+                      <span>{isAr ? `صف ${r.row_index}` : `Row ${r.row_index}`}: {r.code} — {r.name}</span>
                       <span dir="ltr" className="font-mono">{r.valid ? `$${(r.amount_usd_equivalent || 0).toFixed(2)}` : r.errors.join('; ')}</span>
                     </div>
                   ))}
@@ -1621,9 +2037,11 @@ export function DataControlPanel({
               </div>
             )}
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowImport(false)} className="px-3.5 py-2 rounded bg-slate-800 text-slate-300">Cancel</button>
+              <button type="button" onClick={() => setShowImport(false)} className="px-3.5 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
               <ActionButton type="button" loading={isLocked('dc-import:true')} onClick={() => void handleRunImport(true)} className="px-3.5 py-2 rounded border border-sky-600 text-sky-200 hover:bg-sky-900/40">
-                Run Dry-Run Preview
+                {isAr ? 'تشغيل المعاينة التجريبية' : 'Run Dry-Run Preview'}
               </ActionButton>
               <ActionButton
                 type="button"
@@ -1633,7 +2051,7 @@ export function DataControlPanel({
                 className="px-4 py-2 rounded text-white disabled:opacity-40"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
-                Commit Valid Rows
+                {isAr ? 'اعتماد الصفوف الصالحة' : 'Commit Valid Rows'}
               </ActionButton>
             </div>
           </div>

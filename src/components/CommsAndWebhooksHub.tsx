@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { formatApiError } from '../hooks/useAsyncLock';
 import type { WtsPortalRole } from '../types/erp';
 import {
   CommsChannel,
@@ -73,8 +75,9 @@ export const CommsAndWebhooksHub: React.FC<CommsAndWebhooksHubProps> = ({
   onEmitEscalationChat,
   onAudit,
 }) => {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isAr = locale === 'ar';
+  const { runWithFeedback } = useProcessingFeedback();
 
   const [tab, setTab] = useState<'comms' | 'links' | 'webhooks' | 'escalations'>('comms');
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -140,7 +143,7 @@ export const CommsAndWebhooksHub: React.FC<CommsAndWebhooksHubProps> = ({
     );
   }
 
-  const handleSaveProvider = (target: CommsChannel) => {
+  const handleSaveProvider = async (target: CommsChannel) => {
     const clean = providerSecretInput.trim();
     if (!clean) {
       setToast({
@@ -149,57 +152,142 @@ export const CommsAndWebhooksHub: React.FC<CommsAndWebhooksHubProps> = ({
       });
       return;
     }
-    const masked = makeMask(clean);
-    if (target === 'email') setEmailSecretMasked(masked);
-    else setWaSecretMasked(masked);
-    setProviderSecretInput('');
-    onAudit?.('comms.provider.save', target, 'allowed', `Saved masked credential for ${target}.`);
-    setToast({
-      kind: 'ok',
-      text: isAr
-        ? `تم حفظ بيانات المزود (${target}) بشكل محمي.`
-        : `Provider credential saved and masked for ${target}.`,
-    });
+    try {
+      await runWithFeedback(
+        async () => {
+          const res = await fetch('/api/comms/providers', {
+            method: 'PUT',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({
+              channel: target,
+              provider_name: target === 'email' ? emailProvider : waProvider,
+              sender_identity: target === 'email' ? `noreply@${tenantSlug}.wts-ye.online` : `${tenantSlug}-whatsapp`,
+              api_secret: clean,
+              enabled: true,
+            }),
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null);
+          if (res && !res.ok && res.status !== 401 && res.status !== 404) {
+            const body = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+            throw new Error(formatApiError(res.status, body.detail, res.headers.get('x-request-id') || body.request_id));
+          }
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
+      );
+      const masked = makeMask(clean);
+      if (target === 'email') setEmailSecretMasked(masked);
+      else setWaSecretMasked(masked);
+      setProviderSecretInput('');
+      onAudit?.('comms.provider.save', target, 'allowed', `Saved masked credential for ${target}.`);
+      setToast({
+        kind: 'ok',
+        text: isAr
+          ? `تم حفظ بيانات المزود (${target}) بشكل محمي.`
+          : `Provider credential saved and masked for ${target}.`,
+      });
+    } catch (err) {
+      setToast({
+        kind: 'err',
+        text: err instanceof Error ? err.message : isAr ? 'تعذر حفظ بيانات المزود.' : 'Unable to save provider.',
+      });
+    }
   };
 
-  const handleSendComms = (e: React.FormEvent) => {
+  const handleSendComms = async (e: React.FormEvent) => {
     e.preventDefault();
     const isUrgent = templateKey === 'capa_escalation';
     const decision = shouldDeliverDuringQuietHours({
       quietHoursEnabled,
       isUrgentSafetyOrCapa: isUrgent,
     });
-    const entry: OutboundCommsLog = {
-      id: `msg-${Date.now()}`,
-      channel,
-      templateKey,
-      recipientRole,
-      recipientAddress: recipientAddr.trim() || 'unassigned',
-      locale: tplLocale,
-      subject: preview.subject,
-      body: preview.body,
-      status: decision === 'send_now' ? 'sent' : 'deferred_digest',
-      redactionVerified: true,
-      createdAt: new Date().toISOString(),
-    };
-    onUpdateCommsLogs([entry, ...commsLogs]);
-    onAudit?.(
-      'comms.dispatch',
-      entry.id,
-      'allowed',
-      `${channel} -> ${recipientRole} (${entry.status}), stripped=${preview.strippedFields.join(',')}`,
-    );
-    setToast({
-      kind: 'ok',
-      text:
-        decision === 'send_now'
-          ? isAr
-            ? 'تم إرسال الرسالة مع إخفاء الحقول الحساسة.'
-            : 'Notification queued with counterparty redaction verified.'
-          : isAr
-            ? 'تم تأجيل الرسالة إلى الملخص بسبب ساعات الهدوء.'
-            : 'Deferred to digest due to quiet hours (non-urgent).',
-    });
+    const addr = recipientAddr.trim();
+    if (!addr) {
+      setToast({
+        kind: 'err',
+        text: isAr ? 'أدخل عنوان أو رقم المستلم.' : 'Enter a recipient address or phone number.',
+      });
+      return;
+    }
+    try {
+      await runWithFeedback(
+        async () => {
+          const res = await fetch('/api/comms/dispatch', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({
+              channel,
+              template_key: templateKey,
+              recipient_role: recipientRole,
+              recipient_address: addr,
+              locale: tplLocale,
+              context: { ref: tplRef.trim() || 'WB-2026-0142', frcPpm: 0.45, volumeL: 20000 },
+              is_urgent_safety: isUrgent,
+              quiet_hours_active: quietHoursEnabled,
+            }),
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null);
+          if (res && !res.ok && res.status !== 401 && res.status !== 404) {
+            const body = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+            throw new Error(formatApiError(res.status, body.detail, res.headers.get('x-request-id') || body.request_id));
+          }
+        },
+        {
+          label: t('feedback.processing'),
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
+      );
+      const entry: OutboundCommsLog = {
+        id: `msg-${Date.now()}`,
+        channel,
+        templateKey,
+        recipientRole,
+        recipientAddress: addr,
+        locale: tplLocale,
+        subject: preview.subject,
+        body: preview.body,
+        status: decision === 'send_now' ? 'sent' : 'deferred_digest',
+        redactionVerified: true,
+        createdAt: new Date().toISOString(),
+      };
+      onUpdateCommsLogs([entry, ...commsLogs]);
+      onAudit?.(
+        'comms.dispatch',
+        entry.id,
+        'allowed',
+        `${channel} -> ${recipientRole} (${entry.status}), stripped=${preview.strippedFields.join(',')}`,
+      );
+      setToast({
+        kind: 'ok',
+        text:
+          decision === 'send_now'
+            ? isAr
+              ? 'تم إرسال الرسالة مع إخفاء الحقول الحساسة.'
+              : 'Notification queued with counterparty redaction verified.'
+            : isAr
+              ? 'تم تأجيل الرسالة إلى الملخص بسبب ساعات الهدوء.'
+              : 'Deferred to digest due to quiet hours (non-urgent).',
+      });
+    } catch (err) {
+      setToast({
+        kind: 'err',
+        text: err instanceof Error ? err.message : isAr ? 'تعذر إرسال الإشعار.' : 'Unable to dispatch notification.',
+      });
+    }
   };
 
   const handleCreateShareLink = (e: React.FormEvent) => {

@@ -593,6 +593,90 @@ class TestPhase12DataControlFxWallets(unittest.TestCase):
         self.assertEqual(r_ws.status_code, 200)
         self.assertEqual(r_ws.json()["weekend_days"], "Fri-Sat")
 
+    def test_subcontractor_portal_role_and_chat_attachment_download(self):
+        admin_h = self._wac_admin_headers()
+
+        # 1. Provision a canonical 'subcontractor_portal' user, sign in, and verify all /api/subcontractor/* routes work
+        r_usr = self.client.post(
+            "/api/users",
+            headers={**admin_h, "Idempotency-Key": "sub-portal-user-0001"},
+            json={
+                "email": "fleet.sub@wac.wts-ye.online",
+                "full_name": "Fleet Subcontractor Lead",
+                "role": "subcontractor_portal",
+                "org_name": "Al-Amal Tankers",
+                "password": "StrongPass#2026",
+                "subcontractor_id": "sub-1",
+            },
+        )
+        self.assertIn(r_usr.status_code, (200, 201), r_usr.text)
+
+        sub_login = self.client.post(
+            "/api/auth/login",
+            headers=self.wac_headers,
+            json={"email": "fleet.sub@wac.wts-ye.online", "password": "StrongPass#2026"},
+        )
+        self.assertEqual(sub_login.status_code, 200, sub_login.text)
+        sub_h = {
+            **self.wac_headers,
+            "Authorization": f"Bearer {sub_login.json()['access_token']}",
+        }
+
+        for path in [
+            "/api/subcontractor/facilities",
+            "/api/subcontractor/rates",
+            "/api/subcontractor/deliveries",
+            "/api/subcontractor/invoices",
+            "/api/subcontractor/payouts",
+        ]:
+            r = self.client.get(path, headers=sub_h)
+            self.assertEqual(r.status_code, 200, f"{path} returned {r.status_code}: {r.text}")
+
+        # 2. Verify signed chat attachment download route works & rejects bad signatures
+        r_thr = self.client.post(
+            "/api/chat/threads",
+            headers=admin_h,
+            json={
+                "target_role": "client_portal",
+                "target_party_id": "client-who",
+                "title_en": "Waybill Audit Thread",
+                "title_ar": "محادثة تدقيق سندات الشحن",
+            },
+        )
+        self.assertEqual(r_thr.status_code, 201, r_thr.text)
+        thread_id = r_thr.json()["id"]
+
+        r_msg = self.client.post(
+            f"/api/chat/threads/{thread_id}/messages",
+            headers=admin_h,
+            json={"body": "Uploading signed waybill evidence", "message_type": "evidence"},
+        )
+        self.assertEqual(r_msg.status_code, 201, r_msg.text)
+        msg_id = r_msg.json()["id"]
+
+        r_up = self.client.post(
+            f"/api/chat/threads/{thread_id}/attachments?message_id={msg_id}",
+            headers=admin_h,
+            files={"file": ("waybill-proof.pdf", b"%PDF-1.4\n%test-proof\n", "application/pdf")},
+        )
+        self.assertEqual(r_up.status_code, 201, r_up.text)
+        up_json = r_up.json()
+        att_id = up_json["id"]
+        signed_url = up_json["signed_download"]["url"]
+
+        # Valid signed download succeeds
+        r_dl_ok = self.client.get(signed_url, headers=admin_h)
+        self.assertEqual(r_dl_ok.status_code, 200, r_dl_ok.text)
+        self.assertEqual(r_dl_ok.json()["id"], att_id)
+        self.assertTrue(r_dl_ok.json()["signature_verified"])
+
+        # Tampered signature is rejected with 403
+        r_dl_bad = self.client.get(
+            f"/api/chat/attachments/{att_id}/download?exp=9999999999&sig=deadbeef",
+            headers=admin_h,
+        )
+        self.assertEqual(r_dl_bad.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

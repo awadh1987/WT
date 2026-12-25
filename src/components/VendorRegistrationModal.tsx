@@ -2,6 +2,9 @@ import { FormEvent, useState } from 'react';
 import { ArrowRight, Building2, CheckCircle2, Lock, LogIn, Search, X } from 'lucide-react';
 import { BILLING_PLANS, ROOT_DOMAIN, deriveTenantDbName } from '../data/phase1Schema';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { useAsyncLock } from '../hooks/useAsyncLock';
+import { ActionButton } from './ActionButton';
 import {
   CreateOnboardingParams,
   VendorInvitePreference,
@@ -17,7 +20,10 @@ interface VendorRegistrationModalProps {
   onClose: () => void;
   onSubmit: (
     params: Omit<CreateOnboardingParams, 'existingSlugs'>,
-  ) => { ok: true; request: VendorOnboardingRequest } | { ok: false; error: string };
+  ) =>
+    | { ok: true; request: VendorOnboardingRequest }
+    | { ok: false; error: string }
+    | Promise<{ ok: true; request: VendorOnboardingRequest } | { ok: false; error: string }>;
 }
 
 export function VendorRegistrationModal({
@@ -29,6 +35,8 @@ export function VendorRegistrationModal({
   onSubmit,
 }: VendorRegistrationModalProps) {
   const { t, dir } = useI18n();
+  const { runWithFeedback } = useProcessingFeedback();
+  const { isLocked, runLocked } = useAsyncLock();
   const [activeTab, setActiveTab] = useState<'login' | 'register'>(
     onLookupVendorWorkspace ? initialTab : 'register',
   );
@@ -61,43 +69,59 @@ export function VendorRegistrationModal({
     : `<slug>.${ROOT_DOMAIN}`;
   const previewDb = slugCheck.valid ? deriveTenantDbName(slugCheck.normalized) : 'tenant_<slug>';
 
-  function handleSubmit(e: FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
 
-    const result = onSubmit({
-      orgName,
-      slug,
-      taxId,
-      adminFullName,
-      adminEmail,
-      invitePreference,
-      adminPassword: invitePreference === 'password' ? adminPassword : undefined,
-      bankDetails:
-        bankName.trim() || accountNumber.trim() || ibanOrSwift.trim()
-          ? {
-              bankName,
-              accountName: orgName,
-              accountNumber,
-              ibanOrSwift,
-              currency,
-            }
-          : undefined,
-      logoUrl: logoUrl.trim() || undefined,
-      brandPrimary,
-      brandSecondary,
-      brandAccent,
-      planCode,
-      billingCycle,
-      billingCycleOther: billingCycle === 'other' ? billingCycleOther : undefined,
-    });
+    await runLocked('vendor-onboarding-submit', async () => {
+      try {
+        const result = await runWithFeedback(
+          async () =>
+            Promise.resolve(
+              onSubmit({
+                orgName,
+                slug,
+                taxId,
+                adminFullName,
+                adminEmail,
+                invitePreference,
+                adminPassword: invitePreference === 'password' ? adminPassword : undefined,
+                bankDetails:
+                  bankName.trim() || accountNumber.trim() || ibanOrSwift.trim()
+                    ? {
+                        bankName,
+                        accountName: orgName,
+                        accountNumber,
+                        ibanOrSwift,
+                        currency,
+                      }
+                    : undefined,
+                logoUrl: logoUrl.trim() || undefined,
+                brandPrimary,
+                brandSecondary,
+                brandAccent,
+                planCode,
+                billingCycle,
+                billingCycleOther: billingCycle === 'other' ? billingCycleOther : undefined,
+              }),
+            ),
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+          },
+        );
 
-    if (!result.ok || !('request' in result)) {
-      setError('error' in result ? result.error : 'Unable to submit onboarding request.');
-      return;
-    }
-    setAdminPassword('');
-    setSubmittedRequest(result.request);
+        if (!result.ok || !('request' in result)) {
+          setError('error' in result ? result.error : 'Unable to submit onboarding request.');
+          return;
+        }
+        setAdminPassword('');
+        setSubmittedRequest(result.request);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to submit onboarding request.');
+      }
+    });
   }
 
   function handleLoginSubmit(e: FormEvent) {
@@ -588,12 +612,13 @@ export function VendorRegistrationModal({
               >
                 {t('common.cancel')}
               </button>
-              <button
+              <ActionButton
                 type="submit"
+                loading={isLocked('vendor-onboarding-submit')}
                 className="px-4 py-2 text-xs font-medium text-white rounded-md bg-teal-600 hover:bg-teal-500 transition-colors"
               >
                 {t('reg.submit')}
-              </button>
+              </ActionButton>
             </div>
           </form>
         )}
