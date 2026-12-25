@@ -588,6 +588,7 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS delete_reason TEXT",
+            "ALTER TABLE lta_rates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             """
             CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -911,6 +912,7 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE waybill_trip_logs ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE daily_deliveries ADD COLUMN deleted_by TEXT",
             "ALTER TABLE daily_deliveries ADD COLUMN delete_reason TEXT",
+            "ALTER TABLE lta_rates ADD COLUMN deleted_at TEXT",
         ):
             try:
                 tenant_db.execute(col_sql)
@@ -1095,12 +1097,195 @@ def _resolve_lta_rate(
     )
 
 
-def list_locked_lta_rates(tenant_db: DBAdapter, actor: Mapping[str, Any]) -> list[dict[str, Any]]:
+def list_locked_lta_rates(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    include_deleted: bool = False,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role not in ("vendor_admin", "client_portal"):
         raise ServiceError(403, f"Role '{role}' is not permitted to access UNICEF LTA Rates (Ref).")
-    rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+    if include_deleted:
+        rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM lta_rates WHERE deleted_at IS NULL ORDER BY id")
     return [dict(r) for r in rows]
+
+
+def recalculate_budget_lines_for_lta(
+    tenant_db: DBAdapter,
+    lta_ids: Optional[Sequence[int]] = None,
+) -> int:
+    """
+    Recalculates dependent active budget_lines (and synced health_facilities.unit_rate_usd_per_m3)
+    whenever UNICEF LTA reference rates are unlocked and updated by Vendor Admin.
+    """
+    ensure_workbooks_schema(tenant_db)
+    lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates WHERE deleted_at IS NULL")
+    by_id = {int(r["id"]): dict(r) for r in lta_rows if r.get("id") is not None}
+    by_lk = {str(r.get("lookup_key") or "").strip().lower(): dict(r) for r in lta_rows if r.get("lookup_key")}
+    target_id_set = {int(x) for x in lta_ids} if lta_ids else None
+
+    bl_rows = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE deleted_at IS NULL")
+    recalc_cnt = 0
+    for bl in bl_rows:
+        lid = bl.get("lta_rate_id")
+        lk = str(bl.get("hub_destination") or "").strip().lower()
+        lta = by_id.get(int(lid)) if lid is not None and int(lid) in by_id else by_lk.get(lk)
+        if not lta:
+            continue
+        if target_id_set is not None and int(lta["id"]) not in target_id_set:
+            continue
+        comp = compute_v9_budget_line(
+            monthly_liters=_to_int(bl.get("monthly_liters"), 100000),
+            duration_months=_to_int(bl.get("duration_months"), 3),
+            km_asphalt=_to_float(bl.get("km_asphalt"), 0.0),
+            km_non_asphalt=_to_float(bl.get("km_non_asphalt"), 0.0),
+            km_pumpy=_to_float(bl.get("km_pumpy"), 0.0),
+            lta_water_rate=_to_float(lta.get("water_cost_m3"), 1.0),
+            lta_asphalt_km_rate=_to_float(lta.get("asphalt_km_rate"), 0.0),
+            lta_non_asphalt_km_rate=_to_float(lta.get("non_asphalt_km_rate"), 0.0),
+            lta_pumpy_km_rate=_to_float(lta.get("pumpy_km_rate"), 0.0),
+        )
+        tenant_db.execute(
+            """
+            UPDATE budget_lines
+            SET lta_rate_id = :lid,
+                hub_destination = :hub_dest,
+                lta_water_rate = :wc,
+                road_rate_usd_m3 = :rr,
+                total_unit_rate_usd_m3 = :tr,
+                unit_rate_usd_liter = :url,
+                monthly_cost_usd = :mc,
+                total_period_cost_usd = :tpc,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = :id
+            """,
+            {
+                "lid": int(lta["id"]),
+                "hub_dest": str(lta["lookup_key"]),
+                "wc": comp["lta_water_rate"],
+                "rr": comp["road_rate_usd_m3"],
+                "tr": comp["total_unit_rate_usd_m3"],
+                "url": comp["unit_rate_usd_liter"],
+                "mc": comp["monthly_cost_usd"],
+                "tpc": comp["total_period_cost_usd"],
+                "id": int(bl["id"]),
+            },
+        )
+        if bl.get("facility_id") is not None:
+            tenant_db.execute(
+                """
+                UPDATE health_facilities
+                SET lta_rate_id = :lid
+                WHERE id = :fid
+                """,
+                {"lid": int(lta["id"]), "fid": int(bl["facility_id"])},
+            )
+        recalc_cnt += 1
+    return recalc_cnt
+
+
+def upsert_lta_reference_rate(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    autocommit: bool = False,
+) -> dict[str, Any]:
+    """
+    Vendor Admin unlocked upsert of a UNICEF LTA Rates (Ref) row (LRPS-9176019).
+    Supports updating an existing row by id/lookup_key or inserting a new destination.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin may modify UNICEF LTA Rates (Ref).")
+
+    raw_id = payload.get("id")
+    existing = None
+    if raw_id is not None and str(raw_id).isdigit():
+        existing = tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(raw_id)})
+
+    hub_fo = str(payload.get("hub_fo") or (existing or {}).get("hub_fo") or "").strip()
+    destination = str(payload.get("destination") or (existing or {}).get("destination") or "").strip()
+    lookup_key = str(payload.get("lookup_key") or "").strip()
+    if not lookup_key and hub_fo and destination:
+        lookup_key = f"{hub_fo} | {destination}"
+    elif lookup_key and (not hub_fo or not destination) and "|" in lookup_key:
+        parts = [p.strip() for p in lookup_key.split("|", 1)]
+        hub_fo = hub_fo or parts[0]
+        destination = destination or parts[1]
+
+    if not hub_fo or not destination or not lookup_key:
+        raise ServiceError(400, "UNICEF LTA Rate requires hub_fo and destination.")
+
+    if not existing:
+        existing = tenant_db.fetch_one(
+            "SELECT * FROM lta_rates WHERE lower(lookup_key) = lower(:lk) LIMIT 1",
+            {"lk": lookup_key},
+        )
+
+    water = _to_float(payload.get("water_cost_m3"), _to_float((existing or {}).get("water_cost_m3"), 1.0))
+    asp = _to_float(payload.get("asphalt_km_rate"), _to_float((existing or {}).get("asphalt_km_rate"), 0.0))
+    nasp = _to_float(payload.get("non_asphalt_km_rate"), _to_float((existing or {}).get("non_asphalt_km_rate"), 0.0))
+    pmp = _to_float(payload.get("pumpy_km_rate"), _to_float((existing or {}).get("pumpy_km_rate"), 0.0))
+    if any(v < 0 for v in (water, asp, nasp, pmp)):
+        raise ServiceError(400, "UNICEF LTA Rates cannot contain negative rate values.")
+
+    lta_ref = str(payload.get("lta_ref") or (existing or {}).get("lta_ref") or "LRPS-9176019").strip()
+    valid_until = str(payload.get("valid_until") or (existing or {}).get("valid_until") or "2028-06-20").strip()[:10]
+    is_locked_val = True if tenant_db.is_sqlalchemy else 1
+
+    if existing:
+        tenant_db.execute(
+            """
+            UPDATE lta_rates
+            SET hub_fo = :hub,
+                destination = :dest,
+                lookup_key = :lk,
+                water_cost_m3 = :w,
+                asphalt_km_rate = :a,
+                non_asphalt_km_rate = :na,
+                pumpy_km_rate = :p,
+                lta_ref = :ref,
+                valid_until = :vu,
+                deleted_at = NULL
+            WHERE id = :id
+            """,
+            {
+                "hub": hub_fo, "dest": destination, "lk": lookup_key,
+                "w": water, "a": asp, "na": nasp, "p": pmp,
+                "ref": lta_ref, "vu": valid_until, "id": int(existing["id"]),
+            },
+        )
+        saved = dict(tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(existing["id"])}) or {})
+    else:
+        tenant_db.execute(
+            """
+            INSERT INTO lta_rates (
+                hub_fo, destination, lookup_key,
+                water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate,
+                lta_ref, valid_until, is_locked
+            ) VALUES (
+                :hub, :dest, :lk, :w, :a, :na, :p, :ref, :vu, :lck
+            )
+            """,
+            {
+                "hub": hub_fo, "dest": destination, "lk": lookup_key,
+                "w": water, "a": asp, "na": nasp, "p": pmp,
+                "ref": lta_ref, "vu": valid_until, "lck": is_locked_val,
+            },
+        )
+        saved = dict(
+            tenant_db.fetch_one("SELECT * FROM lta_rates WHERE lower(lookup_key) = lower(:lk) ORDER BY id DESC LIMIT 1", {"lk": lookup_key})
+            or {}
+        )
+    if autocommit:
+        tenant_db.commit()
+    return saved
 
 
 # ---------------------------------------------------------------------------
@@ -3193,10 +3378,11 @@ def soft_delete_workbook_entity(
     entity_id: Any,
     reason: str = "",
     autocommit: bool = True,
+    unlock_reference_rates: bool = False,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
-    if entity_type == "lta_rate":
+    if entity_type == "lta_rate" and not (unlock_reference_rates and role == "vendor_admin"):
         raise ServiceError(403, "Locked UNICEF LTA Rates (LRPS-9176019) cannot be deleted.")
     if role != "vendor_admin":
         raise ServiceError(403, f"Only Vendor Admin can soft-delete '{entity_type}' records.")
@@ -3210,10 +3396,39 @@ def soft_delete_workbook_entity(
         "daily_delivery": "daily_deliveries",
         "beneficiary_hf": "beneficiaries_hf",
         "water_source": "water_sources",
+        "lta_rate": "lta_rates",
     }
     table = table_map.get(entity_type)
     if not table:
         raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
+
+    if table == "lta_rates":
+        existing_lta = tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(entity_id)})
+        if not existing_lta:
+            raise ServiceError(404, f"lta_rate #{entity_id} not found.")
+        ref_bl = tenant_db.fetch_one(
+            "SELECT COUNT(*) AS c FROM budget_lines WHERE lta_rate_id = :lid AND deleted_at IS NULL",
+            {"lid": int(entity_id)},
+        )
+        if _to_int((ref_bl or {}).get("c"), 0) > 0:
+            raise ServiceError(409, f"Cannot soft-delete LTA rate #{entity_id}: referenced by active Budget Breakdown rows.")
+        now_ts = _now_iso()
+        tenant_db.execute("UPDATE lta_rates SET deleted_at = :ts WHERE id = :id", {"ts": now_ts, "id": int(entity_id)})
+        after = dict(tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type="lta_rate",
+            entity_id=str(entity_id),
+            version_before=1,
+            version_after=2,
+            reason=f"[SOFT-DELETE] {(reason or 'Soft-deleted unlocked LTA reference rate').strip()[:500]}",
+            before_obj=dict(existing_lta),
+            after_obj=after,
+            actor=actor,
+        )
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after, "amendment": amend}
 
     is_uuid_table = table in ("beneficiaries_hf", "water_sources")
     lookup_id: Any = str(entity_id) if is_uuid_table else int(entity_id)
@@ -3430,10 +3645,21 @@ def restore_workbook_entity(
         "daily_delivery": "daily_deliveries",
         "beneficiary_hf": "beneficiaries_hf",
         "water_source": "water_sources",
+        "lta_rate": "lta_rates",
     }
     table = table_map.get(entity_type)
     if not table:
         raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
+
+    if table == "lta_rates":
+        existing_lta = tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(entity_id)})
+        if not existing_lta:
+            raise ServiceError(404, f"lta_rate #{entity_id} not found.")
+        tenant_db.execute("UPDATE lta_rates SET deleted_at = NULL WHERE id = :id", {"id": int(entity_id)})
+        after = dict(tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(entity_id)}) or {})
+        if autocommit:
+            tenant_db.commit()
+        return {"entity": after}
 
     is_uuid_table = table in ("beneficiaries_hf", "water_sources")
     lookup_id: Any = str(entity_id) if is_uuid_table else int(entity_id)
@@ -3575,11 +3801,39 @@ def batch_save_workbook_changes(
         "waybills_upserted": 0,
         "beneficiaries_upserted": 0,
         "water_sources_upserted": 0,
+        "lta_rates_upserted": 0,
+        "budget_lines_recalculated": 0,
         "custom_fields_updated": 0,
         "soft_deleted": 0,
         "restored": 0,
     }
+    unlock_ref_rates = bool(payload.get("unlock_reference_rates"))
     try:
+        # 0. Unlocked UNICEF LTA Reference Rates (Vendor Admin only + explicit unlock_reference_rates=True)
+        lta_updates = payload.get("lta_rate_updates") or []
+        if lta_updates:
+            if role != "vendor_admin":
+                raise ServiceError(403, "Only vendor_admin may edit UNICEF LTA Rates (Ref).")
+            if not unlock_ref_rates:
+                raise ServiceError(
+                    403,
+                    "UNICEF LTA Rates (Ref) are protected by default. Enable unlock_reference_rates=true to save changes.",
+                )
+            touched_lta_ids: list[int] = []
+            for lu in lta_updates:
+                lta_rid = [str(lu["id"])] if lu.get("id") is not None and str(lu["id"]).isdigit() else []
+                lta_cols = [k for k in lu.keys() if k not in ("id",)]
+                assert_workbook_target_unlocked(
+                    active_locks,
+                    sheet_key="unicef_lta_rates",
+                    row_ids=lta_rid,
+                    col_keys=lta_cols,
+                )
+                saved_lta = upsert_lta_reference_rate(tenant_db, actor, lu, autocommit=False)
+                if saved_lta.get("id") is not None:
+                    touched_lta_ids.append(int(saved_lta["id"]))
+                counts["lta_rates_upserted"] += 1
+            counts["budget_lines_recalculated"] += recalculate_budget_lines_for_lta(tenant_db, touched_lta_ids)
         # 1. Budget Breakdown (budget_lines + health_facilities)
         for bu in payload.get("budget_updates") or []:
             bl_id = bu.get("id")
@@ -3974,10 +4228,16 @@ def batch_save_workbook_changes(
             "waybill_trip_log": "waybill_trip_log",
             "beneficiary_hf": "beneficiaries_hf",
             "water_source": "water_sources",
+            "lta_rate": "unicef_lta_rates",
         }
         for sd in payload.get("soft_deletes") or []:
             et = str(sd["entity_type"])
             eid = sd["entity_id"]
+            if et == "lta_rate":
+                if role != "vendor_admin":
+                    raise ServiceError(403, "Only vendor_admin may delete UNICEF LTA Rates (Ref).")
+                if not unlock_ref_rates:
+                    raise ServiceError(403, "UNICEF LTA Rates (Ref) are locked. Enable unlock_reference_rates=true first.")
             if et in _entity_to_sheet:
                 assert_workbook_target_unlocked(
                     active_locks,
@@ -3992,11 +4252,14 @@ def batch_save_workbook_changes(
                 entity_id=eid,
                 reason=str(sd.get("reason") or "Soft-deleted from Workbook Control Panel"),
                 autocommit=False,
+                unlock_reference_rates=unlock_ref_rates,
             )
             counts["soft_deleted"] += 1
 
         # 9. Restores
         for rs in payload.get("restores") or []:
+            if str(rs["entity_type"]) == "lta_rate" and not unlock_ref_rates:
+                raise ServiceError(403, "UNICEF LTA Rates (Ref) are locked. Enable unlock_reference_rates=true first.")
             restore_workbook_entity(
                 tenant_db,
                 actor,
@@ -5146,6 +5409,8 @@ def create_workbook_snapshot(
         tables_to_capture.append("waybill_trip_logs")
     if "water_sources" in sheets:
         tables_to_capture.append("water_sources")
+    if any(s in ("unicef_lta_rates", "reference_lta_locked") for s in sheets):
+        tables_to_capture.append("lta_rates")
 
     # Deduplicate preserving order
     unique_tables = list(dict.fromkeys(tables_to_capture))
@@ -5569,6 +5834,7 @@ def restore_workbook_snapshot(
     try:
         # Process tables in safe dependency order
         for tbl in (
+            "lta_rates",
             "health_facilities",
             "budget_lines",
             "beneficiaries_hf",
@@ -5626,8 +5892,30 @@ def restore_workbook_snapshot(
 
             # 2. Restore snapshot rows' exact active/deleted & core mutable values
             for cid, srow in snap_by_id.items():
-                pk: Any = int(cid) if tbl in ("health_facilities", "budget_lines", "subcontractor_rate_lines", "daily_deliveries", "waybill_trip_logs") and cid.isdigit() else cid
-                if tbl == "daily_deliveries":
+                pk: Any = int(cid) if tbl in ("lta_rates", "health_facilities", "budget_lines", "subcontractor_rate_lines", "daily_deliveries", "waybill_trip_logs") and cid.isdigit() else cid
+                if tbl == "lta_rates":
+                    tenant_db.execute(
+                        """
+                        UPDATE lta_rates
+                        SET hub_fo = :hub, destination = :dest, lookup_key = :lk,
+                            water_cost_m3 = :w, asphalt_km_rate = :a,
+                            non_asphalt_km_rate = :na, pumpy_km_rate = :p,
+                            deleted_at = :da
+                        WHERE id = :id
+                        """,
+                        {
+                            "hub": srow.get("hub_fo") or "",
+                            "dest": srow.get("destination") or "",
+                            "lk": srow.get("lookup_key") or "",
+                            "w": _to_float(srow.get("water_cost_m3"), 1.0),
+                            "a": _to_float(srow.get("asphalt_km_rate"), 0.0),
+                            "na": _to_float(srow.get("non_asphalt_km_rate"), 0.0),
+                            "p": _to_float(srow.get("pumpy_km_rate"), 0.0),
+                            "da": srow.get("deleted_at"),
+                            "id": pk,
+                        },
+                    )
+                elif tbl == "daily_deliveries":
                     per = str(srow.get("delivery_date") or "")[:7]
                     if per in closed_periods:
                         skipped_protected.append(f"daily_deliveries#{cid} in closed period {per}")

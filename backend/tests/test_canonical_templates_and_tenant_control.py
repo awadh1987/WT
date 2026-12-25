@@ -2013,6 +2013,189 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
                         self.assertNotIn(str(sr["facility_name"]).strip(), ("1", "2", "3", "4"))
                         self.assertFalse(str(sr["facility_name"]).strip().lower().startswith("*note"))
 
+    def test_17_unlock_import_unicef_lta_rates_subcontractor_c3_and_inline_lta_recalc(self):
+        import io
+        import openpyxl
+
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-LTA17", "client_name": "LTA Unlock Org"}
+        ).json()["client_id"]
+        _, cli_tok = self._create_and_login_user(
+            role="client_portal", email="cli_lta17@org.ye", full_name="Client LTA17", client_id=c1_id
+        )
+
+        # 1. Client canonical template: locked by default (2 data + 1 locked_reference + 3 derived_auto = 6/6)
+        cli_path = wb_svc.resolve_canonical_template_path("client")
+        cli_bytes = cli_path.read_bytes()
+
+        r_prev_locked = self.client.post(
+            "/api/workbook/universal-preview?unlock_reference_rates=false",
+            headers=self.admin_headers,
+            files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev_locked.status_code, 200, r_prev_locked.text)
+        pl = r_prev_locked.json()
+        self.assertEqual(pl["sheet_accounting"]["total_sheets"], 6)
+        self.assertEqual(pl["sheet_accounting"]["importable_data_sheets"], 2)
+        self.assertEqual(pl["sheet_accounting"]["derived_auto_sheets"], 3)
+        self.assertEqual(pl["sheet_accounting"]["locked_reference_sheets"], 1)
+        self.assertTrue(pl["sheet_accounting"]["has_reference_lta_sheet"])
+
+        # 2. Client canonical template with unlock_reference_rates=true: previews & imports ALL 3 data sheets (including 28 LTA rows!)
+        r_prev_unlocked = self.client.post(
+            "/api/workbook/universal-preview?unlock_reference_rates=true",
+            headers=self.admin_headers,
+            files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev_unlocked.status_code, 200, r_prev_unlocked.text)
+        pu = r_prev_unlocked.json()
+        self.assertEqual(pu["sheet_accounting"]["importable_data_sheets"], 3)
+        self.assertEqual(pu["sheet_accounting"]["derived_auto_sheets"], 3)
+        self.assertEqual(pu["sheet_accounting"]["locked_reference_sheets"], 0)
+        lta_matched = [m for m in pu["matched_sheets"] if m["target_entity"] == "unicef_lta_rates"]
+        self.assertEqual(len(lta_matched), 1)
+        self.assertEqual(lta_matched[0]["row_count"], 28)
+
+        # Non-admin denied unlock_reference_rates=true on universal-import (HTTP 403)
+        r_cli_unlock_403 = self.client.post(
+            "/api/workbook/universal-import?unlock_reference_rates=true",
+            headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-cli-lta-403"},
+            files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_cli_unlock_403.status_code, 403, r_cli_unlock_403.text)
+
+        # Vendor Admin atomic 3-sheet import with unlock_reference_rates=true succeeds!
+        r_imp_unlocked = self.client.post(
+            f"/api/workbook/universal-import?unlock_reference_rates=true&client_id={c1_id}",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-adm-lta-imp"},
+            files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp_unlocked.status_code, 200, r_imp_unlocked.text)
+        imp_u = r_imp_unlocked.json()
+        self.assertEqual(imp_u["sheets_imported"], 3)
+        self.assertTrue(imp_u["unlock_reference_rates"])
+        self.assertIsNotNone(imp_u["snapshot_id"])
+        lta_sheet_rep = [p for p in imp_u["per_sheet"] if p["target_entity"] == "unicef_lta_rates"][0]
+        self.assertEqual(lta_sheet_rep["imported"] + lta_sheet_rep["updated"], 28)
+
+        # 3. Subcontractor canonical template: C3 metadata detection + default_subcontractor_name override + 6/6 sheet accounting
+        sub_path = wb_svc.resolve_canonical_template_path("subcontractor")
+        wb_sub = openpyxl.load_workbook(io.BytesIO(sub_path.read_bytes()), data_only=False)
+        wb_sub["Subcontractor Rate Card"]["C3"] = "Al-Noor Transport Fleet"
+        sub_buf = io.BytesIO()
+        wb_sub.save(sub_buf)
+        sub_c3_bytes = sub_buf.getvalue()
+
+        r_sub_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self.admin_headers,
+            files={"file": (sub_path.name, sub_c3_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_sub_prev.status_code, 200, r_sub_prev.text)
+        sp = r_sub_prev.json()
+        self.assertEqual(sp["detected_subcontractor_name"], "Al-Noor Transport Fleet")
+        self.assertEqual(sp["sheet_accounting"]["total_sheets"], 6)
+        self.assertEqual(sp["sheet_accounting"]["importable_data_sheets"], 2)
+        self.assertEqual(sp["sheet_accounting"]["empty_sheets"], 1)
+        self.assertEqual(sp["sheet_accounting"]["derived_auto_sheets"], 3)
+
+        r_sub_imp = self.client.post(
+            "/api/workbook/universal-import?import_mode=merge_update",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-sub-c3-imp"},
+            files={"file": (sub_path.name, sub_c3_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_sub_imp.status_code, 200, r_sub_imp.text)
+        self.assertEqual(r_sub_imp.json()["resolved_subcontractor_name"], "Al-Noor Transport Fleet")
+        sub_row = self.tdb.fetch_one(
+            "SELECT subcontractor_id, vendor_name FROM subcontractors WHERE lower(vendor_name) = lower('Al-Noor Transport Fleet')"
+        )
+        self.assertIsNotNone(sub_row)
+        self.assertEqual(r_sub_imp.json()["resolved_subcontractor_id"], str(sub_row["subcontractor_id"]))
+
+        # Also test explicit default_subcontractor_name override
+        r_sub_ovr = self.client.post(
+            "/api/workbook/universal-import?import_mode=merge_update&default_subcontractor_name=Override%20Fleet%20Co",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-sub-ovr-imp"},
+            files={"file": (sub_path.name, sub_c3_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_sub_ovr.status_code, 200, r_sub_ovr.text)
+        self.assertEqual(r_sub_ovr.json()["resolved_subcontractor_name"], "Override Fleet Co")
+        self.assertIsNotNone(
+            self.tdb.fetch_one("SELECT subcontractor_id FROM subcontractors WHERE lower(vendor_name) = lower('Override Fleet Co')")
+        )
+
+        # 4. Inline edit of a UNICEF LTA Rates (Ref) row via batch-save:
+        #    - Locked by default (403 without unlock_reference_rates=true)
+        #    - Non-admin blocked (403 even with unlock_reference_rates=true)
+        #    - Vendor Admin with unlock_reference_rates=true succeeds & recalculates dependent Budget Breakdown lines!
+        aden_lta = self.tdb.fetch_one("SELECT id, asphalt_km_rate FROM lta_rates WHERE lower(lookup_key) = lower('Aden FO | Aden')")
+        self.assertIsNotNone(aden_lta)
+        aden_id = int(aden_lta["id"])
+
+        r_lta_locked_403 = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-locked"},
+            json={
+                "unlock_reference_rates": False,
+                "lta_rate_updates": [{"id": aden_id, "asphalt_km_rate": 0.90}],
+            },
+        )
+        self.assertEqual(r_lta_locked_403.status_code, 403, r_lta_locked_403.text)
+
+        r_lta_cli_403 = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-lta-bs-cli-403"},
+            json={
+                "unlock_reference_rates": True,
+                "lta_rate_updates": [{"id": aden_id, "asphalt_km_rate": 0.90}],
+            },
+        )
+        self.assertEqual(r_lta_cli_403.status_code, 403, r_lta_cli_403.text)
+
+        r_lta_ok = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-ok"},
+            json={
+                "unlock_reference_rates": True,
+                "lta_rate_updates": [
+                    {"id": aden_id, "asphalt_km_rate": 0.90},
+                    {
+                        "hub_fo": "Aden FO",
+                        "destination": "Custom New District",
+                        "water_cost_m3": 1.15,
+                        "asphalt_km_rate": 0.75,
+                        "non_asphalt_km_rate": 0.85,
+                        "pumpy_km_rate": 1.00,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(r_lta_ok.status_code, 200, r_lta_ok.text)
+        self.assertEqual(r_lta_ok.json()["counts"]["lta_rates_upserted"], 2)
+        self.assertGreaterEqual(r_lta_ok.json()["counts"]["budget_lines_recalculated"], 1)
+
+        # Verify Al-Sadaqa budget line (12 KM asphalt * 0.90 + 1.00 water = 11.80 USD/m3) recalculated automatically!
+        bl_recalc = self.tdb.fetch_one(
+            "SELECT total_unit_rate_usd_m3 FROM budget_lines WHERE lower(facility_name) LIKE '%al-sadaqa%' AND deleted_at IS NULL LIMIT 1"
+        )
+        self.assertIsNotNone(bl_recalc)
+        self.assertAlmostEqual(float(bl_recalc["total_unit_rate_usd_m3"]), 11.80, places=2)
+
+        # Soft-delete the newly added custom LTA destination when unlocked
+        new_lta = self.tdb.fetch_one("SELECT id FROM lta_rates WHERE lower(destination) = lower('Custom New District')")
+        self.assertIsNotNone(new_lta)
+        r_lta_del = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-del"},
+            json={
+                "unlock_reference_rates": True,
+                "soft_deletes": [{"entity_type": "lta_rate", "entity_id": str(new_lta["id"])}],
+            },
+        )
+        self.assertEqual(r_lta_del.status_code, 200, r_lta_del.text)
+        del_chk = self.tdb.fetch_one("SELECT deleted_at FROM lta_rates WHERE id = :id", {"id": int(new_lta["id"])})
+        self.assertIsNotNone(del_chk["deleted_at"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -370,7 +370,78 @@ export function WorkbookWorkspace({
   // Multi-step Undo/Redo Spreadsheet Command History
   const [history, setHistory] = useState(() => createInitialHistory());
   const draft = history.present;
-  const dirtyCount = countDirtyDraftOperations(draft);
+
+  // Live UNICEF LTA Rates (Ref) state — strictly locked by default; Vendor Admin can unlock inline!
+  interface LiveLtaRateRow {
+    id: number | string;
+    hubFo: string;
+    destination: string;
+    lookupKey: string;
+    waterCostM3: number;
+    asphaltKmRate: number;
+    nonAsphaltKmRate: number;
+    pumpyKmRate: number;
+    isNew?: boolean;
+  }
+  const [liveLtaRates, setLiveLtaRates] = useState<LiveLtaRateRow[]>([]);
+  const [ltaUnlocked, setLtaUnlocked] = useState<boolean>(false);
+  const [ltaRateDrafts, setLtaRateDrafts] = useState<Record<string, Partial<LiveLtaRateRow>>>({});
+  const [addedLtaRows, setAddedLtaRows] = useState<LiveLtaRateRow[]>([]);
+  const [ltaSoftDeleteIds, setLtaSoftDeleteIds] = useState<number[]>([]);
+
+  const ltaDirtyCount =
+    Object.keys(ltaRateDrafts).length + addedLtaRows.length + ltaSoftDeleteIds.length;
+  const dirtyCount = countDirtyDraftOperations(draft) + ltaDirtyCount;
+
+  const refreshLiveLtaRates = useCallback(async () => {
+    if (activeRole !== 'vendor_admin' && activeRole !== 'client_portal') return;
+    try {
+      const res = await fetch('/api/workbooks/v9/lta-rates', {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const rows = (await res.json()) as Array<Record<string, unknown>>;
+      if (Array.isArray(rows) && rows.length > 0) {
+        setLiveLtaRates(
+          rows.map((r) => ({
+            id: Number(r.id),
+            hubFo: String(r.hub_fo ?? ''),
+            destination: String(r.destination ?? ''),
+            lookupKey: String(r.lookup_key ?? `${r.hub_fo ?? ''} | ${r.destination ?? ''}`),
+            waterCostM3: Number(r.water_cost_m3 ?? 0),
+            asphaltKmRate: Number(r.asphalt_km_rate ?? 0),
+            nonAsphaltKmRate: Number(r.non_asphalt_km_rate ?? 0),
+            pumpyKmRate: Number(r.pumpy_km_rate ?? 0),
+          })),
+        );
+      }
+    } catch { /* fallback to LTA_RATES_28 */ }
+  }, [activeRole]);
+
+  useEffect(() => {
+    void refreshLiveLtaRates();
+  }, [refreshLiveLtaRates]);
+
+  const effectiveLtaRates: LiveLtaRateRow[] = useMemo(() => {
+    const base: LiveLtaRateRow[] =
+      liveLtaRates.length > 0
+        ? liveLtaRates
+        : LTA_RATES_28.map((r) => ({
+            id: r.id,
+            hubFo: r.hubFo,
+            destination: r.destination,
+            lookupKey: `${r.hubFo} | ${r.destination}`,
+            waterCostM3: r.waterCostM3,
+            asphaltKmRate: r.asphaltKmRate,
+            nonAsphaltKmRate: r.nonAsphaltKmRate,
+            pumpyKmRate: r.pumpyKmRate,
+          }));
+    return [
+      ...base.filter((r) => !ltaSoftDeleteIds.includes(Number(r.id))),
+      ...addedLtaRows,
+    ];
+  }, [liveLtaRates, ltaSoftDeleteIds, addedLtaRows]);
 
   // Auto-save unsaved drafts into localStorage rescue slot
   useEffect(() => {
@@ -1280,7 +1351,7 @@ export function WorkbookWorkspace({
     if (effectiveSheet === 'waybills') return waybillRows.filter((r) => !r.isDeleted).length;
     if (effectiveSheet === 'sources') return waterSourceRows.filter((r) => !r.isDeleted).length;
     if (effectiveSheet === 'periodic') return monthlyRollups.length;
-    if (effectiveSheet === 'lta') return LTA_RATES_28.length;
+    if (effectiveSheet === 'lta') return effectiveLtaRates.length;
     if (effectiveSheet === 'calendar') return 12;
     return activeBudgetRows.length;
   }, [effectiveSheet, subRateRows, waybillRows, waterSourceRows, monthlyRollups.length, activeBudgetRows.length]);
@@ -2083,6 +2154,43 @@ export function WorkbookWorkspace({
         })),
       ];
 
+      const ltaRateUpdates = [
+        ...Object.entries(ltaRateDrafts).map(([idKey, patch]) => {
+          const base = effectiveLtaRates.find((r) => String(r.id) === idKey);
+          const hubFo = String(patch.hubFo ?? base?.hubFo ?? '').trim();
+          const destination = String(patch.destination ?? base?.destination ?? '').trim();
+          return {
+            id: Number.isFinite(Number(idKey)) ? Number(idKey) : undefined,
+            hub_fo: hubFo,
+            destination,
+            lookup_key: `${hubFo} | ${destination}`,
+            water_cost_m3: Number(patch.waterCostM3 ?? base?.waterCostM3 ?? 1),
+            asphalt_km_rate: Number(patch.asphaltKmRate ?? base?.asphaltKmRate ?? 0),
+            non_asphalt_km_rate: Number(patch.nonAsphaltKmRate ?? base?.nonAsphaltKmRate ?? 0),
+            pumpy_km_rate: Number(patch.pumpyKmRate ?? base?.pumpyKmRate ?? 0),
+          };
+        }),
+        ...addedLtaRows
+          .filter((r) => r.hubFo.trim() && r.destination.trim())
+          .map((r) => ({
+            hub_fo: r.hubFo.trim(),
+            destination: r.destination.trim(),
+            lookup_key: `${r.hubFo.trim()} | ${r.destination.trim()}`,
+            water_cost_m3: Number(r.waterCostM3 || 0),
+            asphalt_km_rate: Number(r.asphaltKmRate || 0),
+            non_asphalt_km_rate: Number(r.nonAsphaltKmRate || 0),
+            pumpy_km_rate: Number(r.pumpyKmRate || 0),
+          })),
+      ];
+
+      for (const delId of ltaSoftDeleteIds) {
+        softDeletes.push({
+          entity_type: 'lta_rate',
+          entity_id: String(delId),
+          reason: 'Soft-deleted unlocked LTA reference rate',
+        });
+      }
+
       const restores = [
         ...draft.pendingRestores.map((id) => ({
           entity_type: 'facility',
@@ -2112,6 +2220,10 @@ export function WorkbookWorkspace({
               'Idempotency-Key': createIdempotencyKey('/api/workbook/batch-save'),
             },
             body: JSON.stringify({
+              unlock_reference_rates: Boolean(
+                isAdmin && ltaUnlocked && (ltaRateUpdates.length > 0 || ltaSoftDeleteIds.length > 0),
+              ),
+              lta_rate_updates: ltaRateUpdates,
               budget_updates: budgetUpdates,
               rate_updates: rateUpdates,
               delivery_updates: deliveryUpdates,
@@ -2205,6 +2317,9 @@ export function WorkbookWorkspace({
       }
 
       setHistory(resetSpreadsheetHistory());
+      setLtaRateDrafts({});
+      setAddedLtaRows([]);
+      setLtaSoftDeleteIds([]);
       setHasRescuedDraft(false);
       try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
       setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -2213,6 +2328,7 @@ export function WorkbookWorkspace({
         ['all', 'facilities', 'budget_lines', 'rate_lines', 'deliveries', 'waybills', 'beneficiaries', 'water_sources'],
         'WorkbookWorkspace',
       );
+      void refreshLiveLtaRates();
       onRefreshWorkspace?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : t('feedback.error'));
@@ -2233,6 +2349,13 @@ export function WorkbookWorkspace({
     workspace.waterSources,
     canEditVendorCells,
     selectedSubcontractorId,
+    isAdmin,
+    ltaUnlocked,
+    ltaRateDrafts,
+    addedLtaRows,
+    ltaSoftDeleteIds,
+    effectiveLtaRates,
+    refreshLiveLtaRates,
     onAddFacility,
     onUpdateFacility,
     onUpsertDelivery,
@@ -2956,6 +3079,9 @@ export function WorkbookWorkspace({
               type="button"
               onClick={() => {
                 setHistory(resetSpreadsheetHistory());
+                setLtaRateDrafts({});
+                setAddedLtaRows([]);
+                setLtaSoftDeleteIds([]);
                 setSaveError(null);
                 setSaveErrorRequestId(null);
                 setSaveNotice(null);
@@ -2966,6 +3092,58 @@ export function WorkbookWorkspace({
               <RotateCcw className="w-3.5 h-3.5" />
               {t('wb.discard')}
             </button>
+          )}
+
+          {effectiveSheet === 'lta' && isAdmin && !isWriteBlocked && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setLtaUnlocked((v) => {
+                    const next = !v;
+                    if (!next) {
+                      setLtaRateDrafts({});
+                      setAddedLtaRows([]);
+                      setLtaSoftDeleteIds([]);
+                    }
+                    return next;
+                  });
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-semibold transition-colors ${
+                  ltaUnlocked
+                    ? 'border-amber-500 bg-amber-500 text-white hover:bg-amber-600'
+                    : 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                {ltaUnlocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                <span>{ltaUnlocked ? t('wb.lta.lockBtn') : t('wb.lta.unlockBtn')}</span>
+              </button>
+              {ltaUnlocked && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAddedLtaRows((prev) => [
+                      ...prev,
+                      {
+                        id: `new-lta-${Date.now()}-${prev.length}`,
+                        hubFo: 'Aden FO',
+                        destination: '',
+                        lookupKey: '',
+                        waterCostM3: 1.0,
+                        asphaltKmRate: 0.7,
+                        nonAsphaltKmRate: 0.8,
+                        pumpyKmRate: 0.95,
+                        isNew: true,
+                      },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('wb.lta.addDestination')}</span>
+                </button>
+              )}
+            </>
           )}
 
           <label className="inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer select-none text-[11px]">
@@ -2986,7 +3164,11 @@ export function WorkbookWorkspace({
               setSaveError(null);
               setSaveErrorRequestId(null);
               setHistory(resetSpreadsheetHistory());
+              setLtaRateDrafts({});
+              setAddedLtaRows([]);
+              setLtaSoftDeleteIds([]);
               try { localStorage.removeItem(draftRescueKey); } catch { /* ignore */ }
+              void refreshLiveLtaRates();
               onRefreshWorkspace?.();
               setLastSyncedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
               setSaveNotice(t('wb.ribbon.forceResyncOk'));
@@ -5024,38 +5206,179 @@ export function WorkbookWorkspace({
           </div>
         )}
 
-        {/* SHEET 8: Reference Rates (Locked / Read-Only) */}
+        {/* SHEET 8: Reference Rates (Protected by default; Vendor Admin Unlock / Inline Edit / Add / Soft-Delete) */}
         {effectiveSheet === 'lta' && (
-          <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-            <table className="w-full text-xs border-collapse text-start">
-              <thead>
-                <tr className="bg-[#1B54B2] text-white">
-                  <th className="py-2 px-3 border border-white/20 text-start">{t('wb.col.hubDest')}</th>
-                  <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.waterRate')}</th>
-                  <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.asphaltRate')}</th>
-                  <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.nonAsphaltRate')}</th>
-                  <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.pumpyRate')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {LTA_RATES_28.filter((r) => {
-                  const q = searchQuery.trim().toLowerCase();
-                  return !q || `${r.hubFo} ${r.destination}`.toLowerCase().includes(q);
-                }).map((r, rIdx) => (
-                  <tr
-                    key={r.id}
-                    onClick={(e) => selectCell({ address: `REF#${r.id}`, owner: 'locked', formula: 'LRPS-9176019 (Read-Only)', displayValue: `${r.hubFo} | ${r.destination}`, editable: false }, { key: `lta-${r.id}`, value: r.asphaltKmRate, rowIdx: rIdx, colIdx: 2 }, e)}
-                    className={`border-b ${gridBorder} cursor-pointer ${isCellSelected(`lta-${r.id}`) ? 'bg-sky-50/70' : ''}`}
-                  >
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{r.hubFo} | {r.destination}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>${r.waterCostM3.toFixed(2)}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>${r.asphaltKmRate.toFixed(2)}</td>
-                    <td className={`${cellPadY} px-3 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>${r.nonAsphaltKmRate.toFixed(2)}</td>
-                    <td className={`${cellPadY} px-3 text-end tabular-nums dir-ltr`}>${r.pumpyKmRate.toFixed(2)}</td>
+          <div className="space-y-2.5">
+            <div
+              className={`rounded-md border px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 text-start ${
+                ltaUnlocked && isAdmin
+                  ? 'border-amber-400 bg-amber-50 text-amber-900'
+                  : crispLight
+                    ? 'border-slate-300 bg-slate-50 text-slate-700'
+                    : 'border-slate-700 bg-slate-900/60 text-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {ltaUnlocked && isAdmin ? (
+                  <Unlock className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Lock className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                )}
+                <span>{ltaUnlocked && isAdmin ? t('wb.lta.unlockedBanner') : t('wb.lta.lockedBanner')}</span>
+              </div>
+              <span className="font-mono text-[11px] opacity-75 dir-ltr">LRPS-9176019 · {effectiveLtaRates.length}</span>
+            </div>
+
+            <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
+              <table className="w-full text-xs border-collapse text-start">
+                <thead>
+                  <tr className="bg-[#1B54B2] text-white">
+                    <th className="py-2 px-3 border border-white/20 text-start">{t('wb.lta.hubFo')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-start">{t('wb.lta.destination')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.waterRate')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.asphaltRate')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.nonAsphaltRate')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-end">{t('wb.col.pumpyRate')}</th>
+                    <th className="py-2 px-3 border border-white/20 text-start">{t('wb.lta.lookupKey')}</th>
+                    {ltaUnlocked && isAdmin && !isWriteBlocked && (
+                      <th className="py-2 px-2 border border-white/20 text-center w-12">{t('rowActions.actions')}</th>
+                    )}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {effectiveLtaRates
+                    .filter((r) => {
+                      const q = searchQuery.trim().toLowerCase();
+                      return !q || `${r.hubFo} ${r.destination} ${r.lookupKey}`.toLowerCase().includes(q);
+                    })
+                    .map((r, rIdx) => {
+                      const idKey = String(r.id);
+                      const patch = ltaRateDrafts[idKey] ?? {};
+                      const curHub = patch.hubFo ?? r.hubFo;
+                      const curDest = patch.destination ?? r.destination;
+                      const curWater = patch.waterCostM3 ?? r.waterCostM3;
+                      const curAsp = patch.asphaltKmRate ?? r.asphaltKmRate;
+                      const curNonAsp = patch.nonAsphaltKmRate ?? r.nonAsphaltKmRate;
+                      const curPumpy = patch.pumpyKmRate ?? r.pumpyKmRate;
+                      const curLookup = curHub && curDest ? `${curHub} | ${curDest}` : r.lookupKey;
+                      const editable = isAdmin && ltaUnlocked && !isWriteBlocked;
+
+                      const updateLtaCell = (field: keyof LiveLtaRateRow, rawVal: string) => {
+                        const val =
+                          field === 'hubFo' || field === 'destination' || field === 'lookupKey'
+                            ? rawVal
+                            : Math.max(0, Number(rawVal) || 0);
+                        if (r.isNew) {
+                          setAddedLtaRows((prev) =>
+                            prev.map((row) => (String(row.id) === idKey ? { ...row, [field]: val } : row)),
+                          );
+                        } else {
+                          setLtaRateDrafts((prev) => ({
+                            ...prev,
+                            [idKey]: { ...(prev[idKey] ?? {}), [field]: val },
+                          }));
+                        }
+                      };
+
+                      return (
+                        <tr
+                          key={idKey}
+                          onClick={(e) =>
+                            selectCell(
+                              {
+                                address: `REF#${rIdx + 1}`,
+                                owner: editable ? 'vendor' : 'locked',
+                                formula: editable ? 'LRPS-9176019 (Unlocked — Vendor Admin)' : 'LRPS-9176019 (Read-Only)',
+                                displayValue: curLookup,
+                                editable,
+                              },
+                              { key: `lta-${idKey}`, value: curAsp, rowIdx: rIdx, colIdx: 3 },
+                              e,
+                            )
+                          }
+                          className={`border-b ${gridBorder} ${
+                            r.isNew ? 'bg-emerald-50/40' : Object.keys(patch).length > 0 ? 'bg-amber-50/50' : ''
+                          } ${isCellSelected(`lta-${idKey}`) ? 'ring-1 ring-inset ring-sky-400' : ''}`}
+                        >
+                          <td className={`${cellPadY} px-2.5 border-e ${gridBorder} font-medium`}>
+                            {editable ? (
+                              <input
+                                type="text"
+                                value={curHub}
+                                onChange={(e) => updateLtaCell('hubFo', e.target.value)}
+                                className="w-full min-w-[110px] px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50/60 text-slate-900 text-xs"
+                              />
+                            ) : (
+                              curHub
+                            )}
+                          </td>
+                          <td className={`${cellPadY} px-2.5 border-e ${gridBorder} font-medium`}>
+                            {editable ? (
+                              <input
+                                type="text"
+                                value={curDest}
+                                onChange={(e) => updateLtaCell('destination', e.target.value)}
+                                placeholder={t('wb.lta.destination')}
+                                className="w-full min-w-[120px] px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50/60 text-slate-900 text-xs"
+                              />
+                            ) : (
+                              curDest
+                            )}
+                          </td>
+                          {([
+                            ['waterCostM3', curWater],
+                            ['asphaltKmRate', curAsp],
+                            ['nonAsphaltKmRate', curNonAsp],
+                            ['pumpyKmRate', curPumpy],
+                          ] as const).map(([fld, numVal]) => (
+                            <td key={fld} className={`${cellPadY} px-2.5 border-e ${gridBorder} text-end tabular-nums dir-ltr`}>
+                              {editable ? (
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min="0"
+                                  value={numVal}
+                                  onChange={(e) => updateLtaCell(fld, e.target.value)}
+                                  className="w-20 px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50/60 text-slate-900 text-end tabular-nums text-xs"
+                                />
+                              ) : (
+                                `$${numVal.toFixed(2)}`
+                              )}
+                            </td>
+                          ))}
+                          <td className={`${cellPadY} px-2.5 border-e ${gridBorder} text-slate-500 font-mono text-[11px]`}>
+                            {curLookup}
+                          </td>
+                          {editable && (
+                            <td className={`${cellPadY} px-2 text-center`}>
+                              <button
+                                type="button"
+                                title={t('rowActions.softDelete')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (r.isNew) {
+                                    setAddedLtaRows((prev) => prev.filter((row) => String(row.id) !== idKey));
+                                  } else {
+                                    setLtaSoftDeleteIds((prev) => [...prev, Number(r.id)]);
+                                    setLtaRateDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[idKey];
+                                      return next;
+                                    });
+                                  }
+                                }}
+                                className="p-1 rounded text-red-600 hover:bg-red-100"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 

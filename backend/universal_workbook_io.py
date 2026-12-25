@@ -55,7 +55,7 @@ SHEET_TARGET_SYNONYMS: dict[str, list[str]] = {
         "water sources", "sources", "wells", "boreholes",
         "مصادر المياه", "الآبار", "مصادر",
     ],
-    "reference_lta_locked": [
+    "unicef_lta_rates": [
         "unicef lta rates (ref)", "unicef lta rates", "reference lta rates", "lta rates", "lrps-9176019",
         "أسعار lta المرجعية", "الأسعار المرجعية",
     ],
@@ -194,6 +194,27 @@ COLUMN_SYNONYMS: dict[str, dict[str, list[str]]] = {
         "owner_phone": ["owner_phone", "phone", "هاتف المالك", "الهاتف"],
         "approval_status": ["approval_status", "status", "الحالة"],
     },
+    "unicef_lta_rates": {
+        "hub_fo": ["hub_fo", "hub", "field_office", "المركز", "المكتب الميداني"],
+        "destination": ["destination", "dest", "الوجهة", "المحافظة"],
+        "water_cost_m3": [
+            "cost_of_water_usd_m3", "cost_of_water", "water_cost_m3",
+            "water_cost_usd_m3", "water_usd_m3", "water_cost", "سعر المياه", "تكلفة المياه",
+        ],
+        "asphalt_km_rate": [
+            "1_km_asphalt_usd", "1_km_asphalt", "asphalt_km_rate",
+            "asphalt_usd", "asphalt_usd_km", "سعر كم إسفلت",
+        ],
+        "non_asphalt_km_rate": [
+            "1_km_non_asphalt_usd", "1_km_non_asphalt", "non_asphalt_km_rate",
+            "non_asphalt_usd", "non_asphalt_usd_km", "سعر كم غير معبد",
+        ],
+        "pumpy_km_rate": [
+            "1_km_pumpy_usd", "1_km_pumpy", "pumpy_km_rate",
+            "pumpy_usd", "pumpy_usd_km", "سعر كم وعر",
+        ],
+        "lookup_key": ["lookup_key_dropdown_label", "lookup_key", "dropdown_label", "مفتاح البحث"],
+    },
 }
 
 SHEET_WRITABLE_ROLES: dict[str, set[str]] = {
@@ -203,6 +224,7 @@ SHEET_WRITABLE_ROLES: dict[str, set[str]] = {
     "waybill_trip_log": {"vendor_admin", "subcontractor_portal"},
     "beneficiaries_hf": {"vendor_admin", "client_portal"},
     "water_sources": {"vendor_admin"},
+    "unicef_lta_rates": {"vendor_admin"},
     "reference_lta_locked": set(),
 }
 
@@ -329,6 +351,10 @@ def _hydrate_uncached_xlsx_formulas(
         r"^=\s*TEXT\(\s*\$?([A-Z]+)\$?(\d+)\s*,\s*\"ddd\"\s*\)\s*$",
         re.IGNORECASE,
     )
+    re_concat_pipe = re.compile(
+        r"^=\s*\$?([A-Z]+)\$?(\d+)\s*&\s*\"\s*\|\s*\"\s*&\s*\$?([A-Z]+)\$?(\d+)\s*$",
+        re.IGNORECASE,
+    )
 
     formula_grid: dict[str, list[list[Any]]] = {}
     try:
@@ -377,6 +403,13 @@ def _hydrate_uncached_xlsx_formulas(
                     ref_val = _get_cell_val(m_dir.group(1), m_dir.group(2), int(m_dir.group(3)))
                     if ref_val is not None and str(ref_val).strip() != "":
                         v_row[ci] = ref_val
+                    continue
+                m_cat = re_concat_pipe.match(fml.strip())
+                if m_cat:
+                    lv = _get_cell_val(sname, m_cat.group(1), int(m_cat.group(2)))
+                    rv = _get_cell_val(sname, m_cat.group(3), int(m_cat.group(4)))
+                    if lv is not None and rv is not None and str(lv).strip() and str(rv).strip():
+                        v_row[ci] = f"{str(lv).strip()} | {str(rv).strip()}"
                     continue
 
     # Pass 2: hydrate =TEXT(<col><row>, "ddd") weekday subheaders from Pass 1 dates
@@ -482,9 +515,9 @@ def _score_columns_for_target(headers: list[str], target: str) -> tuple[dict[int
             if field in ("facility_name", "subcontractor_name", "client_name", "hf_name", "name") and has_rate_cue:
                 continue
             # Prevent non-asphalt / pumpy headers from hijacking asphalt columns
-            if field in ("km_asphalt", "asphalt_rate_usd_km") and has_non_asp_cue:
+            if field in ("km_asphalt", "asphalt_rate_usd_km", "asphalt_km_rate") and has_non_asp_cue:
                 continue
-            if field == "km_non_asphalt" and has_pumpy_cue and not has_non_asp_cue:
+            if field in ("km_non_asphalt", "non_asphalt_km_rate") and has_pumpy_cue and not has_non_asp_cue:
                 continue
             # Prevent currency/rate columns from hijacking KM distance columns and vice versa
             if field.startswith("km_") and has_rate_cue:
@@ -593,6 +626,16 @@ def _filter_valid_data_rows(
             if sname and (_is_non_data_label(sname) or _is_pure_integer_label(sname)):
                 continue
             if not sname and _is_non_data_label(scode):
+                continue
+            out.append(r)
+        elif target == "unicef_lta_rates":
+            hci = col_map.get("hub_fo")
+            dci = col_map.get("destination")
+            hv = str(r[hci] if hci is not None and hci < len(r) and r[hci] is not None else "").strip()
+            dv = str(r[dci] if dci is not None and dci < len(r) and r[dci] is not None else "").strip()
+            if not hv or not dv:
+                continue
+            if _is_non_data_label(hv) or _is_non_data_label(dv) or _is_pure_integer_label(hv) or _is_pure_integer_label(dv):
                 continue
             out.append(r)
         elif target == "waybill_trip_log":
@@ -761,10 +804,36 @@ def _is_derived_summary_sheet(sheet_name: str) -> bool:
     return any(s in sn_low or sn_low == s for s in DERIVED_AUTO_SHEET_SYNONYMS)
 
 
+def _extract_subcontractor_c3_metadata(sheets: Mapping[str, list[list[Any]]]) -> Optional[str]:
+    """
+    Reads cell C3 ('Subcontractor Name') on the Subcontractor Rate Card sheet
+    when it is filled and not a bracketed placeholder like '[Enter Subcontractor Company / Fleet Name]'.
+    """
+    sub_syns = SHEET_TARGET_SYNONYMS.get("subcontractor_rate_card", [])
+    for sname, rows in sheets.items():
+        sn_low = sname.strip().lower()
+        if not any(s in sn_low or sn_low == s for s in sub_syns):
+            continue
+        # Primary canonical location: row 3 (index 2), col C (index 2)
+        if len(rows) > 2 and len(rows[2]) > 2:
+            raw_c3 = str(rows[2][2] or "").strip()
+            if raw_c3 and not (raw_c3.startswith("[") and raw_c3.endswith("]")) and not _is_non_data_label(raw_c3):
+                return raw_c3
+        # Fallback: scan rows 0..4 for a 'Subcontractor Name:' label followed by a non-placeholder value
+        for r in rows[:5]:
+            for ci, cell in enumerate(r[:-1]):
+                if "subcontractor name" in str(cell or "").strip().lower():
+                    cand = str(r[ci + 1] or "").strip()
+                    if cand and not (cand.startswith("[") and cand.endswith("]")) and not _is_non_data_label(cand):
+                        return cand
+    return None
+
+
 def _detect_sheet_target_and_header(
     sheet_name: str,
     rows: list[list[Any]],
     forced_target: Optional[str] = None,
+    unlock_reference_rates: bool = False,
 ) -> dict[str, Any]:
     """
     Deeply scans up to the first 20 rows of a sheet (supporting title banners, 2-row grouped headers,
@@ -794,19 +863,6 @@ def _detect_sheet_target_and_header(
             if any(s in sn_low or sn_low == s for s in syns):
                 hinted_target = target
                 break
-
-    if hinted_target == "reference_lta_locked":
-        return {
-            "status": "locked_reference",
-            "target": "reference_lta_locked",
-            "header_row_index": 0,
-            "headers": [],
-            "matched_map": {},
-            "ignored_cols": [],
-            "matrix_mode": "table",
-            "date_columns": [],
-            "reason_key": "hub.sheetStatus.lockedReason",
-        }
 
     # Check if sheet has any non-empty content at all
     if not rows or not any(any(str(c or "").strip() for c in r) for r in rows):
@@ -933,37 +989,47 @@ def universal_preview_file(
     filename: str,
     column_overrides: Optional[dict[str, dict[str, str]]] = None,
     sheet_overrides: Optional[dict[str, str]] = None,
+    unlock_reference_rates: bool = False,
 ) -> dict[str, Any]:
     """
     Universal dry-run preview for ANY .xlsx or .csv file:
     - Deep-scans up to 20 header rows (supporting title banners, merged 2-row headers, and wide 365-day matrices)
     - Classifies EVERY sheet explicitly: matched | derived_auto | locked_reference | empty | unmatched
-    - Supports interactive sheet_overrides and column_overrides
+    - Supports interactive sheet_overrides, column_overrides, and Vendor Admin unlock_reference_rates
+    - Extracts Subcontractor Rate Card C3 metadata when filled (non-placeholder)
     - Verifies locked LTA reference rates if present
     """
     from auth import normalize_role
     import excel_service as excel_svc
 
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    can_unlock_ref = bool(unlock_reference_rates) and role == "vendor_admin"
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
     overrides = column_overrides or {}
+    allowed_override_targets = set(EDITABLE_TARGET_ENTITIES) | ({"unicef_lta_rates"} if can_unlock_ref else set())
     sh_overrides = {
         k: v for k, v in (sheet_overrides or {}).items()
-        if v in EDITABLE_TARGET_ENTITIES
+        if v in allowed_override_targets
     }
 
+    detected_subcontractor_name = _extract_subcontractor_c3_metadata(sheets) if fmt == "xlsx" else None
     all_sheets_report: list[dict[str, Any]] = []
     matched_sheets: list[dict[str, Any]] = []
     ignored_sheets: list[dict[str, Any]] = []
     lta_tamper_warnings: list[str] = []
 
-    if fmt == "xlsx":
+    if fmt == "xlsx" and not can_unlock_ref:
         extracted_legacy = excel_svc._extract_multisheet_payloads(sheets)
         lta_tamper_warnings = excel_svc._verify_lta_rows_against_db(tenant_db, extracted_legacy["lta_rows"])
 
     for sname, rows in sheets.items():
         forced = sh_overrides.get(sname)
-        det = _detect_sheet_target_and_header(sname, rows, forced_target=forced)
+        det = _detect_sheet_target_and_header(
+            sname,
+            rows,
+            forced_target=forced,
+            unlock_reference_rates=can_unlock_ref,
+        )
         status = det["status"]
         target = det["target"]
         hdr_idx = det["header_row_index"]
@@ -974,7 +1040,7 @@ def universal_preview_file(
 
         if status in ("derived_auto", "locked_reference", "empty", "unmatched") or not target:
             reason_map = {
-                "locked_reference": "Locked reference rate sheet (read-only verified; never mutated on import)",
+                "locked_reference": "Locked reference rate sheet (read-only verified; unlock to import as Vendor Admin)",
                 "derived_auto": "Derived summary sheet (auto-calculated from imported operational data)",
                 "empty": "Sheet contains no data rows",
                 "unmatched": "Unmatched custom tab; select a target WTS sheet to import or skip safely",
@@ -993,6 +1059,7 @@ def universal_preview_file(
                 "header_row_index": hdr_idx,
                 "row_count": 0 if status == "empty" else max(0, len(rows) - 1),
                 "writable": False,
+                "unlockable": target == "unicef_lta_rates" and role == "vendor_admin",
                 "matched_columns": [],
                 "ignored_columns": [],
                 "reason_key": det.get("reason_key", "hub.sheetStatus.unmatchedReason"),
@@ -1047,6 +1114,30 @@ def universal_preview_file(
             matrix_mode=matrix_mode,
             fac_col_index=det.get("facility_col_index"),
         )
+
+        # UNICEF LTA Rates (Ref): protected by default unless Vendor Admin explicitly enables unlock_reference_rates=True
+        if target == "unicef_lta_rates" and not can_unlock_ref:
+            ignored_sheets.append({
+                "sheet_name": sname,
+                "status": "locked_reference",
+                "row_count": len(data_rows),
+                "reason": "Locked reference rate sheet (enable 'Unlock & Import Reference Rates' as Vendor Admin to import)",
+                "reason_key": "hub.sheetStatus.lockedReason",
+            })
+            all_sheets_report.append({
+                "sheet_name": sname,
+                "status": "locked_reference",
+                "target_entity": "unicef_lta_rates",
+                "header_row_index": hdr_idx,
+                "row_count": len(data_rows),
+                "writable": False,
+                "unlockable": role == "vendor_admin",
+                "matched_columns": final_matched,
+                "mapped_columns": {m["source_header"]: m["target_field"] for m in final_matched},
+                "ignored_columns": final_ignored,
+                "reason_key": "hub.sheetStatus.lockedReason",
+            })
+            continue
 
         if len(data_rows) == 0:
             ignored_sheets.append({
@@ -1150,6 +1241,16 @@ def universal_preview_file(
             "reason_key": "hub.sheetStatus.matchedReason",
         })
 
+    sheet_accounting = {
+        "total_sheets": len(sheets),
+        "importable_data_sheets": len(matched_sheets),
+        "derived_auto_sheets": sum(1 for s in all_sheets_report if s["status"] == "derived_auto"),
+        "locked_reference_sheets": sum(1 for s in all_sheets_report if s["status"] == "locked_reference"),
+        "empty_sheets": sum(1 for s in all_sheets_report if s["status"] == "empty"),
+        "unmatched_sheets": sum(1 for s in all_sheets_report if s["status"] == "unmatched"),
+        "has_reference_lta_sheet": any(s.get("target_entity") == "unicef_lta_rates" for s in all_sheets_report),
+    }
+
     return {
         "filename": filename,
         "format": fmt,
@@ -1159,7 +1260,10 @@ def universal_preview_file(
         "sheets": all_sheets_report,
         "matched_sheets": matched_sheets,
         "ignored_sheets": ignored_sheets,
-        "available_sheet_targets": list(EDITABLE_TARGET_ENTITIES),
+        "available_sheet_targets": list(EDITABLE_TARGET_ENTITIES) + (["unicef_lta_rates"] if can_unlock_ref else []),
+        "unlock_reference_rates": can_unlock_ref,
+        "detected_subcontractor_name": detected_subcontractor_name,
+        "sheet_accounting": sheet_accounting,
         "lta_tamper_warnings": lta_tamper_warnings,
     }
 
@@ -1177,6 +1281,8 @@ def universal_import_file(
     client_id: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
     import_mode: str = "merge_update",
+    unlock_reference_rates: bool = False,
+    default_subcontractor_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Universal atomic import for ANY .xlsx or .csv file supporting 3 explicit modes:
@@ -1185,7 +1291,7 @@ def universal_import_file(
     - clean_replace (vendor_admin only): Auto-snapshot first, soft-archive existing
       unlocked/unverified rows on selected target sheets, then atomically load clean rows.
     Executes in strict dependency order:
-      water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
+      unicef_lta_rates (when unlocked) -> water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
     Strictly enforces workbook_cell_locks (HTTP 423) across all targeted sheets/rows/columns/cells.
     """
     from auth import normalize_role
@@ -1197,6 +1303,8 @@ def universal_import_file(
     if mode not in ("merge_update", "append_only", "clean_replace"):
         raise ServiceError(400, f"Unsupported import_mode '{mode}'. Use merge_update, append_only, or clean_replace.")
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if unlock_reference_rates and role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin may unlock and import UNICEF LTA Rates (Ref).")
     tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
 
@@ -1208,11 +1316,13 @@ def universal_import_file(
         filename=filename,
         column_overrides=column_overrides,
         sheet_overrides=sheet_overrides,
+        unlock_reference_rates=bool(unlock_reference_rates),
     )
     selected_set = {s.strip().lower() for s in selected_sheets} if selected_sheets else None
 
-    # Strict dependency order: water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
+    # Strict dependency order: unicef_lta_rates -> water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
     order_rank = {
+        "unicef_lta_rates": 0,
         "water_sources": 1,
         "beneficiaries_hf": 2,
         "budget_breakdown": 3,
@@ -1291,9 +1401,38 @@ def universal_import_file(
                 resolved_client_id = wb_svc.resolve_or_create_client(
                     tenant_db, tenant_id=tenant_id, preferred_client_id=client_id, autocommit=False
                 )
+        resolved_sub_name: Optional[str] = None
+        effective_sub_name = str(default_subcontractor_name or preview.get("detected_subcontractor_name") or "").strip()
+        if effective_sub_name.startswith("[") and effective_sub_name.endswith("]"):
+            effective_sub_name = ""
+
         if any(w["target_entity"] in ("subcontractor_rate_card", "waybill_trip_log") for w in work_items):
             if role == "subcontractor_portal" and actor.get("subcontractor_id"):
                 resolved_sub_id = str(actor["subcontractor_id"])
+            elif subcontractor_id and subcontractor_id != "all":
+                resolved_sub_id = wb_svc.resolve_or_create_subcontractor(
+                    tenant_db, tenant_id=tenant_id, preferred_sub_id=subcontractor_id, autocommit=False
+                )
+            elif effective_sub_name and role == "vendor_admin":
+                hit_sub = tenant_db.fetch_one(
+                    "SELECT subcontractor_id, vendor_name FROM subcontractors WHERE lower(vendor_name) = lower(:nm) LIMIT 1",
+                    {"nm": effective_sub_name},
+                )
+                if hit_sub:
+                    resolved_sub_id = str(hit_sub["subcontractor_id"])
+                    resolved_sub_name = str(hit_sub["vendor_name"])
+                else:
+                    new_sid = str(uuid.uuid4())
+                    sub_code = f"SUB-{uuid.uuid4().hex[:5].upper()}"
+                    tenant_db.execute(
+                        """
+                        INSERT INTO subcontractors (subcontractor_id, tenant_id, vendor_code, vendor_name, status)
+                        VALUES (:sid, :tid, :code, :name, 'active')
+                        """,
+                        {"sid": new_sid, "tid": str(tenant_id), "code": sub_code, "name": effective_sub_name[:255]},
+                    )
+                    resolved_sub_id = new_sid
+                    resolved_sub_name = effective_sub_name
             else:
                 resolved_sub_id = wb_svc.resolve_or_create_subcontractor(
                     tenant_db, tenant_id=tenant_id, preferred_sub_id=subcontractor_id, autocommit=False
@@ -1344,7 +1483,76 @@ def universal_import_file(
                     for smp in ws_item.get("sample_items") or []:
                         _push_warning(ws_item["code"], ws_item["sheet_key"], ws_item["reason_key"], str(smp))
 
-            if target == "beneficiaries_hf":
+            if target == "unicef_lta_rates":
+                if not unlock_reference_rates or role != "vendor_admin":
+                    raise ServiceError(403, "Only vendor_admin with unlock_reference_rates=true may import UNICEF LTA Rates (Ref).")
+                touched_lta_ids: list[int] = []
+                for r in data_rows:
+                    hub_fo = _val(r, "hub_fo")
+                    dest = _val(r, "destination")
+                    lk = _val(r, "lookup_key") or (f"{hub_fo} | {dest}" if hub_fo and dest else "")
+                    if not hub_fo or not dest:
+                        continue
+                    w_cost = _num(r, "water_cost_m3", 1.0)
+                    a_rate = _num(r, "asphalt_km_rate", 0.0)
+                    na_rate = _num(r, "non_asphalt_km_rate", 0.0)
+                    p_rate = _num(r, "pumpy_km_rate", 0.0)
+                    if any(x < 0 for x in (w_cost, a_rate, na_rate, p_rate)):
+                        raise ServiceError(400, f"Sheet '{sname}': negative rate in UNICEF LTA Rates (Ref).")
+                    existing_lta = tenant_db.fetch_one(
+                        "SELECT id FROM lta_rates WHERE lower(lookup_key) = lower(:lk) LIMIT 1",
+                        {"lk": lk},
+                    )
+                    if existing_lta:
+                        if mode == "append_only":
+                            skipped_existing += 1
+                            continue
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="unicef_lta_rates",
+                            row_ids=[str(existing_lta["id"])],
+                            col_keys=list(col_map.keys()),
+                        )
+                        saved_lta = wb_svc.upsert_lta_reference_rate(
+                            tenant_db,
+                            actor,
+                            {
+                                "id": int(existing_lta["id"]),
+                                "hub_fo": hub_fo,
+                                "destination": dest,
+                                "lookup_key": lk,
+                                "water_cost_m3": w_cost,
+                                "asphalt_km_rate": a_rate,
+                                "non_asphalt_km_rate": na_rate,
+                                "pumpy_km_rate": p_rate,
+                            },
+                            autocommit=False,
+                        )
+                        if saved_lta.get("id") is not None:
+                            touched_lta_ids.append(int(saved_lta["id"]))
+                        upd_cnt += 1
+                    else:
+                        saved_lta = wb_svc.upsert_lta_reference_rate(
+                            tenant_db,
+                            actor,
+                            {
+                                "hub_fo": hub_fo,
+                                "destination": dest,
+                                "lookup_key": lk,
+                                "water_cost_m3": w_cost,
+                                "asphalt_km_rate": a_rate,
+                                "non_asphalt_km_rate": na_rate,
+                                "pumpy_km_rate": p_rate,
+                            },
+                            autocommit=False,
+                        )
+                        if saved_lta.get("id") is not None:
+                            touched_lta_ids.append(int(saved_lta["id"]))
+                        imp_cnt += 1
+                if touched_lta_ids:
+                    wb_svc.recalculate_budget_lines_for_lta(tenant_db, touched_lta_ids)
+
+            elif target == "beneficiaries_hf":
                 for r in data_rows:
                     hf_name = _val(r, "hf_name")
                     hf_code = _val(r, "hf_code").upper()
@@ -1464,11 +1672,11 @@ def universal_import_file(
                     cname_row = _val(r, "client_name")
                     if cname_row and role == "vendor_admin" and not _is_non_data_label(cname_row):
                         c_match = tenant_db.fetch_one(
-                            "SELECT id FROM clients WHERE lower(name) = lower(:n) LIMIT 1",
+                            "SELECT client_id FROM clients WHERE lower(client_name) = lower(:n) LIMIT 1",
                             {"n": cname_row},
                         )
                         if c_match:
-                            row_client_id = str(c_match["id"])
+                            row_client_id = str(c_match["client_id"])
                     ml = int(round(_num(r, "monthly_liters", 100000)))
                     dm = int(round(_num(r, "duration_months", 3)))
                     kma = _num(r, "km_asphalt", 0.0)
@@ -1517,11 +1725,11 @@ def universal_import_file(
                     sname_row = _val(r, "subcontractor_name")
                     if sname_row and role == "vendor_admin" and not _is_non_data_label(sname_row):
                         s_match = tenant_db.fetch_one(
-                            "SELECT id FROM subcontractors WHERE lower(name) = lower(:n) LIMIT 1",
+                            "SELECT subcontractor_id FROM subcontractors WHERE lower(vendor_name) = lower(:n) LIMIT 1",
                             {"n": sname_row},
                         )
                         if s_match:
-                            row_sub_id = str(s_match["id"])
+                            row_sub_id = str(s_match["subcontractor_id"])
                     ml = int(round(_num(r, "assigned_monthly_liters", 100000)))
                     dm = int(round(_num(r, "duration_months", 3)))
                     wr = _num(r, "water_rate_usd_m3", 0.0)
@@ -1808,6 +2016,8 @@ def universal_import_file(
         "atomic": True,
         "resolved_client_id": resolved_client_id,
         "resolved_subcontractor_id": resolved_sub_id,
+        "resolved_subcontractor_name": resolved_sub_name or effective_sub_name or None,
+        "unlock_reference_rates": bool(unlock_reference_rates),
         "per_sheet": per_sheet,
         "ignored_sheets": preview["ignored_sheets"],
         "lta_tamper_warnings": preview["lta_tamper_warnings"],

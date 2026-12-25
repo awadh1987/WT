@@ -349,7 +349,26 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(modalSrc.includes('locked_target') && modalSrc.includes('res.status === 423'), 'ExcelRoundTripModal must surface HTTP 423 locked_target blocks cleanly');
   assert.ok(modalSrc.includes('warning_summary') && modalSrc.includes('warningsExpanded'), 'ExcelRoundTripModal must render collapsible localized warning_summary');
   assert.ok(modalSrc.includes('expandedSampleSheets') && modalSrc.includes('hub.previewSampleRows'), 'ExcelRoundTripModal must render expandable Preview Mapped Rows (First 3 Rows) table');
-  for (const key of ['hub.previewSampleRows', 'hub.hideSampleRows', 'hub.noSampleRows', 'hub.sampleRowIndex'] as const) {
+  assert.ok(modalSrc.includes('unlockReferenceRates') && modalSrc.includes('unlock_reference_rates'), 'ExcelRoundTripModal must provide Vendor Admin unlock_reference_rates toggle');
+  assert.ok(modalSrc.includes('sheet_accounting') && modalSrc.includes('hub.sheetAccountingPill'), 'ExcelRoundTripModal must display clear N/N sheets accounted pill');
+  assert.ok(modalSrc.includes('default_subcontractor_name') && modalSrc.includes('detected_subcontractor_name'), 'ExcelRoundTripModal must support C3 subcontractor detection and override');
+  assert.ok(wbWsSrc.includes('ltaUnlocked') && wbWsSrc.includes('lta_rate_updates') && wbWsSrc.includes('unlock_reference_rates'), 'WorkbookWorkspace must support Vendor Admin Unlock/Lock and inline editing of UNICEF LTA Rates (Ref)');
+  for (const key of [
+    'hub.previewSampleRows',
+    'hub.hideSampleRows',
+    'hub.noSampleRows',
+    'hub.sampleRowIndex',
+    'hub.unlockLtaToggle',
+    'hub.unlockLtaDesc',
+    'hub.unlockToImportBtn',
+    'hub.sheetAccountingPill',
+    'hub.subOverrideLabel',
+    'wb.lta.unlockBtn',
+    'wb.lta.lockBtn',
+    'wb.lta.unlockedBanner',
+    'wb.lta.lockedBanner',
+    'wb.lta.addDestination',
+  ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }

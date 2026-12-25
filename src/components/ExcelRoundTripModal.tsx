@@ -12,6 +12,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Table2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -56,7 +57,18 @@ export interface SheetClassificationItem {
   header_row_index: number;
   row_count: number;
   writable: boolean;
+  unlockable?: boolean;
   reason_key?: string;
+}
+
+export interface SheetAccountingSummary {
+  total_sheets: number;
+  importable_data_sheets: number;
+  derived_auto_sheets: number;
+  locked_reference_sheets: number;
+  empty_sheets: number;
+  unmatched_sheets: number;
+  has_reference_lta_sheet: boolean;
 }
 
 export interface WarningSummaryItem {
@@ -102,6 +114,7 @@ const SHEET_TARGET_LABEL_KEYS: Record<string, string> = {
   subcontractor_rate_card: 'wb.sheet.rateCard',
   daily_delivery_log: 'wb.sheet.dailyLog',
   waybill_trip_log: 'wb.sheet.waybills',
+  unicef_lta_rates: 'wb.sheet.lta',
   reference_lta_locked: 'wb.sheet.lta',
 };
 
@@ -150,6 +163,9 @@ interface UniversalPreviewResponse {
   matched_sheets: MatchedSheetSpec[];
   ignored_sheets: IgnoredSheetSpec[];
   available_sheet_targets?: string[];
+  unlock_reference_rates?: boolean;
+  detected_subcontractor_name?: string | null;
+  sheet_accounting?: SheetAccountingSummary;
   lta_tamper_warnings: string[];
 }
 
@@ -268,6 +284,8 @@ export function ExcelRoundTripModal({
   const [columnOverrides, setColumnOverrides] = useState<Record<string, Record<string, string>>>({});
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, string>>({});
   const [expandedSampleSheets, setExpandedSampleSheets] = useState<Record<string, boolean>>({});
+  const [unlockReferenceRates, setUnlockReferenceRates] = useState<boolean>(false);
+  const [defaultSubcontractorName, setDefaultSubcontractorName] = useState<string>('');
   const [importMode, setImportMode] = useState<'merge_update' | 'append_only' | 'clean_replace'>('merge_update');
   const [commitReport, setCommitReport] = useState<CommitSheetReport[]>([]);
   const [warningSummary, setWarningSummary] = useState<WarningSummaryItem[]>([]);
@@ -322,6 +340,7 @@ export function ExcelRoundTripModal({
     file: File,
     overrides: Record<string, Record<string, string>>,
     shOverrides: Record<string, string> = sheetOverrides,
+    unlockRef: boolean = unlockReferenceRates,
   ) {
     setError(null);
     setLockedTargetError(null);
@@ -341,6 +360,9 @@ export function ExcelRoundTripModal({
       if (Object.keys(shOverrides).length > 0) {
         qs.set('sheet_overrides', JSON.stringify(shOverrides));
       }
+      if (unlockRef && effectiveRole === 'vendor_admin') {
+        qs.set('unlock_reference_rates', 'true');
+      }
       const res = await fetch(`/api/workbook/universal-preview?${qs.toString()}`, {
         method: 'POST',
         credentials: 'include',
@@ -359,6 +381,9 @@ export function ExcelRoundTripModal({
       setSelectedSheetNames(
         data.matched_sheets.filter((s) => s.default_selected).map((s) => s.sheet_name),
       );
+      if (data.detected_subcontractor_name) {
+        setDefaultSubcontractorName((prev) => prev.trim() || String(data.detected_subcontractor_name));
+      }
       setExpandedSampleSheets((prev) => {
         if (Object.keys(prev).length > 0) return prev;
         const first = data.matched_sheets[0]?.sheet_name;
@@ -389,7 +414,17 @@ export function ExcelRoundTripModal({
     setColumnOverrides({});
     setSheetOverrides({});
     setExpandedSampleSheets({});
-    await runUniversalPreview(f, {}, {});
+    setUnlockReferenceRates(false);
+    setDefaultSubcontractorName('');
+    await runUniversalPreview(f, {}, {}, false);
+  }
+
+  async function handleToggleUnlockReferenceRates(nextUnlock: boolean) {
+    if (effectiveRole !== 'vendor_admin') return;
+    setUnlockReferenceRates(nextUnlock);
+    if (selectedFile) {
+      await runUniversalPreview(selectedFile, columnOverrides, sheetOverrides, nextUnlock);
+    }
   }
 
   async function handleOverrideColumn(sheetName: string, sourceHeader: string, nextTarget: string) {
@@ -447,6 +482,12 @@ export function ExcelRoundTripModal({
           }
           if (clientId && clientId !== 'all') qs.set('client_id', clientId);
           if (subcontractorId && subcontractorId !== 'all') qs.set('subcontractor_id', subcontractorId);
+          if (unlockReferenceRates && effectiveRole === 'vendor_admin') {
+            qs.set('unlock_reference_rates', 'true');
+          }
+          if (defaultSubcontractorName.trim() && subcontractorId === 'all' && effectiveRole === 'vendor_admin') {
+            qs.set('default_subcontractor_name', defaultSubcontractorName.trim());
+          }
 
           const res = await fetch(`/api/workbook/universal-import?${qs.toString()}`, {
             method: 'POST',
@@ -899,6 +940,85 @@ export function ExcelRoundTripModal({
               {/* Multi-Sheet Routing Manifest & Column Mapping Overrides */}
               {preview && (
                 <div className="space-y-4">
+                  {/* Clear N/N Sheets Accounted For Summary Pill */}
+                  {preview.sheet_accounting && preview.sheet_accounting.total_sheets > 0 && (
+                    <div className="rounded-lg border border-emerald-700/60 bg-emerald-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-start">
+                      <div className="inline-flex items-center gap-2 text-emerald-200 font-semibold text-xs">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                        <span>
+                          {t('hub.sheetAccountingPill', {
+                            total: String(preview.sheet_accounting.total_sheets),
+                            data: String(preview.sheet_accounting.importable_data_sheets),
+                            derived: String(preview.sheet_accounting.derived_auto_sheets),
+                          })}
+                          {preview.sheet_accounting.locked_reference_sheets > 0
+                            ? t('hub.sheetAccountingLockedSuffix', {
+                                locked: String(preview.sheet_accounting.locked_reference_sheets),
+                              })
+                            : ''}
+                          {preview.sheet_accounting.empty_sheets > 0
+                            ? t('hub.sheetAccountingEmptySuffix', {
+                                empty: String(preview.sheet_accounting.empty_sheets),
+                              })
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Vendor Admin Unlock Toggle for UNICEF LTA Rates (Ref) */}
+                  {effectiveRole === 'vendor_admin' && preview.sheet_accounting?.has_reference_lta_sheet && (
+                    <label
+                      className={`flex items-start gap-3 rounded-lg border px-3.5 py-3 cursor-pointer text-start transition-colors ${
+                        unlockReferenceRates
+                          ? 'border-amber-500 bg-amber-950/40 text-amber-100'
+                          : 'border-slate-700 bg-[#0B1120] text-slate-200 hover:border-amber-600/60'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={unlockReferenceRates}
+                        disabled={isBusy}
+                        onChange={(e) => void handleToggleUnlockReferenceRates(e.target.checked)}
+                        className="mt-0.5 rounded border-amber-500 bg-slate-900"
+                      />
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-1.5 font-semibold text-xs">
+                          {unlockReferenceRates ? (
+                            <Unlock className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{t('hub.unlockLtaToggle')}</span>
+                        </div>
+                        <div className="text-[11px] opacity-80">{t('hub.unlockLtaDesc')}</div>
+                      </div>
+                    </label>
+                  )}
+
+                  {/* Subcontractor C3 Metadata / Default Subcontractor Name Override */}
+                  {effectiveRole === 'vendor_admin' &&
+                    subcontractorId === 'all' &&
+                    preview.matched_sheets.some((m) => m.target_entity === 'subcontractor_rate_card') && (
+                      <div className="rounded-lg border border-sky-800/60 bg-sky-950/25 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-start">
+                        <div className="space-y-0.5">
+                          <div className="text-xs font-semibold text-sky-200">{t('hub.subOverrideLabel')}</div>
+                          {preview.detected_subcontractor_name && (
+                            <div className="text-[11px] text-emerald-300">
+                              {t('hub.subC3Detected', { name: preview.detected_subcontractor_name })}
+                            </div>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          value={defaultSubcontractorName}
+                          onChange={(e) => setDefaultSubcontractorName(e.target.value)}
+                          placeholder={t('hub.subOverridePlaceholder')}
+                          className="w-full sm:w-72 px-2.5 py-1.5 rounded bg-[#0F172A] border border-slate-700 text-slate-100 text-xs"
+                        />
+                      </div>
+                    )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2 text-start">
                     <div className="font-semibold text-slate-100">
                       Multi-Sheet Routing Manifest · {t('hub.matchedHeading')} ({preview.matched_sheets.length})
@@ -1107,6 +1227,17 @@ export function ExcelRoundTripModal({
                                   </span>
                                 )}
                               </div>
+                              {sh.status === 'locked_reference' && sh.unlockable && effectiveRole === 'vendor_admin' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleToggleUnlockReferenceRates(true)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600/80 hover:bg-amber-500 text-white text-[11px] font-medium"
+                                >
+                                  <Unlock className="w-3 h-3" aria-hidden="true" />
+                                  <span>{t('hub.unlockToImportBtn')}</span>
+                                </button>
+                              )}
                               {(sh.status === 'unmatched' || sheetOverrides[sh.sheet_name]) && (
                                 <select
                                   aria-label={t('hub.assignTargetSheet')}

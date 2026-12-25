@@ -157,7 +157,8 @@ CREATE TABLE IF NOT EXISTS lta_rates (
     lta_ref VARCHAR(64) NOT NULL,
     effective_date DATE,
     valid_until DATE NOT NULL,
-    is_locked BOOLEAN NOT NULL DEFAULT TRUE
+    is_locked BOOLEAN NOT NULL DEFAULT TRUE,
+    deleted_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS health_facilities (

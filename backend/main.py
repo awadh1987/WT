@@ -6546,6 +6546,7 @@ async def universal_workbook_preview_endpoint(
     file: UploadFile = File(...),
     column_overrides: Optional[str] = Query(default=None),
     sheet_overrides: Optional[str] = Query(default=None),
+    unlock_reference_rates: bool = Query(default=False),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
@@ -6560,6 +6561,7 @@ async def universal_workbook_preview_endpoint(
         filename=file.filename or "upload.xlsx",
         column_overrides=ovr,
         sheet_overrides=sh_ovr,
+        unlock_reference_rates=unlock_reference_rates,
     )
 
 
@@ -6574,6 +6576,8 @@ async def universal_workbook_import_endpoint(
     client_id: Optional[str] = Query(default=None),
     subcontractor_id: Optional[str] = Query(default=None),
     import_mode: str = Query(default="merge_update"),
+    unlock_reference_rates: bool = Query(default=False),
+    default_subcontractor_name: Optional[str] = Query(default=None),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
@@ -6590,6 +6594,8 @@ async def universal_workbook_import_endpoint(
         "client_id": client_id,
         "subcontractor_id": subcontractor_id,
         "import_mode": import_mode,
+        "unlock_reference_rates": unlock_reference_rates,
+        "default_subcontractor_name": default_subcontractor_name,
     }
     return _run_idempotent(
         request,
@@ -6611,6 +6617,8 @@ async def universal_workbook_import_endpoint(
             client_id=client_id,
             subcontractor_id=subcontractor_id,
             import_mode=import_mode,
+            unlock_reference_rates=unlock_reference_rates,
+            default_subcontractor_name=default_subcontractor_name,
         ),
     )
 
@@ -7073,6 +7081,8 @@ def workbook_entity_amend(
 
 
 class WorkbookBatchSavePayload(BaseModel):
+    unlock_reference_rates: bool = False
+    lta_rate_updates: list[dict[str, Any]] = Field(default_factory=list)
     budget_updates: list[dict[str, Any]] = Field(default_factory=list)
     rate_updates: list[dict[str, Any]] = Field(default_factory=list)
     delivery_updates: list[dict[str, Any]] = Field(default_factory=list)
