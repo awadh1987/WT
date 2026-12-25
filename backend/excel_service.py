@@ -1216,6 +1216,182 @@ def import_deliveries_workbook(
                 best_score = len(cand_map)
         return best_idx, best_map
 
+    def _extract_budget_breakdown_rows() -> list[dict[str, Any]]:
+        b_sheet = _find_sheet_ci(("Budget Breakdown",))
+        if not b_sheet:
+            return []
+        b_rows = sheets.get(b_sheet) or []
+        if not b_rows:
+            return []
+        out: list[dict[str, Any]] = []
+        first_norm = [normalize_header_key(c) for c in b_rows[0]]
+        if "facility_name" in first_norm and "monthly_liters" in first_norm:
+            i_name = first_norm.index("facility_name")
+            i_hub = first_norm.index("hub_fo") if "hub_fo" in first_norm else -1
+            i_dest = first_norm.index("destination") if "destination" in first_norm else -1
+            i_hd = first_norm.index("hub_destination") if "hub_destination" in first_norm else -1
+            i_liters = first_norm.index("monthly_liters")
+            i_dur = first_norm.index("duration_months") if "duration_months" in first_norm else -1
+            i_kma = first_norm.index("km_asphalt") if "km_asphalt" in first_norm else -1
+            i_kmna = first_norm.index("km_non_asphalt") if "km_non_asphalt" in first_norm else -1
+            i_kmp = first_norm.index("km_pumpy") if "km_pumpy" in first_norm else -1
+            for r in b_rows[1:]:
+                if i_name >= len(r):
+                    continue
+                fname = clean_imported_text(r[i_name], 255)
+                if not fname or fname.lower().startswith("total"):
+                    continue
+                try:
+                    liters = int(float(r[i_liters])) if i_liters < len(r) and r[i_liters] is not None else 0
+                except (TypeError, ValueError):
+                    liters = 0
+                if liters <= 0:
+                    continue
+                if i_hd >= 0 and i_hd < len(r) and r[i_hd]:
+                    hd = str(r[i_hd]).strip()
+                else:
+                    hub = str(r[i_hub]).strip() if i_hub >= 0 and i_hub < len(r) and r[i_hub] else "Aden FO"
+                    dest = str(r[i_dest]).strip() if i_dest >= 0 and i_dest < len(r) and r[i_dest] else "Aden"
+                    hd = f"{hub} | {dest}"
+                out.append(
+                    {
+                        "facility_name": fname,
+                        "hub_destination": hd,
+                        "monthly_liters": liters,
+                        "duration_months": max(1, int(float(r[i_dur]))) if i_dur >= 0 and i_dur < len(r) and r[i_dur] else 1,
+                        "km_asphalt": max(0.0, float(r[i_kma])) if i_kma >= 0 and i_kma < len(r) and r[i_kma] is not None else 0.0,
+                        "km_non_asphalt": max(0.0, float(r[i_kmna])) if i_kmna >= 0 and i_kmna < len(r) and r[i_kmna] is not None else 0.0,
+                        "km_pumpy": max(0.0, float(r[i_kmp])) if i_kmp >= 0 and i_kmp < len(r) and r[i_kmp] is not None else 0.0,
+                    }
+                )
+            return out
+
+        start_idx = 6
+        for idx in range(min(len(b_rows), 10)):
+            joined = " ".join(str(c or "") for c in b_rows[idx]).lower()
+            if "liter / mo" in joined or "km asphalt" in joined:
+                start_idx = idx + 1
+                break
+        for r in b_rows[start_idx:]:
+            if len(r) < 4:
+                continue
+            fname = clean_imported_text(r[1], 255)
+            if not fname or fname.lower().startswith("total") or fname.lower().startswith("grand total"):
+                continue
+            try:
+                liters = int(float(r[3])) if r[3] is not None else 0
+            except (TypeError, ValueError):
+                liters = 0
+            if liters <= 0:
+                continue
+            hd = clean_imported_text(r[2], 200) or "Aden FO | Aden"
+            try:
+                dur = max(1, int(float(r[5]))) if len(r) > 5 and r[5] is not None else 1
+            except (TypeError, ValueError):
+                dur = 1
+
+            def _num_at(pos: int) -> float:
+                if len(r) <= pos or r[pos] is None or str(r[pos]).strip() == "":
+                    return 0.0
+                try:
+                    return max(0.0, float(r[pos]))
+                except (TypeError, ValueError):
+                    return 0.0
+
+            out.append(
+                {
+                    "facility_name": fname,
+                    "hub_destination": hd,
+                    "monthly_liters": liters,
+                    "duration_months": dur,
+                    "km_asphalt": _num_at(8),
+                    "km_non_asphalt": _num_at(11),
+                    "km_pumpy": _num_at(14),
+                }
+            )
+        return out
+
+    def _extract_sub_rate_card_rows() -> list[dict[str, Any]]:
+        s_sheet = _find_sheet_ci(("Subcontractor Rate Card",))
+        if not s_sheet:
+            return []
+        s_rows = sheets.get(s_sheet) or []
+        if not s_rows:
+            return []
+        out: list[dict[str, Any]] = []
+        start_idx = 6
+        for idx in range(min(len(s_rows), 10)):
+            joined = " ".join(str(c or "") for c in s_rows[idx]).lower()
+            if "liters / mo" in joined or "water cost" in joined:
+                start_idx = idx + 1
+                break
+        for r in s_rows[start_idx:]:
+            if len(r) < 4:
+                continue
+            fname = clean_imported_text(r[1], 255)
+            if not fname or fname.lower().startswith("total"):
+                continue
+            try:
+                liters = int(float(r[3])) if r[3] is not None else 0
+            except (TypeError, ValueError):
+                liters = 0
+            if liters <= 0:
+                continue
+            out.append(
+                {
+                    "facility_name": fname,
+                    "governorate_area": clean_imported_text(r[2], 160) or "",
+                    "assigned_monthly_liters": liters,
+                }
+            )
+        return out
+
+    detected_budget_rows = _extract_budget_breakdown_rows()
+    detected_sub_rate_rows = _extract_sub_rate_card_rows()
+    budget_lines_imported = 0
+    if detected_budget_rows:
+        from auth import normalize_role as _norm_role
+        import workbooks_service as wb_svc
+
+        actor_canon = _norm_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+        if actor_canon in ("vendor_admin", "client_portal"):
+            wb_svc.ensure_workbooks_schema(tenant_db)
+            for bl_row in detected_budget_rows:
+                payload_bl: dict[str, Any] = {
+                    "client_id": client_id,
+                    "contract_id": contract_id,
+                    "facility_name": bl_row["facility_name"],
+                    "hub_destination": bl_row["hub_destination"],
+                    "monthly_liters": bl_row["monthly_liters"],
+                    "duration_months": bl_row["duration_months"],
+                }
+                if actor_canon == "vendor_admin":
+                    payload_bl["km_asphalt"] = bl_row["km_asphalt"]
+                    payload_bl["km_non_asphalt"] = bl_row["km_non_asphalt"]
+                    payload_bl["km_pumpy"] = bl_row["km_pumpy"]
+                existing_bl = tenant_db.fetch_one(
+                    "SELECT id FROM budget_lines WHERE LOWER(facility_name) = LOWER(:fn) ORDER BY id LIMIT 1",
+                    {"fn": bl_row["facility_name"]},
+                )
+                try:
+                    if existing_bl:
+                        wb_svc.update_v9_budget_line(tenant_db, actor, int(existing_bl["id"]), payload_bl)
+                    else:
+                        wb_svc.create_v9_budget_line(tenant_db, actor, payload_bl)
+                    budget_lines_imported += 1
+                except ServiceError:
+                    pass
+            # Refresh facility lookup maps so deliveries in the same workbook match newly imported facilities
+            facilities = tenant_db.fetch_all("SELECT id, name, facility_code, client_id, contract_id FROM health_facilities")
+            id_to_name = {int(f["id"]): str(f["name"]).strip().lower() for f in facilities}
+            name_to_id = {str(f["name"]).strip().lower(): int(f["id"]) for f in facilities}
+            code_to_id = {
+                str(f["facility_code"]).strip().lower(): int(f["id"])
+                for f in facilities
+                if f.get("facility_code")
+            }
+            fac_meta = {int(f["id"]): f for f in facilities}
+
     # Priority 1: Waybill & FRC / Waybill & Trip Log sheet (preserves full Waybill/Truck/Driver/FRC/PoD metadata)
     waybill_sheet_name = _find_sheet_ci(
         ("Waybill & FRC Log", "Waybill & FRC Compliance", "Waybill & Trip Log")
@@ -1628,8 +1804,30 @@ def import_deliveries_workbook(
             inserted += 1
 
     tenant_db.commit()
+    warning_msg: Optional[str] = None
+    if len(accepted_rows) == 0 and len(quarantined_rows) == 0:
+        if budget_lines_imported > 0:
+            warning_msg = (
+                f"Imported {budget_lines_imported} Budget Breakdown line(s) across {len(sheets)} sheet(s); "
+                f"no daily delivery entries were logged yet in '{source_sheet}'"
+            )
+        elif detected_sub_rate_rows:
+            warning_msg = (
+                f"Detected {len(detected_sub_rate_rows)} Subcontractor Rate Card facility row(s) across {len(sheets)} sheet(s); "
+                f"no trip or delivery quantities were logged yet in '{source_sheet}'"
+            )
+        else:
+            warning_msg = (
+                f"Workbook validated ({len(sheets)} sheet(s)), but '{source_sheet}' contains 0 logged delivery rows"
+            )
     return {
         "source_sheet": source_sheet,
+        "sheet_names": list(sheets.keys()),
+        "sheet_count": len(sheets),
+        "budget_lines_detected": len(detected_budget_rows),
+        "budget_lines_imported": budget_lines_imported,
+        "sub_rate_lines_detected": len(detected_sub_rate_rows),
+        "warning": warning_msg,
         "processed_rows": len(records_to_upsert),
         "accepted_rows": accepted_rows,
         "quarantined_rows": quarantined_rows,

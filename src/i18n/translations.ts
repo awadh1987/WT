@@ -294,9 +294,22 @@ const EN = {
   'excel.profileBeneficiary': 'Beneficiary Receipt Adapter',
   'excel.exportBtn': 'Export Workbook (.xlsx)',
   'excel.importBtn': 'Validate & Import (.xlsx)',
-  'excel.quarantineNotice': 'Invalid or cross-scope rows are quarantined and audited.',
+  'excel.quarantineNotice': 'Invalid or cross-scope rows are quarantined and audited',
+  'excel.adapterImportHint':
+    'Upload a matching workbook (.xlsx) — tolerant header aliases and Excel serial/DMY dates are normalized while invalid or unauthorized rows are quarantined and audited',
+  'excel.beneficiaryImportHint':
+    'Upload your completed Beneficiary Receipt Log (.xlsx) — out-of-scope or malformed rows are quarantined and audited',
+  'excel.validatedSummary': 'Validated {sheet} ({sheets} sheets): {accepted} accepted, {quarantined} quarantined',
+  'excel.templateDetectedWarning':
+    'Template workbook recognized ({sheets} sheets, {facilities} facilities detected in {summarySheet}) with 0 logged deliveries yet — import detected facilities below or enter daily volumes first',
+  'excel.emptyDeliveriesWarning':
+    'Workbook recognized ({sheets} sheets) from {sheet}, with 0 delivery rows logged yet',
+  'excel.budgetLinesDetected': '{count} Budget Breakdown facilities detected and ready to import into budget_lines',
+  'excel.subRateLinesDetected': '{count} Subcontractor Rate Card facilities detected in workbook',
+  'excel.importBudgetLinesBtn': 'Import {count} Budget Lines',
+  'excel.budgetLinesImported': 'Imported {count} Budget Breakdown lines into workspace and budget_lines',
   'excel.unsupportedSheetsError':
-    'Workbook must include a supported WHO v9_2 sheet (Budget Breakdown, Daily Delivery Log, Executive Dashboard, Periodic Reports, Year Calendar, UNICEF LTA Rates (Ref)), Subcontractor v1 sheet (Subcontractor Rate Card, Daily Delivery Log, Waybill & Trip Log), or legacy sheet (Waybill & FRC Log, Waybill & FRC Compliance, 365-Day Delivery Matrix).',
+    'Workbook must include a supported WHO v9_2 sheet (Budget Breakdown, Daily Delivery Log, Executive Dashboard, Periodic Reports, Year Calendar, UNICEF LTA Rates (Ref)), Subcontractor v1 sheet (Subcontractor Rate Card, Daily Delivery Log, Waybill & Trip Log), or legacy sheet (Waybill & FRC Log, Waybill & FRC Compliance, 365-Day Delivery Matrix)',
 
   // Schema Tabs
   'schema.tabData': 'Tenant Data Plane (tenant_<slug>)',
@@ -629,9 +642,22 @@ const AR: Record<TranslationKey, string> = {
   'excel.profileBeneficiary': 'محول إيصال المستفيد',
   'excel.exportBtn': 'تصدير ملف العمل (.xlsx)',
   'excel.importBtn': 'فحص واستيراد (.xlsx)',
-  'excel.quarantineNotice': 'يتم عزل الصفوف غير الصالحة أو خارج النطاق وتوثيقها في سجل التدقيق.',
+  'excel.quarantineNotice': 'يتم عزل الصفوف غير الصالحة أو خارج النطاق وتوثيقها في سجل التدقيق',
+  'excel.adapterImportHint':
+    'ارفع ملف عمل مطابق (.xlsx) — تتم مطابقة العناوين وتواريخ Excel تلقائياً مع عزل الصفوف غير الصالحة وتوثيقها في سجل التدقيق',
+  'excel.beneficiaryImportHint':
+    'ارفع سجل استلام المستفيد المكتمل (.xlsx) — يتم عزل الصفوف خارج النطاق أو غير الصالحة وتوثيقها في سجل التدقيق',
+  'excel.validatedSummary': 'تم فحص {sheet} ({sheets} أوراق): {accepted} مقبول، {quarantined} معزول',
+  'excel.templateDetectedWarning':
+    'تم التعرف على قالب العمل ({sheets} أوراق، تم اكتشاف {facilities} مرفقاً في {summarySheet}) مع 0 توريدات يومية مسجلة بعد — يمكنك استيراد المرافق المكتشفة أدناه أو تسجيل الكميات اليومية أولاً',
+  'excel.emptyDeliveriesWarning':
+    'تم التعرف على ملف العمل ({sheets} أوراق) من {sheet}، ولا توجد صفوف توريد مسجلة بعد',
+  'excel.budgetLinesDetected': 'تم اكتشاف {count} مرافق في جدول الموازنة وجاهزة للاستيراد إلى سجل الموازنة',
+  'excel.subRateLinesDetected': 'تم اكتشاف {count} بنود مرافق في بطاقة أسعار المقاول الفرعي',
+  'excel.importBudgetLinesBtn': 'استيراد {count} بنود موازنة',
+  'excel.budgetLinesImported': 'تم استيراد {count} بنود موازنة إلى مساحة العمل وسجل الموازنة',
   'excel.unsupportedSheetsError':
-    'يجب أن يحتوي ملف العمل على إحدى أوراق قالب WHO v9_2 (Budget Breakdown، Daily Delivery Log، Executive Dashboard، Periodic Reports، Year Calendar، UNICEF LTA Rates (Ref)) أو أوراق المقاول الفرعي v1 (Subcontractor Rate Card، Daily Delivery Log، Waybill & Trip Log) أو الأوراق القياسية السابقة (Waybill & FRC Log، Waybill & FRC Compliance، 365-Day Delivery Matrix).',
+    'يجب أن يحتوي ملف العمل على إحدى أوراق قالب WHO v9_2 (Budget Breakdown، Daily Delivery Log، Executive Dashboard، Periodic Reports، Year Calendar، UNICEF LTA Rates (Ref)) أو أوراق المقاول الفرعي v1 (Subcontractor Rate Card، Daily Delivery Log، Waybill & Trip Log) أو الأوراق القياسية السابقة (Waybill & FRC Log، Waybill & FRC Compliance، 365-Day Delivery Matrix)',
 
   // Schema Tabs
   'schema.tabData': 'مخطط بيانات المستأجر (tenant_<slug>)',

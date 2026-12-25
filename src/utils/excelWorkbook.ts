@@ -196,6 +196,32 @@ export interface WorkbookValidationRowError {
   errorCode: string;
 }
 
+export interface ParsedBudgetLineRow {
+  row: number;
+  facilityName: string;
+  hubDestination: string;
+  monthlyLiters: number;
+  durationMonths: number;
+  kmAsphalt: number;
+  kmNonAsphalt: number;
+  kmPumpy: number;
+}
+
+export interface ParsedSubRateLineRow {
+  row: number;
+  facilityName: string;
+  governorateArea: string;
+  assignedMonthlyLiters: number;
+  durationMonths: number;
+  waterRateUsdM3: number;
+  asphaltRateUsdKm: number;
+  nonAsphaltRateUsdKm: number;
+  pumpyRateUsdKm: number;
+  kmAsphalt: number;
+  kmNonAsphalt: number;
+  kmPumpy: number;
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
 
@@ -1109,6 +1135,162 @@ function detectHeaderRowIndex(rows: string[][], maxScanRows = 8): { rowIdx: numb
   return { rowIdx: bestIdx, mapping: bestMapping };
 }
 
+function extractBudgetBreakdownRows(sheets: Map<string, string[][]>): ParsedBudgetLineRow[] {
+  const sheetName = findSheetCaseInsensitive(sheets, ['Budget Breakdown']);
+  if (!sheetName) return [];
+  const rows = sheets.get(sheetName) ?? [];
+  const extracted: ParsedBudgetLineRow[] = [];
+
+  // Detect whether this is a flat exported table (row 0 has 'facility_name') or native v9 template (rows 5-6 headers, data from row 7 = idx 6)
+  const firstRowNorm = (rows[0] ?? []).map((c) => normalizeHeaderKey(c));
+  const isFlatExport = firstRowNorm.includes('facility_name') && firstRowNorm.includes('monthly_liters');
+
+  if (isFlatExport) {
+    const idxName = firstRowNorm.indexOf('facility_name');
+    const idxHub = firstRowNorm.indexOf('hub_fo');
+    const idxDest = firstRowNorm.indexOf('destination');
+    const idxHubDest = firstRowNorm.indexOf('hub_destination');
+    const idxLiters = firstRowNorm.indexOf('monthly_liters');
+    const idxDur = firstRowNorm.indexOf('duration_months');
+    const idxKmA = firstRowNorm.indexOf('km_asphalt');
+    const idxKmNA = firstRowNorm.indexOf('km_non_asphalt');
+    const idxKmP = firstRowNorm.indexOf('km_pumpy');
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r] ?? [];
+      const facilityName = (row[idxName] ?? '').trim();
+      if (!facilityName || /^total/i.test(facilityName)) continue;
+      const monthlyLiters = Math.round(Number(row[idxLiters] ?? 0));
+      if (!Number.isFinite(monthlyLiters) || monthlyLiters <= 0) continue;
+      const hubDest =
+        idxHubDest >= 0 && row[idxHubDest]?.trim()
+          ? row[idxHubDest].trim()
+          : `${(row[idxHub] ?? 'Aden FO').trim()} | ${(row[idxDest] ?? 'Aden').trim()}`;
+      extracted.push({
+        row: r + 1,
+        facilityName,
+        hubDestination: hubDest,
+        monthlyLiters,
+        durationMonths: Math.max(1, Math.round(Number(row[idxDur] ?? 1) || 1)),
+        kmAsphalt: Math.max(0, Number(idxKmA >= 0 ? row[idxKmA] : 0) || 0),
+        kmNonAsphalt: Math.max(0, Number(idxKmNA >= 0 ? row[idxKmNA] : 0) || 0),
+        kmPumpy: Math.max(0, Number(idxKmP >= 0 ? row[idxKmP] : 0) || 0),
+      });
+    }
+    return extracted;
+  }
+
+  // Native WHO v9_2 multi-row template: Col B (1)=Facility, C (2)=Hub | Dest, D (3)=Liters/Mo, F (5)=Duration, I (8)=KM Asph, L (11)=KM NonAsph, O (14)=KM Pumpy
+  let startRow = 6;
+  for (let r = 0; r < Math.min(rows.length, 10); r++) {
+    const joined = (rows[r] ?? []).join(' ').toLowerCase();
+    if (joined.includes('liter / mo') || joined.includes('km asphalt')) {
+      startRow = r + 1;
+      break;
+    }
+  }
+  for (let r = startRow; r < rows.length; r++) {
+    const row = rows[r] ?? [];
+    const facilityName = (row[1] ?? '').trim();
+    if (!facilityName || /^total/i.test(facilityName) || /^grand total/i.test(facilityName)) continue;
+    const hubDestination = (row[2] ?? '').trim();
+    const monthlyLiters = Math.round(Number(row[3] ?? 0));
+    if (!Number.isFinite(monthlyLiters) || monthlyLiters <= 0) continue;
+    extracted.push({
+      row: r + 1,
+      facilityName,
+      hubDestination: hubDestination || 'Aden FO | Aden',
+      monthlyLiters,
+      durationMonths: Math.max(1, Math.round(Number(row[5] ?? 1) || 1)),
+      kmAsphalt: Math.max(0, Number(row[8] ?? 0) || 0),
+      kmNonAsphalt: Math.max(0, Number(row[11] ?? 0) || 0),
+      kmPumpy: Math.max(0, Number(row[14] ?? 0) || 0),
+    });
+  }
+  return extracted;
+}
+
+function extractSubRateCardRows(sheets: Map<string, string[][]>): ParsedSubRateLineRow[] {
+  const sheetName = findSheetCaseInsensitive(sheets, ['Subcontractor Rate Card']);
+  if (!sheetName) return [];
+  const rows = sheets.get(sheetName) ?? [];
+  const extracted: ParsedSubRateLineRow[] = [];
+
+  const firstRowNorm = (rows[0] ?? []).map((c) => normalizeHeaderKey(c));
+  const isFlatExport =
+    firstRowNorm.includes('assigned_monthly_liters') || firstRowNorm.includes('water_cost_m3');
+  if (isFlatExport) {
+    const idxName =
+      firstRowNorm.indexOf('facility_name') >= 0
+        ? firstRowNorm.indexOf('facility_name')
+        : firstRowNorm.indexOf('site_code');
+    const idxGov =
+      firstRowNorm.indexOf('governorate_area') >= 0
+        ? firstRowNorm.indexOf('governorate_area')
+        : firstRowNorm.indexOf('destination');
+    const idxLiters = firstRowNorm.indexOf('assigned_monthly_liters');
+    const idxDur = firstRowNorm.indexOf('duration_months');
+    const idxWater = firstRowNorm.indexOf('water_cost_m3');
+    const idxAsph = firstRowNorm.indexOf('asphalt_km_rate');
+    const idxNonAsph = firstRowNorm.indexOf('non_asphalt_km_rate');
+    const idxPumpy = firstRowNorm.indexOf('pumpy_km_rate');
+    const idxKmA = firstRowNorm.indexOf('km_asphalt');
+    const idxKmNA = firstRowNorm.indexOf('km_non_asphalt');
+    const idxKmP = firstRowNorm.indexOf('km_pumpy');
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r] ?? [];
+      const facilityName = (idxName >= 0 ? row[idxName] : '').trim();
+      if (!facilityName || /^total/i.test(facilityName)) continue;
+      extracted.push({
+        row: r + 1,
+        facilityName,
+        governorateArea: (idxGov >= 0 ? row[idxGov] : '').trim(),
+        assignedMonthlyLiters: Math.max(1000, Math.round(Number(idxLiters >= 0 ? row[idxLiters] : 100000) || 100000)),
+        durationMonths: Math.max(1, Math.round(Number(idxDur >= 0 ? row[idxDur] : 12) || 12)),
+        waterRateUsdM3: Math.max(0, Number(idxWater >= 0 ? row[idxWater] : 0) || 0),
+        asphaltRateUsdKm: Math.max(0, Number(idxAsph >= 0 ? row[idxAsph] : 0) || 0),
+        nonAsphaltRateUsdKm: Math.max(0, Number(idxNonAsph >= 0 ? row[idxNonAsph] : 0) || 0),
+        pumpyRateUsdKm: Math.max(0, Number(idxPumpy >= 0 ? row[idxPumpy] : 0) || 0),
+        kmAsphalt: Math.max(0, Number(idxKmA >= 0 ? row[idxKmA] : 0) || 0),
+        kmNonAsphalt: Math.max(0, Number(idxKmNA >= 0 ? row[idxKmNA] : 0) || 0),
+        kmPumpy: Math.max(0, Number(idxKmP >= 0 ? row[idxKmP] : 0) || 0),
+      });
+    }
+    return extracted;
+  }
+
+  // Native WAC Subcontractor v1 template: Col B(1)=Facility, C(2)=Gov/Area, D(3)=Liters/Mo, G(6)=Duration, H(7)=Water, I(8)=Asph, J(9)=NonAsph, K(10)=Pumpy, L(11)=KM Asph, M(12)=KM Non/Pumpy
+  let startRow = 6;
+  for (let r = 0; r < Math.min(rows.length, 10); r++) {
+    const joined = (rows[r] ?? []).join(' ').toLowerCase();
+    if (joined.includes('liters / mo') || joined.includes('water cost')) {
+      startRow = r + 1;
+      break;
+    }
+  }
+  for (let r = startRow; r < rows.length; r++) {
+    const row = rows[r] ?? [];
+    const facilityName = (row[1] ?? '').trim();
+    if (!facilityName || /^total/i.test(facilityName)) continue;
+    const assignedMonthlyLiters = Math.round(Number(row[3] ?? 0));
+    if (!Number.isFinite(assignedMonthlyLiters) || assignedMonthlyLiters <= 0) continue;
+    extracted.push({
+      row: r + 1,
+      facilityName,
+      governorateArea: (row[2] ?? '').trim(),
+      assignedMonthlyLiters,
+      durationMonths: Math.max(1, Math.round(Number(row[6] ?? 1) || 1)),
+      waterRateUsdM3: Math.max(0, Number(row[7] ?? 0) || 0),
+      asphaltRateUsdKm: Math.max(0, Number(row[8] ?? 0) || 0),
+      nonAsphaltRateUsdKm: Math.max(0, Number(row[9] ?? 0) || 0),
+      pumpyRateUsdKm: Math.max(0, Number(row[10] ?? 0) || 0),
+      kmAsphalt: Math.max(0, Number(row[11] ?? 0) || 0),
+      kmNonAsphalt: Math.max(0, Number(row[12] ?? 0) || 0),
+      kmPumpy: 0,
+    });
+  }
+  return extracted;
+}
+
 export async function parseDeliveriesFromXlsxBytes(params: {
   bytes: Uint8Array;
   filename: string;
@@ -1120,10 +1302,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
   quarantineInvalidRows?: boolean;
 }): Promise<{
   sourceSheet: string;
+  sheetNames: string[];
   deliveries: Omit<DailyDelivery, 'id'>[];
   accepted: Omit<DailyDelivery, 'id'>[];
   quarantined: WorkbookValidationRowError[];
   headerMapping: Record<string, number>;
+  budgetLines: ParsedBudgetLineRow[];
+  subRateLines: ParsedSubRateLineRow[];
 }> {
   if (!params.filename.toLowerCase().endsWith('.xlsx')) {
     throw new Error('Only .xlsx Excel workbooks are permitted (macros/.xlsm rejected).');
@@ -1235,6 +1420,9 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     return t;
   };
 
+  const sheetNames = Array.from(sheets.keys());
+  const budgetLines = extractBudgetBreakdownRows(sheets);
+  const subRateLines = extractSubRateCardRows(sheets);
   const waybillSheetName = findSheetCaseInsensitive(sheets, RECOGNIZED_WAYBILL_SHEETS);
 
   const deliveries: Omit<DailyDelivery, 'id'>[] = [];
@@ -1363,10 +1551,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
 
     return {
       sourceSheet: waybillSheetName,
+      sheetNames,
       deliveries,
       accepted: deliveries,
       quarantined,
       headerMapping,
+      budgetLines,
+      subRateLines,
     };
   }
 
@@ -1481,10 +1672,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     }
     return {
       sourceSheet: matrixSheetName,
+      sheetNames,
       deliveries,
       accepted: deliveries,
       quarantined,
       headerMapping,
+      budgetLines,
+      subRateLines,
     };
   }
 
@@ -1495,10 +1689,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     const detected = detectHeaderRowIndex(rows);
     return {
       sourceSheet: recognizedNativeSheet,
+      sheetNames,
       deliveries: [],
       accepted: [],
       quarantined: [],
       headerMapping: detected.mapping,
+      budgetLines,
+      subRateLines,
     };
   }
 

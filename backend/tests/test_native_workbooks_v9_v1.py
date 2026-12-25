@@ -506,6 +506,47 @@ class TestNativeWorkbooksV9AndV1(unittest.TestCase):
         self.assertIn("Waybill & Trip Log", ctx_bad.exception.detail)
         self.assertNotIn(".Compliance", ctx_bad.exception.detail)
 
+    def test_zero_delivery_v9_template_imports_budget_lines_and_returns_clear_warning(self) -> None:
+        tenant = {"id": "t-wac", "slug": "wac", "primary_color": "#1B54B2"}
+        wb_tpl = openpyxl.Workbook()
+        wb_tpl.remove(wb_tpl.active)
+        wb_tpl.create_sheet("Executive Dashboard").append(["Metric", "Value"])
+        ws_b = wb_tpl.create_sheet("Budget Breakdown")
+        ws_b.append([None, None, "WHO YEMEN WATER TRUCKING"])
+        ws_b.append([None, None, "UNICEF LTA"])
+        ws_b.append([])
+        ws_b.append([])
+        ws_b.append(["#", "Items Description / Health Facility (WHO)", "Hub / Destination", "Monthly Quantity", None, "Duration"])
+        ws_b.append([None, None, None, "Liter / Mo (WHO)", "m3 / Mo", None, "Total Liter", "Total m3", "KM Asphalt (WAC)"])
+        ws_b.append([1, "Al-Sadaqa DTC", "Aden FO | Aden", 100000, None, 3, None, None, 12, None, None, 0, None, None, 0])
+        ws_b.append([2, "Mahfarhen Health Center", "Socotra | Mahfarhen", 80000, None, 3, None, None, 8, None, None, 0, None, None, 0])
+        ws_d = wb_tpl.create_sheet("Daily Delivery Log")
+        ws_d.append(["YEAR:", 2026])
+        wb_tpl.create_sheet("Year Calendar").append(["date", "is_weekend"])
+        wb_tpl.create_sheet("Periodic Reports").append(["Month", "Delivered Liters"])
+        wb_tpl.create_sheet("UNICEF LTA Rates (Ref)").append(["Hub / FO", "Destination", "Water"])
+        buf = io.BytesIO()
+        wb_tpl.save(buf)
+
+        res = excel_svc.import_adapter_workbook(
+            self.db,
+            tenant,
+            actor=self.admin,
+            profile="client_budget_v9_2",
+            content=buf.getvalue(),
+            filename="WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx",
+        )
+        self.assertEqual(res["sheet_count"], 6)
+        self.assertEqual(res["accepted_count"], 0)
+        self.assertEqual(res["budget_lines_detected"], 2)
+        self.assertEqual(res["budget_lines_imported"], 2)
+        self.assertIsNotNone(res["warning"])
+        self.assertIn("2 Budget Breakdown line(s)", res["warning"])
+        # Verify lines were persisted into `budget_lines` with computed v9_2 totals
+        persisted = wb_svc.list_v9_budget_lines(self.db, self.admin)
+        self.assertEqual(len(persisted["items"]), 2)
+        self.assertEqual(persisted["items"][0]["total_period_cost_usd"], 2820.0)
+
 
 if __name__ == "__main__":
     unittest.main()

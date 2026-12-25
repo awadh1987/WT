@@ -25,6 +25,8 @@ import {
   parseFivePortalDatasetXlsx,
 } from '../utils/excelFivePortal';
 import {
+  ParsedBudgetLineRow,
+  ParsedSubRateLineRow,
   UNSUPPORTED_WORKBOOK_SHEETS_CODE,
   WorkbookValidationRowError,
   buildClientBudgetWorkbookXlsx,
@@ -34,6 +36,10 @@ import {
 import { normalizeWtsRole } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+
+export function cleanBidiBannerText(text: string): string {
+  return text.trim().replace(/^\.+\s*|\s*\.+$/g, '');
+}
 
 type TemplateProfile = 'Client_Budget_v9' | 'Subcontractor_Template_v1';
 type SyncDataset = 'deliveries' | FivePortalExcelDataset;
@@ -49,6 +55,7 @@ interface ExcelRoundTripModalProps {
   selectedBeneficiaryId?: number;
   isWriteBlocked: boolean;
   onImportDeliveries: (deliveries: Omit<DailyDelivery, 'id'>[]) => void;
+  onImportBudgetLines?: (lines: ParsedBudgetLineRow[]) => void | Promise<void>;
   onImportMonthlyPlans?: (plans: MonthlyPlan[]) => void;
   onImportWaterQualityTests?: (tests: WaterQualityTest[]) => void;
   onImportBeneficiaryReceipts?: (receipts: ParsedBeneficiaryReceipt[]) => void;
@@ -86,6 +93,7 @@ export function ExcelRoundTripModal({
   selectedBeneficiaryId,
   isWriteBlocked,
   onImportDeliveries,
+  onImportBudgetLines,
   onImportMonthlyPlans,
   onImportWaterQualityTests,
   onImportBeneficiaryReceipts,
@@ -120,11 +128,15 @@ export function ExcelRoundTripModal({
 
   const [selectedFile, setSelectedFile] = useState<string>('');
   const [previewRows, setPreviewRows] = useState<Omit<DailyDelivery, 'id'>[] | null>(null);
+  const [previewBudgetLines, setPreviewBudgetLines] = useState<ParsedBudgetLineRow[]>([]);
+  const [previewSubRateLines, setPreviewSubRateLines] = useState<ParsedSubRateLineRow[]>([]);
+  const [previewSheetNames, setPreviewSheetNames] = useState<string[]>([]);
   const [previewReceipts, setPreviewReceipts] = useState<ParsedBeneficiaryReceipt[] | null>(null);
   const [quarantinedRows, setQuarantinedRows] = useState<WorkbookValidationRowError[]>([]);
   const [headerMapping, setHeaderMapping] = useState<Record<string, number>>({});
   const [previewSheet, setPreviewSheet] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const canImport = role === 'wac_admin' || role === 'subcontractor';
@@ -138,8 +150,12 @@ export function ExcelRoundTripModal({
   function switchAdapter(next: WorkbookAdapterProfile) {
     setAdapterProfile(next);
     setError(null);
+    setWarningMsg(null);
     setStatusMsg(null);
     setPreviewRows(null);
+    setPreviewBudgetLines([]);
+    setPreviewSubRateLines([]);
+    setPreviewSheetNames([]);
     setPreviewReceipts(null);
     setQuarantinedRows([]);
     setHeaderMapping({});
@@ -207,8 +223,12 @@ export function ExcelRoundTripModal({
     target: Exclude<WorkbookAdapterProfile, 'generic_wts'>,
   ) {
     setError(null);
+    setWarningMsg(null);
     setStatusMsg(null);
     setPreviewRows(null);
+    setPreviewBudgetLines([]);
+    setPreviewSubRateLines([]);
+    setPreviewSheetNames([]);
     setPreviewReceipts(null);
     setQuarantinedRows([]);
     setHeaderMapping({});
@@ -229,9 +249,24 @@ export function ExcelRoundTripModal({
         setQuarantinedRows(res.quarantined);
         setHeaderMapping(res.headerMapping);
         setPreviewSheet('Beneficiary Receipt Log');
-        setStatusMsg(
-          `Beneficiary Receipt Log validated: ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
-        );
+        setPreviewSheetNames(['Beneficiary Receipt Log']);
+        if (res.accepted.length === 0 && res.quarantined.length === 0) {
+          setWarningMsg(
+            t('excel.emptyDeliveriesWarning', {
+              sheets: 1,
+              sheet: 'Beneficiary Receipt Log',
+            }),
+          );
+        } else {
+          setStatusMsg(
+            t('excel.validatedSummary', {
+              sheet: 'Beneficiary Receipt Log',
+              sheets: 1,
+              accepted: res.accepted.length,
+              quarantined: res.quarantined.length,
+            }),
+          );
+        }
         onAuditEvent?.({
           action: 'excel.adapter_import',
           dataset: target,
@@ -247,24 +282,59 @@ export function ExcelRoundTripModal({
           scope,
         });
         setPreviewRows(res.accepted);
+        setPreviewBudgetLines(res.budgetLines);
+        setPreviewSubRateLines(res.subRateLines);
+        setPreviewSheetNames(res.sheetNames);
         setQuarantinedRows(res.quarantined);
         setHeaderMapping(res.headerMapping);
         setPreviewSheet(res.sourceSheet);
-        setStatusMsg(
-          `Validated ${target} (${res.sourceSheet}): ${res.accepted.length} accepted, ${res.quarantined.length} quarantined.`,
-        );
+        if (res.accepted.length === 0 && res.quarantined.length === 0) {
+          if (res.budgetLines.length > 0) {
+            setWarningMsg(
+              t('excel.templateDetectedWarning', {
+                sheets: res.sheetNames.length,
+                facilities: res.budgetLines.length,
+                summarySheet: 'Budget Breakdown',
+              }),
+            );
+          } else if (res.subRateLines.length > 0) {
+            setWarningMsg(
+              t('excel.templateDetectedWarning', {
+                sheets: res.sheetNames.length,
+                facilities: res.subRateLines.length,
+                summarySheet: 'Subcontractor Rate Card',
+              }),
+            );
+          } else {
+            setWarningMsg(
+              t('excel.emptyDeliveriesWarning', {
+                sheets: res.sheetNames.length,
+                sheet: res.sourceSheet,
+              }),
+            );
+          }
+        } else {
+          setStatusMsg(
+            t('excel.validatedSummary', {
+              sheet: res.sourceSheet,
+              sheets: res.sheetNames.length,
+              accepted: res.accepted.length,
+              quarantined: res.quarantined.length,
+            }),
+          );
+        }
         onAuditEvent?.({
           action: 'excel.adapter_import',
           dataset: target,
           outcome: 'allowed',
-          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}`,
+          reason: `Accepted=${res.accepted.length}, quarantined=${res.quarantined.length}, budgetLines=${res.budgetLines.length}`,
         });
       }
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : 'Failed to parse adapter workbook.';
+      const rawMsg = err instanceof Error ? err.message : 'Failed to parse adapter workbook';
       const msg = rawMsg.includes(UNSUPPORTED_WORKBOOK_SHEETS_CODE)
         ? t('excel.unsupportedSheetsError')
-        : rawMsg;
+        : cleanBidiBannerText(rawMsg);
       setError(msg);
       onAuditEvent?.({
         action: 'excel.adapter_import',
@@ -272,6 +342,35 @@ export function ExcelRoundTripModal({
         outcome: 'denied',
         reason: msg,
       });
+    }
+  }
+
+  async function handleCommitBudgetLines() {
+    if (previewBudgetLines.length === 0 || !onImportBudgetLines) return;
+    setError(null);
+    setWarningMsg(null);
+    try {
+      await runWithFeedback(
+        async () => {
+          await Promise.resolve(onImportBudgetLines(previewBudgetLines));
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: t('excel.budgetLinesImported', { count: previewBudgetLines.length }),
+        },
+      );
+      setStatusMsg(t('excel.budgetLinesImported', { count: previewBudgetLines.length }));
+      onAuditEvent?.({
+        action: 'excel.import_budget_lines',
+        dataset: adapterProfile,
+        outcome: 'allowed',
+        reason: `Imported ${previewBudgetLines.length} Budget Breakdown lines`,
+      });
+      setPreviewBudgetLines([]);
+    } catch (err) {
+      setError(cleanBidiBannerText(err instanceof Error ? err.message : 'Budget line import failed'));
     }
   }
 
@@ -435,8 +534,12 @@ export function ExcelRoundTripModal({
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     setError(null);
+    setWarningMsg(null);
     setStatusMsg(null);
     setPreviewRows(null);
+    setPreviewBudgetLines([]);
+    setPreviewSubRateLines([]);
+    setPreviewSheetNames([]);
     setQuarantinedRows([]);
     setHeaderMapping({});
     const file = e.target.files?.[0];
@@ -470,18 +573,53 @@ export function ExcelRoundTripModal({
         },
       );
       setPreviewSheet(parsed.sourceSheet);
+      setPreviewSheetNames(parsed.sheetNames);
       setPreviewRows(parsed.accepted);
+      setPreviewBudgetLines(parsed.budgetLines);
+      setPreviewSubRateLines(parsed.subRateLines);
       setQuarantinedRows(parsed.quarantined);
       setHeaderMapping(parsed.headerMapping);
-      setStatusMsg(
-        `Validated "${parsed.sourceSheet}": ${parsed.accepted.length} accepted, ${parsed.quarantined.length} quarantined.`,
-      );
+      if (parsed.accepted.length === 0 && parsed.quarantined.length === 0) {
+        if (parsed.budgetLines.length > 0) {
+          setWarningMsg(
+            t('excel.templateDetectedWarning', {
+              sheets: parsed.sheetNames.length,
+              facilities: parsed.budgetLines.length,
+              summarySheet: 'Budget Breakdown',
+            }),
+          );
+        } else if (parsed.subRateLines.length > 0) {
+          setWarningMsg(
+            t('excel.templateDetectedWarning', {
+              sheets: parsed.sheetNames.length,
+              facilities: parsed.subRateLines.length,
+              summarySheet: 'Subcontractor Rate Card',
+            }),
+          );
+        } else {
+          setWarningMsg(
+            t('excel.emptyDeliveriesWarning', {
+              sheets: parsed.sheetNames.length,
+              sheet: parsed.sourceSheet,
+            }),
+          );
+        }
+      } else {
+        setStatusMsg(
+          t('excel.validatedSummary', {
+            sheet: parsed.sourceSheet,
+            sheets: parsed.sheetNames.length,
+            accepted: parsed.accepted.length,
+            quarantined: parsed.quarantined.length,
+          }),
+        );
+      }
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : 'Failed to parse .xlsx file.';
+      const rawMsg = err instanceof Error ? err.message : 'Failed to parse .xlsx file';
       setError(
         rawMsg.includes(UNSUPPORTED_WORKBOOK_SHEETS_CODE)
           ? t('excel.unsupportedSheetsError')
-          : rawMsg,
+          : cleanBidiBannerText(rawMsg),
       );
     }
   }
@@ -594,7 +732,7 @@ export function ExcelRoundTripModal({
                   </h4>
                   <p className="text-xs text-slate-400 flex items-start gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>{activeAdapterMeta.redactionSummary}</span>
+                    <span>{cleanBidiBannerText(activeAdapterMeta.redactionSummary)}</span>
                   </p>
                 </div>
                 <button
@@ -633,8 +771,8 @@ export function ExcelRoundTripModal({
                 <>
                   <p className="text-xs text-slate-400">
                     {adapterProfile === 'beneficiary_portal'
-                      ? 'Upload your completed Beneficiary Receipt Log (.xlsx). Accepts client_waybill_ref, delivery date, scheduled/received liters, seal match (YES/NO), FRC (mg/L), turbidity (NTU), taste/visual/smell, beneficiary_status (confirmed|rejected), and notes. Out-of-scope or malformed rows are quarantined.'
-                      : 'Upload any matching workbook (.xlsx). Tolerant header aliases and Excel serial/DMY dates are normalized; invalid or unauthorized rows are quarantined and recorded in access_audit_logs.'}
+                      ? cleanBidiBannerText(t('excel.beneficiaryImportHint'))
+                      : cleanBidiBannerText(t('excel.adapterImportHint'))}
                   </p>
 
                   <label
@@ -1084,12 +1222,90 @@ export function ExcelRoundTripModal({
           </>
         )}
 
+        {/* Detected Budget Breakdown Facilities Preview & Commit */}
+        {previewBudgetLines.length > 0 && (
+          <div className="border border-sky-800/70 rounded-md bg-sky-950/25 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="font-medium text-sky-200">
+                  {cleanBidiBannerText(
+                    t('excel.budgetLinesDetected', { count: previewBudgetLines.length }),
+                  )}
+                </div>
+                {previewSheetNames.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {previewSheetNames.map((sn) => (
+                      <span
+                        key={sn}
+                        dir="ltr"
+                        className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300"
+                      >
+                        {sn}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {onImportBudgetLines && !isWriteBlocked && (
+                <button
+                  type="button"
+                  onClick={() => void handleCommitBudgetLines()}
+                  className="px-3.5 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  {t('excel.importBudgetLinesBtn', { count: previewBudgetLines.length })}
+                </button>
+              )}
+            </div>
+            <div className="max-h-36 overflow-y-auto text-[11px] font-mono text-slate-300 divide-y divide-slate-800/70">
+              {previewBudgetLines.slice(0, 8).map((bl) => (
+                <div key={`${bl.row}-${bl.facilityName}`} className="py-1 flex flex-wrap justify-between gap-2">
+                  <span className="truncate">{bl.facilityName}</span>
+                  <span dir="ltr" className="text-slate-400 tabular-nums shrink-0">
+                    {bl.hubDestination} · {bl.monthlyLiters.toLocaleString('en-US')} L/mo · {bl.durationMonths}m · {bl.kmAsphalt} km
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Detected Subcontractor Rate Card Preview */}
+        {previewSubRateLines.length > 0 && previewBudgetLines.length === 0 && (
+          <div className="border border-emerald-800/60 rounded-md bg-emerald-950/20 p-4 space-y-2">
+            <div className="text-xs font-medium text-emerald-200">
+              {cleanBidiBannerText(
+                t('excel.subRateLinesDetected', { count: previewSubRateLines.length }),
+              )}
+            </div>
+            <div className="max-h-32 overflow-y-auto text-[11px] font-mono text-slate-300 divide-y divide-slate-800/70">
+              {previewSubRateLines.slice(0, 6).map((sr) => (
+                <div key={`${sr.row}-${sr.facilityName}`} className="py-1 flex flex-wrap justify-between gap-2">
+                  <span className="truncate">{sr.facilityName}</span>
+                  <span dir="ltr" className="text-slate-400 tabular-nums shrink-0">
+                    {sr.governorateArea || '—'} · {sr.assignedMonthlyLiters.toLocaleString('en-US')} L/mo · {sr.durationMonths}m
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {warningMsg && (
+          <p
+            role="status"
+            className="text-xs text-amber-200 bg-amber-950/35 border border-amber-700/60 rounded-md px-3 py-2 flex items-start gap-2 w-full"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" aria-hidden="true" />
+            <span>{cleanBidiBannerText(warningMsg)}</span>
+          </p>
+        )}
         {error && (
           <p
             role="alert"
             className="text-xs text-red-400 bg-red-950/40 border border-red-900/60 rounded-md px-3 py-2"
           >
-            {error}
+            {cleanBidiBannerText(error)}
           </p>
         )}
         {statusMsg && (
@@ -1098,7 +1314,7 @@ export function ExcelRoundTripModal({
             className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-3 py-2 inline-flex items-center gap-2 w-full"
           >
             <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>{statusMsg}</span>
+            <span>{cleanBidiBannerText(statusMsg)}</span>
           </p>
         )}
       </div>

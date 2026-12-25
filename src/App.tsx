@@ -141,6 +141,8 @@ import {
   ParsedBeneficiaryReceipt,
   WorkbookAdapterProfile,
 } from './utils/excelAdapters';
+import { ParsedBudgetLineRow } from './utils/excelWorkbook';
+import { LTA_RATES_28 } from './data/phase1Schema';
 import {
   ChlorineProductKey,
   WTS_PORTAL_ROLES,
@@ -4433,6 +4435,89 @@ export default function App() {
           selectedBeneficiaryId={boundBeneficiaryId}
           isWriteBlocked={isWriteBlocked}
           onImportDeliveries={handleImportDeliveries}
+          onImportBudgetLines={async (lines: ParsedBudgetLineRow[]) => {
+            const clientIdTarget =
+              activeRole === 'client_portal'
+                ? boundClientId
+                : selectedClientId !== 'all'
+                  ? selectedClientId
+                  : activeTenant.clients[0]?.clientId;
+            for (const line of lines) {
+              const matchedLta =
+                LTA_RATES_28.find(
+                  (r) =>
+                    r.lookupKey.toLowerCase() === line.hubDestination.toLowerCase() ||
+                    r.destination.toLowerCase() ===
+                      (line.hubDestination.split('|')[1] ?? line.hubDestination).trim().toLowerCase(),
+                ) ?? LTA_RATES_28[0];
+
+              if (INITIAL_STRICT_AUTH && authSession) {
+                await persistTenantMutation('/api/workbooks/v9/budget-lines', 'POST', {
+                  client_id: clientIdTarget || undefined,
+                  facility_name: line.facilityName,
+                  lta_rate_id: matchedLta.id,
+                  hub_destination: line.hubDestination,
+                  monthly_liters: line.monthlyLiters,
+                  duration_months: line.durationMonths,
+                  ...(activeRole === 'vendor_admin'
+                    ? {
+                        km_asphalt: line.kmAsphalt,
+                        km_non_asphalt: line.kmNonAsphalt,
+                        km_pumpy: line.kmPumpy,
+                      }
+                    : {}),
+                });
+              }
+
+              updateActiveTenant((cur) => {
+                const exists = cur.facilities.find(
+                  (f) => f.name.trim().toLowerCase() === line.facilityName.trim().toLowerCase(),
+                );
+                if (exists) {
+                  return {
+                    ...cur,
+                    facilities: cur.facilities.map((f) =>
+                      f.id === exists.id
+                        ? {
+                            ...f,
+                            hubFo: matchedLta.hubFo,
+                            destination: matchedLta.destination,
+                            ltaRateId: matchedLta.id,
+                            monthlyLiters: line.monthlyLiters,
+                            durationMonths: line.durationMonths,
+                            kmAsphalt: activeRole === 'vendor_admin' ? line.kmAsphalt : f.kmAsphalt,
+                            kmNonAsphalt:
+                              activeRole === 'vendor_admin' ? line.kmNonAsphalt : f.kmNonAsphalt,
+                            kmPumpy: activeRole === 'vendor_admin' ? line.kmPumpy : f.kmPumpy,
+                          }
+                        : f,
+                    ),
+                  };
+                }
+                const nextId = cur.facilities.reduce((m, f) => Math.max(m, f.id), 0) + 1;
+                return {
+                  ...cur,
+                  facilities: [
+                    ...cur.facilities,
+                    {
+                      id: nextId,
+                      name: line.facilityName,
+                      clientId: clientIdTarget,
+                      hubFo: matchedLta.hubFo,
+                      destination: matchedLta.destination,
+                      ltaRateId: matchedLta.id,
+                      monthlyLiters: line.monthlyLiters,
+                      durationMonths: line.durationMonths,
+                      kmAsphalt: activeRole === 'vendor_admin' ? line.kmAsphalt : 0,
+                      kmNonAsphalt: activeRole === 'vendor_admin' ? line.kmNonAsphalt : 0,
+                      kmPumpy: activeRole === 'vendor_admin' ? line.kmPumpy : 0,
+                      isActive: true,
+                    },
+                  ],
+                };
+              });
+            }
+          }}
           onImportMonthlyPlans={handleImportMonthlyPlans}
           onImportWaterQualityTests={handleImportWaterQualityTests}
           onImportBeneficiaryReceipts={handleImportBeneficiaryReceipts}

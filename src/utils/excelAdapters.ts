@@ -13,6 +13,8 @@ import {
 } from './erpLogic';
 import { computeV1SubRateLine, computeV9BudgetLine } from './workbookFormulas';
 import {
+  ParsedBudgetLineRow,
+  ParsedSubRateLineRow,
   SheetPayload,
   WorkbookValidationRowError,
   normalizeExcelDate,
@@ -826,6 +828,9 @@ export async function parseAdapterDeliveriesXlsx(params: {
   quarantined: WorkbookValidationRowError[];
   headerMapping: Record<string, number>;
   sourceSheet: string;
+  sheetNames: string[];
+  budgetLines: ParsedBudgetLineRow[];
+  subRateLines: ParsedSubRateLineRow[];
 }> {
   assertRoleAllowedForProfile(params.scope.role, params.profile);
   if (params.profile === 'client_budget_v9_2' && params.scope.role === 'client_portal') {
@@ -847,5 +852,8 @@ export async function parseAdapterDeliveriesXlsx(params: {
     quarantined: parsed.quarantined,
     headerMapping: parsed.headerMapping,
     sourceSheet: parsed.sourceSheet,
+    sheetNames: parsed.sheetNames,
+    budgetLines: parsed.budgetLines,
+    subRateLines: parsed.subRateLines,
   };
 }

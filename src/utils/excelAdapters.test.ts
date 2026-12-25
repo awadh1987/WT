@@ -442,11 +442,87 @@ test('unrecognized workbook sheets emit clean UNSUPPORTED_WORKBOOK_SHEETS error 
     },
   );
 
-  // Verify EN and AR localized messages exist and have zero .Compliance typo
+  // Verify EN and AR localized messages exist and have zero .Compliance typo or edge period artifacts
   assert.ok(TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('Budget Breakdown'));
   assert.ok(TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('Waybill & Trip Log'));
   assert.ok(!TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('.Compliance'));
   assert.ok(TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('Budget Breakdown'));
   assert.ok(TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('Waybill & Trip Log'));
   assert.ok(!TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('.Compliance'));
+  for (const localeKey of ['en', 'ar'] as const) {
+    for (const [k, val] of Object.entries(TRANSLATIONS[localeKey])) {
+      if (!k.startsWith('excel.')) continue;
+      assert.ok(!val.startsWith('.') && !val.endsWith('.'), `${localeKey}.${k} must not have leading/trailing period bidi artifacts`);
+    }
+  }
+});
+
+test('extracts Budget Breakdown facilities and Subcontractor Rate Card rows from template workbooks with 0 deliveries', async () => {
+  const ws = getWorkspace();
+  const v9TemplateWithZeroDeliveries = serializeWorkbookToXlsxBytes([
+    { title: 'Executive Dashboard', rows: [['Metric', 'Value']] },
+    {
+      title: 'Budget Breakdown',
+      rows: [
+        ['', '', 'WHO YEMEN WATER TRUCKING'],
+        ['', '', 'UNICEF LTA'],
+        [''],
+        [''],
+        ['#', 'Items Description / Health Facility (WHO)', 'Hub / Destination', 'Monthly Quantity', '', 'Duration'],
+        ['', '', '', 'Liter / Mo (WHO)', 'm3 / Mo', '', 'Total Liter', 'Total m3', 'KM Asphalt (WAC)'],
+        [1, 'Aden-Sheikh Othman-Al-Sadaqa DTC', 'Aden FO | Aden', 100000, '', 3, '', '', 12, '', '', 0, '', '', 0],
+        [2, 'Abyan-Zinjibar-Zinjibar Hospital', 'Aden FO | Abyan', 100000, '', 3, '', '', 10, '', '', 0, '', '', 0],
+      ],
+    },
+    { title: 'Daily Delivery Log', rows: [['YEAR:', 2026], ['#', 'Health Facility']] },
+    { title: 'Year Calendar', rows: [['date', 'is_weekend']] },
+    { title: 'Periodic Reports', rows: [['Month', 'Delivered Liters']] },
+    { title: 'UNICEF LTA Rates (Ref)', rows: [['Hub / FO', 'Destination', 'Water']] },
+  ]);
+
+  const parsedV9 = await parseDeliveriesFromXlsxBytes({
+    bytes: v9TemplateWithZeroDeliveries,
+    filename: 'WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx',
+    workspace: ws,
+    quarantineInvalidRows: true,
+  });
+  assert.equal(parsedV9.sheetNames.length, 6);
+  assert.equal(parsedV9.accepted.length, 0);
+  assert.equal(parsedV9.budgetLines.length, 2);
+  assert.equal(parsedV9.budgetLines[0].facilityName, 'Aden-Sheikh Othman-Al-Sadaqa DTC');
+  assert.equal(parsedV9.budgetLines[0].hubDestination, 'Aden FO | Aden');
+  assert.equal(parsedV9.budgetLines[0].monthlyLiters, 100000);
+  assert.equal(parsedV9.budgetLines[0].kmAsphalt, 12);
+
+  const v1TemplateWithZeroTrips = serializeWorkbookToXlsxBytes([
+    { title: 'Executive Dashboard', rows: [['Metric', 'Value']] },
+    {
+      title: 'Subcontractor Rate Card',
+      rows: [
+        ['', '', 'SUBCONTRACTOR RATE CARD'],
+        [''],
+        [''],
+        [''],
+        ['#', 'Health Facility', 'Governorate / Area', 'Contracted Volume', '', '', 'Duration'],
+        ['', '', '', 'Liters / Mo', 'm3 / Mo', 'Total Liters', '', 'Water Cost (USD/m3)', 'Asphalt', 'Non Asp.', 'Pumpy', 'KM Asphalt', 'KM Non'],
+        [1, 'Aden-Sheikh Othman-Al-Sadaqa DTC', 'Aden', 100000, '', '', 3, 0.75, 0.5, 0.6, 0.7, 12, 0],
+      ],
+    },
+    { title: 'Daily Delivery Log', rows: [['YEAR:', 2026]] },
+    { title: 'Periodic Reports', rows: [['Month', 'Delivered Liters']] },
+    { title: 'Waybill & Trip Log', rows: [['#', 'Delivery Date', 'Waybill / DN Number']] },
+    { title: 'Year Calendar', rows: [['date', 'is_weekend']] },
+  ]);
+
+  const parsedV1 = await parseDeliveriesFromXlsxBytes({
+    bytes: v1TemplateWithZeroTrips,
+    filename: 'WAC_Subcontractor_Water_Trucking_Template-v1.xlsx',
+    workspace: ws,
+    quarantineInvalidRows: true,
+  });
+  assert.equal(parsedV1.sheetNames.length, 6);
+  assert.equal(parsedV1.accepted.length, 0);
+  assert.equal(parsedV1.subRateLines.length, 1);
+  assert.equal(parsedV1.subRateLines[0].facilityName, 'Aden-Sheikh Othman-Al-Sadaqa DTC');
+  assert.equal(parsedV1.subRateLines[0].waterRateUsdM3, 0.75);
 });
