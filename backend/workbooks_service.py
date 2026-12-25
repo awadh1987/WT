@@ -4532,7 +4532,8 @@ def get_cross_sheet_reconciliation(
     clean_period = str(period_yyyy_mm or "").strip()[:7] if period_yyyy_mm else None
     year_prefix = f"{int(year)}-" if year else None
 
-    fac_sql = "SELECT id, name, client_id, destination FROM health_facilities WHERE deleted_at IS NULL"
+    active_flag = "TRUE" if tenant_db.is_sqlalchemy else "1"
+    fac_sql = f"SELECT id, name, client_id, destination FROM health_facilities WHERE deleted_at IS NULL AND is_active = {active_flag}"
     fac_params: dict[str, Any] = {}
     if role == "client_portal":
         cid = str(actor.get("client_id") or "").strip()

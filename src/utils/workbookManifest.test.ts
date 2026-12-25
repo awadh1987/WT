@@ -383,4 +383,5 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(wbWsSrc.includes('toBackendEntityType'), 'Delete/restore must map grid row kinds to owning backend entity');
   assert.ok(!wbWsSrc.includes('archivable_count: activeSheetRowCount'), 'Clean Sheet preview must never fabricate counts on failure');
   assert.ok(!wbWsSrc.includes('res.status !== 401 && res.status !== 404'), 'batch-save 404 must not be silently swallowed');
+  assert.ok(matrixSrc.includes('f.isActive !== false && !f.deletedAt'), 'DeliveryMatrix365 must exclude soft-deleted/inactive facilities by default');
 });

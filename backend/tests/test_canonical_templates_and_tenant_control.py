@@ -2417,6 +2417,77 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         bad = self.client.get("/api/workbook/clean-sheet/preview?sheet_key=nonsense_sheet", headers=self.admin_headers)
         self.assertEqual(bad.status_code, 400, bad.text)
 
+    def test_19_soft_deleted_facilities_excluded_by_default_and_included_only_with_flag(self):
+        c_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-T19", "client_name": "T19 Org"}
+        ).json()["client_id"]
+        _, cli_tok = self._create_and_login_user(
+            role="client_portal", email="cli_t19@org.ye", full_name="Client T19", client_id=c_id
+        )
+
+        bl_keep = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c_id,
+                "facility_name": "T19 Active Hospital",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 100000,
+                "duration_months": 3,
+                "km_asphalt": 8,
+            },
+        ).json()
+        bl_del = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c_id,
+                "facility_name": "T19 Deleted Ghost HF",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 80000,
+                "duration_months": 3,
+                "km_asphalt": 6,
+            },
+        ).json()
+        fid_keep = int(bl_keep["facility_id"])
+        fid_del = int(bl_del["facility_id"])
+
+        # Soft-delete fid_del via batch-save
+        r_del = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-t19-del-fac"},
+            json={"soft_deletes": [{"entity_type": "facility", "entity_id": str(fid_del)}]},
+        )
+        self.assertEqual(r_del.status_code, 200, r_del.text)
+
+        # 1. Default GET /api/admin/facilities MUST exclude soft-deleted facility!
+        r_adm_def = self.client.get("/api/admin/facilities", headers=self.admin_headers)
+        self.assertEqual(r_adm_def.status_code, 200, r_adm_def.text)
+        adm_def_ids = [int(f["id"]) for f in r_adm_def.json()]
+        self.assertIn(fid_keep, adm_def_ids)
+        self.assertNotIn(fid_del, adm_def_ids)
+
+        # 2. Default GET /api/client/facilities MUST exclude soft-deleted facility!
+        r_cli_def = self.client.get("/api/client/facilities", headers=self._auth_headers(cli_tok))
+        self.assertEqual(r_cli_def.status_code, 200, r_cli_def.text)
+        cli_def_ids = [int(f["id"]) for f in r_cli_def.json()]
+        self.assertIn(fid_keep, cli_def_ids)
+        self.assertNotIn(fid_del, cli_def_ids)
+
+        # 3. Default Daily Delivery Matrix / Cross-sheet facility rollup MUST exclude soft-deleted facility!
+        r_recon = self.client.get("/api/workbooks/reconciliation/cross-sheet", headers=self.admin_headers)
+        self.assertEqual(r_recon.status_code, 200, r_recon.text)
+        recon_fac_ids = [int(f["facility_id"]) for f in r_recon.json().get("facilities", []) if f.get("facility_id") is not None]
+        self.assertNotIn(fid_del, recon_fac_ids)
+
+        # 4. GET /api/admin/facilities?include_deleted=true MUST include the soft-deleted facility with deleted_at set!
+        r_adm_inc = self.client.get("/api/admin/facilities?include_deleted=true", headers=self.admin_headers)
+        self.assertEqual(r_adm_inc.status_code, 200, r_adm_inc.text)
+        inc_rows = {int(f["id"]): f for f in r_adm_inc.json()}
+        self.assertIn(fid_del, inc_rows)
+        self.assertIsNotNone(inc_rows[fid_del].get("deleted_at"))
+        self.assertFalse(bool(inc_rows[fid_del].get("is_active")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -255,9 +255,56 @@ export function FacilitiesAndRates({
   const [kmPumpy, setKmPumpy] = useState('0');
   const [error, setError] = useState<string | null>(null);
 
+  const [deletedFacilitiesOverlay, setDeletedFacilitiesOverlay] = useState<HealthFacility[]>([]);
+
+  useEffect(() => {
+    if (!showDeletedFacilities || role !== 'wac_admin') {
+      setDeletedFacilitiesOverlay([]);
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/admin/facilities?include_deleted=true', {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rows: Array<Record<string, unknown>> | null) => {
+        if (cancelled || !Array.isArray(rows)) return;
+        setDeletedFacilitiesOverlay(
+          rows
+            .filter((f) => Boolean(f.deleted_at) || f.is_active === false)
+            .map((f) => ({
+              id: Number(f.id),
+              clientId: f.client_id ? String(f.client_id) : undefined,
+              facilityCode: f.facility_code ? String(f.facility_code) : undefined,
+              name: String(f.name ?? ''),
+              hubFo: String(f.hub_fo ?? 'Aden FO'),
+              destination: String(f.destination ?? 'Aden'),
+              ltaRateId: Number(f.lta_rate_id ?? 1),
+              monthlyLiters: Number(f.monthly_liters ?? 100000),
+              durationMonths: Number(f.duration_months ?? 3),
+              kmAsphalt: Number(f.km_asphalt ?? 0),
+              kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
+              kmPumpy: Number(f.km_pumpy ?? 0),
+              isActive: Boolean(f.is_active ?? false),
+              deletedAt: f.deleted_at ? String(f.deleted_at) : null,
+            })),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showDeletedFacilities, role, workspace.facilities.length]);
+
   const filteredFacilities = useMemo(() => {
-    return workspace.facilities.filter((f) => {
-      const isSoftDeleted = deletedFacilityIds.has(f.id) || f.isActive === false;
+    const existingIds = new Set(workspace.facilities.map((f) => f.id));
+    const combined = [
+      ...workspace.facilities,
+      ...(showDeletedFacilities ? deletedFacilitiesOverlay.filter((d) => !existingIds.has(d.id)) : []),
+    ];
+    return combined.filter((f) => {
+      const isSoftDeleted = deletedFacilityIds.has(f.id) || f.isActive === false || Boolean(f.deletedAt);
       if (!showDeletedFacilities && isSoftDeleted) return false;
       const matchesClient = !clientFilter || f.clientId === clientFilter;
       const matchesSub =
@@ -267,7 +314,7 @@ export function FacilitiesAndRates({
         );
       return matchesClient && matchesSub;
     });
-  }, [workspace.facilities, workspace.subcontractorRates, clientFilter, subFilter, showDeletedFacilities, deletedFacilityIds]);
+  }, [workspace.facilities, workspace.subcontractorRates, clientFilter, subFilter, showDeletedFacilities, deletedFacilityIds, deletedFacilitiesOverlay]);
 
   const filteredSubRates = useMemo(() => {
     return workspace.subcontractorRates.filter((sr) => {

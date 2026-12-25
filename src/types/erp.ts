@@ -298,6 +298,7 @@ export interface HealthFacility {
   roadTypeOther?: string;
   unitRateUsdM3?: number;
   isActive: boolean;
+  deletedAt?: string | null;
 }
 
 export interface SubcontractorRate {

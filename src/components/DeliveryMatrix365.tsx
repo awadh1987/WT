@@ -144,18 +144,26 @@ export function DeliveryMatrix365({
   const activeSubcontractor =
     selectedSubcontractorId !== 'all' ? subcontractorMap.get(selectedSubcontractorId) : undefined;
 
-  // Scope facilities and deliveries cleanly, distinguishing empty workspace vs active filters
+  // Scope facilities and deliveries cleanly, excluding soft-deleted/inactive facilities unless Show Deleted is enabled
+  const activeOrVisibleFacilities = useMemo(
+    () =>
+      showDeleted
+        ? facilities
+        : facilities.filter((f) => f.isActive !== false && !f.deletedAt),
+    [facilities, showDeleted],
+  );
+
   const facilityScope = useMemo(
     () =>
       resolveScopedFacilities({
-        facilities,
+        facilities: activeOrVisibleFacilities,
         deliveries,
         subcontractorRates: workspace.subcontractorRates,
         selectedClientId,
         selectedSubcontractorId,
         role,
       }),
-    [facilities, deliveries, workspace.subcontractorRates, selectedClientId, selectedSubcontractorId, role],
+    [activeOrVisibleFacilities, deliveries, workspace.subcontractorRates, selectedClientId, selectedSubcontractorId, role],
   );
   const scopedFacilities = facilityScope.scopedFacilities;
 

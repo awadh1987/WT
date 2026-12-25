@@ -1179,6 +1179,7 @@ export default function App() {
                         ? Number(f.cost_rate_usd)
                         : undefined,
               isActive: Boolean(f.is_active ?? true),
+              deletedAt: f.deleted_at ? String(f.deleted_at) : null,
             }))
             : cur.facilities,
           subcontractorRates: Array.isArray(subRateRows)

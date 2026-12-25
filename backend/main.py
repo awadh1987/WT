@@ -1216,11 +1216,16 @@ def admin_list_facilities(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
     return svc.list_facilities(
-        tenant_db, include_lta_rates=True, client_id=client_id, contract_id=contract_id
+        tenant_db,
+        include_lta_rates=True,
+        client_id=client_id,
+        contract_id=contract_id,
+        include_deleted=include_deleted,
     )
 
 
@@ -1535,12 +1540,17 @@ def client_facilities(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
     scoped_client_id = _enforce_client_scope(actor, client_id)
     return svc.list_facilities(
-        tenant_db, include_lta_rates=True, client_id=scoped_client_id, contract_id=contract_id
+        tenant_db,
+        include_lta_rates=True,
+        client_id=scoped_client_id,
+        contract_id=contract_id,
+        include_deleted=include_deleted,
     )
 
 
@@ -1701,6 +1711,7 @@ def subcontractor_facilities(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     actor: dict[str, Any] = Depends(require_roles(*SUBCONTRACTOR_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
@@ -1711,6 +1722,7 @@ def subcontractor_facilities(
         subcontractor_id=sub_scope,
         client_id=client_id,
         contract_id=contract_id,
+        include_deleted=include_deleted,
     )
 
 

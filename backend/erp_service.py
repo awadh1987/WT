@@ -1162,9 +1162,15 @@ def list_facilities(
     subcontractor_id: Optional[str] = None,
     client_id: Optional[str] = None,
     contract_id: Optional[str] = None,
+    include_deleted: bool = False,
 ) -> list[dict[str, Any]]:
+    active_flag = "TRUE" if tenant_db.is_sqlalchemy else "1"
     if subcontractor_id is not None:
-        clauses = ["sr.subcontractor_id = :sub_id", "hf.is_active = TRUE"]
+        clauses = ["sr.subcontractor_id = :sub_id"]
+        if not include_deleted:
+            clauses.append(f"hf.is_active = {active_flag}")
+            clauses.append("hf.deleted_at IS NULL")
+            clauses.append("sr.deleted_at IS NULL")
         params: dict[str, Any] = {"sub_id": subcontractor_id}
         if client_id:
             clauses.append("hf.client_id = :client_id")
@@ -1174,14 +1180,13 @@ def list_facilities(
             params["contract_id"] = contract_id
         where_sql = " AND ".join(clauses)
         # Subcontractor only sees assigned facilities with their own agreed rates (never client rates)
-        return tenant_db.fetch_all(
-            f"""
+        sql_sub = f"""
             SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
                    hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
                    hf.destination, hf.category, hf.daily_target_m3, hf.monthly_cap_m3,
                    hf.monthly_liters, hf.duration_months,
                    hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other,
-                   hf.is_active,
+                   hf.is_active, hf.deleted_at,
                    sr.cost_rate_usd, sr.rate_type,
                    sr.water_cost_m3 AS sub_water_cost_m3,
                    sr.asphalt_km_rate AS sub_asphalt_km_rate,
@@ -1191,11 +1196,22 @@ def list_facilities(
             JOIN subcontractor_rates sr ON sr.facility_id = hf.id
             WHERE {where_sql}
             ORDER BY hf.id ASC
-            """,
-            params,
-        )
+        """
+        try:
+            return tenant_db.fetch_all(sql_sub, params)
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+            fb_clauses = [c for c in clauses if "deleted_at" not in c]
+            fb_sql = sql_sub.replace(", hf.deleted_at", "").replace(where_sql, " AND ".join(fb_clauses) or "1=1")
+            return tenant_db.fetch_all(fb_sql, params)
 
     clauses = ["1=1"]
+    if not include_deleted:
+        clauses.append("hf.deleted_at IS NULL")
+        clauses.append(f"hf.is_active = {active_flag}")
     params = {}
     if client_id:
         clauses.append("hf.client_id = :client_id")
@@ -1206,15 +1222,14 @@ def list_facilities(
     where_sql = " AND ".join(clauses)
 
     if include_lta_rates:
-        rows = tenant_db.fetch_all(
-            f"""
+        sql_lta = f"""
             SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
                    hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
                    hf.destination, hf.category, hf.assigned_rate_code,
                    hf.lta_rate_id, hf.daily_target_m3, hf.monthly_cap_m3,
                    hf.monthly_liters, hf.duration_months,
                    hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other,
-                   hf.is_active,
+                   hf.is_active, hf.deleted_at,
                    lr.rate_code,
                    lr.lookup_key AS lta_lookup_key,
                    lr.client_unit_rate_usd,
@@ -1227,9 +1242,17 @@ def list_facilities(
             LEFT JOIN lta_rates lr ON lr.id = hf.lta_rate_id
             WHERE {where_sql}
             ORDER BY hf.id ASC
-            """,
-            params,
-        )
+        """
+        try:
+            rows = tenant_db.fetch_all(sql_lta, params)
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+            fb_clauses = [c for c in clauses if "deleted_at" not in c]
+            fb_sql = sql_lta.replace(", hf.deleted_at", "").replace(where_sql, " AND ".join(fb_clauses) or "1=1")
+            rows = tenant_db.fetch_all(fb_sql, params)
         for row in rows:
             if row.get("lta_water_cost_m3") is not None:
                 row["lta_unit_rate_m3"] = calculate_unit_rate_m3(
@@ -1245,19 +1268,26 @@ def list_facilities(
                 row["lta_unit_rate_m3"] = _round_rate(float(row["client_unit_rate_usd"]))
         return rows
 
-    return tenant_db.fetch_all(
-        f"""
+    sql_plain = f"""
         SELECT hf.id, hf.client_id, hf.contract_id, hf.facility_code,
                hf.name, hf.hub_fo, hf.hub_fo_other, hf.governorate, hf.district,
                hf.destination, hf.category, hf.daily_target_m3, hf.monthly_cap_m3,
                hf.monthly_liters, hf.duration_months,
-               hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other, hf.is_active
+               hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy, hf.road_type_other, hf.is_active, hf.deleted_at
         FROM health_facilities hf
         WHERE {where_sql}
         ORDER BY hf.id ASC
-        """,
-        params,
-    )
+    """
+    try:
+        return tenant_db.fetch_all(sql_plain, params)
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        fb_clauses = [c for c in clauses if "deleted_at" not in c]
+        fb_sql = sql_plain.replace(", hf.deleted_at", "").replace(where_sql, " AND ".join(fb_clauses) or "1=1")
+        return tenant_db.fetch_all(fb_sql, params)
 
 
 CLIENT_FORBIDDEN_FACILITY_FIELDS: frozenset[str] = frozenset(
@@ -1474,10 +1504,21 @@ def delete_facility(tenant_db: DBAdapter, facility_id: int) -> dict[str, Any]:
     )
     if not existing:
         raise ServiceError(404, f"Health facility {facility_id} not found.")
-    tenant_db.execute(
-        "UPDATE health_facilities SET is_active = FALSE WHERE id = :id",
-        {"id": facility_id},
-    )
+    false_val = False if tenant_db.is_sqlalchemy else 0
+    try:
+        tenant_db.execute(
+            "UPDATE health_facilities SET is_active = :act, deleted_at = CURRENT_TIMESTAMP WHERE id = :id",
+            {"act": false_val, "id": facility_id},
+        )
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        tenant_db.execute(
+            "UPDATE health_facilities SET is_active = :act WHERE id = :id",
+            {"act": false_val, "id": facility_id},
+        )
     tenant_db.commit()
     return {"id": facility_id, "deactivated": True}
 
@@ -1666,7 +1707,8 @@ def get_gross_margin_analytics(
     contract_id: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    clauses = ["1=1"]
+    active_flag = "TRUE" if tenant_db.is_sqlalchemy else "1"
+    clauses = ["hf.deleted_at IS NULL", f"hf.is_active = {active_flag}"]
     params: dict[str, Any] = {}
     if client_id:
         clauses.append("hf.client_id = :client_id")
@@ -1679,8 +1721,7 @@ def get_gross_margin_analytics(
         params["subcontractor_id"] = subcontractor_id
     where_sql = " AND ".join(clauses)
 
-    rows = tenant_db.fetch_all(
-        f"""
+    sql_margin = f"""
         SELECT
             hf.id AS facility_id,
             hf.client_id,
@@ -1703,12 +1744,12 @@ def get_gross_margin_analytics(
             sr.asphalt_km_rate AS sub_asphalt,
             sr.non_asphalt_km_rate AS sub_non_asphalt,
             sr.pumpy_km_rate AS sub_pumpy,
-            COALESCE(SUM(CASE WHEN d.status = 'Verified' THEN d.qty_liters ELSE 0 END), 0) AS verified_liters,
-            COALESCE(SUM(CASE WHEN d.status = 'Verified' THEN COALESCE(d.trip_count, 1) ELSE 0 END), 0) AS verified_trips,
-            COALESCE(SUM(COALESCE(d.planned_m3, 0)), 0) AS planned_m3
+            COALESCE(SUM(CASE WHEN d.status = 'Verified' AND d.deleted_at IS NULL THEN d.qty_liters ELSE 0 END), 0) AS verified_liters,
+            COALESCE(SUM(CASE WHEN d.status = 'Verified' AND d.deleted_at IS NULL THEN COALESCE(d.trip_count, 1) ELSE 0 END), 0) AS verified_trips,
+            COALESCE(SUM(CASE WHEN d.deleted_at IS NULL THEN COALESCE(d.planned_m3, 0) ELSE 0 END), 0) AS planned_m3
         FROM health_facilities hf
         LEFT JOIN lta_rates lr ON lr.id = hf.lta_rate_id
-        LEFT JOIN subcontractor_rates sr ON sr.facility_id = hf.id
+        LEFT JOIN subcontractor_rates sr ON sr.facility_id = hf.id AND sr.deleted_at IS NULL
         LEFT JOIN daily_deliveries d ON d.facility_id = hf.id
         WHERE {where_sql}
         GROUP BY hf.id, hf.client_id, hf.contract_id, hf.name, hf.monthly_liters, hf.duration_months,
@@ -1717,9 +1758,23 @@ def get_gross_margin_analytics(
                  sr.subcontractor_id, sr.vendor_code, sr.vendor_name, sr.cost_rate_usd, sr.rate_type,
                  sr.water_cost_m3, sr.asphalt_km_rate, sr.non_asphalt_km_rate, sr.pumpy_km_rate
         ORDER BY hf.id ASC
-        """,
-        params,
-    )
+    """
+    try:
+        rows = tenant_db.fetch_all(sql_margin, params)
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        fb_clauses = [c for c in clauses if "deleted_at" not in c]
+        fb_sql = (
+            sql_margin
+            .replace(" AND d.deleted_at IS NULL", "")
+            .replace(" AND sr.deleted_at IS NULL", "")
+            .replace("CASE WHEN d.deleted_at IS NULL THEN COALESCE(d.planned_m3, 0) ELSE 0 END", "COALESCE(d.planned_m3, 0)")
+            .replace(where_sql, " AND ".join(fb_clauses) or "1=1")
+        )
+        rows = tenant_db.fetch_all(fb_sql, params)
 
     facilities_summary = []
     negative_margin_alerts = []

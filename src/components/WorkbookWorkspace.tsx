@@ -405,12 +405,14 @@ export function WorkbookWorkspace({
     Object.keys(ltaRateDrafts).length + addedLtaRows.length + ltaSoftDeleteIds.length;
   const dirtyCount = countDirtyDraftOperations(draft) + ltaDirtyCount;
 
+  const [deletedFacilitiesOverlay, setDeletedFacilitiesOverlay] = useState<HealthFacility[]>([]);
   const [deletedSubRatesOverlay, setDeletedSubRatesOverlay] = useState<Array<SubcontractorRate & { deletedAt?: string | null }>>([]);
   const [deletedDeliveriesOverlay, setDeletedDeliveriesOverlay] = useState<DailyDelivery[]>([]);
 
   // Fetch soft-deleted rows from PostgreSQL whenever Vendor Admin toggles "Show Deleted"
   useEffect(() => {
     if (!showDeleted || activeRole !== 'vendor_admin') {
+      setDeletedFacilitiesOverlay([]);
       setDeletedSubRatesOverlay([]);
       setDeletedDeliveriesOverlay([]);
       return;
@@ -418,7 +420,11 @@ export function WorkbookWorkspace({
     let cancelled = false;
     (async () => {
       try {
-        const [rRates, rDels] = await Promise.all([
+        const [rFacs, rRates, rDels] = await Promise.all([
+          fetch('/api/admin/facilities?include_deleted=true', {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }).catch(() => null),
           fetch('/api/admin/subcontractor-rates?include_deleted=true', {
             credentials: 'include',
             headers: { Accept: 'application/json' },
@@ -428,6 +434,31 @@ export function WorkbookWorkspace({
             headers: { Accept: 'application/json' },
           }).catch(() => null),
         ]);
+        if (!cancelled && rFacs?.ok) {
+          const fRows = (await rFacs.json()) as Array<Record<string, unknown>>;
+          if (Array.isArray(fRows)) {
+            setDeletedFacilitiesOverlay(
+              fRows
+                .filter((f) => Boolean(f.deleted_at) || f.is_active === false)
+                .map((f) => ({
+                  id: Number(f.id),
+                  clientId: f.client_id ? String(f.client_id) : undefined,
+                  facilityCode: f.facility_code ? String(f.facility_code) : undefined,
+                  name: String(f.name ?? ''),
+                  hubFo: String(f.hub_fo ?? 'Aden FO'),
+                  destination: String(f.destination ?? 'Aden'),
+                  ltaRateId: Number(f.lta_rate_id ?? 1),
+                  monthlyLiters: Number(f.monthly_liters ?? 100000),
+                  durationMonths: Number(f.duration_months ?? 3),
+                  kmAsphalt: Number(f.km_asphalt ?? 0),
+                  kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
+                  kmPumpy: Number(f.km_pumpy ?? 0),
+                  isActive: Boolean(f.is_active ?? false),
+                  deletedAt: f.deleted_at ? String(f.deleted_at) : null,
+                })),
+            );
+          }
+        }
         if (!cancelled && rRates?.ok) {
           const rows = (await rRates.json()) as Array<Record<string, unknown>>;
           if (Array.isArray(rows)) {
@@ -862,9 +893,14 @@ export function WorkbookWorkspace({
   // Scoped facilities with live drafts + staged pendingAdds + pendingSoftDeletes/Restores + Show Deleted
   const scopedFacilities = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const baseList = workspace.facilities
+    const existingFacIds = new Set(workspace.facilities.map((f) => f.id));
+    const mergedFacilities = [
+      ...workspace.facilities,
+      ...(showDeleted ? deletedFacilitiesOverlay.filter((d) => !existingFacIds.has(d.id)) : []),
+    ];
+    const baseList = mergedFacilities
       .filter((f) => {
-        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive);
+        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive && !f.deletedAt);
         if (effectivelyDeleted && !showDeleted) return false;
         if (selectedClientId && selectedClientId !== 'all' && f.clientId && f.clientId !== selectedClientId) {
           return false;
@@ -878,7 +914,7 @@ export function WorkbookWorkspace({
       })
       .map((f) => {
         const merged = draft.facDrafts[f.id] ? { ...f, ...draft.facDrafts[f.id] } : f;
-        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive);
+        const effectivelyDeleted = isEntityDeleted('facility', String(f.id), f.isActive && !f.deletedAt);
         return {
           ...merged,
           rowKey: String(f.id),
@@ -924,7 +960,7 @@ export function WorkbookWorkspace({
       combined.push(item);
     });
     return combined;
-  }, [workspace.facilities, workspace.clients, selectedClientId, draft.facDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, searchQuery]);
+  }, [workspace.facilities, workspace.clients, selectedClientId, draft.facDrafts, draft.pendingAdds, isEntityDeleted, showDeleted, deletedFacilitiesOverlay, searchQuery]);
 
   // Fast map of deliveries keyed by `${facilityId}|${isoDate}` incorporating live cellDrafts & waybillDrafts
   const deliveryMap = useMemo(() => {
