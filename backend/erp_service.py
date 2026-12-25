@@ -2147,6 +2147,13 @@ def update_client_invoice_status(
             409,
             f"Illegal client invoice state transition: '{cur_status}' -> '{new_status}'.",
         )
+    if new_status == "void" and _round_money(existing.get("paid_usd", 0)) > 0:
+        raise ServiceError(
+            409,
+            "Cannot void a client invoice that already has confirmed payments; reverse payments or issue a credit note first.",
+        )
+    if existing.get("period_start"):
+        dc_svc.assert_period_open(tenant_db, _iso_date(existing["period_start"])[:7])
     res_upd = tenant_db.execute(
         "UPDATE client_invoices SET status = :status WHERE id = :id AND status = :cur",
         {"id": invoice_id, "status": new_status, "cur": cur_status},
@@ -2155,7 +2162,14 @@ def update_client_invoice_status(
         tenant_db.rollback()
         raise ServiceError(409, "Client invoice status was modified concurrently.")
     tenant_db.commit()
-    return tenant_db.fetch_one("SELECT * FROM client_invoices WHERE id = :id", {"id": invoice_id}) or {}
+    updated = tenant_db.fetch_one("SELECT * FROM client_invoices WHERE id = :id", {"id": invoice_id}) or {}
+    if new_status == "issued" and updated:
+        import accounting_engine as acct_svc
+
+        acct_svc.post_client_invoice_to_gl(
+            tenant_db, invoice=updated, actor={"sub": "system", "email": "auto-posting@erp"}
+        )
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -2569,7 +2583,14 @@ def review_subcontractor_invoice(
         tenant_db.rollback()
         raise ServiceError(409, "Subcontractor certificate status changed concurrently.")
     tenant_db.commit()
-    return tenant_db.fetch_one("SELECT * FROM subcontractor_invoices WHERE id = :id", {"id": invoice_id}) or {}
+    updated = tenant_db.fetch_one("SELECT * FROM subcontractor_invoices WHERE id = :id", {"id": invoice_id}) or {}
+    if decision == "approved" and updated:
+        import accounting_engine as acct_svc
+
+        acct_svc.post_subcontractor_invoice_to_gl(
+            tenant_db, invoice=updated, actor={"sub": "system", "email": "auto-posting@erp"}
+        )
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -2768,6 +2789,11 @@ def record_invoice_payment(
         _sync_invoice_paid_totals(tenant_db, invoice_type, invoice_id)
     tenant_db.commit()
     created = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
+    if status == "confirmed" and created:
+        import accounting_engine as acct_svc
+
+        inv_full = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": invoice_id}) or {}
+        acct_svc.post_payment_to_gl(tenant_db, payment=created, invoice=inv_full, actor=actor)
     if dup_warning:
         created["duplicate_reference_warning"] = dup_warning
     return created
@@ -2831,7 +2857,15 @@ def confirm_invoice_payment(
         raise ServiceError(409, "Payment was already decided concurrently.")
     _sync_invoice_paid_totals(tenant_db, inv_type, inv_id)
     tenant_db.commit()
-    return tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
+    confirmed = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
+    if decision == "confirmed" and confirmed:
+        import accounting_engine as acct_svc
+
+        inv_full = tenant_db.fetch_one(f"SELECT * FROM {inv_table} WHERE id = :id", {"id": inv_id}) or {}
+        acct_svc.post_payment_to_gl(
+            tenant_db, payment=confirmed, invoice=inv_full, actor={"sub": "system", "email": "auto-posting@erp"}
+        )
+    return confirmed
 
 
 def list_invoice_payments(

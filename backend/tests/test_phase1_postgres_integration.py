@@ -98,6 +98,14 @@ class Phase1PostgresIntegrationTest(unittest.TestCase):
         cls.engine = create_engine(url, pool_size=6, max_overflow=4, future=True)
         cls.SessionLocal = sessionmaker(bind=cls.engine, autoflush=False, autocommit=False, future=True)
 
+        import accounting_engine as acct_svc
+
+        init_db = DBAdapter(cls.SessionLocal())
+        try:
+            acct_svc.ensure_accounting_schema(init_db)
+        finally:
+            init_db.close()
+
     @classmethod
     def tearDownClass(cls) -> None:
         if cls.engine is not None:

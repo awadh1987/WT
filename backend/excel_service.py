@@ -3685,6 +3685,18 @@ def import_multisheet_workbook(
     lta_warnings = _verify_lta_rows_against_db(tenant_db, extracted["lta_rows"])
     derived_warnings: list[str] = []
 
+    # Pre-validate accounting period locks for all incoming daily delivery cells
+    # BEFORE beginning the atomic multi-sheet transaction (prevents partial rollbacks).
+    import data_control_service as dc_svc
+
+    if extracted["matrix_sheet_name"] and extracted["matrix_sheet_name"].strip().lower() in selected_lower:
+        checked_periods: set[str] = set()
+        for cell in extracted["matrix_cells"]:
+            p_str = str(cell.get("delivery_date") or "")[:7]
+            if p_str and p_str not in checked_periods:
+                dc_svc.assert_period_open(tenant_db, p_str)
+                checked_periods.add(p_str)
+
     try:
         # 1. UNICEF LTA Rates (Ref): verify/audit only, NEVER mutate locked LTA rates
         if extracted["lta_sheet_name"]:
@@ -4017,15 +4029,24 @@ def import_multisheet_workbook(
             exec_flags.append(msg_ex)
             derived_warnings.append(msg_ex)
 
-        # Persist active workbook year preference when Year Calendar is present
+        # Persist active workbook year preference when Year Calendar is present (safe on both PG & SQLite)
         if any(k.strip().lower() == "year calendar" for k in sheets.keys()):
-            try:
+            has_year_col = False
+            if tenant_db.is_sqlalchemy:
+                col_chk = tenant_db.fetch_one(
+                    "SELECT 1 AS ok FROM information_schema.columns WHERE table_name = 'tenant_erp_settings' AND column_name = 'active_workbook_year' LIMIT 1"
+                )
+                has_year_col = bool(col_chk)
+            else:
+                tbl_chk = tenant_db.fetch_one("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'tenant_erp_settings'")
+                if tbl_chk:
+                    cols = [r["name"] for r in tenant_db.fetch_all("PRAGMA table_info(tenant_erp_settings)")]
+                    has_year_col = "active_workbook_year" in cols
+            if has_year_col:
                 tenant_db.execute(
                     "UPDATE tenant_erp_settings SET active_workbook_year = :yr WHERE id = 1",
                     {"yr": int(extracted["workbook_year"])},
                 )
-            except Exception:
-                pass
 
         for ro_name in ("Year Calendar", "Periodic Reports", "Executive Dashboard"):
             if any(k.strip().lower() == ro_name.lower() for k in sheets.keys()):

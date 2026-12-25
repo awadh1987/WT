@@ -6,6 +6,7 @@
 import { Suspense, lazy, startTransition, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Building2,
   CalendarDays,
   CalendarRange,
@@ -33,6 +34,7 @@ import {
   UserCircle2,
   X,
 } from 'lucide-react';
+import { AccountingHub } from './components/AccountingHub';
 import { AdminBillingPage, AdminBrandingSettings } from './components/AdminBrandingAndBilling';
 import { BeneficiaryPortal } from './components/BeneficiaryPortal';
 import { BillingGateBanner } from './components/BillingGateBanner';
@@ -203,6 +205,7 @@ type PortalTab =
   | 'settings'
   | 'client-invoices'
   | 'sub-invoices'
+  | 'accounting-gl'
   | 'branding'
   | 'billing'
   | 'forms'
@@ -323,6 +326,13 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     label: 'Payment Certificates',
     group: 'governance',
     icon: FileSpreadsheet,
+    roles: ['vendor_admin'],
+  },
+  {
+    id: 'accounting-gl',
+    label: 'General Ledger & IFRS',
+    group: 'governance',
+    icon: BookOpen,
     roles: ['vendor_admin'],
   },
   {
@@ -4595,6 +4605,10 @@ export default function App() {
               onRecordPayment={handleRecordPayment}
               onDecidePayment={handleDecidePayment}
             />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'accounting-gl' && (
+            <AccountingHub />
           )}
 
           {activeRole === 'vendor_admin' && activeTab === 'branding' && (

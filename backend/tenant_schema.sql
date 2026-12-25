@@ -1026,3 +1026,151 @@ CREATE INDEX IF NOT EXISTS idx_doc_attach_entity ON document_attachments(entity_
 CREATE INDEX IF NOT EXISTS idx_doc_attach_sha ON document_attachments(entity_type, entity_id, sha256_hash);
 CREATE INDEX IF NOT EXISTS idx_doc_attach_status ON document_attachments(verification_status, doc_type);
 CREATE INDEX IF NOT EXISTS idx_doc_audit_doc ON document_access_audit(document_id, created_at DESC);
+
+-- ============================================================================
+-- Enterprise Accounting Core: Chart of Accounts, Double-Entry GL, Tax,
+-- Cash & Bank Reconciliation, IAS 21 FX Revaluation, and Fiscal Years
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS gl_accounts (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    code VARCHAR(32) UNIQUE NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    name_ar VARCHAR(255),
+    account_type VARCHAR(24) NOT NULL
+        CHECK (account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense')),
+    normal_balance VARCHAR(6) NOT NULL
+        CHECK (normal_balance IN ('debit', 'credit')),
+    parent_code VARCHAR(32),
+    is_control BOOLEAN NOT NULL DEFAULT FALSE,
+    is_posting BOOLEAN NOT NULL DEFAULT TRUE,
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    cash_flow_category VARCHAR(24) NOT NULL DEFAULT 'operating'
+        CHECK (cash_flow_category IN ('operating', 'investing', 'financing', 'cash_equivalent', 'none')),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS fiscal_years (
+    year_code VARCHAR(16) PRIMARY KEY,
+    start_date DATE NOT NULL,
+    end_date DATE NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'closed')),
+    closed_by VARCHAR(255),
+    closed_at TIMESTAMPTZ,
+    closing_journal_id UUID,
+    retained_earnings_net_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (end_date >= start_date)
+);
+
+CREATE TABLE IF NOT EXISTS gl_journal_entries (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    entry_no VARCHAR(64) UNIQUE NOT NULL,
+    entry_date DATE NOT NULL,
+    accounting_period VARCHAR(7) NOT NULL,
+    entry_type VARCHAR(32) NOT NULL DEFAULT 'manual',
+    reference_type VARCHAR(48),
+    reference_id VARCHAR(128),
+    description TEXT NOT NULL,
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    fx_rate_to_usd NUMERIC(18,6) NOT NULL DEFAULT 1.000000 CHECK (fx_rate_to_usd > 0),
+    total_debit_usd NUMERIC(16,2) NOT NULL CHECK (total_debit_usd > 0),
+    total_credit_usd NUMERIC(16,2) NOT NULL CHECK (total_credit_usd > 0),
+    status VARCHAR(24) NOT NULL DEFAULT 'posted'
+        CHECK (status IN ('draft', 'posted', 'reversed')),
+    reversed_by_journal_id UUID,
+    reverses_journal_id UUID,
+    created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    posted_by VARCHAR(255),
+    posted_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (total_debit_usd = total_credit_usd)
+);
+
+CREATE TABLE IF NOT EXISTS gl_journal_lines (
+    id BIGSERIAL PRIMARY KEY,
+    journal_id UUID NOT NULL REFERENCES gl_journal_entries(id) ON DELETE RESTRICT,
+    line_no INT NOT NULL,
+    account_code VARCHAR(32) NOT NULL REFERENCES gl_accounts(code) ON DELETE RESTRICT,
+    description TEXT,
+    party_type VARCHAR(32),
+    party_id VARCHAR(128),
+    cost_center VARCHAR(64),
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    debit_orig NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (debit_orig >= 0),
+    credit_orig NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (credit_orig >= 0),
+    debit_usd NUMERIC(16,2) NOT NULL DEFAULT 0 CHECK (debit_usd >= 0),
+    credit_usd NUMERIC(16,2) NOT NULL DEFAULT 0 CHECK (credit_usd >= 0),
+    CHECK ((debit_usd > 0 AND credit_usd = 0) OR (credit_usd > 0 AND debit_usd = 0))
+);
+
+CREATE TABLE IF NOT EXISTS tax_codes (
+    code VARCHAR(32) PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    tax_type VARCHAR(16) NOT NULL
+        CHECK (tax_type IN ('vat', 'wht', 'sales_tax', 'exempt')),
+    rate_pct NUMERIC(6,4) NOT NULL DEFAULT 0 CHECK (rate_pct >= 0 AND rate_pct <= 100),
+    effective_from DATE NOT NULL DEFAULT '2025-01-01',
+    gl_account_code VARCHAR(32) NOT NULL REFERENCES gl_accounts(code) ON DELETE RESTRICT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bank_reconciliations (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    bank_account_id UUID,
+    gl_account_code VARCHAR(32) NOT NULL DEFAULT '1010' REFERENCES gl_accounts(code) ON DELETE RESTRICT,
+    statement_date DATE NOT NULL,
+    statement_ending_balance_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    book_balance_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    unreconciled_difference_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    status VARCHAR(24) NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft', 'finalized')),
+    reconciled_by VARCHAR(255),
+    finalized_at TIMESTAMPTZ,
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bank_statement_lines (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    bank_account_id UUID,
+    gl_account_code VARCHAR(32) NOT NULL DEFAULT '1010',
+    statement_date DATE NOT NULL,
+    value_date DATE,
+    reference_no VARCHAR(150),
+    description TEXT,
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    amount_orig NUMERIC(16,2) NOT NULL DEFAULT 0,
+    amount_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    match_status VARCHAR(24) NOT NULL DEFAULT 'unmatched'
+        CHECK (match_status IN ('unmatched', 'matched', 'reconciled')),
+    matched_payment_id UUID,
+    matched_journal_id UUID,
+    reconciliation_id UUID REFERENCES bank_reconciliations(id) ON DELETE SET NULL,
+    imported_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS fx_revaluation_runs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    period_yyyy_mm VARCHAR(7) NOT NULL,
+    as_of_date DATE NOT NULL,
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    rates_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    total_gain_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    total_loss_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    net_fx_impact_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
+    journal_id UUID REFERENCES gl_journal_entries(id) ON DELETE RESTRICT,
+    created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gl_je_period ON gl_journal_entries(accounting_period, entry_date, status);
+CREATE INDEX IF NOT EXISTS idx_gl_je_ref ON gl_journal_entries(reference_type, reference_id);
+CREATE INDEX IF NOT EXISTS idx_gl_lines_journal ON gl_journal_lines(journal_id);
+CREATE INDEX IF NOT EXISTS idx_gl_lines_acct ON gl_journal_lines(account_code);
+CREATE INDEX IF NOT EXISTS idx_bank_stmt_status ON bank_statement_lines(gl_account_code, match_status, statement_date);

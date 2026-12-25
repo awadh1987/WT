@@ -98,14 +98,13 @@ export const OfflineQueueBanner: React.FC<OfflineQueueBannerProps> = ({ tenantSl
   if (online && totalPending === 0) return null;
 
   const handleRetrySync = () => {
+    // Re-read drafts/queue without silently wiping unsubmitted entries;
+    // users must review and explicitly resubmit or discard each draft.
     setSyncing(true);
-    window.setTimeout(() => {
-      if (online) {
-        saveOfflineQueue(tenantSlug, role, []);
-        setLegacyQueueCount(0);
-      }
-      setSyncing(false);
-    }, 450);
+    setDrafts(listPendingFormDrafts(tenantSlug));
+    setLegacyQueueCount(loadOfflineQueue(tenantSlug, role).length);
+    setExpanded(true);
+    setSyncing(false);
   };
 
   return (

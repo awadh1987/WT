@@ -21,6 +21,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 import comms_chat_webhooks_service as comms_svc
 import data_control_service as dc_svc
+import accounting_engine as acct_svc
 import document_vault_service as doc_svc
 import erp_service as svc
 import excel_service as excel_svc
@@ -520,6 +521,7 @@ def _run_master_migrations_on_startup():
                             dc_svc.ensure_tenant_schema_upgrades(tdb)
                             wb_svc.ensure_workbooks_schema(tdb)
                             doc_svc.ensure_document_vault_schema(tdb)
+                            acct_svc.ensure_accounting_schema(tdb)
                         finally:
                             if tenant_manager._custom_tenant_factory is None:
                                 tdb.close()
@@ -6032,6 +6034,400 @@ def documents_restore(
         actor,
         doc_id=doc_id,
     )
+
+
+# ---------------------------------------------------------------------------
+# Enterprise Accounting Core, Double-Entry GL, Tax, Bank Recon, FX & Statements
+# ---------------------------------------------------------------------------
+
+
+class GLAccountCreatePayload(BaseModel):
+    code: str = Field(..., min_length=2, max_length=32)
+    name: str = Field(..., min_length=2, max_length=255)
+    name_ar: Optional[str] = Field(None, max_length=255)
+    account_type: str = Field(..., min_length=4, max_length=24)
+    normal_balance: Optional[str] = Field(None, max_length=6)
+    parent_code: Optional[str] = Field(None, max_length=32)
+    is_control: bool = False
+    is_posting: bool = True
+    currency: str = Field("USD", max_length=8)
+    cash_flow_category: str = Field("operating", max_length=24)
+
+
+class GLJournalLinePayload(BaseModel):
+    account_code: str = Field(..., min_length=2, max_length=32)
+    description: Optional[str] = Field(None, max_length=500)
+    party_type: Optional[str] = Field(None, max_length=32)
+    party_id: Optional[str] = Field(None, max_length=128)
+    cost_center: Optional[str] = Field(None, max_length=64)
+    currency: str = Field("USD", max_length=8)
+    debit_usd: float = Field(0.0, ge=0.0)
+    credit_usd: float = Field(0.0, ge=0.0)
+    debit_orig: Optional[float] = Field(None, ge=0.0)
+    credit_orig: Optional[float] = Field(None, ge=0.0)
+
+
+class GLJournalCreatePayload(BaseModel):
+    entry_date: str = Field(..., min_length=10, max_length=10)
+    description: str = Field(..., min_length=3, max_length=500)
+    entry_type: str = Field("manual", max_length=32)
+    currency: str = Field("USD", max_length=8)
+    fx_regime: str = Field("STANDARD", max_length=24)
+    fx_rate_to_usd: float = Field(1.0, gt=0.0)
+    lines: list[GLJournalLinePayload] = Field(..., min_length=2)
+
+
+class GLJournalReversePayload(BaseModel):
+    reason: str = Field(..., min_length=5, max_length=500)
+    reversal_date: Optional[str] = Field(None, min_length=10, max_length=10)
+
+
+class TaxCodeCreatePayload(BaseModel):
+    code: str = Field(..., min_length=2, max_length=32)
+    name: str = Field(..., min_length=2, max_length=150)
+    tax_type: str = Field(..., min_length=3, max_length=16)
+    rate_pct: float = Field(0.0, ge=0.0, le=100.0)
+    effective_from: str = Field("2025-01-01", min_length=10, max_length=10)
+    gl_account_code: Optional[str] = Field(None, max_length=32)
+
+
+class BankStatementLineInput(BaseModel):
+    statement_date: str = Field(..., min_length=10, max_length=10)
+    value_date: Optional[str] = Field(None, min_length=10, max_length=10)
+    reference_no: Optional[str] = Field(None, max_length=150)
+    description: str = Field("", max_length=500)
+    currency: str = Field("USD", max_length=8)
+    amount_orig: Optional[float] = None
+    amount_usd: float
+
+
+class BankStatementImportPayload(BaseModel):
+    gl_account_code: str = Field("1010", max_length=32)
+    bank_account_id: Optional[str] = None
+    lines: list[BankStatementLineInput] = Field(..., min_length=1)
+
+
+class BankReconcileFinalizePayload(BaseModel):
+    gl_account_code: str = Field("1010", max_length=32)
+    bank_account_id: Optional[str] = None
+    statement_date: str = Field(..., min_length=10, max_length=10)
+    statement_ending_balance_usd: float
+    notes: Optional[str] = Field(None, max_length=500)
+
+
+class FxRevaluationPayload(BaseModel):
+    as_of_date: str = Field(..., min_length=10, max_length=10)
+    fx_regime: str = Field("STANDARD", max_length=24)
+    closing_rates_override: Optional[dict[str, float]] = None
+
+
+class FiscalYearClosePayload(BaseModel):
+    reason: str = Field("Year-end P&L close to Retained Earnings", min_length=5, max_length=500)
+
+
+@app.get("/api/accounting/coa")
+def accounting_list_coa(
+    request: Request,
+    active_only: bool = Query(True),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"accounts": acct_svc.list_coa(tenant_db, active_only=active_only)}
+
+
+@app.post("/api/accounting/coa", status_code=201)
+def accounting_create_account(
+    payload: GLAccountCreatePayload,
+    request: Request,
+    response: Response,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/coa",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.create_gl_account(tenant_db, body),
+    )
+
+
+@app.get("/api/accounting/journals")
+def accounting_list_journals(
+    request: Request,
+    period: Optional[str] = Query(None),
+    entry_type: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"journals": acct_svc.list_journal_entries(tenant_db, period=period, entry_type=entry_type, limit=limit)}
+
+
+@app.post("/api/accounting/journals", status_code=201)
+def accounting_post_journal(
+    payload: GLJournalCreatePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/journals",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.post_journal_entry(
+            tenant_db,
+            actor=actor,
+            entry_date=body["entry_date"],
+            description=body["description"],
+            lines=body["lines"],
+            entry_type=body["entry_type"],
+            currency=body["currency"],
+            fx_regime=body["fx_regime"],
+            fx_rate_to_usd=body["fx_rate_to_usd"],
+        ),
+    )
+
+
+@app.post("/api/accounting/journals/{journal_id}/reverse", status_code=201)
+def accounting_reverse_journal(
+    journal_id: str,
+    payload: GLJournalReversePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/accounting/journals/{journal_id}/reverse",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.reverse_journal_entry(
+            tenant_db,
+            journal_id=journal_id,
+            actor=actor,
+            reason=body["reason"],
+            reversal_date=body.get("reversal_date"),
+        ),
+    )
+
+
+@app.get("/api/accounting/trial-balance")
+def accounting_trial_balance(
+    request: Request,
+    as_of_date: Optional[str] = Query(None),
+    period_start: Optional[str] = Query(None),
+    period_end: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_trial_balance(
+        tenant_db, as_of_date=as_of_date, period_start=period_start, period_end=period_end
+    )
+
+
+@app.get("/api/accounting/statements/income")
+def accounting_income_statement(
+    request: Request,
+    period_start: str = Query("2026-01-01"),
+    period_end: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_income_statement_ias1(tenant_db, period_start=period_start, period_end=period_end)
+
+
+@app.get("/api/accounting/statements/balance-sheet")
+def accounting_balance_sheet(
+    request: Request,
+    as_of_date: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_balance_sheet_ias1(tenant_db, as_of_date=as_of_date)
+
+
+@app.get("/api/accounting/statements/cash-flow")
+def accounting_cash_flow(
+    request: Request,
+    period_start: str = Query("2026-01-01"),
+    period_end: str = Query("2026-12-31"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_cash_flow_statement_ias7(tenant_db, period_start=period_start, period_end=period_end)
+
+
+@app.get("/api/accounting/aging")
+def accounting_ar_ap_aging(
+    request: Request,
+    as_of_date: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_ar_ap_aging_report(tenant_db, as_of_date=as_of_date)
+
+
+@app.get("/api/accounting/tax/codes")
+def accounting_list_tax_codes(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"tax_codes": acct_svc.list_tax_codes(tenant_db)}
+
+
+@app.post("/api/accounting/tax/codes", status_code=201)
+def accounting_create_tax_code(
+    payload: TaxCodeCreatePayload,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.create_tax_code(tenant_db, payload.model_dump())
+
+
+@app.get("/api/accounting/tax/summary")
+def accounting_tax_summary(
+    request: Request,
+    period_start: Optional[str] = Query(None),
+    period_end: Optional[str] = Query(None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.get_tax_summary_report(tenant_db, period_start=period_start, period_end=period_end)
+
+
+@app.get("/api/accounting/bank-reconciliation")
+def accounting_list_bank_reconciliation(
+    request: Request,
+    gl_account_code: str = Query("1010"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.list_bank_reconciliations(tenant_db, gl_account_code=gl_account_code)
+
+
+@app.post("/api/accounting/bank-reconciliation/import", status_code=201)
+def accounting_import_bank_statement(
+    payload: BankStatementImportPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return acct_svc.import_bank_statement_lines(
+        tenant_db,
+        actor=actor,
+        lines=body["lines"],
+        gl_account_code=body["gl_account_code"],
+        bank_account_id=body.get("bank_account_id"),
+    )
+
+
+@app.post("/api/accounting/bank-reconciliation/auto-match")
+def accounting_auto_match_bank(
+    request: Request,
+    gl_account_code: str = Query("1010"),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return acct_svc.auto_match_bank_statement_lines(tenant_db, gl_account_code=gl_account_code)
+
+
+@app.post("/api/accounting/bank-reconciliation/finalize", status_code=201)
+def accounting_finalize_bank_reconciliation(
+    payload: BankReconcileFinalizePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return acct_svc.finalize_bank_reconciliation(
+        tenant_db,
+        actor=actor,
+        statement_date=body["statement_date"],
+        statement_ending_balance_usd=body["statement_ending_balance_usd"],
+        gl_account_code=body["gl_account_code"],
+        bank_account_id=body.get("bank_account_id"),
+        notes=body.get("notes"),
+    )
+
+
+@app.post("/api/accounting/fx/revalue", status_code=201)
+def accounting_fx_revalue(
+    payload: FxRevaluationPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/accounting/fx/revalue",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.run_ias21_fx_revaluation(
+            tenant_db,
+            master_db,
+            actor=actor,
+            as_of_date=body["as_of_date"],
+            fx_regime=body["fx_regime"],
+            closing_rates_override=body.get("closing_rates_override"),
+        ),
+    )
+
+
+@app.post("/api/accounting/fiscal-years/{year_code}/close", status_code=201)
+def accounting_close_fiscal_year(
+    year_code: str,
+    payload: FiscalYearClosePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/accounting/fiscal-years/{year_code}/close",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: acct_svc.close_fiscal_year(
+            tenant_db,
+            year_code=year_code,
+            actor=actor,
+            reason=body["reason"],
+        ),
+    )
+
 
 
 
