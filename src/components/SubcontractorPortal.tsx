@@ -335,11 +335,10 @@ export function SubcontractorPortal({
       {feedback && (
         <div
           role="status"
-          className={`rounded-lg border px-4 py-3 text-xs flex items-start gap-2 ${
-            feedback.kind === 'ok'
-              ? 'border-emerald-800/70 bg-emerald-950/40 text-emerald-200'
-              : 'border-red-800/70 bg-red-950/40 text-red-200'
-          }`}
+          className={`rounded-lg border px-4 py-3 text-xs flex items-start gap-2 ${feedback.kind === 'ok'
+            ? 'border-emerald-800/70 bg-emerald-950/40 text-emerald-200'
+            : 'border-red-800/70 bg-red-950/40 text-red-200'
+            }`}
         >
           {feedback.kind === 'ok' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -592,11 +591,10 @@ export function SubcontractorPortal({
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <span
-                        className={`px-2 py-0.5 text-[10px] rounded border uppercase ${
-                          t.quarterlyF01Status === 'pass'
-                            ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
-                            : 'bg-red-950/60 text-red-300 border-red-800/70'
-                        }`}
+                        className={`px-2 py-0.5 text-[10px] rounded border uppercase ${t.quarterlyF01Status === 'pass'
+                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/70'
+                          : 'bg-red-950/60 text-red-300 border-red-800/70'
+                          }`}
                       >
                         {t.quarterlyF01Status}
                       </span>
@@ -646,9 +644,8 @@ export function SubcontractorPortal({
                         setActiveTripId(job.id);
                         setVolumeLoadedL(String(job.volumeLoadedL ?? 15000));
                       }}
-                      className={`cursor-pointer hover:bg-slate-800/40 ${
-                        selectedJob?.id === job.id ? 'bg-sky-950/20' : ''
-                      }`}
+                      className={`cursor-pointer hover:bg-slate-800/40 ${selectedJob?.id === job.id ? 'bg-sky-950/20' : ''
+                        }`}
                     >
                       <td className="py-2.5 px-4 font-mono text-slate-100 whitespace-nowrap">
                         {job.subJobRef ?? job.id}
