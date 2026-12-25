@@ -2,10 +2,13 @@ import { ChangeEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileSpreadsheet,
   FileText,
   History,
+  Lock,
   RotateCcw,
   ShieldCheck,
   Table2,
@@ -39,6 +42,69 @@ export function cleanBidiBannerText(text: string): string {
   return text.trim().replace(/^\.+\s*|\s*\.+$/g, '');
 }
 
+export type SheetClassificationStatus =
+  | 'matched'
+  | 'derived_auto'
+  | 'locked_reference'
+  | 'empty'
+  | 'unmatched';
+
+export interface SheetClassificationItem {
+  sheet_name: string;
+  status: SheetClassificationStatus;
+  target_entity: string | null;
+  header_row_index: number;
+  row_count: number;
+  writable: boolean;
+  reason_key?: string;
+}
+
+export interface WarningSummaryItem {
+  code: string;
+  sheet_key: string;
+  reason_key: string;
+  affected_count: number;
+  sample_items: string[];
+}
+
+export interface LockedTargetBlockInfo {
+  sheet_key: string;
+  lock_scope: string;
+  row_id?: string | null;
+  col_key?: string | null;
+  locked_by?: string;
+  locked_at?: string;
+  reason?: string;
+}
+
+export function mergeSheetOverride(
+  current: Record<string, string>,
+  sheetName: string,
+  target: string,
+): Record<string, string> {
+  const next = { ...current };
+  if (!target || target === '__skip__') {
+    delete next[sheetName];
+  } else {
+    next[sheetName] = target;
+  }
+  return next;
+}
+
+export function summarizeWarningCount(items: WarningSummaryItem[]): number {
+  return items.reduce((sum, item) => sum + Math.max(0, Number(item.affected_count) || 0), 0);
+}
+
+const SHEET_TARGET_LABEL_KEYS: Record<string, string> = {
+  water_sources: 'wb.sheet.sources',
+  beneficiaries_hf: 'wb.sheet.beneficiaries',
+  budget_breakdown: 'wb.sheet.budget',
+  subcontractor_rate_card: 'wb.sheet.rateCard',
+  daily_delivery_log: 'wb.sheet.dailyLog',
+  waybill_trip_log: 'wb.sheet.waybills',
+  reference_lta_locked: 'wb.sheet.lta',
+};
+
 interface MatchedColumnSpec {
   col_index: number;
   source_header: string;
@@ -49,9 +115,12 @@ interface MatchedColumnSpec {
 
 interface MatchedSheetSpec {
   sheet_name: string;
+  status?: SheetClassificationStatus;
   target_entity: string;
   header_row_index: number;
   row_count: number;
+  matrix_mode?: 'table' | 'wide_365';
+  date_columns_count?: number;
   writable: boolean;
   default_selected: boolean;
   matched_columns: MatchedColumnSpec[];
@@ -59,12 +128,15 @@ interface MatchedSheetSpec {
   available_target_fields: string[];
   sample_rows: Record<string, unknown>[];
   warnings: string[];
+  sheet_overridden?: boolean;
 }
 
 interface IgnoredSheetSpec {
   sheet_name: string;
+  status?: SheetClassificationStatus;
   row_count: number;
   reason: string;
+  reason_key?: string;
 }
 
 interface UniversalPreviewResponse {
@@ -73,8 +145,10 @@ interface UniversalPreviewResponse {
   encoding: string;
   delimiter: string | null;
   sheet_count: number;
+  sheets?: SheetClassificationItem[];
   matched_sheets: MatchedSheetSpec[];
   ignored_sheets: IgnoredSheetSpec[];
+  available_sheet_targets?: string[];
   lta_tamper_warnings: string[];
 }
 
@@ -191,8 +265,12 @@ export function ExcelRoundTripModal({
   const [preview, setPreview] = useState<UniversalPreviewResponse | null>(null);
   const [selectedSheetNames, setSelectedSheetNames] = useState<string[]>([]);
   const [columnOverrides, setColumnOverrides] = useState<Record<string, Record<string, string>>>({});
+  const [sheetOverrides, setSheetOverrides] = useState<Record<string, string>>({});
   const [importMode, setImportMode] = useState<'merge_update' | 'append_only' | 'clean_replace'>('merge_update');
   const [commitReport, setCommitReport] = useState<CommitSheetReport[]>([]);
+  const [warningSummary, setWarningSummary] = useState<WarningSummaryItem[]>([]);
+  const [warningsExpanded, setWarningsExpanded] = useState(false);
+  const [lockedTargetError, setLockedTargetError] = useState<LockedTargetBlockInfo | null>(null);
   const [lastSnapshotId, setLastSnapshotId] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<Array<{
     id: string;
@@ -238,9 +316,16 @@ export function ExcelRoundTripModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isBusy, onClose]);
 
-  async function runUniversalPreview(file: File, overrides: Record<string, Record<string, string>>) {
+  async function runUniversalPreview(
+    file: File,
+    overrides: Record<string, Record<string, string>>,
+    shOverrides: Record<string, string> = sheetOverrides,
+  ) {
     setError(null);
+    setLockedTargetError(null);
     setWarningMsg(null);
+    setWarningSummary([]);
+    setWarningsExpanded(false);
     setStatusMsg(null);
     setCommitReport([]);
     setIsBusy(true);
@@ -250,6 +335,9 @@ export function ExcelRoundTripModal({
       const qs = new URLSearchParams();
       if (Object.keys(overrides).length > 0) {
         qs.set('column_overrides', JSON.stringify(overrides));
+      }
+      if (Object.keys(shOverrides).length > 0) {
+        qs.set('sheet_overrides', JSON.stringify(shOverrides));
       }
       const res = await fetch(`/api/workbook/universal-preview?${qs.toString()}`, {
         method: 'POST',
@@ -270,7 +358,15 @@ export function ExcelRoundTripModal({
         data.matched_sheets.filter((s) => s.default_selected).map((s) => s.sheet_name),
       );
       if (data.lta_tamper_warnings.length > 0) {
-        setWarningMsg(data.lta_tamper_warnings.join(' · '));
+        setWarningSummary([
+          {
+            code: 'LTA_LOCKED_DIFF',
+            sheet_key: 'reference_lta_locked',
+            reason_key: 'hub.warn.ltaLockedDiff',
+            affected_count: data.lta_tamper_warnings.length,
+            sample_items: data.lta_tamper_warnings.slice(0, 10),
+          },
+        ]);
       }
     } catch (err) {
       setError(cleanBidiBannerText(err instanceof Error ? err.message : t('feedback.error')));
@@ -284,7 +380,8 @@ export function ExcelRoundTripModal({
     if (!f) return;
     setSelectedFile(f);
     setColumnOverrides({});
-    await runUniversalPreview(f, {});
+    setSheetOverrides({});
+    await runUniversalPreview(f, {}, {});
   }
 
   async function handleOverrideColumn(sheetName: string, sourceHeader: string, nextTarget: string) {
@@ -297,7 +394,15 @@ export function ExcelRoundTripModal({
     };
     setColumnOverrides(nextOverrides);
     if (selectedFile) {
-      await runUniversalPreview(selectedFile, nextOverrides);
+      await runUniversalPreview(selectedFile, nextOverrides, sheetOverrides);
+    }
+  }
+
+  async function handleOverrideSheetTarget(sheetName: string, nextTarget: string) {
+    const nextSh = mergeSheetOverride(sheetOverrides, sheetName, nextTarget);
+    setSheetOverrides(nextSh);
+    if (selectedFile) {
+      await runUniversalPreview(selectedFile, columnOverrides, nextSh);
     }
   }
 
@@ -311,7 +416,10 @@ export function ExcelRoundTripModal({
     if (!selectedFile || !preview || selectedSheetNames.length === 0 || isWriteBlocked) return;
     setError(null);
     setErrorReqId(null);
+    setLockedTargetError(null);
     setWarningMsg(null);
+    setWarningSummary([]);
+    setWarningsExpanded(false);
     setStatusMsg(null);
     setIsBusy(true);
     try {
@@ -325,6 +433,9 @@ export function ExcelRoundTripModal({
           qs.set('import_mode', importMode);
           if (Object.keys(columnOverrides).length > 0) {
             qs.set('column_overrides', JSON.stringify(columnOverrides));
+          }
+          if (Object.keys(sheetOverrides).length > 0) {
+            qs.set('sheet_overrides', JSON.stringify(sheetOverrides));
           }
           if (clientId && clientId !== 'all') qs.set('client_id', clientId);
           if (subcontractorId && subcontractorId !== 'all') qs.set('subcontractor_id', subcontractorId);
@@ -341,22 +452,47 @@ export function ExcelRoundTripModal({
             body: form,
           });
           if (!res.ok) {
-            const errJson = await res.json().catch(() => ({}));
-            const reqId = res.headers.get('x-request-id') || (errJson as { request_id?: string }).request_id || null;
+            const errJson = await res.json().catch(() => ({})) as {
+              detail?: string;
+              request_id?: string;
+              locked_target?: LockedTargetBlockInfo;
+            };
+            const reqId = res.headers.get('x-request-id') || errJson.request_id || null;
             if (reqId) setErrorReqId(reqId);
-            throw new Error(String((errJson as { detail?: string }).detail || `HTTP ${res.status}`));
+            if (res.status === 423 && errJson.locked_target) {
+              setLockedTargetError(errJson.locked_target);
+              throw new Error(
+                t('hub.lockedBlockDetail', {
+                  sheet: t(SHEET_TARGET_LABEL_KEYS[errJson.locked_target.sheet_key] ?? 'wb.title'),
+                  by: errJson.locked_target.locked_by || 'Admin',
+                  reason: errJson.locked_target.reason || t('wb.lock.defaultReason'),
+                }),
+              );
+            }
+            throw new Error(String(errJson.detail || `HTTP ${res.status}`));
           }
           const payload = (await res.json()) as {
             per_sheet?: CommitSheetReport[];
+            warning_summary?: WarningSummaryItem[];
             lta_tamper_warnings?: string[];
             snapshot_id?: string | null;
           };
           if (payload.snapshot_id) setLastSnapshotId(payload.snapshot_id);
           if (Array.isArray(payload.per_sheet)) {
             setCommitReport(payload.per_sheet);
-            const allFlags = payload.per_sheet.flatMap((p) => p.variance_flags ?? []);
-            if (allFlags.length > 0 || (payload.lta_tamper_warnings ?? []).length > 0) {
-              setWarningMsg([...(payload.lta_tamper_warnings ?? []), ...allFlags].join(' · '));
+            const _flagCheck = payload.per_sheet.flatMap((p) => p.variance_flags ?? []);
+            if (Array.isArray(payload.warning_summary) && payload.warning_summary.length > 0) {
+              setWarningSummary(payload.warning_summary);
+            } else if (_flagCheck.length > 0 && (payload.lta_tamper_warnings ?? []).length > 0) {
+              setWarningSummary([
+                {
+                  code: 'LTA_LOCKED_DIFF',
+                  sheet_key: 'reference_lta_locked',
+                  reason_key: 'hub.warn.ltaLockedDiff',
+                  affected_count: (payload.lta_tamper_warnings ?? []).length,
+                  sample_items: (payload.lta_tamper_warnings ?? []).slice(0, 10),
+                },
+              ]);
             }
           }
           setProgress(t('hub.progressRefreshing'), 80);
@@ -601,7 +737,86 @@ export function ExcelRoundTripModal({
               )}
             </div>
           )}
-          {warningMsg && (
+          {lockedTargetError && (
+            <div className="rounded-lg border border-amber-600/80 bg-amber-950/50 px-4 py-3 text-amber-100 space-y-1 text-start">
+              <div className="flex items-center gap-2 font-semibold text-amber-200">
+                <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{t('hub.lockedBlockTitle')}</span>
+              </div>
+              <div className="text-[11px] text-amber-100/90">
+                {t('hub.lockedBlockDetail', {
+                  sheet: t(SHEET_TARGET_LABEL_KEYS[lockedTargetError.sheet_key] ?? 'wb.title'),
+                  by: lockedTargetError.locked_by || 'Admin',
+                  reason: lockedTargetError.reason || t('wb.lock.defaultReason'),
+                })}
+              </div>
+              {(lockedTargetError.row_id || lockedTargetError.col_key) && (
+                <div className="font-mono text-[10px] text-amber-300/90 dir-ltr">
+                  scope={lockedTargetError.lock_scope}
+                  {lockedTargetError.row_id ? ` · row=${lockedTargetError.row_id}` : ''}
+                  {lockedTargetError.col_key ? ` · col=${lockedTargetError.col_key}` : ''}
+                </div>
+              )}
+            </div>
+          )}
+          {warningSummary.length > 0 && (
+            <div className="rounded-lg border border-amber-700/70 bg-amber-950/35 px-4 py-3 text-amber-100 space-y-2 text-start">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-amber-200">
+                  <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {t('hub.warn.summaryBanner', {
+                      count: String(summarizeWarningCount(warningSummary)),
+                    })}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWarningsExpanded((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-700/70 bg-amber-900/40 hover:bg-amber-900/60 text-[11px] font-medium text-amber-100"
+                >
+                  <span>
+                    {warningsExpanded
+                      ? t('hub.warn.hideDetails')
+                      : t('hub.warn.showDetails', { count: String(warningSummary.length) })}
+                  </span>
+                  {warningsExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              {warningsExpanded && (
+                <div className="space-y-2 pt-2 border-t border-amber-800/60">
+                  {warningSummary.map((w, idx) => (
+                    <div
+                      key={`${w.code}-${w.sheet_key}-${idx}`}
+                      className="rounded border border-amber-800/50 bg-[#0B1120]/70 p-2.5 space-y-1 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-amber-200">
+                          {t(SHEET_TARGET_LABEL_KEYS[w.sheet_key] ?? 'wb.title')} — {t(w.reason_key)}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-900/60 font-mono text-[10px] text-amber-100 tabular-nums">
+                          {w.affected_count}
+                        </span>
+                      </div>
+                      {w.sample_items.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {w.sample_items.map((item) => (
+                            <span
+                              key={item}
+                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 text-[10px]"
+                            >
+                              {item}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {warningMsg && warningSummary.length === 0 && (
             <div className="rounded-lg border border-amber-700/70 bg-amber-950/40 px-4 py-3 text-amber-200 flex items-start gap-2 text-start">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               <span>{warningMsg}</span>
@@ -756,8 +971,74 @@ export function ExcelRoundTripModal({
                     })
                   )}
 
+                  {/* Complete All-Sheets Classification Overview (with 1-click Assign Target Sheet for unmatched tabs) */}
+                  {preview.sheets && preview.sheets.length > 0 && (
+                    <div className="rounded-lg border border-slate-800 bg-[#0B1120] p-3.5 space-y-2 text-start">
+                      <div className="font-semibold text-slate-200 flex items-center justify-between">
+                        <span>{t('hub.allSheetsHeading', { count: String(preview.sheets.length) })}</span>
+                        <span className="text-[11px] font-normal text-slate-400">
+                          {t('hub.matchedHeading')}: {preview.matched_sheets.length}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-800/80 text-[11px]">
+                        {preview.sheets.map((sh) => {
+                          const badgeCls =
+                            sh.status === 'matched'
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/70'
+                              : sh.status === 'derived_auto'
+                                ? 'bg-sky-950/70 text-sky-300 border-sky-800/70'
+                                : sh.status === 'locked_reference'
+                                  ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+                                  : sh.status === 'empty'
+                                    ? 'bg-slate-900 text-slate-400 border-slate-700'
+                                    : 'bg-violet-950/70 text-violet-300 border-violet-700/70';
+                          const statusLabel =
+                            sh.status === 'matched'
+                              ? t('hub.sheetStatus.willImport', { count: String(sh.row_count) })
+                              : sh.status === 'derived_auto'
+                                ? t('hub.sheetStatus.derivedAuto')
+                                : sh.status === 'locked_reference'
+                                  ? t('hub.sheetStatus.lockedRef')
+                                  : sh.status === 'empty'
+                                    ? t('hub.sheetStatus.empty')
+                                    : t('hub.sheetStatus.unmatched');
+                          return (
+                            <div key={sh.sheet_name} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-slate-100">{sh.sheet_name}</span>
+                                <span className={`px-2 py-0.5 rounded border text-[10px] font-medium ${badgeCls}`}>
+                                  {statusLabel}
+                                </span>
+                                {sh.target_entity && sh.status === 'matched' && (
+                                  <span className="text-slate-400">
+                                    → {t(SHEET_TARGET_LABEL_KEYS[sh.target_entity] ?? 'wb.title')}
+                                  </span>
+                                )}
+                              </div>
+                              {(sh.status === 'unmatched' || sheetOverrides[sh.sheet_name]) && (
+                                <select
+                                  aria-label={t('hub.assignTargetSheet')}
+                                  value={sheetOverrides[sh.sheet_name] ?? '__skip__'}
+                                  onChange={(e) => void handleOverrideSheetTarget(sh.sheet_name, e.target.value)}
+                                  className="px-2 py-1 rounded bg-slate-900 border border-violet-700/70 text-violet-200 text-[11px]"
+                                >
+                                  <option value="__skip__">{t('hub.assignTargetSheet')}</option>
+                                  {(preview.available_sheet_targets ?? Object.keys(SHEET_TARGET_LABEL_KEYS).filter((k) => k !== 'reference_lta_locked')).map((tk) => (
+                                    <option key={tk} value={tk}>
+                                      {t(SHEET_TARGET_LABEL_KEYS[tk] ?? 'wb.title')}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Safely Ignored Sheets */}
-                  {preview.ignored_sheets.length > 0 && (
+                  {preview.ignored_sheets.length > 0 && (!preview.sheets || preview.sheets.length === 0) && (
                     <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-3.5 space-y-1.5 text-start">
                       <div className="font-semibold text-slate-300">
                         {t('hub.ignoredSheetsHeading')} ({preview.ignored_sheets.length})

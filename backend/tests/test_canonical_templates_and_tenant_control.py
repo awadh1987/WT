@@ -1643,6 +1643,185 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         )
         self.assertEqual(r_imp_ok.status_code, 200, r_imp_ok.text)
 
+    def test_15_ten_sheet_deep_header_import_sheet_override_0l_pending_clean_and_warning_summary(self):
+        import io
+        import json
+        import openpyxl
+
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-10S", "client_name": "TenSheet Org"}
+        ).json()["client_id"]
+        sub_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-10S", "vendor_name": "TenSheet Fleet"}
+        ).json()["subcontractor_id"]
+
+        # Build a realistic 10-sheet .xlsx: 6 editable sheets (with deep banners & 2-row merged headers + wide 365-day matrix)
+        # + 3 derived sheets + 1 locked UNICEF LTA reference sheet!
+        wb = openpyxl.Workbook()
+
+        # 1. Derived: Executive Dashboard
+        ws_exec = wb.active
+        ws_exec.title = "Executive Dashboard"
+        ws_exec.append(["EXECUTIVE DASHBOARD SUMMARY"])
+        ws_exec.append(["Contracted Budget", 12000])
+
+        # 2. Editable #1: Water Sources (header deep at row 13 after banner rows!)
+        ws_src = wb.create_sheet("Water Sources")
+        for i in range(12):
+            ws_src.append([f"Letterhead / Banner Line {i + 1}"])
+        ws_src.append(["Code", "Water Source Name", "Governorate", "Permit No", "Daily Capacity (m3)", "Cost (USD/m3)", "Approval Status"])
+        ws_src.append(["WS-10S-1", "Al-Buraika Borehole", "Aden", "PRM-101", 400, 0.70, "approved"])
+
+        # 3. Editable #2: Beneficiaries & HFs (header at row 8)
+        ws_ben = wb.create_sheet("Beneficiaries & HFs")
+        for i in range(7):
+            ws_ben.append([f"Banner {i + 1}"])
+        ws_ben.append(["HF Code", "Health Facility", "Governorate", "Hub / Destination", "Monthly Liters", "Months"])
+        ws_ben.append(["HF-10S-1", "Al-Mansoura Central Clinic", "Aden", "Aden FO | Aden", 150000, 3])
+
+        # 4. Editable #3: Budget Breakdown (2-row merged grouped header at rows 6 & 7!)
+        ws_bud = wb.create_sheet("Budget Breakdown")
+        for i in range(5):
+            ws_bud.append([f"Title Banner {i + 1}"])
+        ws_bud.append(["#", "Health Facility", "Hub / Destination", "Monthly Quantity", "", "Duration", "Asphalt Road", "Non Asphalt Road", "Pumpy Road"])
+        ws_bud.append(["", "", "", "Liter / Mo", "m3 / Mo", "Months", "KM Asphalt", "KM Non Asphalt", "KM Pumpy"])
+        ws_bud.append([1, "Al-Mansoura Central Clinic", "Aden FO | Aden", 150000, 150, 3, 12, 0, 0])
+
+        # 5. Editable #4: Subcontractor Rate Card (2-row grouped header at rows 6 & 7!)
+        ws_rc = wb.create_sheet("Subcontractor Rate Card")
+        for i in range(5):
+            ws_rc.append([f"Contractor Rate Banner {i + 1}"])
+        ws_rc.append(["#", "Health Facility", "Governorate / Area", "Contracted Volume", "Duration", "Agreed Rates", "", "", "", "Road Distance"])
+        ws_rc.append(["", "", "", "Liters / Mo", "Months", "Water Cost (USD/m3)", "Asphalt (USD/KM)", "Non Asp. (USD/KM)", "Pumpy (USD/KM)", "KM Asphalt"])
+        ws_rc.append([1, "Al-Mansoura Central Clinic", "Aden", 150000, 3, 1.0, 0.55, 0.65, 0.80, 12])
+
+        # 6. Editable #5: Daily Delivery Log (Wide 365-Day Date Matrix!)
+        ws_dl = wb.create_sheet("Daily Delivery Log")
+        ws_dl.append(["DAILY WATER TRUCKING DELIVERY LOG — 365-DAY MATRIX"])
+        ws_dl.append(["YEAR:", 2026])
+        ws_dl.append(["#", "Health Facility", "Hub / Dest", "1-Aug", "2-Aug", "3-Aug"])
+        ws_dl.append(["", "", "", "Sat", "Sun", "Mon"])
+        ws_dl.append([1, "Al-Mansoura Central Clinic", "Aden FO | Aden", 20000, 0, 15000])
+
+        # 7. Editable #6: Waybill & Trip Log (header at row 12!)
+        ws_wb = wb.create_sheet("Waybill & Trip Log")
+        for i in range(11):
+            ws_wb.append([f"Waybill Banner {i + 1}"])
+        ws_wb.append(["Date", "Waybill No", "Health Facility", "Truck Plate", "Driver", "Quantity (L)", "FRC (mg/L)", "Tanker Clean"])
+        ws_wb.append(["2026-08-05", "WB-10S-001", "Al-Mansoura Central Clinic", "ADN-777", "Tariq", 18000, 0.35, "YES"])
+
+        # 8-9. Derived: Periodic Reports & Year Calendar
+        ws_pr = wb.create_sheet("Periodic Reports")
+        ws_pr.append(["MONTHLY ROLLUP"])
+        ws_cal = wb.create_sheet("Year Calendar")
+        ws_cal.append(["YEAR CALENDAR 2026"])
+
+        # 10. Locked Reference: UNICEF LTA Rates (Ref)
+        ws_lta = wb.create_sheet("UNICEF LTA Rates (Ref)")
+        ws_lta.append(["Hub / FO", "#", "Destination", "Cost of water", "1 KM Asphalt"])
+        ws_lta.append(["Aden FO", 4, "Aden", 1.0, 0.70])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        xlsx_bytes = buf.getvalue()
+
+        # 1. Dry-run preview must detect ALL 6 editable sheets and classify all 10 tabs cleanly!
+        r_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self.admin_headers,
+            files={"file": ("full_10_sheets.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev.status_code, 200, r_prev.text)
+        prev = r_prev.json()
+        self.assertEqual(prev["sheet_count"], 10)
+        self.assertEqual(len(prev["matched_sheets"]), 6, [m["sheet_name"] for m in prev["matched_sheets"]])
+        by_name = {s["sheet_name"]: s["status"] for s in prev["sheets"]}
+        self.assertEqual(by_name["Executive Dashboard"], "derived_auto")
+        self.assertEqual(by_name["Periodic Reports"], "derived_auto")
+        self.assertEqual(by_name["Year Calendar"], "derived_auto")
+        self.assertEqual(by_name["UNICEF LTA Rates (Ref)"], "locked_reference")
+        for editable_name in (
+            "Water Sources", "Beneficiaries & HFs", "Budget Breakdown",
+            "Subcontractor Rate Card", "Daily Delivery Log", "Waybill & Trip Log",
+        ):
+            self.assertEqual(by_name[editable_name], "matched", f"Expected {editable_name} matched")
+
+        # 2. Atomic 6-sheet import in strict dependency order (water_sources -> beneficiaries -> budget -> rate_card -> daily -> waybill)
+        r_imp = self.client.post(
+            f"/api/workbook/universal-import?import_mode=merge_update&client_id={c1_id}&subcontractor_id={sub_id}",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-10sheet-imp"},
+            files={"file": ("full_10_sheets.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp.status_code, 200, r_imp.text)
+        imp = r_imp.json()
+        self.assertEqual(imp["sheets_imported"], 6)
+        imported_order = [p["target_entity"] for p in imp["per_sheet"]]
+        self.assertEqual(
+            imported_order,
+            ["water_sources", "beneficiaries_hf", "budget_breakdown", "subcontractor_rate_card", "daily_delivery_log", "waybill_trip_log"],
+        )
+        # Verify wide 365-day deliveries (20,000 L on 2026-08-01 + 15,000 L on 2026-08-03) and waybill landed cleanly
+        dl_aug = self.tdb.fetch_all(
+            "SELECT delivery_date, qty_liters FROM daily_deliveries WHERE delivery_date IN ('2026-08-01', '2026-08-03') AND deleted_at IS NULL ORDER BY delivery_date"
+        )
+        self.assertEqual([(str(r["delivery_date"])[:10], int(r["qty_liters"])) for r in dl_aug], [("2026-08-01", 20000), ("2026-08-03", 15000)])
+        # Water source requested 'approved' -> structured warning_summary contains SOURCE_PENDING_LAB
+        self.assertTrue(any(w["code"] == "SOURCE_PENDING_LAB" for w in imp["warning_summary"]))
+
+        # 3. Clean & Replace MUST archive stale 0-liter Pending rows (even with pod_signed=1) while protecting genuine >0L signed/verified rows!
+        fac_row = self.tdb.fetch_one("SELECT id FROM health_facilities WHERE name = 'Al-Mansoura Central Clinic'")
+        fid = int(fac_row["id"])
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-08-10', 0, 0, 0, 0, 'WB-STALE-0L', 1, 1, 'Pending')
+            """,
+            {"cid": c1_id, "fid": fid},
+        )
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-08-11', 25, 25, 25000, 2, 'WB-GENUINE-VER', 1, 1, 'Verified')
+            """,
+            {"cid": c1_id, "fid": fid},
+        )
+        self.tdb.commit()
+
+        r_cln = self.client.post(
+            "/api/workbook/clean-sheet",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-clean-0l-check"},
+            json={"sheet_key": "daily_delivery_log", "reason": "Verify 0L Pending archived"},
+        )
+        self.assertEqual(r_cln.status_code, 200, r_cln.text)
+        cln = r_cln.json()
+        # Only the 1 genuine Verified row (25,000 L) is protected; WB-STALE-0L (0L Pending even with pod_signed=1) is archived!
+        self.assertEqual(cln["protected_count"], 1)
+        self.assertEqual(len(cln["warning_summary"]), 1)
+        self.assertEqual(cln["warning_summary"][0]["code"], "SIGNED_OR_VERIFIED")
+        active_wbs = {r["waybill_no"] for r in self.tdb.fetch_all("SELECT waybill_no FROM daily_deliveries WHERE deleted_at IS NULL")}
+        self.assertNotIn("WB-STALE-0L", active_wbs)
+        self.assertIn("WB-GENUINE-VER", active_wbs)
+
+        # 4. Unmatched custom tab mapped via sheet_overrides imports cleanly!
+        wb_custom = openpyxl.Workbook()
+        ws_custom = wb_custom.active
+        ws_custom.title = "My Custom Borehole List"
+        ws_custom.append(["Code", "Name", "Governorate", "Capacity"])
+        ws_custom.append(["WS-OVR-9", "Mapped Custom Well", "Lahj", 320])
+        buf2 = io.BytesIO()
+        wb_custom.save(buf2)
+        custom_bytes = buf2.getvalue()
+
+        sh_ovr = json.dumps({"My Custom Borehole List": "water_sources"})
+        r_ovr = self.client.post(
+            f"/api/workbook/universal-import?import_mode=merge_update&sheet_overrides={sh_ovr}",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-sh-ovr-1"},
+            files={"file": ("custom_tab.xlsx", custom_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_ovr.status_code, 200, r_ovr.text)
+        self.assertEqual(r_ovr.json()["sheets_imported"], 1)
+        self.assertIsNotNone(self.tdb.fetch_one("SELECT id FROM water_sources WHERE code = 'WS-OVR-9' AND deleted_at IS NULL"))
+
 
 if __name__ == "__main__":
     unittest.main()

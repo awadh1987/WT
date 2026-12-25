@@ -8,6 +8,7 @@ Multi-Tenant Water Trucking SaaS ERP — FastAPI Application.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import date
@@ -6544,11 +6545,13 @@ async def universal_workbook_preview_endpoint(
     request: Request,
     file: UploadFile = File(...),
     column_overrides: Optional[str] = Query(default=None),
+    sheet_overrides: Optional[str] = Query(default=None),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
     ovr = json.loads(column_overrides) if column_overrides else None
+    sh_ovr = json.loads(sheet_overrides) if sheet_overrides else None
     return uni_wb.universal_preview_file(
         tenant_db,
         tenant,
@@ -6556,6 +6559,7 @@ async def universal_workbook_preview_endpoint(
         content=content,
         filename=file.filename or "upload.xlsx",
         column_overrides=ovr,
+        sheet_overrides=sh_ovr,
     )
 
 
@@ -6566,6 +6570,7 @@ async def universal_workbook_import_endpoint(
     file: UploadFile = File(...),
     selected_sheets: Optional[str] = Query(default=None),
     column_overrides: Optional[str] = Query(default=None),
+    sheet_overrides: Optional[str] = Query(default=None),
     client_id: Optional[str] = Query(default=None),
     subcontractor_id: Optional[str] = Query(default=None),
     import_mode: str = Query(default="merge_update"),
@@ -6576,10 +6581,12 @@ async def universal_workbook_import_endpoint(
     content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
     sheet_list = [s.strip() for s in selected_sheets.split(",") if s.strip()] if selected_sheets else None
     ovr = json.loads(column_overrides) if column_overrides else None
+    sh_ovr = json.loads(sheet_overrides) if sheet_overrides else None
     idem_payload = {
         "filename": file.filename or "upload.xlsx",
         "size": len(content),
         "selected_sheets": sheet_list,
+        "sheet_overrides": sh_ovr,
         "client_id": client_id,
         "subcontractor_id": subcontractor_id,
         "import_mode": import_mode,
@@ -6600,6 +6607,7 @@ async def universal_workbook_import_endpoint(
             filename=file.filename or "upload.xlsx",
             selected_sheets=sheet_list,
             column_overrides=ovr,
+            sheet_overrides=sh_ovr,
             client_id=client_id,
             subcontractor_id=subcontractor_id,
             import_mode=import_mode,

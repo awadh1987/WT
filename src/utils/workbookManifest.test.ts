@@ -320,8 +320,32 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     'wb.addModal.dupRateWarn',
     'wb.hfEdit.renameEverywhere',
     'wb.hfEdit.thisRowOnly',
+    'hub.allSheetsHeading',
+    'hub.assignTargetSheet',
+    'hub.sheetStatus.willImport',
+    'hub.sheetStatus.derivedAuto',
+    'hub.sheetStatus.lockedRef',
+    'hub.sheetStatus.empty',
+    'hub.sheetStatus.unmatched',
+    'hub.lockedBlockTitle',
+    'hub.lockedBlockDetail',
+    'hub.warn.summaryBanner',
+    'hub.warn.showDetails',
+    'hub.warn.hideDetails',
+    'hub.warn.closedPeriod',
+    'hub.warn.signedOrVerified',
+    'hub.warn.signedPod',
+    'hub.warn.protectedHistory',
+    'hub.warn.activeTrips',
+    'hub.warn.sourcePendingLab',
+    'hub.warn.ltaLockedDiff',
   ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Verify ExcelRoundTripModal surfaces 423 locked_target, sheet_overrides, and structured warning_summary accordion
+  assert.ok(modalSrc.includes('sheet_overrides'), 'ExcelRoundTripModal must support sheet_overrides');
+  assert.ok(modalSrc.includes('locked_target') && modalSrc.includes('res.status === 423'), 'ExcelRoundTripModal must surface HTTP 423 locked_target blocks cleanly');
+  assert.ok(modalSrc.includes('warning_summary') && modalSrc.includes('warningsExpanded'), 'ExcelRoundTripModal must render collapsible localized warning_summary');
 });

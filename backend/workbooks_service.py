@@ -5257,6 +5257,14 @@ def _evaluate_clean_sheet(
     closed_periods = _get_closed_periods(tenant_db)
     archivable_ids: list[Any] = []
     protected_reasons: list[str] = []
+    # Structured deduplicated warning buckets: (code, reason_key) -> ordered unique sample labels
+    warn_buckets: dict[tuple[str, str], list[str]] = {}
+
+    def _add_protected(code: str, reason_key: str, sample_label: str, legacy_msg: str) -> None:
+        protected_reasons.append(legacy_msg)
+        bucket = warn_buckets.setdefault((code, reason_key), [])
+        if sample_label not in bucket:
+            bucket.append(sample_label)
 
     if sk == "daily_delivery_log":
         rows = tenant_db.fetch_all("SELECT * FROM daily_deliveries WHERE deleted_at IS NULL")
@@ -5264,11 +5272,25 @@ def _evaluate_clean_sheet(
             dt = str(r.get("delivery_date") or "")[:10]
             per = dt[:7]
             st = str(r.get("status") or "").lower()
+            qty_l = _to_int(r.get("qty_liters"), 0)
+            is_verified = st in ("verified", "invoiced", "settled")
+            is_genuine_signed_pod = bool(r.get("pod_signed")) and qty_l > 0
             if per in closed_periods:
-                protected_reasons.append(f"Delivery #{r['id']} ({dt}) is inside closed accounting period {per}.")
-            elif bool(r.get("pod_signed")) or st in ("verified", "invoiced", "settled"):
-                protected_reasons.append(f"Delivery #{r['id']} ({dt}) is signed/verified ({r.get('status')}).")
+                _add_protected(
+                    "CLOSED_PERIOD",
+                    "hub.warn.closedPeriod",
+                    f"{dt} (#{r['id']})",
+                    f"Delivery #{r['id']} ({dt}) is inside closed accounting period {per}.",
+                )
+            elif is_verified or is_genuine_signed_pod:
+                _add_protected(
+                    "SIGNED_OR_VERIFIED",
+                    "hub.warn.signedOrVerified",
+                    f"{dt} ({qty_l:,} L)",
+                    f"Delivery #{r['id']} ({dt}) is signed/verified ({r.get('status')}).",
+                )
             else:
+                # Stale 0-liter Pending rows (even if pod_signed was left TRUE) are cleanly archivable
                 archivable_ids.append(r["id"])
 
     elif sk == "waybill_trip_log":
@@ -5276,10 +5298,21 @@ def _evaluate_clean_sheet(
         for r in rows:
             dt = str(r.get("delivery_date") or "")[:10]
             per = dt[:7]
+            wb_no = str(r.get("waybill_dn_no") or f"#{r['id']}")
             if per in closed_periods:
-                protected_reasons.append(f"Waybill {r.get('waybill_dn_no')} ({dt}) is inside closed period {per}.")
+                _add_protected(
+                    "CLOSED_PERIOD",
+                    "hub.warn.closedPeriod",
+                    f"{wb_no} ({dt})",
+                    f"Waybill {wb_no} ({dt}) is inside closed period {per}.",
+                )
             elif bool(r.get("receiver_locked")) or str(r.get("receiver_sign_status") or "") == "Signed":
-                protected_reasons.append(f"Waybill {r.get('waybill_dn_no')} has a signed POD and is immutable.")
+                _add_protected(
+                    "SIGNED_POD",
+                    "hub.warn.signedPod",
+                    f"{wb_no} ({dt})",
+                    f"Waybill {wb_no} has a signed POD and is immutable.",
+                )
             else:
                 archivable_ids.append(r["id"])
 
@@ -5289,7 +5322,7 @@ def _evaluate_clean_sheet(
         else:
             rows = tenant_db.fetch_all("SELECT * FROM beneficiaries_hf WHERE deleted_at IS NULL")
 
-        # Identify facilities protected by signed waybills or verified/closed-period deliveries
+        # Identify facilities protected by signed waybills or genuine verified/closed-period deliveries
         protected_facs: set[int] = set()
         for wb in tenant_db.fetch_all(
             "SELECT facility_id, delivery_date, receiver_locked, receiver_sign_status FROM waybill_trip_logs WHERE deleted_at IS NULL"
@@ -5300,20 +5333,28 @@ def _evaluate_clean_sheet(
             if bool(wb.get("receiver_locked")) or str(wb.get("receiver_sign_status") or "") == "Signed" or per in closed_periods:
                 protected_facs.add(int(wb["facility_id"]))
         for dl in tenant_db.fetch_all(
-            "SELECT facility_id, delivery_date, status, pod_signed FROM daily_deliveries WHERE deleted_at IS NULL"
+            "SELECT facility_id, delivery_date, status, pod_signed, qty_liters FROM daily_deliveries WHERE deleted_at IS NULL"
         ):
             if dl.get("facility_id") is None:
                 continue
             per = str(dl.get("delivery_date") or "")[:7]
             st = str(dl.get("status") or "").lower()
-            if bool(dl.get("pod_signed")) or st in ("verified", "invoiced", "settled") or per in closed_periods:
+            qty_l = _to_int(dl.get("qty_liters"), 0)
+            is_verified = st in ("verified", "invoiced", "settled")
+            is_genuine_signed_pod = bool(dl.get("pod_signed")) and qty_l > 0
+            if is_verified or is_genuine_signed_pod or per in closed_periods:
                 protected_facs.add(int(dl["facility_id"]))
 
         for r in rows:
             fid = int(r["facility_id"]) if r.get("facility_id") is not None else None
-            label = r.get("facility_name") or r.get("hf_name") or f"#{r['id']}"
+            label = str(r.get("facility_name") or r.get("hf_name") or f"#{r['id']}")
             if fid is not None and fid in protected_facs:
-                protected_reasons.append(f"Row '{label}' has signed POD / verified or closed-period delivery history.")
+                _add_protected(
+                    "PROTECTED_HISTORY",
+                    "hub.warn.protectedHistory",
+                    label,
+                    f"Row '{label}' has signed POD / verified or closed-period delivery history.",
+                )
             else:
                 archivable_ids.append(r["id"])
 
@@ -5333,9 +5374,25 @@ def _evaluate_clean_sheet(
             except Exception:
                 active_trips = None
             if active_trips and _to_int(active_trips.get("cnt"), 0) > 0:
-                protected_reasons.append(f"Water source '{r.get('name')}' has active/verified dispatch trips.")
+                _add_protected(
+                    "ACTIVE_TRIPS",
+                    "hub.warn.activeTrips",
+                    str(r.get("name") or r.get("code") or r["id"]),
+                    f"Water source '{r.get('name')}' has active/verified dispatch trips.",
+                )
             else:
                 archivable_ids.append(r["id"])
+
+    warning_summary = [
+        {
+            "code": code,
+            "sheet_key": sk,
+            "reason_key": reason_key,
+            "affected_count": len(samples),
+            "sample_items": samples[:10],
+        }
+        for (code, reason_key), samples in warn_buckets.items()
+    ]
 
     return {
         "sheet_key": sk,
@@ -5343,6 +5400,7 @@ def _evaluate_clean_sheet(
         "archivable_count": len(archivable_ids),
         "protected_count": len(protected_reasons),
         "protected_reasons": protected_reasons[:25],
+        "warning_summary": warning_summary,
     }
 
 
@@ -5363,6 +5421,7 @@ def preview_clean_workbook_sheet(
         "archivable_count": res["archivable_count"],
         "protected_count": res["protected_count"],
         "protected_reasons": res["protected_reasons"],
+        "warning_summary": res["warning_summary"],
         "will_create_snapshot": True,
     }
 
@@ -5470,6 +5529,7 @@ def clean_workbook_sheet(
         "archived_count": eval_res["archivable_count"],
         "protected_count": eval_res["protected_count"],
         "protected_reasons": eval_res["protected_reasons"],
+        "warning_summary": eval_res["warning_summary"],
         "snapshot_id": snapshot_id,
         "reason": reason,
     }

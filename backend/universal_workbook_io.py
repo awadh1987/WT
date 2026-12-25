@@ -29,23 +29,26 @@ from db_adapter import DBAdapter, ServiceError
 
 SHEET_TARGET_SYNONYMS: dict[str, list[str]] = {
     "budget_breakdown": [
-        "budget breakdown", "budget", "client budget", "facilities", "health facilities",
-        "تفصيل الميزانية", "الميزانية", "جدول الموازنة", "المرافق",
+        "budget breakdown", "budget", "client budget", "facilities & budget", "facilities and budget",
+        "تفصيل الميزانية", "الميزانية", "جدول الموازنة",
     ],
     "subcontractor_rate_card": [
-        "subcontractor rate card", "rate card", "subcontractor rates", "contractor rates",
-        "بطاقة أسعار المقاول", "أسعار المقاول", "بطاقة الأسعار",
+        "subcontractor rate card", "rate card", "subcontractor rates", "vendor rates", "contractor rates",
+        "بطاقة أسعار المقاول الفرعي", "بطاقة أسعار المقاول", "أسعار المقاول", "بطاقة الأسعار",
     ],
     "daily_delivery_log": [
-        "daily delivery log", "365-day delivery matrix", "delivery log", "daily deliveries",
-        "deliveries", "سجل التسليم اليومي", "التسليم اليومي", "التوريدات اليومية",
+        "daily delivery log 365", "daily delivery log", "365-day matrix", "365-day delivery matrix",
+        "delivery log", "daily deliveries", "deliveries",
+        "سجل التسليم اليومي 365", "سجل التسليم اليومي", "التسليم اليومي", "التوريدات اليومية",
     ],
     "waybill_trip_log": [
-        "waybill & trip log", "waybill & frc log", "waybill & frc compliance", "waybills",
-        "trip log", "dispatches", "سجل البوالص", "البوالص والرحلات", "الرحلات",
+        "waybill & trip log", "waybill and trip log", "waybill & frc log", "frc log",
+        "waybill & frc compliance", "waybills", "trip log", "dispatches",
+        "سجل البوالص والرحلات", "سجل البوالص", "البوالص والرحلات", "الرحلات",
     ],
     "beneficiaries_hf": [
-        "beneficiaries & hfs", "beneficiaries", "hf registry", "sites",
+        "beneficiaries & hfs", "beneficiaries and hfs", "beneficiaries", "health facilities",
+        "hf registry", "sites",
         "المستفيدون والمرافق الصحية", "المستفيدون", "المرافق الصحية",
     ],
     "water_sources": [
@@ -53,10 +56,25 @@ SHEET_TARGET_SYNONYMS: dict[str, list[str]] = {
         "مصادر المياه", "الآبار", "مصادر",
     ],
     "reference_lta_locked": [
-        "unicef lta rates (ref)", "reference lta rates", "lta rates",
+        "unicef lta rates (ref)", "unicef lta rates", "reference lta rates", "lta rates", "lrps-9176019",
         "أسعار lta المرجعية", "الأسعار المرجعية",
     ],
 }
+
+DERIVED_AUTO_SHEET_SYNONYMS: list[str] = [
+    "executive dashboard", "periodic reports", "periodic report", "year calendar",
+    "annual calendar", "dashboard", "summary",
+    "لوحة التحكم التنفيذية", "التقارير الدورية", "التقويم السنوي", "ملخص تنفيذي",
+]
+
+EDITABLE_TARGET_ENTITIES: tuple[str, ...] = (
+    "water_sources",
+    "beneficiaries_hf",
+    "budget_breakdown",
+    "subcontractor_rate_card",
+    "daily_delivery_log",
+    "waybill_trip_log",
+)
 
 COLUMN_SYNONYMS: dict[str, dict[str, list[str]]] = {
     "budget_breakdown": {
@@ -233,49 +251,293 @@ def _score_columns_for_target(headers: list[str], target: str) -> tuple[dict[int
     return matched, ignored
 
 
-def _detect_sheet_target_and_header(
-    sheet_name: str, rows: list[list[Any]]
-) -> tuple[Optional[str], int, list[str], dict[int, tuple[str, float]], list[str]]:
-    """Detects target entity, header row index, headers, matched columns, and ignored columns."""
+_MONTH_ABBR_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _parse_matrix_date_header(cell: Any, default_year: int = 2026) -> Optional[str]:
+    """Parses a wide 365-day matrix column header into YYYY-MM-DD (or None if not a date)."""
+    from datetime import date as _date, timedelta as _timedelta
+
+    if cell is None:
+        return None
+    if isinstance(cell, datetime):
+        return cell.strftime("%Y-%m-%d")
+    if isinstance(cell, _date):
+        return cell.strftime("%Y-%m-%d")
+    s = str(cell).strip()
+    if not s:
+        return None
+    # ISO YYYY-MM-DD
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_iso:
+        try:
+            return _date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))).isoformat()
+        except ValueError:
+            return None
+    # DD-Mon or Mon-DD (e.g. 1-Jan, 05-Dec, Jan-15)
+    m_dm = re.match(r"^(\d{1,2})[-/\s]([A-Za-z]{3})(?:[-/\s](\d{2,4}))?$", s)
+    if m_dm:
+        mon = _MONTH_ABBR_MAP.get(m_dm.group(2).lower())
+        if mon:
+            yr = int(m_dm.group(3)) if m_dm.group(3) else default_year
+            if yr < 100:
+                yr += 2000
+            try:
+                return _date(yr, mon, int(m_dm.group(1))).isoformat()
+            except ValueError:
+                return None
+    m_md = re.match(r"^([A-Za-z]{3})[-/\s](\d{1,2})(?:[-/\s](\d{2,4}))?$", s)
+    if m_md:
+        mon = _MONTH_ABBR_MAP.get(m_md.group(1).lower())
+        if mon:
+            yr = int(m_md.group(3)) if m_md.group(3) else default_year
+            if yr < 100:
+                yr += 2000
+            try:
+                return _date(yr, mon, int(m_md.group(2))).isoformat()
+            except ValueError:
+                return None
+    # Excel serial date (40000..55000 covers 2009..2050)
+    if re.match(r"^\d{5}(?:\.0+)?$", s):
+        serial = int(float(s))
+        if 40000 <= serial <= 55000:
+            return (_date(1899, 12, 30) + _timedelta(days=serial)).isoformat()
+    return None
+
+
+def _detect_year_hint(rows: list[list[Any]]) -> int:
+    for r in rows[:6]:
+        for c in r[:6]:
+            s = str(c or "").strip()
+            if re.match(r"^20[2-3]\d$", s):
+                return int(s)
+    return 2026
+
+
+def _detect_wide_daily_matrix(
+    rows: list[list[Any]],
+) -> Optional[tuple[int, int, list[dict[str, Any]], list[str]]]:
+    """
+    Detects a 365-day wide matrix layout (Health Facility column + >=2 date header columns)
+    scanning up to the first 20 rows (handling merged multi-row WHO/WAC banners).
+    Returns (data_start_header_idx, fac_col_idx, date_cols, merged_headers).
+    """
+    yr_hint = _detect_year_hint(rows)
+    scan_limit = min(20, len(rows))
+    for r_idx in range(scan_limit):
+        row = rows[r_idx]
+        date_cols: list[dict[str, Any]] = []
+        for ci, cell in enumerate(row):
+            iso = _parse_matrix_date_header(cell, default_year=yr_hint)
+            if iso:
+                date_cols.append({"col_index": ci, "iso_date": iso, "raw_header": str(cell).strip()})
+        if len(date_cols) < 2:
+            continue
+        # Locate facility column in this row OR up to 2 rows above (merged Excel header!)
+        fac_col: Optional[int] = None
+        merged_hdrs = [str(c or "").strip() for c in row]
+        for back in range(0, min(3, r_idx + 1)):
+            cand_row = rows[r_idx - back]
+            for ci, cell in enumerate(cand_row[:8]):
+                tok = _norm_token(cell)
+                if any(_norm_token(syn) in tok or tok == _norm_token(syn) for syn in COLUMN_SYNONYMS["daily_delivery_log"]["facility_name"]):
+                    fac_col = ci
+                    if not merged_hdrs[ci]:
+                        merged_hdrs[ci] = str(cell).strip()
+                    break
+            if fac_col is not None:
+                break
+        if fac_col is None:
+            fac_col = 1 if len(row) > 1 else 0
+        # Skip weekday subheader row (Sun/Mon/Tue...) immediately under date row if present
+        hdr_end_idx = r_idx
+        if r_idx + 1 < len(rows):
+            next_r = rows[r_idx + 1]
+            dow_hits = sum(
+                1 for dc in date_cols[:10]
+                if dc["col_index"] < len(next_r)
+                and str(next_r[dc["col_index"]] or "").strip().lower()[:3] in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+            )
+            if dow_hits >= 2:
+                hdr_end_idx = r_idx + 1
+        return hdr_end_idx, fac_col, date_cols, merged_hdrs
+    return None
+
+
+def _build_combined_header_row(parent: list[Any], child: list[Any]) -> list[str]:
+    """Combines a 2-row merged Excel header so grouped parent & child labels both match."""
+    width = max(len(parent), len(child))
+    out: list[str] = []
+    for ci in range(width):
+        p = str(parent[ci] if ci < len(parent) and parent[ci] is not None else "").strip()
+        c = str(child[ci] if ci < len(child) and child[ci] is not None else "").strip()
+        if c and p and c.lower() != p.lower():
+            # Prefer child when child is already descriptive, else combine parent + child
+            out.append(f"{p} {c}")
+        else:
+            out.append(c or p)
+    return out
+
+
+def _is_derived_summary_sheet(sheet_name: str) -> bool:
     sn_low = sheet_name.strip().lower()
-    if sn_low in ("executive dashboard", "periodic reports", "year calendar"):
-        return None, 0, [], {}, []
+    return any(s in sn_low or sn_low == s for s in DERIVED_AUTO_SHEET_SYNONYMS)
+
+
+def _detect_sheet_target_and_header(
+    sheet_name: str,
+    rows: list[list[Any]],
+    forced_target: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Deeply scans up to the first 20 rows of a sheet (supporting title banners, 2-row grouped headers,
+    and wide 365-day delivery matrices) and classifies EVERY sheet into:
+    'matched' | 'derived_auto' | 'locked_reference' | 'empty' | 'unmatched'.
+    """
+    sn_low = sheet_name.strip().lower()
+
+    if not forced_target:
+        if _is_derived_summary_sheet(sheet_name):
+            return {
+                "status": "derived_auto",
+                "target": None,
+                "header_row_index": 0,
+                "headers": [],
+                "matched_map": {},
+                "ignored_cols": [],
+                "matrix_mode": "table",
+                "date_columns": [],
+                "reason_key": "hub.sheetStatus.derivedReason",
+            }
 
     # 1. Sheet name exact/synonym hint
-    hinted_target: Optional[str] = None
-    for target, syns in SHEET_TARGET_SYNONYMS.items():
-        if any(s in sn_low or sn_low == s for s in syns):
-            hinted_target = target
-            break
+    hinted_target: Optional[str] = forced_target
+    if not hinted_target:
+        for target, syns in SHEET_TARGET_SYNONYMS.items():
+            if any(s in sn_low or sn_low == s for s in syns):
+                hinted_target = target
+                break
 
     if hinted_target == "reference_lta_locked":
-        return "reference_lta_locked", 0, [], {}, []
+        return {
+            "status": "locked_reference",
+            "target": "reference_lta_locked",
+            "header_row_index": 0,
+            "headers": [],
+            "matched_map": {},
+            "ignored_cols": [],
+            "matrix_mode": "table",
+            "date_columns": [],
+            "reason_key": "hub.sheetStatus.lockedReason",
+        }
 
-    # 2. Scan first 10 rows to find the best header row across candidate targets
-    candidates = [hinted_target] if hinted_target else [
-        "beneficiaries_hf",
-        "water_sources",
-        "waybill_trip_log",
-        "subcontractor_rate_card",
-        "budget_breakdown",
-        "daily_delivery_log",
-    ]
+    # Check if sheet has any non-empty content at all
+    if not rows or not any(any(str(c or "").strip() for c in r) for r in rows):
+        return {
+            "status": "empty",
+            "target": hinted_target,
+            "header_row_index": 0,
+            "headers": [],
+            "matched_map": {},
+            "ignored_cols": [],
+            "matrix_mode": "table",
+            "date_columns": [],
+            "reason_key": "hub.sheetStatus.emptyReason",
+        }
+
+    # 2. Check wide 365-day matrix for daily_delivery_log (when hinted or unhinted)
+    if hinted_target in (None, "daily_delivery_log"):
+        wide = _detect_wide_daily_matrix(rows)
+        if wide is not None:
+            hdr_end_idx, fac_col, date_cols, merged_hdrs = wide
+            matched_map = {fac_col: ("facility_name", 1.0)}
+            # Represent first date column in matched_map so UI clearly shows date matrix match
+            if date_cols:
+                matched_map[date_cols[0]["col_index"]] = ("delivery_date", 1.0)
+            return {
+                "status": "matched",
+                "target": "daily_delivery_log",
+                "header_row_index": hdr_end_idx,
+                "headers": merged_hdrs,
+                "matched_map": matched_map,
+                "ignored_cols": [],
+                "matrix_mode": "wide_365",
+                "date_columns": date_cols,
+                "facility_col_index": fac_col,
+                "reason_key": "hub.sheetStatus.matchedReason",
+            }
+
+    # 3. Deep scan first 20 rows (single row AND 2-row merged Excel headers!)
+    candidates = [hinted_target] if hinted_target else list(EDITABLE_TARGET_ENTITIES)
     best: tuple[int, Optional[str], int, list[str], dict[int, tuple[str, float]], list[str]] = (0, None, 0, [], {}, [])
-    for r_idx, row in enumerate(rows[:10]):
-        hdrs = [str(c or "").strip() for c in row]
-        if sum(1 for h in hdrs if h) < 2:
-            continue
-        for cand in candidates:
-            if not cand:
-                continue
-            matched, ignored = _score_columns_for_target(hdrs, cand)
-            score = len(matched) * 10 + (5 if cand == hinted_target else 0)
-            if len(matched) >= 2 and score > best[0]:
-                best = (score, cand, r_idx, hdrs, matched, ignored)
+    scan_limit = min(20, len(rows))
+
+    for r_idx in range(scan_limit):
+        single_hdrs = [str(c or "").strip() for c in rows[r_idx]]
+        header_variants: list[tuple[int, list[str]]] = []
+        if sum(1 for h in single_hdrs if h) >= 2:
+            header_variants.append((r_idx, single_hdrs))
+        if r_idx + 1 < scan_limit:
+            merged_hdrs = _build_combined_header_row(rows[r_idx], rows[r_idx + 1])
+            if sum(1 for h in merged_hdrs if h) >= 2:
+                header_variants.append((r_idx + 1, merged_hdrs))
+
+        for eff_hdr_idx, hdrs in header_variants:
+            for cand in candidates:
+                if not cand:
+                    continue
+                matched, ignored = _score_columns_for_target(hdrs, cand)
+                min_cols = 1 if forced_target else 2
+                if len(matched) < min_cols:
+                    continue
+                # Slight bonus for hinted target and for matching more distinct canonical fields
+                score = len(matched) * 12 + (8 if cand == hinted_target else 0) - (eff_hdr_idx // 6)
+                if score > best[0]:
+                    best = (score, cand, eff_hdr_idx, hdrs, matched, ignored)
 
     if best[1] is None:
-        return None, 0, [], {}, []
-    return best[1], best[2], best[3], best[4], best[5]
+        if forced_target:
+            # User explicitly overrode target sheet: use first non-empty row as header so user can map columns
+            first_idx = next((i for i, r in enumerate(rows[:20]) if sum(1 for c in r if str(c or "").strip()) >= 1), 0)
+            hdrs = [str(c or "").strip() or f"Col {i + 1}" for i, c in enumerate(rows[first_idx])]
+            matched, ignored = _score_columns_for_target(hdrs, forced_target)
+            return {
+                "status": "matched",
+                "target": forced_target,
+                "header_row_index": first_idx,
+                "headers": hdrs,
+                "matched_map": matched,
+                "ignored_cols": ignored,
+                "matrix_mode": "table",
+                "date_columns": [],
+                "reason_key": "hub.sheetStatus.matchedReason",
+            }
+        return {
+            "status": "unmatched",
+            "target": None,
+            "header_row_index": 0,
+            "headers": [],
+            "matched_map": {},
+            "ignored_cols": [],
+            "matrix_mode": "table",
+            "date_columns": [],
+            "reason_key": "hub.sheetStatus.unmatchedReason",
+        }
+
+    return {
+        "status": "matched",
+        "target": best[1],
+        "header_row_index": best[2],
+        "headers": best[3],
+        "matched_map": best[4],
+        "ignored_cols": best[5],
+        "matrix_mode": "table",
+        "date_columns": [],
+        "reason_key": "hub.sheetStatus.matchedReason",
+    }
 
 
 def universal_preview_file(
@@ -286,12 +548,13 @@ def universal_preview_file(
     content: bytes,
     filename: str,
     column_overrides: Optional[dict[str, dict[str, str]]] = None,
+    sheet_overrides: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """
     Universal dry-run preview for ANY .xlsx or .csv file:
-    - Reports matched sheets & columns (will import)
-    - Reports ignored/unmatched sheets & extra columns (safely skipped, never fatal)
-    - Supports interactive column_overrides
+    - Deep-scans up to 20 header rows (supporting title banners, merged 2-row headers, and wide 365-day matrices)
+    - Classifies EVERY sheet explicitly: matched | derived_auto | locked_reference | empty | unmatched
+    - Supports interactive sheet_overrides and column_overrides
     - Verifies locked LTA reference rates if present
     """
     from auth import normalize_role
@@ -300,7 +563,12 @@ def universal_preview_file(
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
     overrides = column_overrides or {}
+    sh_overrides = {
+        k: v for k, v in (sheet_overrides or {}).items()
+        if v in EDITABLE_TARGET_ENTITIES
+    }
 
+    all_sheets_report: list[dict[str, Any]] = []
     matched_sheets: list[dict[str, Any]] = []
     ignored_sheets: list[dict[str, Any]] = []
     lta_tamper_warnings: list[str] = []
@@ -310,19 +578,40 @@ def universal_preview_file(
         lta_tamper_warnings = excel_svc._verify_lta_rows_against_db(tenant_db, extracted_legacy["lta_rows"])
 
     for sname, rows in sheets.items():
-        target, hdr_idx, hdrs, matched_map, ignored_cols = _detect_sheet_target_and_header(sname, rows)
-        if target == "reference_lta_locked":
+        forced = sh_overrides.get(sname)
+        det = _detect_sheet_target_and_header(sname, rows, forced_target=forced)
+        status = det["status"]
+        target = det["target"]
+        hdr_idx = det["header_row_index"]
+        hdrs = det["headers"]
+        matched_map = det["matched_map"]
+        matrix_mode = det.get("matrix_mode", "table")
+        date_columns = det.get("date_columns") or []
+
+        if status in ("derived_auto", "locked_reference", "empty", "unmatched") or not target:
+            reason_map = {
+                "locked_reference": "Locked reference rate sheet (read-only verified; never mutated on import)",
+                "derived_auto": "Derived summary sheet (auto-calculated from imported operational data)",
+                "empty": "Sheet contains no data rows",
+                "unmatched": "Unmatched custom tab; select a target WTS sheet to import or skip safely",
+            }
             ignored_sheets.append({
                 "sheet_name": sname,
+                "status": status,
                 "row_count": max(0, len(rows) - 1),
-                "reason": "Locked reference rate sheet (read-only verified; never mutated on import)",
+                "reason": reason_map.get(status, "Safely skipped"),
+                "reason_key": det.get("reason_key", "hub.sheetStatus.unmatchedReason"),
             })
-            continue
-        if not target:
-            ignored_sheets.append({
+            all_sheets_report.append({
                 "sheet_name": sname,
-                "row_count": max(0, len(rows) - 1),
-                "reason": "Unmatched or derived summary sheet; safely skipped",
+                "status": status,
+                "target_entity": target,
+                "header_row_index": hdr_idx,
+                "row_count": 0 if status == "empty" else max(0, len(rows) - 1),
+                "writable": False,
+                "matched_columns": [],
+                "ignored_columns": [],
+                "reason_key": det.get("reason_key", "hub.sheetStatus.unmatchedReason"),
             })
             continue
 
@@ -332,27 +621,72 @@ def universal_preview_file(
         final_ignored: list[str] = []
         valid_fields = list(COLUMN_SYNONYMS.get(target, {}).keys())
 
-        for ci, raw_h in enumerate(hdrs):
-            if not raw_h:
-                continue
-            if raw_h in sheet_ovr:
-                ov = str(sheet_ovr[raw_h]).strip()
-                if ov and ov != "__ignore__" and ov in valid_fields:
-                    final_matched.append({"col_index": ci, "source_header": raw_h, "target_field": ov, "confidence": 1.0, "overridden": True})
+        if matrix_mode == "wide_365":
+            fac_ci = int(det.get("facility_col_index", 1))
+            final_matched.append({
+                "col_index": fac_ci,
+                "source_header": hdrs[fac_ci] if fac_ci < len(hdrs) and hdrs[fac_ci] else "Health Facility",
+                "target_field": "facility_name",
+                "confidence": 1.0,
+                "overridden": False,
+            })
+            final_matched.append({
+                "col_index": date_columns[0]["col_index"] if date_columns else fac_ci + 1,
+                "source_header": f"{len(date_columns)} Date Columns ({date_columns[0]['iso_date']} .. {date_columns[-1]['iso_date']})" if date_columns else "Dates",
+                "target_field": "delivery_date",
+                "confidence": 1.0,
+                "overridden": False,
+            })
+        else:
+            for ci, raw_h in enumerate(hdrs):
+                if not raw_h:
+                    continue
+                if raw_h in sheet_ovr:
+                    ov = str(sheet_ovr[raw_h]).strip()
+                    if ov and ov != "__ignore__" and ov in valid_fields:
+                        final_matched.append({"col_index": ci, "source_header": raw_h, "target_field": ov, "confidence": 1.0, "overridden": True})
+                    else:
+                        final_ignored.append(raw_h)
+                elif ci in matched_map:
+                    fld, conf = matched_map[ci]
+                    final_matched.append({"col_index": ci, "source_header": raw_h, "target_field": fld, "confidence": conf, "overridden": False})
                 else:
                     final_ignored.append(raw_h)
-            elif ci in matched_map:
-                fld, conf = matched_map[ci]
-                final_matched.append({"col_index": ci, "source_header": raw_h, "target_field": fld, "confidence": conf, "overridden": False})
-            else:
-                final_ignored.append(raw_h)
 
         data_rows = [
             r for r in rows[hdr_idx + 1:]
             if any(str(c or "").strip() for c in r)
-            and not str(r[0] if r else "").strip().lower().startswith(("total", "annual total", "daily total"))
-            and not str(r[1] if len(r) > 1 else "").strip().lower().startswith(("total", "annual total"))
+            and not str(r[0] if r else "").strip().lower().startswith(("total", "annual total", "daily total", "subtotal"))
+            and not str(r[1] if len(r) > 1 else "").strip().lower().startswith(("total", "annual total", "daily total", "subtotal"))
         ]
+        if matrix_mode == "wide_365":
+            fac_ci = int(det.get("facility_col_index", 1))
+            data_rows = [
+                r for r in data_rows
+                if fac_ci < len(r) and str(r[fac_ci] or "").strip()
+            ]
+
+        if len(data_rows) == 0:
+            ignored_sheets.append({
+                "sheet_name": sname,
+                "status": "empty",
+                "row_count": 0,
+                "reason": "Matched header but 0 data rows found",
+                "reason_key": "hub.sheetStatus.emptyReason",
+            })
+            all_sheets_report.append({
+                "sheet_name": sname,
+                "status": "empty",
+                "target_entity": target,
+                "header_row_index": hdr_idx,
+                "row_count": 0,
+                "writable": False,
+                "matched_columns": final_matched,
+                "ignored_columns": final_ignored,
+                "reason_key": "hub.sheetStatus.emptyReason",
+            })
+            continue
+
         writable = role in SHEET_WRITABLE_ROLES.get(target, set())
         warnings: list[str] = []
         if not writable:
@@ -368,11 +702,16 @@ def universal_preview_file(
                 obj[m["target_field"]] = r[ci] if ci < len(r) else ""
             sample_rows.append(obj)
 
-        matched_sheets.append({
+        sheet_entry = {
             "sheet_name": sname,
+            "status": "matched",
             "target_entity": target,
             "header_row_index": hdr_idx,
             "row_count": len(data_rows),
+            "matrix_mode": matrix_mode,
+            "date_columns_count": len(date_columns),
+            "date_columns": date_columns,
+            "facility_col_index": det.get("facility_col_index"),
             "writable": writable,
             "default_selected": writable and len(data_rows) > 0,
             "matched_columns": final_matched,
@@ -380,6 +719,19 @@ def universal_preview_file(
             "available_target_fields": valid_fields,
             "sample_rows": sample_rows,
             "warnings": warnings,
+            "sheet_overridden": bool(forced),
+        }
+        matched_sheets.append(sheet_entry)
+        all_sheets_report.append({
+            "sheet_name": sname,
+            "status": "matched",
+            "target_entity": target,
+            "header_row_index": hdr_idx,
+            "row_count": len(data_rows),
+            "writable": writable,
+            "matched_columns": final_matched,
+            "ignored_columns": final_ignored,
+            "reason_key": "hub.sheetStatus.matchedReason",
         })
 
     return {
@@ -388,8 +740,10 @@ def universal_preview_file(
         "encoding": encoding,
         "delimiter": delimiter,
         "sheet_count": len(sheets),
+        "sheets": all_sheets_report,
         "matched_sheets": matched_sheets,
         "ignored_sheets": ignored_sheets,
+        "available_sheet_targets": list(EDITABLE_TARGET_ENTITIES),
         "lta_tamper_warnings": lta_tamper_warnings,
     }
 
@@ -403,6 +757,7 @@ def universal_import_file(
     filename: str,
     selected_sheets: Optional[list[str]] = None,
     column_overrides: Optional[dict[str, dict[str, str]]] = None,
+    sheet_overrides: Optional[dict[str, str]] = None,
     client_id: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
     import_mode: str = "merge_update",
@@ -413,7 +768,9 @@ def universal_import_file(
     - append_only: Insert only unmatched new rows; never modify existing rows.
     - clean_replace (vendor_admin only): Auto-snapshot first, soft-archive existing
       unlocked/unverified rows on selected target sheets, then atomically load clean rows.
-    Always captures an automatic restore snapshot before mutating sheets.
+    Executes in strict dependency order:
+      water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
+    Strictly enforces workbook_cell_locks (HTTP 423) across all targeted sheets/rows/columns/cells.
     """
     from auth import normalize_role
     import excel_service as excel_svc
@@ -427,8 +784,6 @@ def universal_import_file(
     tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
 
-    # If standard canonical multi-sheet .xlsx with no overrides & standard 365-day matrix, delegate
-    # seamlessly to import_multisheet_workbook if no unmatched sheets exist OR handle universally below!
     preview = universal_preview_file(
         tenant_db,
         tenant,
@@ -436,17 +791,18 @@ def universal_import_file(
         content=content,
         filename=filename,
         column_overrides=column_overrides,
+        sheet_overrides=sheet_overrides,
     )
     selected_set = {s.strip().lower() for s in selected_sheets} if selected_sheets else None
 
-    # Sort matched sheets in dependency order: beneficiaries -> water_sources -> budget -> rate_card -> waybills -> daily_log
+    # Strict dependency order: water_sources -> beneficiaries_hf -> budget_breakdown -> subcontractor_rate_card -> daily_delivery_log -> waybill_trip_log
     order_rank = {
-        "beneficiaries_hf": 1,
-        "water_sources": 2,
+        "water_sources": 1,
+        "beneficiaries_hf": 2,
         "budget_breakdown": 3,
         "subcontractor_rate_card": 4,
-        "waybill_trip_log": 5,
-        "daily_delivery_log": 6,
+        "daily_delivery_log": 5,
+        "waybill_trip_log": 6,
     }
     work_items = sorted(
         [
@@ -461,6 +817,12 @@ def universal_import_file(
     resolved_sub_id = subcontractor_id
     snapshot_id: Optional[str] = None
     cleaned_summary: dict[str, dict[str, Any]] = {}
+    warning_buckets: dict[tuple[str, str, str], list[str]] = {}
+
+    def _push_warning(code: str, sheet_key: str, reason_key: str, sample: str) -> None:
+        bucket = warning_buckets.setdefault((code, sheet_key, reason_key), [])
+        if sample and sample not in bucket:
+            bucket.append(sample)
 
     if mode == "clean_replace" and role != "vendor_admin":
         raise ServiceError(403, "Only vendor_admin may run Clean & Replace import.")
@@ -559,6 +921,9 @@ def universal_import_file(
             flags: list[str] = []
             if target in cleaned_summary and cleaned_summary[target].get("protected_count", 0) > 0:
                 flags.extend(cleaned_summary[target].get("protected_reasons") or [])
+                for ws_item in cleaned_summary[target].get("warning_summary") or []:
+                    for smp in ws_item.get("sample_items") or []:
+                        _push_warning(ws_item["code"], ws_item["sheet_key"], ws_item["reason_key"], str(smp))
 
             if target == "beneficiaries_hf":
                 for r in data_rows:
@@ -619,6 +984,7 @@ def universal_import_file(
                         raise ServiceError(400, f"Sheet '{sname}': negative capacity or cost in Water Sources.")
                     if _val(r, "approval_status").lower() == "approved":
                         flags.append(f"Source '{code}' requested 'approved' status on import; forced to 'pending_test' pending client lab approval.")
+                        _push_warning("SOURCE_PENDING_LAB", "water_sources", "hub.warn.sourcePendingLab", f"{code} ({name or code})")
                     is_bak = excel_svc._parse_yes_no_flag(_val(r, "is_backup"), default=False)
                     existing = tenant_db.fetch_one("SELECT id FROM water_sources WHERE upper(code) = :c AND deleted_at IS NULL", {"c": code})
                     if existing:
@@ -769,103 +1135,183 @@ def universal_import_file(
                 closed_periods = wb_svc._get_closed_periods(tenant_db)
                 facs = tenant_db.fetch_all("SELECT id, name FROM health_facilities WHERE deleted_at IS NULL")
                 by_name = {str(f["name"]).strip().lower(): int(f["id"]) for f in facs}
-                for idx_r, r in enumerate(data_rows, start=1):
-                    fname = _val(r, "facility_name")
-                    dt_raw = excel_svc.normalize_excel_date(_val(r, "delivery_date"))
-                    qty = int(round(_num(r, "qty_delivered_liters" if target == "waybill_trip_log" else "qty_liters", 0)))
-                    if qty < 0:
-                        raise ServiceError(400, f"Sheet '{sname}': negative liters ({qty}).")
-                    if not dt_raw or qty == 0:
-                        continue
-                    if dt_raw[:7] in closed_periods:
-                        flags.append(f"Row {idx_r} ({dt_raw}) skipped: accounting period {dt_raw[:7]} is closed.")
-                        continue
-                    fid = by_name.get(fname.lower())
-                    if fid is None and facs:
-                        fid = int(facs[0]["id"])
-                    if fid is None:
-                        continue
-                    if target == "waybill_trip_log":
-                        wb_no = _val(r, "waybill_dn_no") or f"WB-UNI-{idx_r}"
-                        existing_wb = tenant_db.fetch_one(
-                            "SELECT id, receiver_locked, receiver_sign_status FROM waybill_trip_logs WHERE lower(waybill_dn_no) = lower(:w) AND deleted_at IS NULL LIMIT 1",
-                            {"w": wb_no},
-                        )
-                        if existing_wb:
-                            if mode == "append_only":
-                                skipped_existing += 1
+
+                # Wide 365-day matrix import for Daily Delivery Log (Facility col + date header columns!)
+                if target == "daily_delivery_log" and item.get("matrix_mode") == "wide_365":
+                    fac_ci = int(item.get("facility_col_index", 1))
+                    date_cols = item.get("date_columns") or []
+                    for r in data_rows:
+                        fname = str(r[fac_ci] if fac_ci < len(r) else "").strip()
+                        if not fname:
+                            continue
+                        fid = by_name.get(fname.lower())
+                        if fid is None and facs:
+                            fid = int(facs[0]["id"])
+                        if fid is None:
+                            continue
+                        for dc in date_cols:
+                            ci = int(dc["col_index"])
+                            dt_raw = str(dc["iso_date"])[:10]
+                            raw_qty = r[ci] if ci < len(r) else None
+                            if raw_qty is None or str(raw_qty).strip() == "":
+                                continue
+                            try:
+                                qty = int(round(float(str(raw_qty).replace(",", "").strip())))
+                            except ValueError:
+                                continue
+                            if qty < 0:
+                                raise ServiceError(400, f"Sheet '{sname}': negative liters ({qty}).")
+                            if qty == 0:
+                                continue
+                            if dt_raw[:7] in closed_periods:
+                                _push_warning("CLOSED_PERIOD", "daily_delivery_log", "hub.warn.closedPeriod", f"{fname} ({dt_raw})")
                                 continue
                             wb_svc.assert_workbook_target_unlocked(
                                 active_locks,
-                                sheet_key="waybill_trip_log",
-                                row_ids=[str(existing_wb["id"])],
-                                col_keys=list(col_map.keys()),
+                                sheet_key="daily_delivery_log",
+                                row_ids=[str(fid)],
+                                col_keys=[dt_raw, "qty_liters"],
                             )
-                            if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
-                                flags.append(f"Waybill '{wb_no}' skipped: signed POD is locked.")
-                                continue
-                        wb_svc.create_waybill_trip_log(
-                            tenant_db,
-                            actor,
-                            {
-                                "delivery_date": dt_raw,
-                                "waybill_dn_no": wb_no,
-                                "facility_id": fid,
-                                "facility_name": fname or f"Facility #{fid}",
-                                "subcontractor_id": resolved_sub_id,
-                                "truck_plate": _val(r, "truck_plate"),
-                                "driver_name_phone": _val(r, "driver_name_phone"),
-                                "qty_delivered_liters": qty,
-                                "frc_chlorine_mg_l": _num(r, "frc_chlorine_mg_l", 0.35),
-                                "tanker_clean": excel_svc._parse_yes_no_flag(_val(r, "tanker_clean"), default=True),
-                                "receiver_sign_status": "Pending",
-                                "remarks": _val(r, "remarks"),
-                            },
-                            autocommit=False,
-                        )
-                        imp_cnt += 1
-                    else:
-                        wb_svc.assert_workbook_target_unlocked(
-                            active_locks,
-                            sheet_key="daily_delivery_log",
-                            row_ids=[str(fid)],
-                            col_keys=[dt_raw, "qty_liters"],
-                        )
-                        existing_dl = tenant_db.fetch_one(
-                            "SELECT id, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
-                            {"fid": fid, "dt": dt_raw},
-                        )
-                        if existing_dl:
-                            if mode == "append_only":
-                                skipped_existing += 1
-                                continue
-                            st = str(existing_dl.get("status") or "").lower()
-                            if bool(existing_dl.get("pod_signed")) or st in ("verified", "invoiced", "settled"):
-                                flags.append(f"Delivery ({dt_raw}, facility #{fid}) skipped: signed/verified.")
-                                continue
-                            tenant_db.execute(
-                                "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :tc WHERE id = :id",
-                                {"q": qty, "m3": round(qty / 1000.0, 3), "tc": max(1, (qty + 9999) // 10000), "id": existing_dl["id"]},
+                            existing_dl = tenant_db.fetch_one(
+                                "SELECT id, status, pod_signed, qty_liters FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+                                {"fid": fid, "dt": dt_raw},
                             )
-                            upd_cnt += 1
-                        else:
-                            tenant_db.execute(
-                                """
-                                INSERT INTO daily_deliveries (
-                                    client_id, facility_id, subcontractor_id, delivery_date,
-                                    planned_m3, delivered_m3, qty_liters, trip_count,
-                                    waybill_no, tanker_clean, pod_signed, status
-                                ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, 1, :wb, :cln, :pod, 'Pending')
-                                """,
+                            if existing_dl:
+                                if mode == "append_only":
+                                    skipped_existing += 1
+                                    continue
+                                st = str(existing_dl.get("status") or "").lower()
+                                is_verified = st in ("verified", "invoiced", "settled")
+                                is_genuine_signed = bool(existing_dl.get("pod_signed")) and wb_svc._to_int(existing_dl.get("qty_liters"), 0) > 0
+                                if is_verified or is_genuine_signed:
+                                    _push_warning("SIGNED_OR_VERIFIED", "daily_delivery_log", "hub.warn.signedOrVerified", f"{fname} ({dt_raw})")
+                                    continue
+                                tenant_db.execute(
+                                    "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :tc WHERE id = :id",
+                                    {"q": qty, "m3": round(qty / 1000.0, 3), "tc": max(1, (qty + 9999) // 10000), "id": existing_dl["id"]},
+                                )
+                                upd_cnt += 1
+                            else:
+                                tenant_db.execute(
+                                    """
+                                    INSERT INTO daily_deliveries (
+                                        client_id, facility_id, subcontractor_id, delivery_date,
+                                        planned_m3, delivered_m3, qty_liters, trip_count,
+                                        waybill_no, tanker_clean, pod_signed, status
+                                    ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, 1, :wb, :cln, :pod, 'Pending')
+                                    """,
+                                    {
+                                        "cid": resolved_client_id, "fid": fid, "sid": resolved_sub_id,
+                                        "dt": dt_raw, "m3": round(qty / 1000.0, 3), "q": qty,
+                                        "wb": f"DL-{dt_raw}-F{fid}",
+                                        "cln": True if tenant_db.is_sqlalchemy else 1,
+                                        "pod": False if tenant_db.is_sqlalchemy else 0,
+                                    },
+                                )
+                                imp_cnt += 1
+                else:
+                    for idx_r, r in enumerate(data_rows, start=1):
+                        fname = _val(r, "facility_name")
+                        dt_raw = excel_svc.normalize_excel_date(_val(r, "delivery_date"))
+                        qty = int(round(_num(r, "qty_delivered_liters" if target == "waybill_trip_log" else "qty_liters", 0)))
+                        if qty < 0:
+                            raise ServiceError(400, f"Sheet '{sname}': negative liters ({qty}).")
+                        if not dt_raw or qty == 0:
+                            continue
+                        if dt_raw[:7] in closed_periods:
+                            flags.append(f"Row {idx_r} ({dt_raw}) skipped: accounting period {dt_raw[:7]} is closed.")
+                            _push_warning("CLOSED_PERIOD", target, "hub.warn.closedPeriod", f"{fname or f'Row {idx_r}'} ({dt_raw})")
+                            continue
+                        fid = by_name.get(fname.lower())
+                        if fid is None and facs:
+                            fid = int(facs[0]["id"])
+                        if fid is None:
+                            continue
+                        if target == "waybill_trip_log":
+                            wb_no = _val(r, "waybill_dn_no") or f"WB-UNI-{idx_r}"
+                            existing_wb = tenant_db.fetch_one(
+                                "SELECT id, receiver_locked, receiver_sign_status FROM waybill_trip_logs WHERE lower(waybill_dn_no) = lower(:w) AND deleted_at IS NULL LIMIT 1",
+                                {"w": wb_no},
+                            )
+                            if existing_wb:
+                                if mode == "append_only":
+                                    skipped_existing += 1
+                                    continue
+                                wb_svc.assert_workbook_target_unlocked(
+                                    active_locks,
+                                    sheet_key="waybill_trip_log",
+                                    row_ids=[str(existing_wb["id"])],
+                                    col_keys=list(col_map.keys()),
+                                )
+                                if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
+                                    flags.append(f"Waybill '{wb_no}' skipped: signed POD is locked.")
+                                    _push_warning("SIGNED_POD", "waybill_trip_log", "hub.warn.signedPod", f"{wb_no} ({dt_raw})")
+                                    continue
+                            wb_svc.create_waybill_trip_log(
+                                tenant_db,
+                                actor,
                                 {
-                                    "cid": resolved_client_id, "fid": fid, "sid": resolved_sub_id,
-                                    "dt": dt_raw, "m3": round(qty / 1000.0, 3), "q": qty,
-                                    "wb": f"DL-{dt_raw}-F{fid}",
-                                    "cln": True if tenant_db.is_sqlalchemy else 1,
-                                    "pod": False if tenant_db.is_sqlalchemy else 0,
+                                    "delivery_date": dt_raw,
+                                    "waybill_dn_no": wb_no,
+                                    "facility_id": fid,
+                                    "facility_name": fname or f"Facility #{fid}",
+                                    "subcontractor_id": resolved_sub_id,
+                                    "truck_plate": _val(r, "truck_plate"),
+                                    "driver_name_phone": _val(r, "driver_name_phone"),
+                                    "qty_delivered_liters": qty,
+                                    "frc_chlorine_mg_l": _num(r, "frc_chlorine_mg_l", 0.35),
+                                    "tanker_clean": excel_svc._parse_yes_no_flag(_val(r, "tanker_clean"), default=True),
+                                    "receiver_sign_status": "Pending",
+                                    "remarks": _val(r, "remarks"),
                                 },
+                                autocommit=False,
                             )
                             imp_cnt += 1
+                        else:
+                            wb_svc.assert_workbook_target_unlocked(
+                                active_locks,
+                                sheet_key="daily_delivery_log",
+                                row_ids=[str(fid)],
+                                col_keys=[dt_raw, "qty_liters"],
+                            )
+                            existing_dl = tenant_db.fetch_one(
+                                "SELECT id, status, pod_signed, qty_liters FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+                                {"fid": fid, "dt": dt_raw},
+                            )
+                            if existing_dl:
+                                if mode == "append_only":
+                                    skipped_existing += 1
+                                    continue
+                                st = str(existing_dl.get("status") or "").lower()
+                                is_verified = st in ("verified", "invoiced", "settled")
+                                is_genuine_signed = bool(existing_dl.get("pod_signed")) and wb_svc._to_int(existing_dl.get("qty_liters"), 0) > 0
+                                if is_verified or is_genuine_signed:
+                                    flags.append(f"Delivery ({dt_raw}, facility #{fid}) skipped: signed/verified.")
+                                    _push_warning("SIGNED_OR_VERIFIED", "daily_delivery_log", "hub.warn.signedOrVerified", f"{fname or f'HF #{fid}'} ({dt_raw})")
+                                    continue
+                                tenant_db.execute(
+                                    "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :tc WHERE id = :id",
+                                    {"q": qty, "m3": round(qty / 1000.0, 3), "tc": max(1, (qty + 9999) // 10000), "id": existing_dl["id"]},
+                                )
+                                upd_cnt += 1
+                            else:
+                                tenant_db.execute(
+                                    """
+                                    INSERT INTO daily_deliveries (
+                                        client_id, facility_id, subcontractor_id, delivery_date,
+                                        planned_m3, delivered_m3, qty_liters, trip_count,
+                                        waybill_no, tanker_clean, pod_signed, status
+                                    ) VALUES (:cid, :fid, :sid, :dt, :m3, :m3, :q, 1, :wb, :cln, :pod, 'Pending')
+                                    """,
+                                    {
+                                        "cid": resolved_client_id, "fid": fid, "sid": resolved_sub_id,
+                                        "dt": dt_raw, "m3": round(qty / 1000.0, 3), "q": qty,
+                                        "wb": f"DL-{dt_raw}-F{fid}",
+                                        "cln": True if tenant_db.is_sqlalchemy else 1,
+                                        "pod": False if tenant_db.is_sqlalchemy else 0,
+                                    },
+                                )
+                                imp_cnt += 1
 
             per_sheet.append({
                 "sheet_name": sname,
@@ -899,6 +1345,20 @@ def universal_import_file(
         except Exception:
             entity_counts[key] = 0
 
+    for lta_w in preview.get("lta_tamper_warnings") or []:
+        _push_warning("LTA_LOCKED_DIFF", "reference_lta_locked", "hub.warn.ltaLockedDiff", str(lta_w))
+
+    warning_summary = [
+        {
+            "code": code,
+            "sheet_key": sk,
+            "reason_key": rk,
+            "affected_count": len(samples),
+            "sample_items": samples[:12],
+        }
+        for (code, sk, rk), samples in warning_buckets.items()
+    ]
+
     return {
         "filename": filename,
         "format": fmt,
@@ -906,6 +1366,7 @@ def universal_import_file(
         "delimiter": delimiter,
         "import_mode": mode,
         "snapshot_id": snapshot_id,
+        "sheets_imported": len(per_sheet),
         "cleaned_summary": cleaned_summary,
         "atomic": True,
         "resolved_client_id": resolved_client_id,
@@ -913,6 +1374,7 @@ def universal_import_file(
         "per_sheet": per_sheet,
         "ignored_sheets": preview["ignored_sheets"],
         "lta_tamper_warnings": preview["lta_tamper_warnings"],
+        "warning_summary": warning_summary,
         "entity_counts": entity_counts,
     }
 
