@@ -47,9 +47,9 @@ export function ProvisionerConsole({
   const previewDbName = slugCheck.valid ? deriveTenantDbName(slugCheck.normalized) : 'tenant_<slug>';
 
   const liveCliCommand = buildProvisionerCliCommand({
-    slug: slugCheck.valid ? slugCheck.normalized : 'wac',
+    slug: slugCheck.valid ? slugCheck.normalized : 'acme',
     orgName: orgName.trim() || 'Water Trucking Operations Co',
-    subdomain: slugCheck.valid ? `${slugCheck.normalized}.${ROOT_DOMAIN}` : `wac.${ROOT_DOMAIN}`,
+    subdomain: slugCheck.valid ? `${slugCheck.normalized}.${ROOT_DOMAIN}` : `acme.${ROOT_DOMAIN}`,
     planCode,
     billingCycle,
     billingCycleOther,
@@ -283,7 +283,7 @@ export function ProvisionerConsole({
                 type="text"
                 value={slug}
                 onChange={(e) => setSlug(e.target.value)}
-                placeholder="e.g. wac"
+                placeholder="e.g. acme"
                 className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#1E8FBC]"
               />
             </div>

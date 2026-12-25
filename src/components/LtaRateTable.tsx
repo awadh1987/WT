@@ -226,7 +226,7 @@ export function LtaRateTable({
                       </td>
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-400 whitespace-nowrap">
                         <FormulaTooltip
-                          workbook="WHO v9"
+                          workbook="Client v9"
                           badgeKind="lta_locked"
                           cellRef={`UNICEF LTA Rates (Ref)!H${row.id + 4}`}
                           formula={`=A${row.id + 4}&" | "&C${row.id + 4}`}

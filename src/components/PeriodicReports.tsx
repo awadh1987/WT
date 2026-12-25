@@ -944,7 +944,7 @@ export function PeriodicReports({
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200" dir="ltr">
                       <FormulaTooltip
-                        workbook={scope.role === 'subcontractor_portal' ? 'WAC v1' : 'WHO v9'}
+                        workbook={scope.role === 'subcontractor_portal' ? 'Subcontractor v1' : 'Client v9'}
                         cellRef="Periodic Reports!C6:D6"
                         formula='=SUMIFS(&#39;Daily Delivery Log&#39;!$I$27:$NI$27,...) | =C6/1000'
                         inputsSummary={`${r.label}: ${Math.round(r.deliveredM3 * 1000).toLocaleString('en-US')} L = ${r.deliveredM3.toFixed(1)} m³ (${totals.deliveredM3 > 0 ? ((r.deliveredM3 / totals.deliveredM3) * 100).toFixed(1) : '0.0'}% of annual)`}

@@ -312,7 +312,7 @@ export function YearCalendar({
           <div className="text-xs text-slate-400">Logged Volume ({year})</div>
           <div className="mt-1 text-2xl font-semibold font-mono text-emerald-400 tabular-nums" dir="ltr">
             <FormulaTooltip
-              workbook="WHO v9"
+              workbook="Client v9"
               cellRef="Year Calendar!Q4"
               formula='=COUNTIF(&#39;Daily Delivery Log&#39;!I27:NI27,">0")&" Trip(s) Logged in "&$B$4'
               inputsSummary={`${cal.totalTrips} active log(s) · ${Math.round(cal.totalM3 * 1000).toLocaleString('en-US')} L (${cal.totalM3.toFixed(1)} m³) in ${year}`}

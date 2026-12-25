@@ -971,7 +971,7 @@ export function DeliveryMatrix365({
 
                       <td className="sticky left-[220px] z-10 bg-[#0F172A] px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
                         <FormulaTooltip
-                          workbook={role === 'subcontractor' ? 'WAC v1' : 'WHO v9'}
+                          workbook={role === 'subcontractor' ? 'Subcontractor v1' : 'Client v9'}
                           badgeKind="auto_calculated"
                           cellRef="Daily Delivery Log!E8:H8"
                           formula='=SUM(I8:NI8) | =E8/1000 | =COUNTIF(I8:NI8,">0")'

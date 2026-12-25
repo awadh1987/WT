@@ -1289,7 +1289,7 @@ export function ExecutiveDashboard({
           </div>
         )}
 
-      {/* Workbook-Exact WHO v9 Dual KPI Ribbons (Financial + Volume Fulfillment with Formula Tooltips) */}
+      {/* Workbook-Exact Client v9 Dual KPI Ribbons (Financial + Volume Fulfillment with Formula Tooltips) */}
       <section aria-label={t('tool.dashboard.title')} className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1326,7 +1326,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-4">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!A5"
                 formula="=SUM('Budget Breakdown'!V7:V25)"
                 inputsSummary={`${activeFacCount} ${t('exec.activeFacilities')} = ${formatUsd(contractedBudgetUsd)}`}
@@ -1344,7 +1344,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-4">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!D5"
                 formula="=SUM('Daily Delivery Log'!G8:G26)"
                 inputsSummary={`${verifiedM3.toLocaleString('en-US')} m³ ${t('exec.verified')} = ${formatUsd(verifiedRevenueUsd)}`}
@@ -1362,7 +1362,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-4">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!G5"
                 formula="=A5-D5"
                 inputsSummary={`${formatUsd(contractedBudgetUsd)} − ${formatUsd(verifiedRevenueUsd)} = ${formatUsd(remainingBudgetUsd)}`}
@@ -1380,7 +1380,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-4">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!J5"
                 formula="=IF(A5=0,0,D5/A5)"
                 inputsSummary={`${formatUsd(verifiedRevenueUsd)} ÷ ${formatUsd(contractedBudgetUsd)} = ${budgetUtilizationPct.toFixed(1)}%`}
@@ -1401,7 +1401,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!A9"
                 formula="=SUM('Budget Breakdown'!G7:G25)"
                 inputsSummary={`${activeFacCount} ${t('exec.activeFacilities')} = ${contractedLiters.toLocaleString('en-US')} L (${(contractedLiters / 1000).toFixed(1)} m³)`}
@@ -1419,7 +1419,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-3.5 space-y-1">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!D9"
                 formula="=SUM('Daily Delivery Log'!E8:E26)"
                 inputsSummary={`${t('exec.verified')}: ${verifiedLiters.toLocaleString('en-US')} L (${verifiedM3.toFixed(1)} m³) · ${t('exec.pending')}: ${pendingLiters.toLocaleString('en-US')} L (${pendingM3.toFixed(1)} m³)`}
@@ -1448,7 +1448,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-3.5">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!G9"
                 formula="=A9-D9"
                 inputsSummary={`${contractedLiters.toLocaleString('en-US')} L − ${totalDeliveredLiters.toLocaleString('en-US')} L = ${remainingLiters.toLocaleString('en-US')} L`}
@@ -1466,7 +1466,7 @@ export function ExecutiveDashboard({
             </div>
             <div className="p-3.5 space-y-1">
               <FormulaTooltip
-                workbook="WHO v9"
+                workbook="Client v9"
                 cellRef="Executive Dashboard!J9"
                 formula="=IF(A9=0,0,D9/A9)"
                 inputsSummary={`${totalDeliveredLiters.toLocaleString('en-US')} L ÷ ${contractedLiters.toLocaleString('en-US')} L = ${volumeFulfillmentPct.toFixed(1)}%`}

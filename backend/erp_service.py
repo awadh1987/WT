@@ -1335,7 +1335,7 @@ def assert_v9_facility_field_permissions(role: str, payload: Mapping[str, Any]) 
         if blocked:
             raise ServiceError(
                 403,
-                f"Role 'client' cannot edit WAC road distances or locked LTA/calculated fields: {', '.join(blocked)}.",
+                f"Role 'client' cannot edit Vendor road distances or locked LTA/calculated fields: {', '.join(blocked)}.",
             )
     else:
         blocked = sorted(supplied & LOCKED_LTA_OVERRIDE_FIELDS)

@@ -180,11 +180,44 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(modalSrc.includes('/api/workbook/export-csv'));
   assert.ok(modalSrc.includes('/api/workbook/export-pdf'));
 
-  // Verify ZERO hardcoded WHO Input / WAC Input placeholders remain in active translations & UI
+  // Verify ZERO hardcoded WHO / WAC UI labels ever regress across src/components/, translations.ts & index.html
   const transSrc = fs.readFileSync(path.join(srcRoot, 'i18n/translations.ts'), 'utf8');
-  assert.ok(!transSrc.includes("'WHO Input'"), 'translations.ts must not contain hardcoded WHO Input');
-  assert.ok(!transSrc.includes("'WAC Input'"), 'translations.ts must not contain hardcoded WAC Input');
-  assert.ok(!facSrc.includes('WAC Input'), 'FacilitiesAndRates must not contain hardcoded WAC Input');
+  const indexHtmlSrc = fs.readFileSync(path.resolve(srcRoot, '../index.html'), 'utf8');
+  const forbiddenUiPatterns: Array<{ label: string; regex: RegExp }> = [
+    { label: '(WHO)', regex: /\(WHO\)/i },
+    { label: '(WAC)', regex: /\(WAC\)/i },
+    { label: '(WAC Locked)', regex: /\(WAC Locked\)/i },
+    { label: 'WHO Input', regex: /\bWHO Input\b/i },
+    { label: 'WAC Input', regex: /\bWAC Input\b/i },
+    { label: 'WHO v9', regex: /\bWHO v9\b/i },
+    { label: 'WAC v1', regex: /\bWAC v1\b/i },
+    { label: 'FRC out of WHO', regex: /FRC out of WHO/i },
+  ];
+
+  const componentFiles: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.tsx') || entry.name.endsWith('.ts')) componentFiles.push(full);
+    }
+  };
+  walk(path.join(srcRoot, 'components'));
+
+  for (const filePath of [...componentFiles, path.join(srcRoot, 'i18n/translations.ts'), path.resolve(srcRoot, '../index.html')]) {
+    const content = filePath.endsWith('index.html')
+      ? indexHtmlSrc
+      : filePath.endsWith('translations.ts')
+        ? transSrc
+        : fs.readFileSync(filePath, 'utf8');
+    const relPath = path.relative(path.resolve(srcRoot, '..'), filePath);
+    for (const { label, regex } of forbiddenUiPatterns) {
+      assert.ok(
+        !regex.test(content),
+        `White-label guard failed: found hardcoded '${label}' in ${relPath}`,
+      );
+    }
+  }
 
   // Verify PortalGuidanceBar is mounted in App.tsx and localized in EN/AR
   const appSrc = fs.readFileSync(path.join(srcRoot, 'App.tsx'), 'utf8');

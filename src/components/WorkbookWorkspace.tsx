@@ -5210,7 +5210,7 @@ export function WorkbookWorkspace({
                           />
                         </td>
                         <td
-                          title={!frcOk ? 'FRC out of WHO 0.2–0.5 mg/L range' : undefined}
+                          title={!frcOk ? t('wb.frcOutOfRange') : undefined}
                           className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${frcOk ? 'text-emerald-700 font-semibold' : highlightAnomalies ? 'bg-red-100 text-red-700 font-bold' : ''}`}
                         >
                           <input

@@ -581,7 +581,7 @@ export function FacilitiesAndRates({
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-a" className="block text-xs text-slate-400">
-                    Asphalt km {!canEditWacFields && '(WAC Locked)'}
+                    Asphalt km {!canEditWacFields && t('fac.vendorLocked')}
                   </label>
                   <input
                     id="fac-km-a"
@@ -595,7 +595,7 @@ export function FacilitiesAndRates({
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-n" className="block text-xs text-slate-400">
-                    Non-Asph km {!canEditWacFields && '(WAC Locked)'}
+                    Non-Asph km {!canEditWacFields && t('fac.vendorLocked')}
                   </label>
                   <input
                     id="fac-km-n"
@@ -609,7 +609,7 @@ export function FacilitiesAndRates({
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-p" className="block text-xs text-slate-400">
-                    Pumpy km {!canEditWacFields && '(WAC Locked)'}
+                    Pumpy km {!canEditWacFields && t('fac.vendorLocked')}
                   </label>
                   <input
                     id="fac-km-p"
@@ -938,7 +938,7 @@ export function FacilitiesAndRates({
                           {role !== 'subcontractor' && (
                             <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-amber-200/90">
                               <FormulaTooltip
-                                workbook="WHO v9"
+                                workbook="Client v9"
                                 badgeKind="lta_locked"
                                 cellRef="Budget Breakdown!S7"
                                 formula='=IF(C7="","",R7+K7+N7+Q7)'
@@ -992,7 +992,7 @@ export function FacilitiesAndRates({
                           {role !== 'subcontractor' && (
                             <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
                               <FormulaTooltip
-                                workbook="WHO v9"
+                                workbook="Client v9"
                                 badgeKind="auto_calculated"
                                 cellRef="Budget Breakdown!V7"
                                 formula='=IF(OR(U7="",F7=""),"",U7*F7)'
@@ -1018,12 +1018,12 @@ export function FacilitiesAndRates({
                                       entityId: origFac.id,
                                       entityTitle: origFac.name,
                                       fields: [
-                                        { key: 'name', label: 'Facility Name (WHO)', type: 'text', value: origFac.name },
-                                        { key: 'monthly_liters', label: 'Monthly Liters (WHO)', type: 'number', value: origFac.monthlyLiters, min: 1000, step: 1000 },
-                                        { key: 'duration_months', label: 'Duration Months (WHO)', type: 'number', value: origFac.durationMonths, min: 1, step: 1 },
-                                        { key: 'km_asphalt', label: 'KM Asphalt (WAC)', type: 'number', value: origFac.kmAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
-                                        { key: 'km_non_asphalt', label: 'KM Non-Asphalt (WAC)', type: 'number', value: origFac.kmNonAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
-                                        { key: 'km_pumpy', label: 'KM Pumpy (WAC)', type: 'number', value: origFac.kmPumpy, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                        { key: 'name', label: t('fac.amend.facilityName'), type: 'text', value: origFac.name },
+                                        { key: 'monthly_liters', label: t('fac.amend.monthlyLiters'), type: 'number', value: origFac.monthlyLiters, min: 1000, step: 1000 },
+                                        { key: 'duration_months', label: t('fac.amend.durationMonths'), type: 'number', value: origFac.durationMonths, min: 1, step: 1 },
+                                        { key: 'km_asphalt', label: t('fac.amend.kmAsphalt'), type: 'number', value: origFac.kmAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                        { key: 'km_non_asphalt', label: t('fac.amend.kmNonAsphalt'), type: 'number', value: origFac.kmNonAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                        { key: 'km_pumpy', label: t('fac.amend.kmPumpy'), type: 'number', value: origFac.kmPumpy, min: 0, step: 0.5, readOnly: !canEditWacFields },
                                       ],
                                     })
                                   }

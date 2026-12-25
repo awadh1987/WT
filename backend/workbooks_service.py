@@ -1297,7 +1297,7 @@ def upsert_lta_reference_rate(
 
 def _enforce_v9_field_rbac(role: str, payload: Mapping[str, Any]) -> None:
     if role not in ("vendor_admin", "client_portal"):
-        raise ServiceError(403, f"Role '{role}' cannot modify WHO v9_2 Budget Breakdown lines.")
+        raise ServiceError(403, f"Role '{role}' cannot modify Client v9 Budget Breakdown lines.")
 
     keys = {k for k, v in payload.items() if v is not None}
     locked_attempt = keys & LOCKED_V9_COMPUTED_OR_LTA_FIELDS
@@ -1312,7 +1312,7 @@ def _enforce_v9_field_rbac(role: str, payload: Mapping[str, Any]) -> None:
         if disallowed:
             raise ServiceError(
                 403,
-                f"Client (WHO) role cannot modify WAC/vendor-managed fields: "
+                f"Client role cannot modify Vendor-managed fields: "
                 f"{', '.join(sorted(disallowed))}.",
             )
 
@@ -1327,7 +1327,7 @@ def list_v9_budget_lines(
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role not in ("vendor_admin", "client_portal"):
-        raise ServiceError(403, f"Role '{role}' cannot access WHO v9_2 Budget Breakdown.")
+        raise ServiceError(403, f"Role '{role}' cannot access Client v9 Budget Breakdown.")
 
     bound_client = str(actor.get("client_id")) if role == "client_portal" and actor.get("client_id") else client_id
     active_flag = "TRUE" if tenant_db.is_sqlalchemy else "1"
@@ -2892,7 +2892,7 @@ def build_periodic_report_rollup(
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
 
     if workbook == "v9" and role not in ("vendor_admin", "client_portal"):
-        raise ServiceError(403, f"Role '{role}' cannot access WHO v9 Periodic Reports.")
+        raise ServiceError(403, f"Role '{role}' cannot access Client v9 Periodic Reports.")
     if workbook == "v1" and role not in ("vendor_admin", "subcontractor_portal"):
         raise ServiceError(403, f"Role '{role}' cannot access Subcontractor v1 Periodic Reports.")
 
@@ -3127,7 +3127,7 @@ def amend_workbook_entity(
         if keys & LOCKED_V9_COMPUTED_OR_LTA_FIELDS:
             raise ServiceError(403, "Locked LTA or auto-calculated fields cannot be directly amended.")
         if role == "client_portal" and (keys & WAC_ONLY_KM_FIELDS):
-            raise ServiceError(403, "Client (WHO) role cannot amend WAC road-distance (KM) fields.")
+            raise ServiceError(403, "Client role cannot amend Vendor road-distance (KM) fields.")
 
         existing = tenant_db.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": int(entity_id)})
         if not existing:

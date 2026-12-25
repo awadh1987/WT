@@ -91,7 +91,7 @@ const EN = {
   'authModal.tabLogin': 'Login (Workspace Redirect)',
   'authModal.tabRegister': 'Register Workspace',
   'authModal.loginHint': 'Enter your assigned vendor slug to redirect directly to your isolated sign-in host. No shared operator login is hosted on this apex domain.',
-  'authModal.loginPlaceholder': 'e.g. wac or wac.{domain}',
+  'authModal.loginPlaceholder': 'e.g. tenant or tenant.{domain}',
   'authModal.loginSubmit': 'Continue to Workspace',
   'apex.lookupTitle': 'Go to Existing Vendor Workspace',
   'apex.lookupSubtitle':
@@ -213,7 +213,7 @@ const EN = {
   'invites.requireMfaLabel': 'Require MFA setup on first login',
   'invites.resentBadge': 'Resent {count}×',
 
-  // Phase 2: Workbook-Exact KPIs, Badges & Formula Inspection (WHO v9 & WAC v1)
+  // Phase 2: Workbook-Exact KPIs, Badges & Formula Inspection (Client v9 & Subcontractor v1)
   'wb.kpi.contractedBudget': 'Contracted Budget',
   'wb.kpi.deliveredUsd': 'Delivered to Date (USD)',
   'wb.kpi.remainingBudget': 'Remaining Budget (USD)',
@@ -1567,7 +1567,7 @@ const EN = {
   'exec.verified': 'verified',
   'exec.pending': 'pending',
   'exec.destinations28': '28 Destinations',
-  'exec.whoRef': 'WHO v9 / LRPS-9176019',
+  'exec.whoRef': 'Client v9 / LRPS-9176019',
   'exec.totalClientRevenue': 'Total Client Revenue',
   'exec.totalSubcontractorCost': 'Total Subcontractor Cost',
   'exec.netGrossMargin': 'Net Gross Margin',
@@ -1648,6 +1648,16 @@ const EN = {
   'exec.amend.kmAsphalt': 'KM Asphalt',
   'exec.amend.kmNonAsphalt': 'KM Non-Asphalt',
   'exec.amend.kmPumpy': 'KM Pumpy',
+  'fac.amend.facilityName': 'Facility Name (Client)',
+  'fac.amend.monthlyLiters': 'Monthly Liters (Client)',
+  'fac.amend.durationMonths': 'Duration Months (Client)',
+  'fac.amend.kmAsphalt': 'KM Asphalt (Vendor)',
+  'fac.amend.kmNonAsphalt': 'KM Non-Asphalt (Vendor)',
+  'fac.amend.kmPumpy': 'KM Pumpy (Vendor)',
+  'fac.vendorLocked': '(Vendor Locked)',
+  'wb.frcOutOfRange': 'FRC out of standard 0.2–0.5 mg/L range',
+  'wb.clientV9': 'Client v9',
+  'wb.vendorV1': 'Subcontractor v1',
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -1708,7 +1718,7 @@ const AR: Record<TranslationKey, string> = {
   'authModal.tabLogin': 'دخول (توجيه لمساحة العمل)',
   'authModal.tabRegister': 'تسجيل مساحة عمل',
   'authModal.loginHint': 'أدخل معرّف المورد المخصص لك للتوجيه مباشرة إلى صفحة تسجيل الدخول المعزولة. لا توجد صفحة دخول مشتركة على النطاق الرئيسي.',
-  'authModal.loginPlaceholder': 'مثال: wac أو wac.{domain}',
+  'authModal.loginPlaceholder': 'مثال: tenant أو tenant.{domain}',
   'authModal.loginSubmit': 'الانتقال إلى مساحة العمل',
   'apex.lookupTitle': 'الانتقال إلى مساحة عمل مورد قائم',
   'apex.lookupSubtitle':
@@ -1830,7 +1840,7 @@ const AR: Record<TranslationKey, string> = {
   'invites.requireMfaLabel': 'إلزام المصادقة الثنائية MFA عند الدخول الأول',
   'invites.resentBadge': 'أُعيد الإرسال {count}×',
 
-  // Phase 2: Workbook-Exact KPIs, Badges & Formula Inspection (WHO v9 & WAC v1)
+  // Phase 2: Workbook-Exact KPIs, Badges & Formula Inspection (Client v9 & Subcontractor v1)
   'wb.kpi.contractedBudget': 'الميزانية المتعاقد عليها',
   'wb.kpi.deliveredUsd': 'المُسلّم حتى تاريخه (دولار)',
   'wb.kpi.remainingBudget': 'الرصيد المتبقي (دولار)',
@@ -3184,7 +3194,7 @@ const AR: Record<TranslationKey, string> = {
   'exec.verified': 'موثّق',
   'exec.pending': 'قيد الانتظار',
   'exec.destinations28': '28 وجهة',
-  'exec.whoRef': 'WHO v9 / LRPS-9176019',
+  'exec.whoRef': 'نموذج العميل v9 / LRPS-9176019',
   'exec.totalClientRevenue': 'إجمالي إيرادات العملاء',
   'exec.totalSubcontractorCost': 'إجمالي تكلفة المقاولين من الباطن',
   'exec.netGrossMargin': 'صافي هامش الربح الإجمالي',
@@ -3265,6 +3275,16 @@ const AR: Record<TranslationKey, string> = {
   'exec.amend.kmAsphalt': 'كم إسفلتي',
   'exec.amend.kmNonAsphalt': 'كم غير إسفلتي',
   'exec.amend.kmPumpy': 'كم وعِر/جبلي',
+  'fac.amend.facilityName': 'اسم المرفق الصحي (العميل)',
+  'fac.amend.monthlyLiters': 'الكمية الشهرية باللتر (العميل)',
+  'fac.amend.durationMonths': 'المدة بالأشهر (العميل)',
+  'fac.amend.kmAsphalt': 'كم إسفلتي (المورد)',
+  'fac.amend.kmNonAsphalt': 'كم غير إسفلتي (المورد)',
+  'fac.amend.kmPumpy': 'كم وعِر/جبلي (المورد)',
+  'fac.vendorLocked': '(مقفل للمورد)',
+  'wb.frcOutOfRange': 'الكلور المتبقي خارج النطاق القياسي 0.2–0.5 ملجم/لتر',
+  'wb.clientV9': 'نموذج العميل v9',
+  'wb.vendorV1': 'نموذج المقاول v1',
 };
 
 export const TRANSLATIONS: Record<AppLocale, Record<TranslationKey, string>> = {

@@ -1741,7 +1741,7 @@ def import_deliveries_workbook(
     else:
         raise ServiceError(
             400,
-            "UNSUPPORTED_WORKBOOK_SHEETS: Workbook must contain a recognized WHO v9_2 sheet "
+            "UNSUPPORTED_WORKBOOK_SHEETS: Workbook must contain a recognized Client v9 sheet "
             "('Budget Breakdown', 'Daily Delivery Log', 'Executive Dashboard', 'Periodic Reports', "
             "'Year Calendar', 'UNICEF LTA Rates (Ref)'), a Subcontractor v1 sheet "
             "('Subcontractor Rate Card', 'Daily Delivery Log', 'Waybill & Trip Log'), or a legacy sheet "
@@ -4708,7 +4708,7 @@ def export_who_v9_exact_workbook(
 
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role not in ("vendor_admin", "client_portal"):
-        raise ServiceError(403, f"Role '{role}' cannot export WHO v9 workbook.")
+        raise ServiceError(403, f"Role '{role}' cannot export Client v9 workbook.")
 
     wb_svc.ensure_workbooks_schema(tenant_db)
     bound_cid = str(actor.get("client_id")) if role == "client_portal" else client_id
@@ -4861,20 +4861,20 @@ def export_who_v9_exact_workbook(
         22,
         brand_hex,
     )
-    ws_b["C3"] = "WHO INPUT: Facility, Hub/Dest, Liters/Mo, Months"
-    ws_b["I3"] = "WAC INPUT: Road Distance in KM (Asphalt / Non Asphalt / Pumpy)"
+    ws_b["C3"] = "CLIENT INPUT: Facility, Hub/Dest, Liters/Mo, Months"
+    ws_b["I3"] = "VENDOR INPUT: Road Distance in KM (Asphalt / Non Asphalt / Pumpy)"
     ws_b["P3"] = "AUTO-CALCULATED: LTA Rates, Unit Costs & Totals"
     b_r5 = {
-        1: "#", 2: "Items Description /\nHealth Facility (WHO)", 3: "Hub / Destination\nDropdown (WHO)",
-        4: "Monthly Quantity", 6: "Duration\n(Months) (WHO)", 7: "Total Period Volume (Auto)",
+        1: "#", 2: "Items Description /\nHealth Facility (Client)", 3: "Hub / Destination\nDropdown (Client)",
+        4: "Monthly Quantity", 6: "Duration\n(Months) (Client)", 7: "Total Period Volume (Auto)",
         9: "Asphalt Road (per m3)", 12: "Non Asphalt Road (per m3)", 15: "Pumpy Road (per m3)",
         18: "Total Unit Rate (Auto)", 21: "Monthly Cost\n(USD)", 22: "Total Period\nCost (USD)",
     }
     b_r6 = {
-        4: "Liter / Mo\n(WHO)", 5: "m3 / Mo\n(Auto)", 7: "Total Liter", 8: "Total m3",
-        9: "KM Asphalt\n(WAC)", 10: "LTA Rate\n(Ref)", 11: "Cost\n(USD/m3)",
-        12: "KM Non Asp.\n(WAC)", 13: "LTA Rate\n(Ref)", 14: "Cost\n(USD/m3)",
-        15: "KM Pumpy\n(WAC)", 16: "LTA Rate\n(Ref)", 17: "Cost\n(USD/m3)",
+        4: "Liter / Mo\n(Client)", 5: "m3 / Mo\n(Auto)", 7: "Total Liter", 8: "Total m3",
+        9: "KM Asphalt\n(Vendor)", 10: "LTA Rate\n(Ref)", 11: "Cost\n(USD/m3)",
+        12: "KM Non Asp.\n(Vendor)", 13: "LTA Rate\n(Ref)", 14: "Cost\n(USD/m3)",
+        15: "KM Pumpy\n(Vendor)", 16: "LTA Rate\n(Ref)", 17: "Cost\n(USD/m3)",
         18: "Water LTA\n(USD/m3)", 19: "Total Rate\n(USD/m3)", 20: "Unit Rate\n(USD/Liter)",
     }
     for ci, txt in b_r5.items():
@@ -5023,7 +5023,7 @@ def export_who_v9_exact_workbook(
     _apply_v9_banner(
         ws_lta,
         f"{org_title} — LOCKED UNICEF LTA RATE TABLE (LRPS-9176019)",
-        "Source: Annex D - BAFO WAC (Pages 1 & 2) | PROTECTED / READ-ONLY — All 6 Hubs / Field Offices (28 Destinations)",
+        f"Source: Annex D - BAFO {org_title} (Pages 1 & 2) | PROTECTED / READ-ONLY — All 6 Hubs / Field Offices (28 Destinations)",
         8,
         brand_hex,
     )
@@ -5061,7 +5061,7 @@ def export_who_v9_exact_workbook(
     buf = io.BytesIO()
     wb.save(buf)
     slug = str(tenant.get("slug") or "tenant").replace("-", "_")
-    suffix = "Client_Expanded" if include_extended_sheets else "WHO_Water_Trucking_Budget_Breakdown_v9_3"
+    suffix = "Client_Expanded" if include_extended_sheets else "Client_Water_Trucking_Budget_Breakdown_v9_3"
     return f"{slug}_{suffix}_{year}.xlsx", buf.getvalue()
 
 
@@ -5172,10 +5172,10 @@ def export_subcontractor_v1_exact_workbook(
     )
     ws_rc["A3"] = "SUB:"
     ws_rc["B3"] = "Subcontractor Name:"
-    ws_rc["G3"] = "WAC INPUT (Sky Blue): Locations, Liters, Months, Water & Road Rates"
+    ws_rc["G3"] = "VENDOR INPUT (Sky Blue): Locations, Liters, Months, Water & Road Rates"
     ws_rc["M3"] = "AUTO-CALCULATED: Total Rate (USD/m3), USD/Liter & Payable Totals"
     rc_headers = [
-        "#", "Health Facility /\nDelivery Location (WAC Input)", "Governorate /\nArea (WAC Input)",
+        "#", "Health Facility /\nDelivery Location (Vendor Input)", "Governorate /\nArea (Vendor Input)",
         "Liters / Mo", "m3 / Mo", "Total Liters", "Duration\n(Months)",
         "Water Cost\n(USD/m3)", "Asphalt\n(USD/KM)", "Non Asp.\n(USD/KM)", "Pumpy\n(USD/KM)",
         "KM\nAsphalt", "KM Non /\nPumpy", "Total Rate\n(USD/m3)", "Unit Rate\n(USD/Liter)",

@@ -1700,6 +1700,6 @@ export async function parseDeliveriesFromXlsxBytes(params: {
   }
 
   throw new Error(
-    `${UNSUPPORTED_WORKBOOK_SHEETS_CODE}: Workbook must contain a recognized WHO v9_2 sheet ('Budget Breakdown', 'Daily Delivery Log', 'Executive Dashboard', 'Periodic Reports', 'Year Calendar', 'UNICEF LTA Rates (Ref)'), a Subcontractor v1 sheet ('Subcontractor Rate Card', 'Daily Delivery Log', 'Waybill & Trip Log'), or a legacy sheet ('Waybill & FRC Log', 'Waybill & FRC Compliance', '365-Day Delivery Matrix').`,
+    `${UNSUPPORTED_WORKBOOK_SHEETS_CODE}: Workbook must contain a recognized Client v9 sheet ('Budget Breakdown', 'Daily Delivery Log', 'Executive Dashboard', 'Periodic Reports', 'Year Calendar', 'UNICEF LTA Rates (Ref)'), a Subcontractor v1 sheet ('Subcontractor Rate Card', 'Daily Delivery Log', 'Waybill & Trip Log'), or a legacy sheet ('Waybill & FRC Log', 'Waybill & FRC Compliance', '365-Day Delivery Matrix').`,
   );
 }

@@ -6,7 +6,7 @@ export type WorkbookFieldBadgeKind = 'who_input' | 'wac_input' | 'auto_calculate
 
 export interface FormulaTooltipProps {
   /** Workbook version badge: e.g. 'Client v9' or 'Subcontractor v1'. */
-  workbook: 'WHO v9' | 'WAC v1' | 'Client v9' | 'Subcontractor v1';
+  workbook: 'Client v9' | 'Subcontractor v1';
   /** Exact Excel formula string verified against the workbook. */
   formula: string;
   /** Human-readable resolved numeric inputs & result breakdown. */
@@ -68,7 +68,7 @@ export function WorkbookFieldBadge({
 }
 
 /**
- * Interactive server-verified formula-inspection tooltip for WHO v9 / WAC v1
+ * Interactive server-verified formula-inspection tooltip for Client v9 / Subcontractor v1
  * KPI cards, budget breakdown cells, rate cards, matrix totals, and periodic rollups.
  */
 export function FormulaTooltip({
@@ -114,7 +114,7 @@ export function FormulaTooltip({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[10px] font-semibold text-sky-300 tracking-wide uppercase">
-              {workbook} · {t('wb.formula.serverVerified')}
+              {workbook === 'Subcontractor v1' ? t('wb.vendorV1') : t('wb.clientV9')} · {t('wb.formula.serverVerified')}
             </span>
             <WorkbookFieldBadge kind={badgeKind} />
           </div>
