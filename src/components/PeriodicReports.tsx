@@ -51,6 +51,8 @@ interface PeriodicReportsProps {
   onSoftDeleteDelivery?: (deliveryId: number, reason: string) => void;
   onRestoreDelivery?: (deliveryId: number) => void;
   onResetFilters?: () => void;
+  onOpenImport?: (entityHint?: string) => void;
+  onNavigateTab?: (tab: string) => void;
 }
 
 const GRANULARITY_OPTIONS: { key: ReportGranularity; label: string }[] = [
@@ -84,6 +86,8 @@ export function PeriodicReports({
   onSoftDeleteDelivery,
   onRestoreDelivery,
   onResetFilters,
+  onOpenImport,
+  onNavigateTab,
 }: PeriodicReportsProps) {
   const { t } = useI18n();
   const { runWithFeedback } = useProcessingFeedback();
@@ -631,6 +635,12 @@ export function PeriodicReports({
         canAmend={canAmend}
         canDelete={canDelete}
         isEditing={isEditing}
+        onExportCsv={handleExportCsv}
+        enablePngDownload
+        onOpenWorkbook={onNavigateTab ? () => onNavigateTab('workbook') : undefined}
+        onAddData={canEdit && onNavigateTab ? () => onNavigateTab('matrix') : undefined}
+        onImportData={onOpenImport ? () => onOpenImport(t('wb.sheet.dailyLog')) : undefined}
+        addDataLabel={t('actionBar.addDelivery')}
         onToggleEdit={() => {
           setIsEditing((prev) => !prev);
           if (!selectedPeriodKey && rows.length > 0) {

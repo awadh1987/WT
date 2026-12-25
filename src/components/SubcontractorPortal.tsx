@@ -779,7 +779,7 @@ export function SubcontractorPortal({
                 {myJobs.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-slate-500">
-                      No dispatch jobs assigned.
+                      {t('sub.emptyJobs')}
                     </td>
                   </tr>
                 ) : (
@@ -950,7 +950,7 @@ export function SubcontractorPortal({
               {myV1RateLines.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-6 px-4 text-center text-slate-400">
-                    No v1 subcontractor rate lines assigned yet. Contact Vendor Admin for rate sheet publication.
+                    {t('sub.emptyRateLines')}
                   </td>
                 </tr>
               ) : (
@@ -1003,7 +1003,7 @@ export function SubcontractorPortal({
           <div className="rounded-md border border-slate-800 bg-[#0B1120] p-4 text-xs space-y-2">
             <div className="text-slate-400 font-medium">Recent Settlements</div>
             {myPayouts.length === 0 ? (
-              <div className="text-slate-500">No payouts recorded yet.</div>
+              <div className="text-slate-500">{t('sub.emptyPayouts')}</div>
             ) : (
               myPayouts.map((p) => (
                 <div key={p.id} className="flex items-center justify-between gap-2">

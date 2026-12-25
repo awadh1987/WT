@@ -1151,3 +1151,475 @@ def export_sheet_pdf(
     raw_pdf = bytes(pdf.output())
     slug = str(tenant.get("slug") or "tenant").replace("-", "_")
     return f"{slug}_{sheet}_{year}.pdf", raw_pdf
+
+
+# ---------------------------------------------------------------------------
+# Official Tenant-Branded Operational Forms (F-01 to F-09):
+# Live Workbook Hydration + Branded EN/AR RTL PDF & UTF-8 BOM CSV Export
+# ---------------------------------------------------------------------------
+
+FORM_RBAC: dict[str, set[str]] = {
+    "F-01": {"vendor_admin", "subcontractor_portal"},
+    "F-02": {"vendor_admin", "water_source_portal", "client_portal"},
+    "F-03": {"vendor_admin", "client_portal", "beneficiary_portal"},
+    "F-04": {"vendor_admin", "subcontractor_portal"},
+    "F-05": {"vendor_admin", "water_source_portal", "subcontractor_portal"},
+    "F-06": {"vendor_admin", "client_portal", "beneficiary_portal"},
+    "F-07": {"vendor_admin", "subcontractor_portal", "client_portal"},
+    "F-08": {"vendor_admin", "client_portal", "beneficiary_portal"},
+    "F-09": {"vendor_admin", "client_portal"},
+}
+
+FORM_TITLES: dict[str, tuple[str, str]] = {
+    "F-01": ("Quarterly Tanker Inspection", "فحص الصهاريج الربع سنوي"),
+    "F-02": ("Water Source Agreement & Authority Approval", "اتفاقية وموافقة مصادر المياه"),
+    "F-03": ("Implementation Plan & Monthly Targets", "خطة التنفيذ والأهداف الشهرية"),
+    "F-04": ("Transport Truck Readiness Checklist", "قائمة جاهزية صهاريج النقل"),
+    "F-05": ("Filling & SOP-01 Chlorination Record", "سجل التعبئة والكلورة (SOP-01)"),
+    "F-06": ("Delivery & Beneficiary Receipt Inspection", "فحص التسليم واستلام المرفق المستفيد"),
+    "F-07": ("Transport & Movement Log", "سجل الحركة والنقل والتوصيل"),
+    "F-08": ("Daily / Monthly Achievement Mapping", "خريطة الإنجاز اليومي والشهري"),
+    "F-09": ("Official Service Invoice", "فاتورة الخدمة الرسمية"),
+}
+
+
+def extract_operational_form_data(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    form_code: str,
+    lang: str = "en",
+) -> dict[str, Any]:
+    """
+    Live-hydrates operational form F-01 through F-09 from PostgreSQL workbook & operational tables
+    with strict per-portal RBAC (403 on unauthorized form) and zero-knowledge counterparty redaction.
+    """
+    from auth import normalize_role
+    import workbooks_service as wb_svc
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    code = str(form_code or "").strip().upper()
+    if code not in FORM_RBAC:
+        raise ServiceError(400, f"Unknown operational form code '{form_code}'. Expected F-01 through F-09.")
+
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in FORM_RBAC[code]:
+        raise ServiceError(403, f"Role '{role}' is not authorized to access operational form {code}.")
+
+    is_ar = str(lang or "en").lower().startswith("ar")
+    title = FORM_TITLES[code][1] if is_ar else FORM_TITLES[code][0]
+    bound_client = str(actor.get("client_id") or "") if role == "client_portal" else None
+    bound_sub = str(actor.get("subcontractor_id") or actor.get("sub") or "") if role == "subcontractor_portal" else None
+    bound_src = str(actor.get("water_source_id") or "") if role == "water_source_portal" else None
+    bound_fac = int(actor["facility_id"]) if role == "beneficiary_portal" and str(actor.get("facility_id") or "").isdigit() else None
+
+    headers: list[str] = []
+    rows: list[list[Any]] = []
+    records: list[dict[str, Any]] = []
+
+    if code in ("F-01", "F-04"):
+        headers = (
+            ["رقم اللوحة", "الرمز", "السعة (م³)", "البطانة", "الأسطول", "حالة F-01", "الاستحقاق", "الحالة"]
+            if is_ar
+            else ["Plate No", "Code", "Capacity (m3)", "Lining", "Fleet", "F-01 Status", "Due Date", "Status"]
+        )
+        try:
+            q = "SELECT * FROM fleet_tankers"
+            params: dict[str, Any] = {}
+            if bound_sub:
+                q += " WHERE subcontractor_id = :sid"
+                params["sid"] = bound_sub
+            tankers = tenant_db.fetch_all(q, params)
+        except Exception:
+            tankers = []
+        for tk in tankers:
+            rec = {
+                "id": str(tk.get("id") or ""),
+                "plate_no": tk.get("plate_no") or "",
+                "internal_code": tk.get("internal_code") or "—",
+                "capacity_m3": float(tk.get("capacity_m3") or 0),
+                "tank_material": tk.get("tank_material") or "Standard",
+                "fleet_type": ("احتياطي" if tk.get("is_backup_fleet") else "أساسي") if is_ar else ("Backup" if tk.get("is_backup_fleet") else "Primary"),
+                "f01_status": str(tk.get("quarterly_f01_status") or "pending"),
+                "f01_due": str(tk.get("quarterly_f01_due") or "—")[:10],
+                "active": bool(tk.get("active", True)),
+            }
+            records.append(rec)
+            rows.append([
+                rec["plate_no"], rec["internal_code"], rec["capacity_m3"], rec["tank_material"],
+                rec["fleet_type"], rec["f01_status"], rec["f01_due"],
+                ("نشط" if rec["active"] else "معزول") if is_ar else ("Active" if rec["active"] else "Isolated"),
+            ])
+
+    elif code == "F-02":
+        if role == "client_portal":
+            headers = (
+                ["رمز المصدر", "المحافظة", "السعة اليومية (م³)", "حالة الاعتماد"]
+                if is_ar
+                else ["Source Code", "Governorate", "Daily Capacity (m3)", "Approval Status"]
+            )
+        else:
+            headers = (
+                ["رمز المصدر", "اسم المصدر", "المحافظة", "رقم التصريح", "السعة اليومية (م³)", "التكلفة ($/م³)", "حالة الاعتماد"]
+                if is_ar
+                else ["Source Code", "Source Name", "Governorate", "Authority Permit", "Daily Capacity (m3)", "Cost (USD/m3)", "Approval Status"]
+            )
+        q = "SELECT * FROM water_sources WHERE deleted_at IS NULL"
+        params = {}
+        if bound_src:
+            q += " AND id = :sid"
+            params["sid"] = bound_src
+        srcs = tenant_db.fetch_all(q + " ORDER BY code ASC", params)
+        for ws in srcs:
+            if role == "client_portal":
+                rec = {
+                    "id": str(ws["id"]),
+                    "code": ws.get("code") or "",
+                    "governorate": ws.get("governorate") or "",
+                    "daily_capacity_m3": float(ws.get("daily_capacity_m3") or 0),
+                    "approval_status": ws.get("approval_status") or "pending_test",
+                }
+                records.append(rec)
+                rows.append([rec["code"], rec["governorate"], rec["daily_capacity_m3"], rec["approval_status"]])
+            else:
+                rec = {
+                    "id": str(ws["id"]),
+                    "code": ws.get("code") or "",
+                    "name": ws.get("name") or "",
+                    "governorate": ws.get("governorate") or "",
+                    "authority_approval_no": ws.get("authority_approval_no") or "—",
+                    "daily_capacity_m3": float(ws.get("daily_capacity_m3") or 0),
+                    "cost_per_m3_usd": float(ws.get("cost_per_m3_usd") or 0) if role == "vendor_admin" else None,
+                    "approval_status": ws.get("approval_status") or "pending_test",
+                }
+                records.append(rec)
+                rows.append([
+                    rec["code"], rec["name"], rec["governorate"], rec["authority_approval_no"],
+                    rec["daily_capacity_m3"],
+                    f"${rec['cost_per_m3_usd']:.2f}" if rec["cost_per_m3_usd"] is not None else "—",
+                    rec["approval_status"],
+                ])
+
+    elif code in ("F-03", "F-08"):
+        headers = (
+            ["الشهر", "المرفق الصحي المستفيد", "المحور / الوجهة", "المستهدف (لتر)", "المُسلّم (لتر)", "نسبة الإنجاز %", "الحالة"]
+            if is_ar
+            else ["Period", "Beneficiary Facility", "Hub / Destination", "Target (L)", "Delivered (L)", "Achievement %", "Status"]
+        )
+        # Live hydration directly from active budget_lines + daily_deliveries!
+        bl_clauses = ["deleted_at IS NULL"]
+        bl_params: dict[str, Any] = {}
+        if bound_client:
+            bl_clauses.append("client_id = :cid")
+            bl_params["cid"] = bound_client
+        if bound_fac is not None:
+            bl_clauses.append("facility_id = :fid")
+            bl_params["fid"] = bound_fac
+        bls = tenant_db.fetch_all(f"SELECT * FROM budget_lines WHERE {' AND '.join(bl_clauses)} ORDER BY id ASC", bl_params)
+        del_rows = tenant_db.fetch_all(
+            "SELECT facility_id, COALESCE(SUM(qty_liters), 0) AS total_l, MAX(delivery_date) AS latest_dt FROM daily_deliveries WHERE deleted_at IS NULL GROUP BY facility_id"
+        )
+        del_by_fid = {int(d["facility_id"]): (int(d["total_l"] or 0), str(d.get("latest_dt") or "")[:7]) for d in del_rows if d.get("facility_id") is not None}
+        default_period = datetime.now(timezone.utc).strftime("%Y-%m")
+
+        for b in bls:
+            fid = int(b["facility_id"]) if b.get("facility_id") is not None else 0
+            target_l = int(b.get("total_liters") or (int(b.get("monthly_liters") or 0) * max(1, int(b.get("duration_months") or 1))))
+            delivered_l, latest_per = del_by_fid.get(fid, (0, ""))
+            pct = round((delivered_l / target_l) * 100.0, 1) if target_l > 0 else 0.0
+            status_lbl = (
+                ("مكتمل" if pct >= 100 else "قيد التنفيذ" if delivered_l > 0 else "مخطط")
+                if is_ar
+                else ("Completed" if pct >= 100 else "In Progress" if delivered_l > 0 else "Planned")
+            )
+            rec = {
+                "id": f"plan-bl-{b['id']}",
+                "period": latest_per or default_period,
+                "facility_id": fid,
+                "facility_name": b.get("facility_name") or f"HF #{fid}",
+                "hub_destination": b.get("hub_destination") or "—",
+                "target_liters": target_l,
+                "delivered_liters": delivered_l,
+                "achievement_pct": pct,
+                "status": status_lbl,
+            }
+            records.append(rec)
+            rows.append([
+                rec["period"], rec["facility_name"], rec["hub_destination"],
+                f"{target_l:,}", f"{delivered_l:,}", f"{pct:.1f}%", status_lbl,
+            ])
+
+    elif code in ("F-05", "F-06", "F-07"):
+        headers = (
+            ["التاريخ", "مرجع البوليصة", "المرفق الصحي", "الكمية (لتر)", "الكلور (ملغم/لتر)", "نظافة الصهريج", "توقيع الاستلام", "الحالة"]
+            if is_ar
+            else ["Date", "Waybill Ref", "Health Facility", "Quantity (L)", "FRC (mg/L)", "Tanker Clean", "POD Signed", "Status"]
+        )
+        wb_clauses = ["deleted_at IS NULL"]
+        wb_params: dict[str, Any] = {}
+        if bound_sub:
+            wb_clauses.append("subcontractor_id = :sid")
+            wb_params["sid"] = bound_sub
+        if bound_fac is not None:
+            wb_clauses.append("facility_id = :fid")
+            wb_params["fid"] = bound_fac
+        wbs = tenant_db.fetch_all(
+            f"SELECT * FROM waybill_trip_logs WHERE {' AND '.join(wb_clauses)} ORDER BY delivery_date DESC, id DESC LIMIT 150",
+            wb_params,
+        )
+        if wbs:
+            for w in wbs:
+                rec = {
+                    "id": str(w["id"]),
+                    "delivery_date": str(w.get("delivery_date") or "")[:10],
+                    "waybill_no": w.get("waybill_dn_no") or "",
+                    "facility_name": "—" if role == "water_source_portal" else (w.get("facility_name") or f"HF #{w.get('facility_id')}"),
+                    "qty_liters": int(w.get("qty_delivered_liters") or 0),
+                    "frc_mg_l": float(w["frc_chlorine_mg_l"]) if w.get("frc_chlorine_mg_l") is not None else 0.35,
+                    "tanker_clean": bool(w.get("tanker_clean", True)),
+                    "pod_signed": str(w.get("receiver_sign_status") or "") == "Signed",
+                    "status": str(w.get("receiver_sign_status") or "Pending"),
+                }
+                records.append(rec)
+                rows.append([
+                    rec["delivery_date"], rec["waybill_no"], rec["facility_name"], f"{rec['qty_liters']:,}",
+                    f"{rec['frc_mg_l']:.2f}", ("نعم" if rec["tanker_clean"] else "لا") if is_ar else ("Yes" if rec["tanker_clean"] else "No"),
+                    ("موقّع" if rec["pod_signed"] else "معلق") if is_ar else ("Signed" if rec["pod_signed"] else "Pending"),
+                    rec["status"],
+                ])
+        else:
+            # Fallback live hydration from daily_deliveries
+            dl_clauses = ["d.deleted_at IS NULL"]
+            dl_params: dict[str, Any] = {}
+            if bound_client:
+                dl_clauses.append("d.client_id = :cid")
+                dl_params["cid"] = bound_client
+            if bound_sub:
+                dl_clauses.append("d.subcontractor_id = :sid")
+                dl_params["sid"] = bound_sub
+            if bound_fac is not None:
+                dl_clauses.append("d.facility_id = :fid")
+                dl_params["fid"] = bound_fac
+            dels = tenant_db.fetch_all(
+                f"""
+                SELECT d.*, f.name AS fac_name
+                FROM daily_deliveries d
+                LEFT JOIN health_facilities f ON f.id = d.facility_id
+                WHERE {' AND '.join(dl_clauses)}
+                ORDER BY d.delivery_date DESC, d.id DESC LIMIT 150
+                """,
+                dl_params,
+            )
+            for d in dels:
+                rec = {
+                    "id": str(d["id"]),
+                    "delivery_date": str(d.get("delivery_date") or "")[:10],
+                    "waybill_no": d.get("waybill_no") or f"DL-{d['id']}",
+                    "facility_name": "—" if role == "water_source_portal" else (d.get("fac_name") or f"HF #{d.get('facility_id')}"),
+                    "qty_liters": int(d.get("qty_liters") or 0),
+                    "frc_mg_l": float(d["frc_mg_l"]) if d.get("frc_mg_l") is not None else 0.35,
+                    "tanker_clean": bool(d.get("tanker_clean", True)),
+                    "pod_signed": bool(d.get("pod_signed", False)),
+                    "status": str(d.get("status") or "Pending"),
+                }
+                records.append(rec)
+                rows.append([
+                    rec["delivery_date"], rec["waybill_no"], rec["facility_name"], f"{rec['qty_liters']:,}",
+                    f"{rec['frc_mg_l']:.2f}", ("نعم" if rec["tanker_clean"] else "لا") if is_ar else ("Yes" if rec["tanker_clean"] else "No"),
+                    ("موقّع" if rec["pod_signed"] else "معلق") if is_ar else ("Signed" if rec["pod_signed"] else "Pending"),
+                    rec["status"],
+                ])
+
+    elif code == "F-09":
+        headers = (
+            ["التاريخ", "مرجع البوليصة", "المرفق الصحي", "الكمية (لتر)", "سعر الوحدة ($/م³)", "المبلغ ($)", "بوابة الاعتماد"]
+            if is_ar
+            else ["Date", "Waybill Ref", "Beneficiary Facility", "Volume (L)", "Unit Rate ($/m3)", "Amount (USD)", "F-09 Gate"]
+        )
+        bl_map = {
+            int(b["facility_id"]): float(b.get("total_unit_rate_usd_m3") or 0)
+            for b in tenant_db.fetch_all("SELECT facility_id, total_unit_rate_usd_m3 FROM budget_lines WHERE deleted_at IS NULL AND facility_id IS NOT NULL")
+        }
+        dl_clauses = ["d.deleted_at IS NULL", "d.qty_liters > 0"]
+        dl_params = {}
+        if bound_client:
+            dl_clauses.append("d.client_id = :cid")
+            dl_params["cid"] = bound_client
+        dels = tenant_db.fetch_all(
+            f"""
+            SELECT d.*, f.name AS fac_name
+            FROM daily_deliveries d
+            LEFT JOIN health_facilities f ON f.id = d.facility_id
+            WHERE {' AND '.join(dl_clauses)}
+            ORDER BY d.delivery_date DESC, d.id DESC LIMIT 150
+            """,
+            dl_params,
+        )
+        for d in dels:
+            fid = int(d.get("facility_id") or 0)
+            qty_l = int(d.get("qty_liters") or 0)
+            rate = bl_map.get(fid, 0.0)
+            eligible = bool(d.get("pod_signed")) or str(d.get("status") or "").lower() in ("verified", "invoiced", "settled")
+            amt = round((qty_l / 1000.0) * rate, 2)
+            gate_lbl = (("جاهز للفوترة" if eligible else "مقفل بانتظار POD") if is_ar else ("Ready" if eligible else "Locked (POD Pending)"))
+            rec = {
+                "id": str(d["id"]),
+                "delivery_date": str(d.get("delivery_date") or "")[:10],
+                "waybill_no": d.get("waybill_no") or f"DL-{d['id']}",
+                "facility_name": d.get("fac_name") or f"HF #{fid}",
+                "qty_liters": qty_l,
+                "unit_rate_usd_m3": rate,
+                "amount_usd": amt if eligible else 0.0,
+                "eligible": eligible,
+                "gate_status": gate_lbl,
+            }
+            records.append(rec)
+            rows.append([
+                rec["delivery_date"], rec["waybill_no"], rec["facility_name"],
+                f"{qty_l:,}", f"${rate:.2f}", f"${amt:.2f}" if eligible else "—", gate_lbl,
+            ])
+
+    now = datetime.now(timezone.utc)
+    slug_val = str(tenant.get("slug") or "tenant")
+    date_tag = now.strftime("%Y%m%d")
+    serial = f"DOC-{code.replace('-', '')}-{now.year}-{abs(hash(f'{slug_val}:{code}:{date_tag}')) % 9000 + 1000}"
+    display_name = str(tenant.get("display_name") or tenant.get("org_name") or slug_val.upper())
+    subdomain = str(tenant.get("subdomain") or f"{slug_val}.wts-ye.online")
+    return {
+        "form_code": code,
+        "title": title,
+        "lang": "ar" if is_ar else "en",
+        "serial": serial,
+        "doc_serial": serial,
+        "generated_at": now.strftime("%Y-%m-%d %H:%M UTC"),
+        "role": role,
+        "tenant": {
+            "display_name": display_name,
+            "subdomain": subdomain,
+            "primary_color": str(tenant.get("primary_color") or "#1B4F72"),
+            "accent_color": str(tenant.get("accent_color") or "#1E8FBC"),
+            "logo_url": str(tenant.get("logo_url") or ""),
+        },
+        "headers": headers,
+        "rows": rows,
+        "records": records,
+        "record_count": len(records),
+    }
+
+
+def export_operational_form_csv(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    form_code: str,
+    lang: str = "en",
+) -> tuple[str, bytes]:
+    data = extract_operational_form_data(tenant_db, tenant, actor=actor, form_code=form_code, lang=lang)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(data["headers"])
+    for r in data["rows"]:
+        writer.writerow(["" if v is None else v for v in r])
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    return f"{slug}_{data['form_code']}_{data['lang']}.csv", ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def export_operational_form_pdf(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    form_code: str,
+    lang: str = "en",
+) -> tuple[str, bytes]:
+    """Exports an official tenant-branded letterhead A4 PDF for operational forms F-01 through F-09."""
+    from fpdf import FPDF
+
+    data = extract_operational_form_data(tenant_db, tenant, actor=actor, form_code=form_code, lang=lang)
+    org_name = str(tenant.get("org_name") or tenant.get("display_name") or tenant.get("slug") or "Water Trucking ERP")
+    subdomain = str(tenant.get("subdomain") or f"{tenant.get('slug') or 'tenant'}.wts-ye.online")
+    hex_color = str(tenant.get("primary_color") or "#1B54B2").lstrip("#")
+    try:
+        r_c, g_c, b_c = int(hex_color[0:2], 16), int(hex_color[2:4], 16), int(hex_color[4:6], 16)
+    except Exception:
+        r_c, g_c, b_c = 27, 84, 178
+
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    bold_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    if os.path.exists(font_path):
+        pdf.add_font("DejaVu", "", font_path)
+        pdf.add_font("DejaVu", "B", bold_path if os.path.exists(bold_path) else font_path)
+        font_family = "DejaVu"
+    else:
+        font_family = "Helvetica"
+
+    is_rtl = data["lang"] == "ar"
+    align = "R" if is_rtl else "L"
+
+    # Official Tenant Letterhead Band
+    pdf.set_fill_color(r_c, g_c, b_c)
+    pdf.rect(10, 10, 277, 26, "F")
+    pdf.set_xy(14, 13)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_family, "B", 13)
+    pdf.cell(269, 8, _shape_pdf_text(f"{org_name}  |  {data['form_code']} — {data['title']}"), new_x="LMARGIN", new_y="NEXT", align=align)
+    pdf.set_xy(14, 22)
+    pdf.set_font(font_family, "", 8.5)
+    meta_lbl = (
+        f"الرقم التسلسلي: {data['serial']}  |  النطاق: {subdomain}  |  التاريخ: {data['generated_at']}  |  السجلات: {data['record_count']}"
+        if is_rtl
+        else f"Serial: {data['serial']}  |  Host: {subdomain}  |  Generated: {data['generated_at']}  |  Records: {data['record_count']}"
+    )
+    pdf.cell(269, 6, _shape_pdf_text(meta_lbl), new_x="LMARGIN", new_y="NEXT", align=align)
+
+    pdf.ln(8)
+    headers = data["headers"]
+    rows = data["rows"]
+    col_count = max(1, len(headers))
+    col_w = 277.0 / col_count
+
+    # Table Header
+    pdf.set_fill_color(30, 108, 158)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(font_family, "B", 8)
+    for h in (list(reversed(headers)) if is_rtl else headers):
+        pdf.cell(col_w, 8, _shape_pdf_text(h)[:30], border=1, align=align, fill=True)
+    pdf.ln()
+
+    # Table Rows
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font(font_family, "", 7.5)
+    if not rows:
+        empty_msg = "لا توجد سجلات متاحة لهذا النموذج ضمن صلاحيات هذا الدور" if is_rtl else "No records available for this operational form in the active role scope."
+        pdf.cell(277, 10, _shape_pdf_text(empty_msg), border=1, align="C")
+        pdf.ln()
+    else:
+        for idx, row in enumerate(rows[:150]):
+            fill = idx % 2 == 1
+            pdf.set_fill_color(241, 245, 249) if fill else pdf.set_fill_color(255, 255, 255)
+            for val in (list(reversed(row)) if is_rtl else row):
+                pdf.cell(col_w, 7, _shape_pdf_text(val)[:30], border=1, align=align, fill=fill)
+            pdf.ln()
+
+    # Official 3-Column Signature Block
+    pdf.ln(8)
+    pdf.set_draw_color(148, 163, 184)
+    pdf.set_text_color(51, 65, 85)
+    pdf.set_font(font_family, "B", 8)
+    sig_labels = (
+        ["أُعد بواسطة / التوقيع", "رُوجع بواسطة / التوقيع", "اعتماد المدير والتاريخ"]
+        if is_rtl
+        else ["Prepared By / Signature", "Verified By / Signature", "Approved By / Date & Stamp"]
+    )
+    for lbl in (list(reversed(sig_labels)) if is_rtl else sig_labels):
+        pdf.cell(92.3, 14, _shape_pdf_text(f"{lbl}: _________________"), border=1, align=align)
+    pdf.ln()
+
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    return f"{slug}_{data['form_code']}_{data['lang']}.pdf", bytes(pdf.output())

@@ -19,6 +19,7 @@ import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
+import { EntityActionBar } from './ui/EntityActionBar';
 import { AttachmentChipBar } from './AttachmentChipBar';
 import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 import {
@@ -68,6 +69,7 @@ interface FacilitiesAndRatesProps {
   onAddFacility: (facility: Omit<HealthFacility, 'id' | 'isActive'>) => void;
   onUpdateFacility?: (facilityId: number, patch: Partial<HealthFacility>) => void | Promise<void>;
   onOpenExcelModal?: () => void;
+  onOpenImport?: (entityHint?: string) => void;
   onResetFilters?: () => void;
 }
 
@@ -80,6 +82,7 @@ export function FacilitiesAndRates({
   onAddFacility,
   onUpdateFacility,
   onOpenExcelModal,
+  onOpenImport,
   onResetFilters,
 }: FacilitiesAndRatesProps) {
   const { t } = useI18n();
@@ -358,17 +361,13 @@ export function FacilitiesAndRates({
         </div>
 
         {canEditWhoFields && subTab === 'facilities' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowAddForm((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
-              style={{ backgroundColor: 'var(--brand-primary)' }}
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" />
-              {t('empty.addFirstFacility')}
-            </button>
-          </div>
+          <EntityActionBar
+            addLabel={t('empty.addFirstFacility')}
+            onAdd={() => setShowAddForm((v) => !v)}
+            onImport={onOpenImport ? () => onOpenImport(t('wb.sheet.budget')) : undefined}
+            canAdd={canEditWhoFields}
+            canImport={Boolean(onOpenImport)}
+          />
         )}
       </div>
 
@@ -689,15 +688,14 @@ export function FacilitiesAndRates({
                               </button>
                             )}
                             {canEditWhoFields && (
-                              <button
-                                type="button"
-                                onClick={() => setShowAddForm(true)}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md"
-                                style={{ backgroundColor: 'var(--brand-primary)' }}
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                                {t('empty.addFirstFacility')}
-                              </button>
+                              <EntityActionBar
+                                variant="empty-state"
+                                addLabel={t('empty.addFirstFacility')}
+                                onAdd={() => setShowAddForm(true)}
+                                onImport={onOpenImport ? () => onOpenImport(t('wb.sheet.budget')) : undefined}
+                                canAdd={canEditWhoFields}
+                                canImport={Boolean(onOpenImport)}
+                              />
                             )}
                           </div>
                         </div>
@@ -1104,12 +1102,12 @@ export function FacilitiesAndRates({
         <div className="space-y-4">
           <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-              <div>
+              <div className="text-start">
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Native Subcontractor Rate Card (WAC Template v1)
+                  {t('rates.subRateCardTitle')}
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Water $/m³ + Road KM rates → auto-computed Total $/m³, $/L, Monthly Payable, Earned &amp; Remaining Balance. Strictly blocked (HTTP 403) from Client Portal.
+                  {t('rates.subRateCardSubtitle')}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1124,18 +1122,17 @@ export function FacilitiesAndRates({
                   </label>
                 )}
                 {role === 'wac_admin' && (
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <EntityActionBar
+                    size="sm"
+                    addLabel={t('rates.addSubRateLine')}
+                    onAdd={() => {
                       setShowAddV1Form((v) => !v);
                       setV1Error(null);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
-                    style={{ backgroundColor: 'var(--brand-primary)' }}
-                  >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    Add Subcontractor Rate Line
-                  </button>
+                    onImport={onOpenImport ? () => onOpenImport(t('wb.sheet.rateCard')) : undefined}
+                    canAdd={role === 'wac_admin'}
+                    canImport={Boolean(onOpenImport)}
+                  />
                 )}
               </div>
             </div>

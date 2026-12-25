@@ -6736,6 +6736,67 @@ def workbook_health_audit_deduplicate_endpoint(
     )
 
 
+@app.get("/api/forms/{form_code}/data")
+def operational_form_data_endpoint(
+    form_code: str,
+    request: Request,
+    lang: str = Query(default="en"),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return uni_wb.extract_operational_form_data(
+        tenant_db,
+        tenant,
+        actor=actor,
+        form_code=form_code,
+        lang=lang,
+    )
+
+
+@app.get("/api/forms/{form_code}/export-pdf")
+def operational_form_export_pdf_endpoint(
+    form_code: str,
+    request: Request,
+    lang: str = Query(default="en"),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = uni_wb.export_operational_form_pdf(
+        tenant_db,
+        tenant,
+        actor=actor,
+        form_code=form_code,
+        lang=lang,
+    )
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/forms/{form_code}/export-csv")
+def operational_form_export_csv_endpoint(
+    form_code: str,
+    request: Request,
+    lang: str = Query(default="en"),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = uni_wb.export_operational_form_csv(
+        tenant_db,
+        tenant,
+        actor=actor,
+        form_code=form_code,
+        lang=lang,
+    )
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.get("/api/workbook/export-csv")
 def canonical_workbook_export_csv(
     request: Request,

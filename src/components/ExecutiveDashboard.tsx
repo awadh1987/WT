@@ -58,6 +58,7 @@ interface ExecutiveDashboardProps {
   onRestoreDelivery?: (deliveryId: number) => void;
   onUpdateFacility?: (id: number, patch: Partial<HealthFacility>) => void;
   onResetFilters?: () => void;
+  onOpenImport?: (entityHint?: string) => void;
   onNavigate: (tab: string) => void;
 }
 
@@ -74,6 +75,7 @@ export function ExecutiveDashboard({
   onRestoreDelivery,
   onUpdateFacility,
   onResetFilters,
+  onOpenImport,
   onNavigate,
 }: ExecutiveDashboardProps) {
   const { t } = useI18n();
@@ -504,6 +506,24 @@ export function ExecutiveDashboard({
     );
   }
 
+  function downloadSeriesCsv(filename: string, headers: string[], dataRows: Array<Array<string | number>>) {
+    const bom = '\ufeff';
+    const csv =
+      bom +
+      [headers.join(','), ...dataRows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))].join(
+        '\n',
+      );
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
   function renderMonthlyVolumeChartCard(title: string, verifiedColor: string, pendingLabel: string) {
     const unitSuffix = volUnit === 'L' ? 'L' : 'm³';
     return (
@@ -516,6 +536,18 @@ export function ExecutiveDashboard({
         canAmend={canAmendDeliveries}
         canDelete={canDeleteDeliveries}
         isEditing={volEditing}
+        onExportCsv={() =>
+          downloadSeriesCsv(
+            'monthly_delivery_volume.csv',
+            ['Month', `Verified (${unitSuffix})`, `${pendingLabel} (${unitSuffix})`],
+            monthlyChart.map((m) => [m.month, m.verifiedVal, m.pendingVal]),
+          )
+        }
+        enablePngDownload
+        onOpenWorkbook={() => onNavigate('workbook')}
+        onAddData={canEditDeliveries ? () => onNavigate('matrix') : undefined}
+        onImportData={onOpenImport ? () => onOpenImport(t('wb.sheet.dailyLog')) : undefined}
+        addDataLabel={t('actionBar.addDelivery')}
         onToggleEdit={() => {
           setVolEditing((prev) => !prev);
           if (!selectedMonthKey && monthlyChartRaw.length > 0) {
@@ -1219,6 +1251,23 @@ export function ExecutiveDashboard({
           canAmend={canEditFacilities}
           canDelete={canDeleteFacilities}
           isEditing={facEditing}
+          onExportCsv={() =>
+            downloadSeriesCsv(
+              'facility_budget_vs_delivered.csv',
+              ['Facility', 'Monthly Budget (USD)', 'Delivered Verified (USD)', 'Invoiced (USD)'],
+              facilityChart.map((f) => [
+                f.facility,
+                Number(f.budgetMonthlyUsd).toFixed(2),
+                Number(f.deliveredUsd).toFixed(2),
+                Number(f.invoicedUsd).toFixed(2),
+              ]),
+            )
+          }
+          enablePngDownload
+          onOpenWorkbook={() => onNavigate('workbook')}
+          onAddData={canEditFacilities ? () => onNavigate('facilities') : undefined}
+          onImportData={onOpenImport ? () => onOpenImport(t('wb.sheet.budget')) : undefined}
+          addDataLabel={t('actionBar.addFacility')}
           onToggleEdit={() => {
             setFacEditing((prev) => !prev);
             if (!selectedFacilityId && scopedFacilities.length > 0) {

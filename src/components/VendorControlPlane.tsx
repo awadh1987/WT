@@ -57,6 +57,7 @@ import { MediaAsset } from '../utils/mediaAndSlides';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
 import { ActionButton } from './ActionButton';
+import { EntityActionBar } from './ui/EntityActionBar';
 
 type ControlTab =
   | 'pipeline'
@@ -245,6 +246,7 @@ interface VendorControlPlaneProps {
   onMediaAudit?: (action: string, resourceId: string, outcome: 'allowed' | 'denied', reason: string) => void;
   session?: AuthenticatedSession | null;
   onSessionPatched?: (patch: Partial<AuthenticatedSession>) => void;
+  onOpenImport?: (entityHint?: string) => void;
 }
 
 export function VendorControlPlane({
@@ -284,6 +286,7 @@ export function VendorControlPlane({
   onMediaAudit,
   session = null,
   onSessionPatched,
+  onOpenImport,
 }: VendorControlPlaneProps) {
   const { t } = useI18n();
   // Partner Registrations Queue state
@@ -1017,6 +1020,37 @@ export function VendorControlPlane({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <EntityActionBar
+            size="sm"
+            addLabel={t('vcp.quickAddEntity')}
+            importLabel={t('actionBar.importCsvXlsx')}
+            onAdd={() => {
+              if (tab === 'pipeline' || tab === 'audit' || tab === 'account') {
+                setTab('clients');
+              } else if (tab === 'clients' || tab === 'subcontractors' || tab === 'beneficiaries' || tab === 'sources') {
+                const input = document.querySelector<HTMLInputElement>('main form input');
+                input?.focus();
+              } else {
+                setTab('beneficiaries');
+              }
+            }}
+            onImport={
+              onOpenImport
+                ? () =>
+                    onOpenImport(
+                      tab === 'sources'
+                        ? t('wb.sheet.sources')
+                        : tab === 'beneficiaries'
+                          ? t('wb.sheet.beneficiaries')
+                          : tab === 'subcontractors'
+                            ? t('wb.sheet.rateCard')
+                            : t('wb.sheet.budget'),
+                    )
+                : undefined
+            }
+            canAdd={!isWriteBlocked}
+            canImport={!isWriteBlocked && Boolean(onOpenImport)}
+          />
           {openCapas.length > 0 && (
             <button
               type="button"

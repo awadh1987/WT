@@ -93,6 +93,7 @@ interface ExcelRoundTripModalProps {
   role: PortalRole;
   portalRole?: WtsPortalRole;
   initialProfile?: WorkbookAdapterProfile;
+  entityHint?: string;
   selectedClientId?: string;
   selectedSubcontractorId?: string;
   selectedSourceId?: string;
@@ -164,6 +165,7 @@ export function ExcelRoundTripModal({
   workspace,
   role,
   portalRole,
+  entityHint,
   selectedClientId = 'all',
   selectedSubcontractorId = 'all',
   isWriteBlocked,
@@ -615,6 +617,14 @@ export function ExcelRoundTripModal({
           {/* TAB 1: UNIVERSAL IMPORT (.xlsx / .csv) */}
           {activeTab === 'import' && (
             <div className="space-y-4">
+              {entityHint && (
+                <div className="rounded-lg border border-sky-700/60 bg-sky-950/40 px-3.5 py-2 text-xs text-sky-200 flex items-center justify-between gap-2 text-start">
+                  <span>{t('hub.entityHint', { entity: entityHint })}</span>
+                  <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-sky-900/70 border border-sky-700/60">
+                    .xlsx / .csv
+                  </span>
+                </div>
+              )}
               <div className="rounded-lg border border-dashed border-slate-700 bg-[#0B1120] p-5 text-center space-y-3">
                 <div className="text-sm font-medium text-slate-100">{t('hub.dropTitle')}</div>
                 <p className="text-xs text-slate-400 max-w-xl mx-auto">{t('hub.dropSubtitle')}</p>

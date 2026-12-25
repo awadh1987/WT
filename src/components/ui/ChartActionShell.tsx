@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArchiveRestore,
+  Download,
   Edit3,
+  ExternalLink,
   FileEdit,
   History,
+  ImageDown,
   Lock,
   RotateCcw,
   Save,
@@ -13,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../../i18n/I18nContext';
+import { EntityActionBar } from './EntityActionBar';
 import {
   ChartMetricUnit,
   ChartTypeOption,
@@ -73,6 +77,16 @@ export interface ChartActionShellProps {
   inspectorContent?: React.ReactNode;
   /** Optional extra toolbar nodes on the right (e.g. CSV export / Print). */
   extraActions?: React.ReactNode;
+  /** Optional CSV export callback for this chart's underlying series. */
+  onExportCsv?: () => void;
+  /** Enable one-click PNG export of the rendered SVG chart (defaults to true). */
+  enablePngDownload?: boolean;
+  /** Optional click-to-drill-down handler opening the matching Workbook sheet. */
+  onOpenWorkbook?: () => void;
+  /** Optional quick +Add & Import CSV/.xlsx shortcuts for the chart's data. */
+  onAddData?: () => void;
+  onImportData?: () => void;
+  addDataLabel?: string;
   className?: string;
   children: React.ReactNode;
 }
@@ -114,11 +128,59 @@ export const ChartActionShell: React.FC<ChartActionShellProps> = ({
   onDismissInspector,
   inspectorContent,
   extraActions,
+  onExportCsv,
+  enablePngDownload = true,
+  onOpenWorkbook,
+  onAddData,
+  onImportData,
+  addDataLabel,
   className = '',
   children,
 }) => {
   const { t, dir } = useI18n();
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const [changeOpen, setChangeOpen] = useState(false);
+
+  function handleDownloadPng() {
+    const container = chartContainerRef.current;
+    if (!container) return;
+    const svg = container.querySelector('svg');
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const width = Math.max(640, Math.round(rect.width || 800));
+    const height = Math.max(320, Math.round(rect.height || 360));
+    const clone = svg.cloneNode(true) as SVGSVGElement;
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('width', String(width));
+    clone.setAttribute('height', String(height));
+    const svgText = new XMLSerializer().serializeToString(clone);
+    const svgBlob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      const scale = 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.scale(scale, scale);
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const pngUrl = canvas.toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = pngUrl;
+        a.download = `${(id || 'chart').replace(/[^a-zA-Z0-9_-]+/g, '_')}.png`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
+  }
   const [localGuardMsg, setLocalGuardMsg] = useState<string | null>(null);
   const [localBannerDismissed, setLocalBannerDismissed] = useState(false);
 
@@ -499,6 +561,54 @@ export const ChartActionShell: React.FC<ChartActionShellProps> = ({
             </button>
           )}
 
+          {onExportCsv && (
+            <button
+              type="button"
+              disabled={isMutating}
+              onClick={onExportCsv}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-emerald-700/70 bg-emerald-950/30 hover:bg-emerald-900/40 text-emerald-200 whitespace-nowrap disabled:opacity-45"
+            >
+              <Download className="w-3 h-3" aria-hidden="true" />
+              {t('chart.exportCsv')}
+            </button>
+          )}
+
+          {enablePngDownload && (
+            <button
+              type="button"
+              disabled={isMutating}
+              onClick={handleDownloadPng}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-slate-700 bg-[#0B1120] hover:bg-slate-800 text-slate-200 whitespace-nowrap disabled:opacity-45"
+            >
+              <ImageDown className="w-3 h-3" aria-hidden="true" />
+              {t('chart.downloadPng')}
+            </button>
+          )}
+
+          {onOpenWorkbook && (
+            <button
+              type="button"
+              disabled={isMutating}
+              onClick={onOpenWorkbook}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-sky-700/70 bg-sky-950/30 hover:bg-sky-900/50 text-sky-200 whitespace-nowrap disabled:opacity-45"
+            >
+              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              {t('chart.openWorkbook')}
+            </button>
+          )}
+
+          {(onAddData || onImportData) && (
+            <EntityActionBar
+              size="sm"
+              addLabel={addDataLabel}
+              onAdd={onAddData}
+              onImport={onImportData}
+              canAdd={Boolean(onAddData)}
+              canImport={Boolean(onImportData)}
+              disabled={isMutating}
+            />
+          )}
+
           {extraActions}
         </div>
       </div>
@@ -537,7 +647,7 @@ export const ChartActionShell: React.FC<ChartActionShellProps> = ({
       )}
 
       {/* Main Chart / Matrix Content */}
-      <div className="p-4 sm:p-5">{children}</div>
+      <div ref={chartContainerRef} className="p-4 sm:p-5">{children}</div>
 
       {/* Point / Date / Month Inspector Drawer */}
       {inspectorOpen && inspectorContent && (

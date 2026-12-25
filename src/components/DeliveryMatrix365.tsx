@@ -928,7 +928,7 @@ export function DeliveryMatrix365({
                           style={{ backgroundColor: 'var(--brand-primary)' }}
                         >
                           <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                          Reset Filters
+                          {t('matrix.resetFilters')}
                         </button>
                       </div>
                     )}

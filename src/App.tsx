@@ -24,6 +24,7 @@ import {
   Menu,
   MessageSquare,
   Palette,
+  Plus,
   Receipt,
   Search,
   Settings,
@@ -31,6 +32,7 @@ import {
   ShieldCheck,
   Table2,
   Truck,
+  Upload,
   UserCircle2,
   X,
 } from 'lucide-react';
@@ -609,6 +611,13 @@ export default function App() {
     const p = new URLSearchParams(window.location.search);
     return p.get('excel') === '1' || Boolean(p.get('adapter'));
   });
+  const [excelEntityHint, setExcelEntityHint] = useState<string | undefined>(undefined);
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const openImportHub = (hint?: string) => {
+    setExcelEntityHint(hint);
+    setExcelModalOpen(true);
+    setQuickAddOpen(false);
+  };
   const [excelInitialProfile, setExcelInitialProfile] = useState<WorkbookAdapterProfile>(() => {
     if (typeof window === 'undefined') return 'generic_wts';
     const raw = new URLSearchParams(window.location.search).get('adapter');
@@ -5042,11 +5051,126 @@ export default function App() {
                       }}
                       className="hidden xl:inline-flex items-center px-2 py-1.5 text-[11px] font-medium text-amber-200 border border-amber-700/60 bg-amber-950/40 hover:bg-amber-900/50 rounded-md whitespace-nowrap"
                     >
-                      Reset Filters
+                      {t('matrix.resetFilters')}
                     </button>
                   )}
                 </>
               )}
+
+              {/* Global Role-Scoped Quick-Add (+) Menu */}
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-expanded={quickAddOpen}
+                  aria-label={t('quickAdd.title')}
+                  title={t('quickAdd.title')}
+                  onClick={() => setQuickAddOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white rounded-md border border-sky-500/60 bg-sky-700/80 hover:bg-sky-600 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden md:inline">{t('quickAdd.button')}</span>
+                </button>
+                {quickAddOpen && (
+                  <div
+                    role="menu"
+                    aria-label={t('quickAdd.title')}
+                    className="absolute end-0 mt-1.5 z-50 w-64 rounded-lg border border-slate-700 bg-[#0B1120] p-2 shadow-2xl space-y-1 text-xs"
+                  >
+                    <div className="px-2.5 py-1.5 border-b border-slate-800 flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">{t('quickAdd.title')}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuickAddOpen(false)}
+                        aria-label={t('common.close')}
+                        className="text-slate-400 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {(activeRole === 'vendor_admin' || activeRole === 'client_portal') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActiveTab('facilities');
+                          setQuickAddOpen(false);
+                        }}
+                        className="w-full text-start px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                      >
+                        <Building2 className="w-3.5 h-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                        <span>{t('quickAdd.facilityBudget')}</span>
+                      </button>
+                    )}
+                    {activeRole === 'vendor_admin' && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActiveTab('sub-rate-card');
+                          setQuickAddOpen(false);
+                        }}
+                        className="w-full text-start px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                      >
+                        <Truck className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                        <span>{t('quickAdd.subRateLine')}</span>
+                      </button>
+                    )}
+                    {(activeRole === 'vendor_admin' || activeRole === 'water_source_portal') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActiveTab(activeRole === 'vendor_admin' ? 'control-plane' : 'source-home');
+                          setQuickAddOpen(false);
+                        }}
+                        className="w-full text-start px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                      >
+                        <Droplets className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
+                        <span>{t('quickAdd.waterSource')}</span>
+                      </button>
+                    )}
+                    {(activeRole === 'vendor_admin' ||
+                      activeRole === 'client_portal' ||
+                      activeRole === 'subcontractor_portal') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setActiveTab('waybill-log');
+                          setQuickAddOpen(false);
+                        }}
+                        className="w-full text-start px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                      >
+                        <ClipboardList className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                        <span>{t('quickAdd.waybillDelivery')}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setActiveTab('forms');
+                        setQuickAddOpen(false);
+                      }}
+                      className="w-full text-start px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-violet-400 shrink-0" aria-hidden="true" />
+                      <span>{t('quickAdd.officialForm')}</span>
+                    </button>
+                    <div className="border-t border-slate-800 pt-1 mt-1">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => openImportHub(t('wb.title'))}
+                        className="w-full text-start px-2.5 py-2 rounded hover:bg-emerald-950/60 text-emerald-300 font-medium flex items-center gap-2"
+                      >
+                        <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>{t('actionBar.importCsvXlsx')}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -5278,6 +5402,7 @@ export default function App() {
                 }
                 session={authSession}
                 onSessionPatched={handleSessionPatched}
+                onOpenImport={openImportHub}
               />
             )}
 
@@ -5423,6 +5548,13 @@ export default function App() {
                   sourceId: boundSourceId,
                   beneficiaryId: boundBeneficiaryId,
                 }}
+                onOpenImport={openImportHub}
+                onNavigateTab={(tab) => {
+                  const target = tab as PortalTab;
+                  if (PORTAL_NAV_ITEMS.some((i) => i.id === target && i.roles.includes(activeRole))) {
+                    setActiveTab(target);
+                  }
+                }}
                 onLogExport={(formCode) =>
                   handlePortalAuditEvent({
                     action: 'form.export',
@@ -5471,6 +5603,7 @@ export default function App() {
                     setSelectedClientId('all');
                     setSelectedSubcontractorId('all');
                   }}
+                  onOpenImport={openImportHub}
                   onNavigate={(tab) => {
                     const target = tab as PortalTab;
                     if (
@@ -5496,6 +5629,7 @@ export default function App() {
                 initialSubTab="sub-rates"
                 onAddFacility={handleAddFacility}
                 onUpdateFacility={handleUpdateFacility}
+                onOpenImport={openImportHub}
                 onResetFilters={() => {
                   setSelectedClientId('all');
                   setSelectedSubcontractorId('all');
@@ -5579,6 +5713,13 @@ export default function App() {
                   setSelectedClientId('all');
                   setSelectedSubcontractorId('all');
                 }}
+                onOpenImport={openImportHub}
+                onNavigateTab={(tab) => {
+                  const target = tab as PortalTab;
+                  if (PORTAL_NAV_ITEMS.some((i) => i.id === target && i.roles.includes(activeRole))) {
+                    setActiveTab(target);
+                  }
+                }}
               />
             )}
 
@@ -5594,6 +5735,7 @@ export default function App() {
                   beneficiaryId: boundBeneficiaryId,
                 }}
                 onUpsertDelivery={handleUpsertDelivery}
+                onOpenImport={openImportHub}
                 onLogExport={(resourceId) =>
                   handlePortalAuditEvent({
                     action: 'waybill.export',
@@ -5652,6 +5794,7 @@ export default function App() {
                 selectedSubcontractorId={selectedSubcontractorId}
                 onAddFacility={handleAddFacility}
                 onUpdateFacility={handleUpdateFacility}
+                onOpenImport={openImportHub}
                 onResetFilters={() => {
                   setSelectedClientId('all');
                   setSelectedSubcontractorId('all');
@@ -5846,6 +5989,7 @@ export default function App() {
             role={legacyRole}
             portalRole={activeRole}
             initialProfile={excelInitialProfile}
+            entityHint={excelEntityHint}
             selectedClientId={activeRole === 'client_portal' ? boundClientId : selectedClientId}
             selectedSubcontractorId={
               activeRole === 'subcontractor_portal' ? boundSubcontractorId : selectedSubcontractorId

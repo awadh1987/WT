@@ -255,4 +255,48 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(wbWsSrc.includes('onContextMenu'), 'WorkbookWorkspace must support right-click context menu');
   assert.ok(wbWsSrc.includes('computeSelectionStats'), 'WorkbookWorkspace must render bottom status bar stats');
   assert.ok(wbWsSrc.includes('notifyWorkspaceMutated'), 'WorkbookWorkspace must emit workspaceSync events');
+
+  // Verify Universal Dual-Action Bar (EntityActionBar), Global Quick-Add (+), Chart PNG/CSV/Drill-Down, and Official Branded F-01–F-09 Forms
+  const actionBarPath = path.join(srcRoot, 'components/ui/EntityActionBar.tsx');
+  assert.ok(fs.existsSync(actionBarPath), 'EntityActionBar.tsx must exist');
+  const formsHubSrc = fs.readFileSync(path.join(srcRoot, 'components/OperationalFormsHub.tsx'), 'utf8');
+  const chartShellSrc = fs.readFileSync(path.join(srcRoot, 'components/ui/ChartActionShell.tsx'), 'utf8');
+  const waybillSrc = fs.readFileSync(path.join(srcRoot, 'components/WaybillTripLog.tsx'), 'utf8');
+  const vcpSrc = fs.readFileSync(path.join(srcRoot, 'components/VendorControlPlane.tsx'), 'utf8');
+  const matrixSrc = fs.readFileSync(path.join(srcRoot, 'components/DeliveryMatrix365.tsx'), 'utf8');
+
+  for (const [name, src] of [
+    ['OperationalFormsHub.tsx', formsHubSrc],
+    ['FacilitiesAndRates.tsx', facSrc],
+    ['WaybillTripLog.tsx', waybillSrc],
+    ['VendorControlPlane.tsx', vcpSrc],
+    ['WorkbookWorkspace.tsx', wbWsSrc],
+    ['ChartActionShell.tsx', chartShellSrc],
+  ] as const) {
+    assert.ok(src.includes('EntityActionBar'), `${name} must mount EntityActionBar`);
+  }
+
+  assert.ok(appSrc.includes("t('quickAdd.title')"), 'App.tsx must render Global Quick-Add (+) menu');
+  assert.ok(modalSrc.includes('entityHint'), 'ExcelRoundTripModal must support entityHint');
+  assert.ok(chartShellSrc.includes('handleDownloadPng'), 'ChartActionShell must support PNG chart download');
+  assert.ok(chartShellSrc.includes('onExportCsv') && chartShellSrc.includes('onOpenWorkbook'), 'ChartActionShell must support CSV export and Workbook drill-down');
+
+  // Verify Official Operational Forms Hub uses backend PDF/CSV + live data and has zero hardcoded English leaks
+  assert.ok(formsHubSrc.includes('/api/forms/'), 'OperationalFormsHub must integrate /api/forms/{code} endpoints');
+  assert.ok(formsHubSrc.includes('VerificationMatrixSvg'), 'OperationalFormsHub must render verification QR/matrix on letterhead');
+  for (const forbidden of ['No monthly plans scoped to this role', 'Prepared By:', 'Verified By:', 'Print / Save PDF']) {
+    assert.ok(!formsHubSrc.includes(forbidden), `OperationalFormsHub must not contain hardcoded English '${forbidden}'`);
+  }
+  assert.ok(!facSrc.includes('>Add Subcontractor Rate Line<') && !facSrc.includes('Add Subcontractor Rate Line\n'), 'FacilitiesAndRates must localize Add Subcontractor Rate Line');
+  assert.ok(!matrixSrc.includes('\n                          Reset Filters\n'), 'DeliveryMatrix365 must localize Reset Filters');
+  assert.ok(!appSrc.includes('\n                      Reset Filters\n'), 'App.tsx must localize Reset Filters');
+
+  // Verify all forms.* Arabic keys exist, are non-empty, and contain no untranslated English phrases
+  const formKeys = Object.keys(TRANSLATIONS.en).filter((k) => k.startsWith('forms.')) as Array<keyof typeof TRANSLATIONS.en>;
+  assert.ok(formKeys.length >= 90, `Expected comprehensive forms.* i18n coverage, got ${formKeys.length}`);
+  for (const k of formKeys) {
+    const arVal = TRANSLATIONS.ar[k];
+    assert.ok(arVal && arVal.trim().length > 0, `Missing AR translation for ${k}`);
+    assert.ok(!arVal.startsWith('.') && !arVal.startsWith(':'), `RTL bidi artifact on AR ${k}: ${arVal}`);
+  }
 });

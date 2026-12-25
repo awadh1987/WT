@@ -28,6 +28,7 @@ import {
   restoreWorkbookEntityRequest,
 } from './ui/RowAuditActionModals';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { EntityActionBar } from './ui/EntityActionBar';
 import { notifyWorkspaceMutated } from '../utils/workspaceSync';
 
 interface NativeWaybillRecord {
@@ -59,6 +60,7 @@ interface WaybillTripLogProps {
   scope: ToolScope;
   onLogExport?: (resourceId: string) => void;
   onUpsertDelivery?: (payload: Omit<DailyDelivery, 'id'>) => void;
+  onOpenImport?: (entityHint?: string) => void;
 }
 
 export function WaybillTripLog({
@@ -66,6 +68,7 @@ export function WaybillTripLog({
   scope,
   onLogExport,
   onUpsertDelivery,
+  onOpenImport,
 }: WaybillTripLogProps) {
   const { t } = useI18n();
   const { isLocked, runLocked } = useAsyncLock();
@@ -496,18 +499,17 @@ export function WaybillTripLog({
 
         <div className="flex flex-wrap items-center gap-2 print:hidden">
           {canCreateWaybill && (
-            <button
-              type="button"
-              onClick={() => {
+            <EntityActionBar
+              size="sm"
+              addLabel={t('waybill.addEntry')}
+              onAdd={() => {
                 setShowAddForm((v) => !v);
                 setFormError(null);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
-              style={{ backgroundColor: 'var(--brand-primary)' }}
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              Log Waybill / Trip
-            </button>
+              onImport={onOpenImport ? () => onOpenImport(t('wb.sheet.waybills')) : undefined}
+              canAdd={canCreateWaybill}
+              canImport={Boolean(onOpenImport)}
+            />
           )}
           <button
             type="button"
@@ -515,7 +517,7 @@ export function WaybillTripLog({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            Export CSV
+            {t('forms.exportCsv')}
           </button>
         </div>
       </div>

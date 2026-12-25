@@ -47,6 +47,7 @@ import {
 } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { useI18n } from '../i18n/I18nContext';
+import { EntityActionBar } from './ui/EntityActionBar';
 import {
   DailyDelivery,
   HealthFacility,
@@ -3324,11 +3325,17 @@ export function WorkbookWorkspace({
                     <tr>
                       <td colSpan={10} className="p-8 text-center space-y-3">
                         <div className="text-slate-500">{t('wb.emptySheet')}</div>
-                        {onOpenSyncHub && (
-                          <button type="button" onClick={onOpenSyncHub} className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium text-white bg-[#1B54B2]">
-                            {t('wb.syncWorkbook')}
-                          </button>
-                        )}
+                        <EntityActionBar
+                          variant="empty-state"
+                          addLabel={t('wb.addRow')}
+                          importLabel={t('actionBar.importCsvXlsx')}
+                          onAdd={() => {
+                            setActiveSheet(isSub ? 'rate_card' : 'budget');
+                          }}
+                          onImport={onOpenSyncHub}
+                          canAdd={canEditClientCells || canEditVendorCells}
+                          canImport={Boolean(onOpenSyncHub)}
+                        />
                       </td>
                     </tr>
                   ) : (

@@ -1330,6 +1330,85 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(len(after_dedup), 1)
         self.assertEqual(int(after_dedup[0]["qty_liters"]), 15000)
 
+    def test_13_operational_forms_f01_to_f09_pdf_csv_hydration_and_rbac_403(self):
+        # Seed a client, subcontractor, water source, budget line, and daily delivery so F-02, F-03, F-08, F-09 hydrate live
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-FRM", "client_name": "Forms Org"}
+        ).json()["client_id"]
+        sub_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-FRM", "vendor_name": "Forms Fleet"}
+        ).json()["subcontractor_id"]
+        bl = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "facility_name": "Al-Sadaqa Hospital",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 100000,
+                "duration_months": 3,
+                "km_asphalt": 10,
+            },
+        ).json()
+        fid = bl["facility_id"]
+
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-07-02', 20, 20, 20000, 1, 'WB-FRM-01', 1, 1, 'Verified')
+            """,
+            {"cid": c1_id, "fid": fid},
+        )
+        self.tdb.commit()
+
+        # 1. Live hydration of F-03 Monthly Plan & F-08 Achievement Map directly from budget_lines + daily_deliveries
+        for code in ("F-03", "F-08"):
+            r_data = self.client.get(f"/api/forms/{code}/data", headers=self.admin_headers)
+            self.assertEqual(r_data.status_code, 200, r_data.text)
+            body = r_data.json()
+            self.assertEqual(body["form_code"], code)
+            self.assertTrue(body["doc_serial"].startswith(f"DOC-{code.replace('-', '')}-"))
+            self.assertGreaterEqual(len(body["records"]), 1)
+            row0 = next(r for r in body["records"] if r["facility_name"] == "Al-Sadaqa Hospital")
+            self.assertEqual(int(row0["target_liters"]), 300000)
+            self.assertEqual(int(row0["delivered_liters"]), 20000)
+
+        # 2. Official Branded PDF export (EN & AR) + UTF-8 BOM CSV export
+        r_pdf_ar = self.client.get("/api/forms/F-03/export-pdf?lang=ar", headers=self.admin_headers)
+        self.assertEqual(r_pdf_ar.status_code, 200, r_pdf_ar.text)
+        self.assertEqual(r_pdf_ar.headers["content-type"], "application/pdf")
+        self.assertTrue(r_pdf_ar.content.startswith(b"%PDF-"))
+
+        r_pdf_en = self.client.get("/api/forms/F-09/export-pdf?lang=en", headers=self.admin_headers)
+        self.assertEqual(r_pdf_en.status_code, 200, r_pdf_en.text)
+        self.assertTrue(r_pdf_en.content.startswith(b"%PDF-"))
+
+        r_csv_ar = self.client.get("/api/forms/F-08/export-csv?lang=ar", headers=self.admin_headers)
+        self.assertEqual(r_csv_ar.status_code, 200, r_csv_ar.text)
+        self.assertTrue(r_csv_ar.content.startswith(b"\xef\xbb\xbf"), "CSV must include UTF-8 BOM for Arabic Excel compatibility")
+        self.assertIn("Al-Sadaqa Hospital", r_csv_ar.content.decode("utf-8-sig"))
+
+        # 3. Strict per-portal RBAC 403 isolation across F-01–F-09
+        _, sub_tok = self._create_and_login_user(
+            role="subcontractor_portal", email="sub_frm@org.ye", full_name="Sub Frm", subcontractor_id=sub_id
+        )
+        _, cli_tok = self._create_and_login_user(
+            role="client_portal", email="cli_frm@org.ye", full_name="Cli Frm", client_id=c1_id
+        )
+        # Subcontractor denied F-09 (Client Invoice) and F-03 (Client Monthly Plan)
+        self.assertEqual(self.client.get("/api/forms/F-09/data", headers=self._auth_headers(sub_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/forms/F-09/export-pdf", headers=self._auth_headers(sub_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/forms/F-03/export-csv", headers=self._auth_headers(sub_tok)).status_code, 403)
+        # Subcontractor allowed F-01 & F-07
+        self.assertEqual(self.client.get("/api/forms/F-01/data", headers=self._auth_headers(sub_tok)).status_code, 200)
+        # Client denied F-01 (Fleet Inspection) and F-04 (Readiness) and F-05 (Source Filling)
+        self.assertEqual(self.client.get("/api/forms/F-01/data", headers=self._auth_headers(cli_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/forms/F-04/export-pdf", headers=self._auth_headers(cli_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/forms/F-05/export-csv", headers=self._auth_headers(cli_tok)).status_code, 403)
+        # Client allowed F-03, F-08, F-09
+        self.assertEqual(self.client.get("/api/forms/F-03/export-pdf?lang=ar", headers=self._auth_headers(cli_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/forms/F-09/data", headers=self._auth_headers(cli_tok)).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
