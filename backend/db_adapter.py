@@ -16,11 +16,18 @@ DB_NAME_PATTERN = re.compile(r"^tenant_[a-z0-9_]{3,50}$")
 class ServiceError(Exception):
     """Domain/HTTP error raised by service & guard layers."""
 
-    def __init__(self, status_code: int, detail: str, headers: Optional[dict[str, str]] = None):
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        headers: Optional[dict[str, str]] = None,
+        extra: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
         self.headers = headers or {}
+        self.extra = extra or {}
 
 
 def validate_db_name(db_name: str) -> str:

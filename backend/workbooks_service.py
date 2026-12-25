@@ -33,9 +33,12 @@ from db_adapter import DBAdapter, ServiceError
 
 CLIENT_V9_WRITABLE_FIELDS = {
     "client_id",
+    "client_name",
     "contract_id",
     "facility_id",
     "facility_name",
+    "facility_edit_mode",
+    "allow_duplicate",
     "lta_rate_id",
     "hub_destination",
     "monthly_liters",
@@ -650,6 +653,19 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 restored_by VARCHAR(255)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS workbook_cell_locks (
+                id VARCHAR(64) PRIMARY KEY,
+                sheet_key VARCHAR(64) NOT NULL,
+                lock_scope VARCHAR(16) NOT NULL CHECK (lock_scope IN ('cell', 'row', 'column', 'sheet')),
+                row_id VARCHAR(128) NOT NULL DEFAULT '',
+                col_key VARCHAR(128) NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                locked_by VARCHAR(255) NOT NULL,
+                locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (sheet_key, lock_scope, row_id, col_key)
+            )
+            """,
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
             "ALTER TABLE water_sources ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb",
@@ -838,6 +854,19 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 restored_at TEXT,
                 restored_by TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS workbook_cell_locks (
+                id TEXT PRIMARY KEY,
+                sheet_key TEXT NOT NULL,
+                lock_scope TEXT NOT NULL CHECK (lock_scope IN ('cell', 'row', 'column', 'sheet')),
+                row_id TEXT NOT NULL DEFAULT '',
+                col_key TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                locked_by TEXT NOT NULL,
+                locked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (sheet_key, lock_scope, row_id, col_key)
             )
             """,
             """
@@ -1267,6 +1296,24 @@ def create_v9_budget_line(
                 last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
                 facility_id = int(last["id"]) if last else None
 
+    # Duplicate-pair guard for (client_id, facility_id) unless allow_duplicate=True
+    allow_dup = _to_bool(payload.get("allow_duplicate"), False)
+    if not allow_dup and facility_id is not None and client_id:
+        dup_bl = tenant_db.fetch_one(
+            """
+            SELECT id, facility_name FROM budget_lines
+            WHERE client_id = :cid AND facility_id = :fid AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            {"cid": client_id, "fid": int(facility_id)},
+        )
+        if dup_bl:
+            raise ServiceError(
+                409,
+                f"Budget line already exists for client '{client_id}' and facility '{dup_bl['facility_name']}' (row #{dup_bl['id']}). Pass allow_duplicate=true to override.",
+                extra={"duplicate_pair": {"sheet_key": "budget_breakdown", "existing_id": int(dup_bl["id"]), "client_id": client_id, "facility_id": int(facility_id)}},
+            )
+
     actor_email = str(actor.get("email") or actor.get("sub") or role)
     params = {
         "client_id": client_id,
@@ -1356,6 +1403,10 @@ def update_v9_budget_line(
             raise ServiceError(403, "Cannot modify a budget line belonging to another client.")
 
     facility_name = str(payload.get("facility_name", existing["facility_name"])).strip()
+    facility_edit_mode = str(payload.get("facility_edit_mode") or "rename_global").strip().lower()
+    if facility_edit_mode not in ("rename_global", "reassign_row"):
+        facility_edit_mode = "rename_global"
+
     lta = _resolve_lta_rate(
         tenant_db,
         lta_rate_id=payload.get("lta_rate_id", existing.get("lta_rate_id")),
@@ -1367,6 +1418,49 @@ def update_v9_budget_line(
     km_non_asphalt = _to_float(payload.get("km_non_asphalt", existing["km_non_asphalt"]))
     km_pumpy = _to_float(payload.get("km_pumpy", existing["km_pumpy"]))
     remarks = payload.get("remarks", existing.get("remarks"))
+
+    # Allow Vendor Admin to reassign client_id / client_name inline
+    next_client_id = existing.get("client_id")
+    if role == "vendor_admin":
+        if payload.get("client_id"):
+            next_client_id = str(payload["client_id"]).strip()
+        elif payload.get("client_name"):
+            inferred_tid = str(payload.get("tenant_id") or actor.get("tenant_id") or "00000000-0000-0000-0000-000000000000")
+            next_client_id = resolve_or_create_client(
+                tenant_db,
+                tenant_id=inferred_tid,
+                preferred_name=str(payload["client_name"]).strip(),
+                autocommit=False,
+            )
+
+    # Smart HF Rename vs. Reassign Row
+    target_facility_id = int(existing["facility_id"]) if existing.get("facility_id") is not None else None
+    requested_fac_id = (
+        int(payload["facility_id"])
+        if payload.get("facility_id") is not None and str(payload.get("facility_id")).strip() != ""
+        else None
+    )
+    name_changed = facility_name.lower() != str(existing.get("facility_name") or "").strip().lower()
+    if facility_edit_mode == "reassign_row" and (
+        (requested_fac_id is not None and requested_fac_id != target_facility_id) or name_changed
+    ):
+        if requested_fac_id is not None and requested_fac_id != target_facility_id:
+            target_facility_id = requested_fac_id
+            f_row = tenant_db.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": target_facility_id})
+            if f_row and not name_changed:
+                facility_name = str(f_row["name"])
+        else:
+            target_facility_id = _resolve_or_create_facility_by_name(
+                tenant_db,
+                name=facility_name,
+                client_id=next_client_id,
+                lta=lta,
+                monthly_liters=monthly_liters,
+                duration_months=duration_months,
+                km_asphalt=km_asphalt,
+                km_non_asphalt=km_non_asphalt,
+                km_pumpy=km_pumpy,
+            )
 
     computed = compute_v9_budget_line(
         monthly_liters=monthly_liters,
@@ -1383,6 +1477,8 @@ def update_v9_budget_line(
     actor_email = str(actor.get("email") or actor.get("sub") or role)
     update_params = {
         "id": int(line_id),
+        "client_id": next_client_id,
+        "facility_id": target_facility_id,
         "facility_name": facility_name,
         "lta_rate_id": lta["id"],
         "hub_destination": lta["lookup_key"],
@@ -1400,7 +1496,9 @@ def update_v9_budget_line(
     tenant_db.execute(
         """
         UPDATE budget_lines
-        SET facility_name = :facility_name,
+        SET client_id = :client_id,
+            facility_id = :facility_id,
+            facility_name = :facility_name,
             lta_rate_id = :lta_rate_id,
             hub_destination = :hub_destination,
             monthly_liters = :monthly_liters,
@@ -1426,12 +1524,13 @@ def update_v9_budget_line(
         update_params,
     )
 
-    # Sync linked health_facilities row so 365-day matrix & rate card stay consistent
-    if existing.get("facility_id"):
+    # Sync linked health_facilities row & global HF labels when rename_global
+    if target_facility_id is not None and facility_edit_mode == "rename_global":
         tenant_db.execute(
             """
             UPDATE health_facilities
-            SET name = :name,
+            SET client_id = COALESCE(:client_id, client_id),
+                name = :name,
                 hub_fo = :hub_fo,
                 destination = :destination,
                 lta_rate_id = COALESCE(:lta_rate_id, lta_rate_id),
@@ -1443,7 +1542,8 @@ def update_v9_budget_line(
             WHERE id = :fid
             """,
             {
-                "fid": int(existing["facility_id"]),
+                "fid": int(target_facility_id),
+                "client_id": next_client_id,
                 "name": facility_name,
                 "hub_fo": lta["hub_fo"],
                 "destination": lta["destination"],
@@ -1455,6 +1555,8 @@ def update_v9_budget_line(
                 "km_pumpy": km_pumpy,
             },
         )
+        if name_changed:
+            _propagate_facility_rename_globally(tenant_db, facility_id=int(target_facility_id), new_name=facility_name)
 
     if autocommit:
         tenant_db.commit()
@@ -1698,6 +1800,14 @@ def upsert_v1_rate_line(
         raise ServiceError(404, f"Subcontractor rate line #{line_id} not found.")
 
     sub_id = str(payload.get("subcontractor_id") or (existing or {}).get("subcontractor_id") or "") or None
+    if payload.get("subcontractor_name") and not payload.get("subcontractor_id"):
+        inferred_tid = str(payload.get("tenant_id") or actor.get("tenant_id") or "00000000-0000-0000-0000-000000000000")
+        sub_id = resolve_or_create_subcontractor(
+            tenant_db,
+            tenant_id=inferred_tid,
+            preferred_name=str(payload.get("subcontractor_name") or "").strip() or None,
+            autocommit=False,
+        )
     if not sub_id:
         inferred_tid = str(payload.get("tenant_id") or actor.get("tenant_id") or "00000000-0000-0000-0000-000000000000")
         sub_id = resolve_or_create_subcontractor(
@@ -1709,6 +1819,10 @@ def upsert_v1_rate_line(
     fac_id = payload.get("facility_id", (existing or {}).get("facility_id"))
     fac_id = int(fac_id) if fac_id is not None and str(fac_id) != "" else None
     fac_name = str(payload.get("facility_name") or (existing or {}).get("facility_name") or "").strip()
+    facility_edit_mode = str(payload.get("facility_edit_mode") or "rename_global").strip().lower()
+    if facility_edit_mode not in ("rename_global", "reassign_row"):
+        facility_edit_mode = "rename_global"
+
     if fac_id and not fac_name:
         f_row = tenant_db.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": fac_id})
         if f_row:
@@ -1731,6 +1845,63 @@ def upsert_v1_rate_line(
     km_non_asphalt = _to_float(payload.get("km_non_asphalt", (existing or {}).get("km_non_asphalt", 0)))
     km_pumpy = _to_float(payload.get("km_pumpy", (existing or {}).get("km_pumpy", 0)))
     delivered_liters = _to_int((existing or {}).get("delivered_liters", 0))
+
+    # Resolve/create custom Health Facility when creating a rate line or reassigning this row
+    if not existing and fac_id is None and fac_name:
+        lta_def = _resolve_lta_rate(tenant_db, hub_destination=f"Aden FO | {gov_area or 'Aden'}")
+        fac_id = _resolve_or_create_facility_by_name(
+            tenant_db,
+            name=fac_name,
+            client_id=None,
+            lta=lta_def,
+            monthly_liters=max(1, assigned_monthly_liters or 100000),
+            duration_months=max(1, duration_months or 3),
+            km_asphalt=km_asphalt,
+            km_non_asphalt=km_non_asphalt,
+            km_pumpy=km_pumpy,
+        )
+    elif existing:
+        old_name = str(existing.get("facility_name") or "").strip()
+        old_fid = int(existing["facility_id"]) if existing.get("facility_id") is not None else None
+        name_changed = bool(fac_name) and fac_name.lower() != old_name.lower()
+        if facility_edit_mode == "reassign_row" and ((fac_id is not None and fac_id != old_fid) or name_changed):
+            if fac_id is not None and fac_id != old_fid:
+                f_row = tenant_db.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": fac_id})
+                if f_row and not name_changed:
+                    fac_name = str(f_row["name"])
+            else:
+                lta_def = _resolve_lta_rate(tenant_db, hub_destination=f"Aden FO | {gov_area or 'Aden'}")
+                fac_id = _resolve_or_create_facility_by_name(
+                    tenant_db,
+                    name=fac_name,
+                    client_id=None,
+                    lta=lta_def,
+                    monthly_liters=max(1, assigned_monthly_liters or 100000),
+                    duration_months=max(1, duration_months or 3),
+                    km_asphalt=km_asphalt,
+                    km_non_asphalt=km_non_asphalt,
+                    km_pumpy=km_pumpy,
+                )
+        elif facility_edit_mode == "rename_global" and name_changed and fac_id is not None:
+            _propagate_facility_rename_globally(tenant_db, facility_id=int(fac_id), new_name=fac_name)
+
+    # Duplicate-pair guard for (subcontractor_id, facility_id) on new rate line creation unless allow_duplicate=True
+    allow_dup = _to_bool(payload.get("allow_duplicate"), False)
+    if not existing and not allow_dup and sub_id and fac_id is not None:
+        dup_sr = tenant_db.fetch_one(
+            """
+            SELECT id, facility_name FROM subcontractor_rate_lines
+            WHERE subcontractor_id = :sid AND facility_id = :fid AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            {"sid": sub_id, "fid": int(fac_id)},
+        )
+        if dup_sr:
+            raise ServiceError(
+                409,
+                f"Subcontractor rate line already exists for subcontractor '{sub_id}' and facility '{dup_sr['facility_name']}' (row #{dup_sr['id']}). Pass allow_duplicate=true to override.",
+                extra={"duplicate_pair": {"sheet_key": "subcontractor_rate_card", "existing_id": int(dup_sr["id"]), "subcontractor_id": sub_id, "facility_id": int(fac_id)}},
+            )
 
     computed = compute_v1_rate_line(
         assigned_monthly_liters=assigned_monthly_liters,
@@ -3396,6 +3567,7 @@ def batch_save_workbook_changes(
     """
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    active_locks = list_workbook_locks(tenant_db)
     counts = {
         "budget_updated": 0,
         "rates_updated": 0,
@@ -3419,6 +3591,17 @@ def batch_save_workbook_changes(
                 )
                 if found:
                     bl_id = int(found["id"])
+            row_lock_ids = [str(x) for x in (bl_id, fac_id) if x is not None]
+            mutated_cols = [
+                k for k in bu.keys()
+                if k not in ("id", "facility_id", "tenant_id", "facility_edit_mode", "allow_duplicate")
+            ]
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="budget_breakdown",
+                row_ids=row_lock_ids,
+                col_keys=mutated_cols,
+            )
             if bl_id is not None:
                 update_v9_budget_line(tenant_db, actor, int(bl_id), bu, autocommit=False)
             else:
@@ -3428,6 +3611,17 @@ def batch_save_workbook_changes(
         # 2. Subcontractor Rate Card (subcontractor_rate_lines)
         for ru in payload.get("rate_updates") or []:
             rl_id = ru.get("id")
+            row_lock_ids = [str(rl_id)] if rl_id is not None and not str(rl_id).startswith("new-") else []
+            mutated_cols = [
+                k for k in ru.keys()
+                if k not in ("id", "tenant_id", "facility_edit_mode", "allow_duplicate")
+            ]
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="subcontractor_rate_card",
+                row_ids=row_lock_ids,
+                col_keys=mutated_cols,
+            )
             upsert_v1_rate_line(
                 tenant_db,
                 actor,
@@ -3447,8 +3641,14 @@ def batch_save_workbook_changes(
             dt_str = str(du.get("delivery_date") or "")[:10]
             if not dt_str:
                 continue
-            dc_svc.assert_period_open(tenant_db, dt_str[:7])
             fid = int(du["facility_id"])
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="daily_delivery_log",
+                row_ids=[str(fid)],
+                col_keys=[dt_str, "qty_liters"],
+            )
+            dc_svc.assert_period_open(tenant_db, dt_str[:7])
             target_liters = int(round(float(du.get("qty_liters") or 0)))
             if target_liters < 0:
                 raise ServiceError(400, "Delivery quantity cannot be negative.")
@@ -3535,6 +3735,14 @@ def batch_save_workbook_changes(
             if role not in ("vendor_admin", "subcontractor_portal"):
                 raise ServiceError(403, f"Role '{role}' cannot edit Waybill & Trip Log entries.")
             wb_id = wu.get("id")
+            wb_row_ids = [str(wb_id)] if wb_id is not None and not str(wb_id).startswith("new-") else []
+            wb_cols = [k for k in wu.keys() if k not in ("id", "tenant_id")]
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="waybill_trip_log",
+                row_ids=wb_row_ids,
+                col_keys=wb_cols,
+            )
             if wb_id is not None and str(wb_id).isdigit():
                 existing_wb = tenant_db.fetch_one(
                     "SELECT * FROM waybill_trip_logs WHERE id = :id AND deleted_at IS NULL",
@@ -3557,12 +3765,17 @@ def batch_save_workbook_changes(
                     raise ServiceError(400, "frc_chlorine_mg_l must be between 0.0 and 5.0 mg/L.")
                 clean_b = _to_bool(wu.get("tanker_clean", existing_wb.get("tanker_clean")), True)
                 fac_id_wb = int(wu.get("facility_id") or existing_wb["facility_id"])
+                fac_name_wb = str(wu.get("facility_name") or existing_wb.get("facility_name") or "").strip()
+                if not fac_name_wb:
+                    f_row = tenant_db.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": fac_id_wb})
+                    fac_name_wb = str(f_row["name"]) if f_row else f"Facility #{fac_id_wb}"
                 tenant_db.execute(
                     """
                     UPDATE waybill_trip_logs
                     SET delivery_date = :dt,
                         waybill_dn_no = :wb_no,
                         facility_id = :fid,
+                        facility_name = :fname,
                         truck_plate = :plate,
                         driver_name_phone = :drv,
                         qty_delivered_liters = :qty,
@@ -3575,6 +3788,7 @@ def batch_save_workbook_changes(
                         "dt": dt_str,
                         "wb_no": str(wu.get("waybill_dn_no") or existing_wb["waybill_dn_no"]).strip(),
                         "fid": fac_id_wb,
+                        "fname": fac_name_wb,
                         "plate": str(wu.get("truck_plate", existing_wb.get("truck_plate") or "")).strip(),
                         "drv": str(wu.get("driver_name_phone", existing_wb.get("driver_name_phone") or "")).strip(),
                         "qty": qty_l,
@@ -3593,6 +3807,14 @@ def batch_save_workbook_changes(
         # 5. Beneficiaries & HFs (beneficiaries_hf + health_facilities)
         for ben in payload.get("beneficiary_updates") or []:
             ben_id = ben.get("id") or ben.get("facility_id")
+            ben_row_ids = [str(x) for x in (ben.get("id"), ben.get("facility_id")) if x is not None and not str(x).startswith("new-")]
+            ben_cols = [k for k in ben.keys() if k not in ("id", "facility_id", "tenant_id", "facility_edit_mode")]
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="beneficiaries_hf",
+                row_ids=ben_row_ids,
+                col_keys=ben_cols,
+            )
             existing_ben = None
             if ben_id is not None and not str(ben_id).startswith("new-"):
                 existing_ben = tenant_db.fetch_one(
@@ -3628,6 +3850,14 @@ def batch_save_workbook_changes(
             if role not in ("vendor_admin", "water_source_portal"):
                 raise ServiceError(403, f"Role '{role}' cannot modify Water Sources.")
             ws_id = ws.get("id")
+            ws_row_ids = [str(ws_id)] if ws_id is not None and not str(ws_id).startswith("new-") else []
+            ws_cols = [k for k in ws.keys() if k not in ("id", "tenant_id")]
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key="water_sources",
+                row_ids=ws_row_ids,
+                col_keys=ws_cols,
+            )
             existing_ws = None
             if ws_id is not None and not str(ws_id).startswith("new-"):
                 existing_ws = tenant_db.fetch_one(
@@ -3717,23 +3947,49 @@ def batch_save_workbook_changes(
 
         # 7. Custom JSONB Fields
         for cf in payload.get("custom_field_updates") or []:
+            cf_sheet = str(cf.get("sheet_key") or "")
+            cf_row_id = str(cf.get("row_id") or "")
+            cf_vals = cf.get("values") or {}
+            assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key=cf_sheet,
+                row_ids=[cf_row_id] if cf_row_id else [],
+                col_keys=list(cf_vals.keys()),
+            )
             update_row_custom_fields(
                 tenant_db,
                 actor,
-                sheet_key=str(cf.get("sheet_key") or ""),
-                row_id=str(cf.get("row_id") or ""),
-                values=cf.get("values") or {},
+                sheet_key=cf_sheet,
+                row_id=cf_row_id,
+                values=cf_vals,
                 autocommit=False,
             )
             counts["custom_fields_updated"] += 1
 
         # 8. Soft-Deletes
+        _entity_to_sheet = {
+            "facility": "budget_breakdown",
+            "budget_line": "budget_breakdown",
+            "subcontractor_rate_line": "subcontractor_rate_card",
+            "waybill_trip_log": "waybill_trip_log",
+            "beneficiary_hf": "beneficiaries_hf",
+            "water_source": "water_sources",
+        }
         for sd in payload.get("soft_deletes") or []:
+            et = str(sd["entity_type"])
+            eid = sd["entity_id"]
+            if et in _entity_to_sheet:
+                assert_workbook_target_unlocked(
+                    active_locks,
+                    sheet_key=_entity_to_sheet[et],
+                    row_ids=[str(eid)],
+                    col_keys=[],
+                )
             soft_delete_workbook_entity(
                 tenant_db,
                 actor,
-                entity_type=str(sd["entity_type"]),
-                entity_id=sd["entity_id"],
+                entity_type=et,
+                entity_id=eid,
                 reason=str(sd.get("reason") or "Soft-deleted from Workbook Control Panel"),
                 autocommit=False,
             )
@@ -4441,24 +4697,28 @@ def update_beneficiary_hf(
         },
     )
     if existing.get("facility_id") is not None:
+        facility_edit_mode = str(payload.get("facility_edit_mode") or "rename_global").strip().lower()
         is_act = status == "active"
-        tenant_db.execute(
-            """
-            UPDATE health_facilities
-            SET name = :name, governorate = :gov, district = :dist,
-                monthly_liters = :ml, duration_months = :dm, is_active = :act
-            WHERE id = :fid
-            """,
-            {
-                "name": hf_name,
-                "gov": governorate,
-                "dist": district,
-                "ml": monthly_liters,
-                "dm": duration_months,
-                "act": is_act if tenant_db.is_sqlalchemy else (1 if is_act else 0),
-                "fid": int(existing["facility_id"]),
-            },
-        )
+        if facility_edit_mode != "reassign_row":
+            tenant_db.execute(
+                """
+                UPDATE health_facilities
+                SET name = :name, governorate = :gov, district = :dist,
+                    monthly_liters = :ml, duration_months = :dm, is_active = :act
+                WHERE id = :fid
+                """,
+                {
+                    "name": hf_name,
+                    "gov": governorate,
+                    "dist": district,
+                    "ml": monthly_liters,
+                    "dm": duration_months,
+                    "act": is_act if tenant_db.is_sqlalchemy else (1 if is_act else 0),
+                    "fid": int(existing["facility_id"]),
+                },
+            )
+            if hf_name.lower() != str(existing.get("hf_name") or "").strip().lower():
+                _propagate_facility_rename_globally(tenant_db, facility_id=int(existing["facility_id"]), new_name=hf_name)
     if autocommit:
         tenant_db.commit()
     updated = tenant_db.fetch_one("SELECT * FROM beneficiaries_hf WHERE id = :id", {"id": beneficiary_hf_id}) or {}
@@ -5623,3 +5883,375 @@ def deduplicate_pending_cells(
         "rows_archived": rows_archived,
         "snapshot_id": snapshot_id,
     }
+
+
+# ---------------------------------------------------------------------------
+# Smart HF Rename vs. Reassign Helpers & Granular Cell/Row/Column/Sheet Locks
+# ---------------------------------------------------------------------------
+
+WORKBOOK_SHEET_KEY_ALIASES: dict[str, str] = {
+    "budget": "budget_breakdown",
+    "budget_breakdown": "budget_breakdown",
+    "rate_card": "subcontractor_rate_card",
+    "subcontractor_rate_card": "subcontractor_rate_card",
+    "daily_log": "daily_delivery_log",
+    "daily_delivery_log": "daily_delivery_log",
+    "waybills": "waybill_trip_log",
+    "waybill_trip_log": "waybill_trip_log",
+    "beneficiaries": "beneficiaries_hf",
+    "beneficiaries_hf": "beneficiaries_hf",
+    "sources": "water_sources",
+    "water_sources": "water_sources",
+}
+
+
+def normalize_lock_sheet_key(raw: str) -> str:
+    k = str(raw or "").strip().lower()
+    if k not in WORKBOOK_SHEET_KEY_ALIASES:
+        raise ServiceError(400, f"Unsupported workbook sheet key for locking: '{raw}'.")
+    return WORKBOOK_SHEET_KEY_ALIASES[k]
+
+
+def _resolve_or_create_facility_by_name(
+    tenant_db: DBAdapter,
+    *,
+    name: str,
+    client_id: Optional[str],
+    lta: Mapping[str, Any],
+    monthly_liters: int = 100000,
+    duration_months: int = 3,
+    km_asphalt: float = 0.0,
+    km_non_asphalt: float = 0.0,
+    km_pumpy: float = 0.0,
+) -> int:
+    clean_name = name.strip()
+    existing_fac = tenant_db.fetch_one(
+        "SELECT id FROM health_facilities WHERE LOWER(name) = LOWER(:name) ORDER BY id LIMIT 1",
+        {"name": clean_name},
+    )
+    if existing_fac:
+        return int(existing_fac["id"])
+
+    params = {
+        "client_id": client_id,
+        "name": clean_name,
+        "hub_fo": lta.get("hub_fo") or "Aden FO",
+        "destination": lta.get("destination") or "Aden",
+        "lta_rate_id": lta.get("id"),
+        "monthly_liters": max(1, int(monthly_liters)),
+        "duration_months": max(1, int(duration_months)),
+        "km_asphalt": max(0.0, float(km_asphalt)),
+        "km_non_asphalt": max(0.0, float(km_non_asphalt)),
+        "km_pumpy": max(0.0, float(km_pumpy)),
+    }
+    if tenant_db.is_sqlalchemy:
+        row = tenant_db.fetch_one(
+            """
+            INSERT INTO health_facilities (
+                client_id, name, hub_fo, destination, lta_rate_id,
+                monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+            ) VALUES (
+                :client_id, :name, :hub_fo, :destination, :lta_rate_id,
+                :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy, TRUE
+            ) RETURNING id
+            """,
+            params,
+        )
+        return int(row["id"])
+    tenant_db.execute(
+        """
+        INSERT INTO health_facilities (
+            client_id, name, hub_fo, destination, lta_rate_id,
+            monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+        ) VALUES (
+            :client_id, :name, :hub_fo, :destination, :lta_rate_id,
+            :monthly_liters, :duration_months, :km_asphalt, :km_non_asphalt, :km_pumpy, 1
+        )
+        """,
+        params,
+    )
+    last = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+    return int(last["id"])
+
+
+def _propagate_facility_rename_globally(tenant_db: DBAdapter, *, facility_id: int, new_name: str) -> None:
+    """Atomically propagates a global Health Facility rename across all workbook sheets."""
+    clean = new_name.strip()
+    if not clean:
+        return
+    tenant_db.execute("UPDATE health_facilities SET name = :nm WHERE id = :fid", {"nm": clean, "fid": facility_id})
+    tenant_db.execute(
+        "UPDATE budget_lines SET facility_name = :nm WHERE facility_id = :fid AND deleted_at IS NULL",
+        {"nm": clean, "fid": facility_id},
+    )
+    tenant_db.execute(
+        "UPDATE subcontractor_rate_lines SET facility_name = :nm WHERE facility_id = :fid AND deleted_at IS NULL",
+        {"nm": clean, "fid": facility_id},
+    )
+    tenant_db.execute(
+        "UPDATE beneficiaries_hf SET hf_name = :nm WHERE facility_id = :fid AND deleted_at IS NULL",
+        {"nm": clean, "fid": facility_id},
+    )
+    tenant_db.execute(
+        "UPDATE waybill_trip_logs SET facility_name = :nm WHERE facility_id = :fid AND deleted_at IS NULL",
+        {"nm": clean, "fid": facility_id},
+    )
+
+
+def _record_lock_audit(
+    tenant_db: DBAdapter,
+    *,
+    actor: Mapping[str, Any],
+    action: str,
+    details: Mapping[str, Any],
+) -> None:
+    """Logs lock/unlock actions into amendments/audit table without breaking if optional tables differ."""
+    actor_email = str(actor.get("email") or actor.get("sub") or "vendor_admin")
+    actor_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or "vendor_admin"))
+    now_iso = _now_iso()
+    try:
+        tenant_db.execute(
+            """
+            INSERT INTO amendments (
+                id, entity_type, entity_id, version_before, version_after,
+                reason, before_json, after_json, diff_json,
+                currency, fx_regime, fx_rate_to_usd, delta_usd_equivalent,
+                requires_dual_approval, approval_status, actor_email, actor_role, created_at
+            ) VALUES (
+                :id, 'workbook_cell_lock', :eid, 1, 2,
+                :reason, :before_j, :after_j, :diff_j,
+                'USD', 'STANDARD', 1.0, 0,
+                :dual, 'applied', :email, :role, :ts
+            )
+            """,
+            {
+                "id": f"lck-aud-{uuid.uuid4().hex[:12]}",
+                "eid": str(details.get("sheet_key") or "workbook"),
+                "reason": f"{action}: {details.get('reason') or 'Workbook protection update'}",
+                "before_j": json.dumps({}),
+                "after_j": json.dumps(dict(details), default=str),
+                "diff_j": json.dumps({"action": action, **dict(details)}, default=str),
+                "dual": False if tenant_db.is_sqlalchemy else 0,
+                "email": actor_email,
+                "role": actor_role,
+                "ts": now_iso,
+            },
+        )
+    except Exception:
+        pass
+
+
+def list_workbook_locks(
+    tenant_db: DBAdapter,
+    *,
+    sheet_key: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    ensure_workbooks_schema(tenant_db)
+    if sheet_key:
+        norm = normalize_lock_sheet_key(sheet_key)
+        rows = tenant_db.fetch_all(
+            "SELECT * FROM workbook_cell_locks WHERE sheet_key = :sk ORDER BY locked_at DESC",
+            {"sk": norm},
+        )
+    else:
+        rows = tenant_db.fetch_all("SELECT * FROM workbook_cell_locks ORDER BY locked_at DESC")
+    return [
+        {
+            "id": str(r["id"]),
+            "sheet_key": str(r["sheet_key"]),
+            "lock_scope": str(r["lock_scope"]),
+            "row_id": str(r.get("row_id") or ""),
+            "col_key": str(r.get("col_key") or ""),
+            "reason": str(r.get("reason") or ""),
+            "locked_by": str(r.get("locked_by") or ""),
+            "locked_at": str(r.get("locked_at") or ""),
+        }
+        for r in rows
+    ]
+
+
+def create_workbook_locks(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    locks: list[Mapping[str, Any]],
+    *,
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only Vendor Admin can lock workbook cells, rows, columns, or sheets.")
+    if not locks:
+        raise ServiceError(400, "At least one lock target is required.")
+
+    actor_email = str(actor.get("email") or actor.get("sub") or "vendor_admin")
+    now_iso = _now_iso()
+    created: list[dict[str, Any]] = []
+    for item in locks:
+        sk = normalize_lock_sheet_key(str(item.get("sheet_key") or ""))
+        scope = str(item.get("lock_scope") or "").strip().lower()
+        if scope not in ("cell", "row", "column", "sheet"):
+            raise ServiceError(400, f"Invalid lock_scope '{scope}'. Must be 'cell', 'row', 'column', or 'sheet'.")
+        row_id = "" if scope in ("column", "sheet") else str(item.get("row_id") or "").strip()
+        col_key = "" if scope in ("row", "sheet") else str(item.get("col_key") or "").strip()
+        if scope == "cell" and (not row_id or not col_key):
+            raise ServiceError(400, "Cell locks require both row_id and col_key.")
+        if scope == "row" and not row_id:
+            raise ServiceError(400, "Row locks require row_id.")
+        if scope == "column" and not col_key:
+            raise ServiceError(400, "Column locks require col_key.")
+        reason = str(item.get("reason") or "").strip() or "Locked by Administrator"
+
+        existing = tenant_db.fetch_one(
+            """
+            SELECT id FROM workbook_cell_locks
+            WHERE sheet_key = :sk AND lock_scope = :sc AND row_id = :rid AND col_key = :ck
+            """,
+            {"sk": sk, "sc": scope, "rid": row_id, "ck": col_key},
+        )
+        if existing:
+            lock_id = str(existing["id"])
+            tenant_db.execute(
+                """
+                UPDATE workbook_cell_locks
+                SET reason = :reason, locked_by = :by, locked_at = :ts
+                WHERE id = :id
+                """,
+                {"reason": reason, "by": actor_email, "ts": now_iso, "id": lock_id},
+            )
+        else:
+            lock_id = f"lck-{uuid.uuid4().hex[:12]}"
+            tenant_db.execute(
+                """
+                INSERT INTO workbook_cell_locks (
+                    id, sheet_key, lock_scope, row_id, col_key, reason, locked_by, locked_at
+                ) VALUES (:id, :sk, :sc, :rid, :ck, :reason, :by, :ts)
+                """,
+                {
+                    "id": lock_id,
+                    "sk": sk,
+                    "sc": scope,
+                    "rid": row_id,
+                    "ck": col_key,
+                    "reason": reason,
+                    "by": actor_email,
+                    "ts": now_iso,
+                },
+            )
+        rec = {
+            "id": lock_id,
+            "sheet_key": sk,
+            "lock_scope": scope,
+            "row_id": row_id,
+            "col_key": col_key,
+            "reason": reason,
+            "locked_by": actor_email,
+            "locked_at": now_iso,
+        }
+        created.append(rec)
+        _record_lock_audit(tenant_db, actor=actor, action="lock", details=rec)
+
+    if autocommit:
+        tenant_db.commit()
+    return {"locked": created, "locks": list_workbook_locks(tenant_db)}
+
+
+def delete_workbook_locks(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    lock_ids: Optional[list[str]] = None,
+    locks: Optional[list[Mapping[str, Any]]] = None,
+    autocommit: bool = True,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only Vendor Admin can unlock workbook cells, rows, columns, or sheets.")
+
+    removed = 0
+    for lid in lock_ids or []:
+        existing = tenant_db.fetch_one("SELECT * FROM workbook_cell_locks WHERE id = :id", {"id": str(lid)})
+        if existing:
+            tenant_db.execute("DELETE FROM workbook_cell_locks WHERE id = :id", {"id": str(lid)})
+            removed += 1
+            _record_lock_audit(tenant_db, actor=actor, action="unlock", details=dict(existing))
+
+    for item in locks or []:
+        sk = normalize_lock_sheet_key(str(item.get("sheet_key") or ""))
+        scope = str(item.get("lock_scope") or "").strip().lower()
+        row_id = "" if scope in ("column", "sheet") else str(item.get("row_id") or "").strip()
+        col_key = "" if scope in ("row", "sheet") else str(item.get("col_key") or "").strip()
+        existing = tenant_db.fetch_one(
+            """
+            SELECT * FROM workbook_cell_locks
+            WHERE sheet_key = :sk AND lock_scope = :sc AND row_id = :rid AND col_key = :ck
+            """,
+            {"sk": sk, "sc": scope, "rid": row_id, "ck": col_key},
+        )
+        if existing:
+            tenant_db.execute("DELETE FROM workbook_cell_locks WHERE id = :id", {"id": existing["id"]})
+            removed += 1
+            _record_lock_audit(tenant_db, actor=actor, action="unlock", details=dict(existing))
+
+    if autocommit:
+        tenant_db.commit()
+    return {"unlocked_count": removed, "locks": list_workbook_locks(tenant_db)}
+
+
+def find_matching_lock(
+    active_locks: list[Mapping[str, Any]],
+    *,
+    sheet_key: str,
+    row_ids: Optional[list[str]] = None,
+    col_keys: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
+    norm_sheet = WORKBOOK_SHEET_KEY_ALIASES.get(str(sheet_key or "").strip().lower(), str(sheet_key or "").strip().lower())
+    row_set = {str(r).strip() for r in (row_ids or []) if str(r).strip()}
+    col_set = {str(c).strip() for c in (col_keys or []) if str(c).strip()}
+    for lck in active_locks:
+        if str(lck.get("sheet_key") or "") != norm_sheet:
+            continue
+        sc = str(lck.get("lock_scope") or "")
+        l_row = str(lck.get("row_id") or "")
+        l_col = str(lck.get("col_key") or "")
+        if sc == "sheet":
+            return dict(lck)
+        if sc == "row" and l_row and l_row in row_set:
+            return dict(lck)
+        if sc == "column" and l_col and l_col in col_set:
+            return dict(lck)
+        if sc == "cell" and l_row in row_set and (l_col in col_set or not col_set):
+            return dict(lck)
+    return None
+
+
+def assert_workbook_target_unlocked(
+    active_locks: list[Mapping[str, Any]],
+    *,
+    sheet_key: str,
+    row_ids: Optional[list[str]] = None,
+    col_keys: Optional[list[str]] = None,
+) -> None:
+    hit = find_matching_lock(active_locks, sheet_key=sheet_key, row_ids=row_ids, col_keys=col_keys)
+    if not hit:
+        return
+    meta = {
+        "sheet_key": hit["sheet_key"],
+        "lock_scope": hit["lock_scope"],
+        "row_id": hit.get("row_id") or None,
+        "col_key": hit.get("col_key") or None,
+        "locked_by": hit.get("locked_by") or "admin",
+        "locked_at": hit.get("locked_at") or "",
+        "reason": hit.get("reason") or "Locked",
+    }
+    scope_desc = (
+        f"Sheet '{meta['sheet_key']}'"
+        if meta["lock_scope"] == "sheet"
+        else f"{meta['lock_scope']} ({meta['sheet_key']} row={meta['row_id'] or '*'} col={meta['col_key'] or '*'})"
+    )
+    raise ServiceError(
+        423,
+        f"Target is locked: {scope_desc} — locked by {meta['locked_by']} ({meta['reason']}). Unlock it before modifying.",
+        extra={"locked_target": meta},
+    )

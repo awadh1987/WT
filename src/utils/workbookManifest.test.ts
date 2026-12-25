@@ -299,4 +299,29 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     assert.ok(arVal && arVal.trim().length > 0, `Missing AR translation for ${k}`);
     assert.ok(!arVal.startsWith('.') && !arVal.startsWith(':'), `RTL bidi artifact on AR ${k}: ${arVal}`);
   }
+
+  // Verify Granular Locks, Custom Add Row, Paste-as-New-Rows, and Smart HF Rename/Reassign wiring & EN/AR parity
+  assert.ok(wbWsSrc.includes('/api/workbook/locks'), 'WorkbookWorkspace must integrate /api/workbook/locks');
+  assert.ok(wbWsSrc.includes('openCustomAddModal'), 'WorkbookWorkspace must open Custom Add Row modal (never blindly cloning first HF)');
+  assert.ok(wbWsSrc.includes('parseTsvToNewRows'), 'WorkbookWorkspace must support Paste Multiple Rows as New Entries');
+  assert.ok(wbWsSrc.includes('setRowFacilityEditMode'), 'WorkbookWorkspace must support Rename Everywhere vs This Row Only');
+  for (const key of [
+    'wb.lock.btn',
+    'wb.lock.toggleCell',
+    'wb.lock.toggleRow',
+    'wb.lock.toggleColumn',
+    'wb.lock.protectSheet',
+    'wb.lock.unprotectSheet',
+    'wb.lock.blockedToast',
+    'wb.addModal.title',
+    'wb.addModal.customRowBtn',
+    'wb.addModal.pasteNewRowsBtn',
+    'wb.addModal.dupBudgetWarn',
+    'wb.addModal.dupRateWarn',
+    'wb.hfEdit.renameEverywhere',
+    'wb.hfEdit.thisRowOnly',
+  ] as const) {
+    assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
+    assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
+  }
 });

@@ -13,7 +13,7 @@ import re
 from datetime import date
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -88,7 +88,7 @@ async def service_error_handler(_request: Request, exc: ServiceError):
         headers["X-Request-ID"] = req_id
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "request_id": req_id or None},
+        content={"detail": exc.detail, "request_id": req_id or None, **(exc.extra or {})},
         headers=headers,
     )
 
@@ -135,7 +135,7 @@ class TenantAndBillingMiddleware(BaseHTTPMiddleware):
             except ServiceError as exc:
                 return JSONResponse(
                     status_code=exc.status_code,
-                    content={"detail": exc.detail, "request_id": req_id},
+                    content={"detail": exc.detail, "request_id": req_id, **(exc.extra or {})},
                     headers={"X-Request-ID": req_id},
                 )
 
@@ -6695,6 +6695,74 @@ def workbook_restore_snapshot_endpoint(
             tenant_id=str(tenant["id"]),
             actor=actor,
             snapshot_id=snapshot_id,
+        ),
+    )
+
+
+@app.get("/api/workbook/locks")
+def workbook_list_locks_endpoint(
+    request: Request,
+    sheet_key: Optional[str] = Query(default=None),
+    _actor: dict[str, Any] = Depends(
+        require_roles("vendor_admin", "client_portal", "subcontractor_portal", "water_source_portal", "beneficiary_portal")
+    ),
+):
+    _tenant, tenant_db = require_tenant_context(request)
+    return {"locks": wb_svc.list_workbook_locks(tenant_db, sheet_key=sheet_key)}
+
+
+@app.post("/api/workbook/locks")
+def workbook_create_locks_endpoint(
+    request: Request,
+    response: Response,
+    payload: dict[str, Any] = Body(...),
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    raw_locks = payload.get("locks")
+    if raw_locks is None and payload.get("sheet_key"):
+        raw_locks = [payload]
+    if not isinstance(raw_locks, list):
+        raise ServiceError(400, "Payload must include a 'locks' list.")
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbook/locks",
+        payload=payload,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.create_workbook_locks(tenant_db, actor, raw_locks),
+    )
+
+
+@app.delete("/api/workbook/locks")
+def workbook_delete_locks_endpoint(
+    request: Request,
+    response: Response,
+    payload: dict[str, Any] = Body(...),
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    lock_ids = payload.get("lock_ids")
+    raw_locks = payload.get("locks")
+    if raw_locks is None and not lock_ids and payload.get("sheet_key"):
+        raw_locks = [payload]
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="DELETE:/api/workbook/locks",
+        payload=payload,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.delete_workbook_locks(
+            tenant_db,
+            actor,
+            lock_ids=[str(x) for x in lock_ids] if isinstance(lock_ids, list) else None,
+            locks=raw_locks if isinstance(raw_locks, list) else None,
         ),
     )
 

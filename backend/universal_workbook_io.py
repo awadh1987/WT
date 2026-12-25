@@ -479,6 +479,18 @@ def universal_import_file(
             )
             snapshot_id = snap["id"]
 
+        # Enforce workbook_cell_locks BEFORE clean_replace or any sheet mutations
+        active_locks = wb_svc.list_workbook_locks(tenant_db)
+        for item in work_items:
+            tkey_chk = item["target_entity"]
+            matched_col_keys = [m["target_field"] for m in item.get("matched_columns") or []]
+            wb_svc.assert_workbook_target_unlocked(
+                active_locks,
+                sheet_key=tkey_chk,
+                row_ids=[],
+                col_keys=matched_col_keys,
+            )
+
         # Mode 3: clean_replace -> safely soft-archive unlocked/open-period rows on selected target sheets first
         if mode == "clean_replace":
             for tkey in list(dict.fromkeys(target_sheet_keys)):
@@ -583,6 +595,12 @@ def universal_import_file(
                         if mode == "append_only":
                             skipped_existing += 1
                             continue
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="beneficiaries_hf",
+                            row_ids=[str(existing["id"])],
+                            col_keys=list(col_map.keys()),
+                        )
                         wb_svc.update_beneficiary_hf(tenant_db, tenant_id=tenant_id, actor=actor, beneficiary_hf_id=str(existing["id"]), payload=payload, autocommit=False)
                         upd_cnt += 1
                     else:
@@ -607,6 +625,12 @@ def universal_import_file(
                         if mode == "append_only":
                             skipped_existing += 1
                             continue
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="water_sources",
+                            row_ids=[str(existing["id"])],
+                            col_keys=list(col_map.keys()),
+                        )
                         tenant_db.execute(
                             """
                             UPDATE water_sources
@@ -670,13 +694,20 @@ def universal_import_file(
                     if role == "vendor_admin":
                         payload_bl.update({"km_asphalt": kma, "km_non_asphalt": kmna, "km_pumpy": kmp})
                     existing_bl = tenant_db.fetch_one(
-                        "SELECT id FROM budget_lines WHERE lower(facility_name) = lower(:fn) AND deleted_at IS NULL LIMIT 1",
+                        "SELECT id, facility_id FROM budget_lines WHERE lower(facility_name) = lower(:fn) AND deleted_at IS NULL LIMIT 1",
                         {"fn": fname},
                     )
                     if existing_bl:
                         if mode == "append_only":
                             skipped_existing += 1
                             continue
+                        bl_rids = [str(x) for x in (existing_bl["id"], existing_bl.get("facility_id")) if x is not None]
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="budget_breakdown",
+                            row_ids=bl_rids,
+                            col_keys=list(col_map.keys()),
+                        )
                         wb_svc.update_v9_budget_line(tenant_db, actor, int(existing_bl["id"]), payload_bl, autocommit=False)
                         upd_cnt += 1
                     else:
@@ -722,6 +753,12 @@ def universal_import_file(
                         if mode == "append_only":
                             skipped_existing += 1
                             continue
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="subcontractor_rate_card",
+                            row_ids=[str(existing_sr["id"])],
+                            col_keys=list(col_map.keys()),
+                        )
                         wb_svc.upsert_v1_rate_line(tenant_db, actor, payload_sr, line_id=int(existing_sr["id"]), autocommit=False)
                         upd_cnt += 1
                     else:
@@ -758,6 +795,12 @@ def universal_import_file(
                             if mode == "append_only":
                                 skipped_existing += 1
                                 continue
+                            wb_svc.assert_workbook_target_unlocked(
+                                active_locks,
+                                sheet_key="waybill_trip_log",
+                                row_ids=[str(existing_wb["id"])],
+                                col_keys=list(col_map.keys()),
+                            )
                             if bool(existing_wb.get("receiver_locked")) or str(existing_wb.get("receiver_sign_status") or "") == "Signed":
                                 flags.append(f"Waybill '{wb_no}' skipped: signed POD is locked.")
                                 continue
@@ -782,6 +825,12 @@ def universal_import_file(
                         )
                         imp_cnt += 1
                     else:
+                        wb_svc.assert_workbook_target_unlocked(
+                            active_locks,
+                            sheet_key="daily_delivery_log",
+                            row_ids=[str(fid)],
+                            col_keys=[dt_raw, "qty_liters"],
+                        )
                         existing_dl = tenant_db.fetch_one(
                             "SELECT id, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
                             {"fid": fid, "dt": dt_raw},

@@ -5532,6 +5532,7 @@ export default function App() {
                     : undefined
                 }
                 onOpenSyncHub={() => setExcelModalOpen(true)}
+                onOpenImport={openImportHub}
                 onRefreshWorkspace={() => setHydrationTick((n) => n + 1)}
               />
             )}

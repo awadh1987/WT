@@ -283,7 +283,7 @@ export function buildScopedFormRecords(
           ? allPlans.filter((p) => p.beneficiaryId === beneficiaryId)
           : [];
 
-  const plans = scopedPlans.map((p) => {
+  const plans: ScopedFormRecordSet['plans'] = scopedPlans.map((p) => {
     const fac = findFacility(p.beneficiaryId);
     const src = p.approvedSourceId ? findSource(p.approvedSourceId) : undefined;
     const deliveredFromTrips = allTrips

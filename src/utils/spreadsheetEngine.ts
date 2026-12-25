@@ -35,12 +35,24 @@ export interface WaybillDraftPatch {
   deliveryDate?: string;
   waybillNo?: string;
   facilityId?: number;
+  facilityName?: string;
   truckPlate?: string;
   driverName?: string;
   qtyLiters?: number;
   frcMgL?: number;
   tankerClean?: boolean;
   remarks?: string;
+}
+
+export interface SubRateDraftPatch extends Partial<SubcontractorRate> {
+  facilityName?: string;
+  subcontractorName?: string;
+  governorateArea?: string;
+  assignedMonthlyLiters?: number;
+  durationMonths?: number;
+  kmAsphalt?: number;
+  kmNonAsphalt?: number;
+  kmPumpy?: number;
 }
 
 export interface WaterSourceDraftPatch {
@@ -51,6 +63,105 @@ export interface WaterSourceDraftPatch {
   authorityApprovalNo?: string;
   dailyCapacityM3?: number;
   costPerM3Usd?: number;
+  ownerName?: string;
+}
+
+export type WorkbookLockScope = 'cell' | 'row' | 'column' | 'sheet';
+
+export interface WorkbookCellLock {
+  id: string;
+  sheet_key: string;
+  lock_scope: WorkbookLockScope;
+  row_id: string;
+  col_key: string;
+  reason: string;
+  locked_by: string;
+  locked_at: string;
+}
+
+export const FRONTEND_TO_BACKEND_SHEET_KEY: Record<string, string> = {
+  budget: 'budget_breakdown',
+  budget_breakdown: 'budget_breakdown',
+  rate_card: 'subcontractor_rate_card',
+  subcontractor_rate_card: 'subcontractor_rate_card',
+  daily_log: 'daily_delivery_log',
+  daily_delivery_log: 'daily_delivery_log',
+  waybills: 'waybill_trip_log',
+  waybill_trip_log: 'waybill_trip_log',
+  beneficiaries: 'beneficiaries_hf',
+  beneficiaries_hf: 'beneficiaries_hf',
+  sources: 'water_sources',
+  water_sources: 'water_sources',
+};
+
+const FIELD_LOCK_ALIASES: Record<string, string[]> = {
+  name: ['name', 'facility_name', 'hf_name'],
+  facility_name: ['facility_name', 'name', 'hf_name'],
+  facilityName: ['facilityName', 'facility_name', 'name'],
+  clientId: ['clientId', 'client_id', 'client_name'],
+  subcontractorId: ['subcontractorId', 'subcontractor_id', 'subcontractor_name'],
+  ltaRateId: ['ltaRateId', 'lta_rate_id', 'hub_destination'],
+  monthlyLiters: ['monthlyLiters', 'monthly_liters', 'target_monthly_liters'],
+  durationMonths: ['durationMonths', 'duration_months'],
+  kmAsphalt: ['kmAsphalt', 'km_asphalt'],
+  kmNonAsphalt: ['kmNonAsphalt', 'km_non_asphalt'],
+  kmPumpy: ['kmPumpy', 'km_pumpy'],
+  waterCostM3: ['waterCostM3', 'water_rate_usd_m3'],
+  asphaltKmRate: ['asphaltKmRate', 'asphalt_rate_usd_km'],
+  nonAsphaltKmRate: ['nonAsphaltKmRate', 'non_asphalt_rate_usd_km'],
+  pumpyKmRate: ['pumpyKmRate', 'pumpy_rate_usd_km'],
+  deliveryDate: ['deliveryDate', 'delivery_date'],
+  waybillNo: ['waybillNo', 'waybill_dn_no'],
+  truckPlate: ['truckPlate', 'truck_plate'],
+  driverName: ['driverName', 'driver_name_phone'],
+  qtyLiters: ['qtyLiters', 'qty_liters', 'qty_delivered_liters'],
+  frcMgL: ['frcMgL', 'frc_chlorine_mg_l', 'frc_mg_l'],
+  authorityApprovalNo: ['authorityApprovalNo', 'authority_approval_no'],
+  dailyCapacityM3: ['dailyCapacityM3', 'daily_capacity_m3'],
+  costPerM3Usd: ['costPerM3Usd', 'cost_per_m3_usd'],
+};
+
+export function normalizeSheetKeyForLocks(sheet: string): string {
+  const k = String(sheet || '').trim().toLowerCase();
+  return FRONTEND_TO_BACKEND_SHEET_KEY[k] ?? k;
+}
+
+export function normalizeColKeyForLocks(field: string): string {
+  const aliases = FIELD_LOCK_ALIASES[field];
+  return aliases ? aliases[1] ?? field : field;
+}
+
+export function findWorkbookLock(
+  locks: WorkbookCellLock[] | undefined,
+  target: { sheet: string; rowId?: string; colKey?: string },
+): WorkbookCellLock | null {
+  if (!locks || locks.length === 0) return null;
+  const sk = normalizeSheetKeyForLocks(target.sheet);
+  const rid = String(target.rowId ?? '').trim();
+  const ck = String(target.colKey ?? '').trim();
+  const colAliases = new Set<string>(ck ? [ck, ...(FIELD_LOCK_ALIASES[ck] ?? [])] : []);
+
+  for (const lck of locks) {
+    if (normalizeSheetKeyForLocks(lck.sheet_key) !== sk) continue;
+    if (lck.lock_scope === 'sheet') return lck;
+    if (lck.lock_scope === 'row' && rid && lck.row_id === rid) return lck;
+    if (lck.lock_scope === 'column' && ck && colAliases.has(lck.col_key)) return lck;
+    if (lck.lock_scope === 'cell' && rid && lck.row_id === rid && (!ck || colAliases.has(lck.col_key))) {
+      return lck;
+    }
+  }
+  return null;
+}
+
+export function isTargetLocked(
+  locks: WorkbookCellLock[] | undefined,
+  target: UniversalCellTarget,
+): WorkbookCellLock | null {
+  return findWorkbookLock(locks, {
+    sheet: target.sheetKey || target.sheet,
+    rowId: target.rowId,
+    colKey: target.isoDate || target.field,
+  });
 }
 
 export interface PendingRowAdd {
@@ -64,10 +175,11 @@ export interface PendingRowAdd {
 export interface SpreadsheetDraftState {
   facDrafts: Record<number, Partial<HealthFacility>>;
   cellDrafts: Record<string, number>;
-  subRateDrafts: Record<number, Partial<SubcontractorRate>>;
+  subRateDrafts: Record<number, SubRateDraftPatch>;
   waybillDrafts: Record<string, WaybillDraftPatch>;
   waterSourceDrafts: Record<string, WaterSourceDraftPatch>;
   customFieldDrafts: Record<string, Record<string, string>>;
+  facilityEditModes: Record<string, 'rename_global' | 'reassign_row'>;
   pendingAdds: PendingRowAdd[];
   pendingSoftDeletes: number[];
   pendingRestores: number[];
@@ -88,6 +200,7 @@ export const EMPTY_SPREADSHEET_DRAFT: SpreadsheetDraftState = {
   waybillDrafts: {},
   waterSourceDrafts: {},
   customFieldDrafts: {},
+  facilityEditModes: {},
   pendingAdds: [],
   pendingSoftDeletes: [],
   pendingRestores: [],
@@ -123,6 +236,7 @@ export function cloneDraftState(s: SpreadsheetDraftState): SpreadsheetDraftState
     customFieldDrafts: Object.fromEntries(
       Object.entries(s.customFieldDrafts ?? {}).map(([k, v]) => [k, { ...v }]),
     ),
+    facilityEditModes: { ...(s.facilityEditModes ?? {}) },
     pendingAdds: (s.pendingAdds ?? []).map((a) => ({ ...a, data: { ...a.data } })),
     pendingSoftDeletes: [...(s.pendingSoftDeletes ?? [])],
     pendingRestores: [...(s.pendingRestores ?? [])],
@@ -195,6 +309,10 @@ export function resetSpreadsheetHistory(): SpreadsheetHistoryState {
 export type EditableBudgetField =
   | 'facilityCode'
   | 'name'
+  | 'clientId'
+  | 'ltaRateId'
+  | 'governorate'
+  | 'district'
   | 'monthlyLiters'
   | 'durationMonths'
   | 'kmAsphalt'
@@ -202,14 +320,24 @@ export type EditableBudgetField =
   | 'kmPumpy';
 
 export type EditableRateCardField =
+  | 'facilityName'
+  | 'subcontractorId'
+  | 'governorateArea'
+  | 'assignedMonthlyLiters'
+  | 'durationMonths'
   | 'waterCostM3'
   | 'asphaltKmRate'
   | 'nonAsphaltKmRate'
-  | 'pumpyKmRate';
+  | 'pumpyKmRate'
+  | 'kmAsphalt'
+  | 'kmNonAsphalt'
+  | 'kmPumpy';
 
 export type EditableWaybillField =
   | 'deliveryDate'
   | 'waybillNo'
+  | 'facilityId'
+  | 'facilityName'
   | 'truckPlate'
   | 'driverName'
   | 'qtyLiters'
@@ -265,8 +393,10 @@ export function applySetCellValueToDraft(
   target: UniversalCellTarget,
   rawValue: string,
   perms: SheetEditPermissions,
+  locks?: WorkbookCellLock[],
 ): SpreadsheetDraftState {
   if (target.readOnly) return draft;
+  if (isTargetLocked(locks, target)) return draft;
   const next = cloneDraftState(draft);
 
   // Staged new row edit (tempId starts with "new-")
@@ -331,13 +461,24 @@ export function applySetCellValueToDraft(
     const fid = Number(target.rowId);
     if (!Number.isFinite(fid)) return draft;
     const fld = target.field as EditableBudgetField;
-    const isVendorField = fld === 'kmAsphalt' || fld === 'kmNonAsphalt' || fld === 'kmPumpy';
+    const isVendorField =
+      fld === 'kmAsphalt' || fld === 'kmNonAsphalt' || fld === 'kmPumpy' || fld === 'clientId';
     if (isVendorField && !perms.canEditVendor) return draft;
     if (!isVendorField && !perms.canEditClient) return draft;
 
     const patch: Partial<HealthFacility> = { ...(next.facDrafts[fid] ?? {}) };
-    if (fld === 'name' || fld === 'facilityCode') {
+    if (
+      fld === 'name' ||
+      fld === 'facilityCode' ||
+      fld === 'clientId' ||
+      fld === 'governorate' ||
+      fld === 'district'
+    ) {
       patch[fld] = rawValue;
+    } else if (fld === 'ltaRateId') {
+      const n = parseCleanNumber(rawValue);
+      if (n === null || n <= 0) return draft;
+      patch.ltaRateId = Math.round(n);
     } else {
       const n = parseCleanNumber(rawValue);
       if (n === null || n < 0) return draft;
@@ -357,9 +498,19 @@ export function applySetCellValueToDraft(
     const rid = Number(target.rowId);
     if (!Number.isFinite(rid)) return draft;
     const fld = target.field as EditableRateCardField;
+    if (fld === 'facilityName' || fld === 'subcontractorId' || fld === 'governorateArea') {
+      next.subRateDrafts[rid] = { ...(next.subRateDrafts[rid] ?? {}), [fld]: rawValue };
+      return next;
+    }
     const n = parseCleanNumber(rawValue);
     if (n === null || n < 0) return draft;
-    next.subRateDrafts[rid] = { ...(next.subRateDrafts[rid] ?? {}), [fld]: n };
+    const val =
+      fld === 'durationMonths'
+        ? Math.max(1, Math.round(n))
+        : fld === 'assignedMonthlyLiters'
+          ? Math.max(0, Math.round(n))
+          : n;
+    next.subRateDrafts[rid] = { ...(next.subRateDrafts[rid] ?? {}), [fld]: val };
     return next;
   }
 
@@ -376,11 +527,14 @@ export function applySetCellValueToDraft(
     if (!perms.canEditWaybill) return draft;
     const fld = target.field as EditableWaybillField;
     const patch: WaybillDraftPatch = { ...(next.waybillDrafts[target.rowId] ?? {}) };
-    if (fld === 'qtyLiters' || fld === 'frcMgL') {
+    if (fld === 'qtyLiters' || fld === 'frcMgL' || fld === 'facilityId') {
       const n = parseCleanNumber(rawValue);
       if (n === null || n < 0) return draft;
       if (fld === 'frcMgL' && n > 5) return draft;
-      patch[fld] = fld === 'qtyLiters' ? Math.max(0, Math.round(n)) : Number(n.toFixed(2));
+      patch[fld] =
+        fld === 'qtyLiters' || fld === 'facilityId'
+          ? Math.max(0, Math.round(n))
+          : Number(n.toFixed(2));
     } else {
       patch[fld] = rawValue;
     }
@@ -415,6 +569,7 @@ export function applyClearCellsToDraft(
   draft: SpreadsheetDraftState,
   targets: UniversalCellTarget[],
   perms: SheetEditPermissions,
+  locks?: WorkbookCellLock[],
 ): SpreadsheetDraftState {
   let acc = draft;
   const numericFields = new Set([
@@ -433,7 +588,7 @@ export function applyClearCellsToDraft(
     'costPerM3Usd',
   ]);
   for (const tgt of targets) {
-    if (tgt.readOnly) continue;
+    if (tgt.readOnly || isTargetLocked(locks, tgt)) continue;
     const clearedVal =
       tgt.sheet === 'daily_log'
         ? '0'
@@ -442,7 +597,7 @@ export function applyClearCellsToDraft(
           : !tgt.isCustom && numericFields.has(tgt.field)
             ? '0'
             : '';
-    acc = applySetCellValueToDraft(acc, tgt, clearedVal, perms);
+    acc = applySetCellValueToDraft(acc, tgt, clearedVal, perms, locks);
   }
   return acc;
 }
@@ -485,12 +640,15 @@ export function applyFillDownColumnToDraft(
   sourceValue: string,
   targetRowIds: string[],
   perms: SheetEditPermissions,
+  locks?: WorkbookCellLock[],
 ): SpreadsheetDraftState {
   if (sourceTarget.readOnly || targetRowIds.length === 0) return draft;
   let acc = draft;
   for (const rid of targetRowIds) {
     if (rid === sourceTarget.rowId) continue;
-    acc = applySetCellValueToDraft(acc, { ...sourceTarget, rowId: rid }, sourceValue, perms);
+    const dest = { ...sourceTarget, rowId: rid };
+    if (isTargetLocked(locks, dest)) continue;
+    acc = applySetCellValueToDraft(acc, dest, sourceValue, perms, locks);
   }
   return acc;
 }
@@ -501,7 +659,7 @@ export function applyTsvPasteToDraft(
   startRowIndex: number,
   startField: EditableBudgetField,
   tsvText: string,
-  opts: { canEditClient: boolean; canEditVendor: boolean },
+  opts: { canEditClient: boolean; canEditVendor: boolean; locks?: WorkbookCellLock[] },
 ): SpreadsheetDraftState {
   const fieldOrder: EditableBudgetField[] = [
     'name',
@@ -525,6 +683,7 @@ export function applyTsvPasteToDraft(
     cells.forEach((rawCell, cOff) => {
       const fld = fieldOrder[startColIdx + cOff];
       if (!fld) return;
+      if (findWorkbookLock(opts.locks, { sheet: 'budget', rowId: String(target.id), colKey: fld })) return;
       const isVendorField = fld === 'kmAsphalt' || fld === 'kmNonAsphalt' || fld === 'kmPumpy';
       if (isVendorField && !opts.canEditVendor) return;
       if (!isVendorField && !opts.canEditClient) return;
@@ -535,7 +694,13 @@ export function applyTsvPasteToDraft(
           patch[fld] = clean;
           touched = true;
         }
-      } else {
+      } else if (
+        fld === 'monthlyLiters' ||
+        fld === 'durationMonths' ||
+        fld === 'kmAsphalt' ||
+        fld === 'kmNonAsphalt' ||
+        fld === 'kmPumpy'
+      ) {
         const num = Number(rawCell.replace(/[,$\s]/g, ''));
         if (!Number.isNaN(num) && num >= 0) {
           patch[fld] = fld === 'durationMonths' ? Math.max(1, Math.round(num)) : num;
@@ -561,6 +726,7 @@ export function applyTsvPasteToDailyLog(
   startDateIdx: number,
   tsvText: string,
   canEditDaily: boolean,
+  locks?: WorkbookCellLock[],
 ): SpreadsheetDraftState {
   if (!canEditDaily || !tsvText || startRowIdx < 0 || startDateIdx < 0) return draft;
   const next = cloneDraftState(draft);
@@ -572,6 +738,7 @@ export function applyTsvPasteToDailyLog(
     cells.forEach((rawCell, cOff) => {
       const isoDate = visibleDates[startDateIdx + cOff];
       if (!isoDate) return;
+      if (findWorkbookLock(locks, { sheet: 'daily_log', rowId: String(facId), colKey: isoDate })) return;
       const n = parseCleanNumber(rawCell);
       if (n !== null && n >= 0) {
         next.cellDrafts[`${facId}|${isoDate}`] = Math.round(n);
@@ -591,15 +758,16 @@ export function applyTsvPasteToRateCard(
   startField: EditableRateCardField,
   tsvText: string,
   canEditVendor: boolean,
+  locks?: WorkbookCellLock[],
 ): SpreadsheetDraftState {
   if (!canEditVendor || !tsvText || startRowIdx < 0) return draft;
-  const fieldOrder: EditableRateCardField[] = [
+  const fieldOrder = [
     'waterCostM3',
     'asphaltKmRate',
     'nonAsphaltKmRate',
     'pumpyKmRate',
-  ];
-  const startColIdx = fieldOrder.indexOf(startField);
+  ] as const;
+  const startColIdx = (fieldOrder as readonly string[]).indexOf(startField);
   if (startColIdx < 0) return draft;
   const next = cloneDraftState(draft);
   const lines = tsvText.replace(/\r\n/g, '\n').trimEnd().split('\n');
@@ -607,11 +775,12 @@ export function applyTsvPasteToRateCard(
     const row = orderedRates[startRowIdx + rOff];
     if (!row) return;
     const cells = line.split('\t');
-    const patch: Partial<SubcontractorRate> = { ...(next.subRateDrafts[row.id] ?? {}) };
+    const patch: SubRateDraftPatch = { ...(next.subRateDrafts[row.id] ?? {}) };
     let touched = false;
     cells.forEach((rawCell, cOff) => {
       const fld = fieldOrder[startColIdx + cOff];
       if (!fld) return;
+      if (findWorkbookLock(locks, { sheet: 'rate_card', rowId: String(row.id), colKey: fld })) return;
       const n = parseCleanNumber(rawCell);
       if (n !== null && n >= 0) {
         patch[fld] = n;
@@ -744,6 +913,7 @@ export function applyReplaceMatchesToDraft(
   replaceText: string,
   perms: SheetEditPermissions,
   onlyIndex?: number,
+  locks?: WorkbookCellLock[],
 ): { draft: SpreadsheetDraftState; replacements: number } {
   const needle = findText.trim();
   if (!needle || matches.length === 0) return { draft, replacements: 0 };
@@ -756,9 +926,10 @@ export function applyReplaceMatchesToDraft(
   let acc = draft;
   let replacements = 0;
   for (const m of targets) {
+    if (isTargetLocked(locks, m.target)) continue;
     const updated = m.value.replace(regex, replaceText);
     if (updated !== m.value) {
-      const nextAcc = applySetCellValueToDraft(acc, m.target, updated, perms);
+      const nextAcc = applySetCellValueToDraft(acc, m.target, updated, perms, locks);
       if (nextAcc !== acc) {
         acc = nextAcc;
         replacements += 1;
@@ -766,6 +937,129 @@ export function applyReplaceMatchesToDraft(
     }
   }
   return { draft: acc, replacements };
+}
+
+/**
+ * Parses multi-row TSV/CSV clipboard text into customized PendingRowAdd entries
+ * for the active editable sheet (never silently cloning an existing HF/Subcontractor).
+ */
+export function parseTsvToNewRows(
+  sheet: PendingRowAdd['sheet'],
+  rawText: string,
+  defaults: {
+    clientId?: string;
+    subcontractorId?: string;
+    defaultLtaRateId?: number;
+    defaultHubDest?: string;
+    defaultFacilityId?: number;
+  } = {},
+): PendingRowAdd[] {
+  const lines = rawText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return [];
+  const rows: PendingRowAdd[] = [];
+  const ts = Date.now();
+
+  lines.forEach((line, idx) => {
+    const sep = line.includes('\t') ? '\t' : ',';
+    const cols = line.split(sep).map((c) => c.replace(/^"|"$/g, '').trim());
+    if (!cols[0]) return;
+    const tempId = `new-${sheet}-paste-${ts}-${idx}`;
+
+    if (sheet === 'budget' || sheet === 'beneficiaries') {
+      const name = cols[0];
+      const monthlyLiters = Math.max(1000, Math.round(parseCleanNumber(cols[1] ?? '') ?? 100000));
+      const durationMonths = Math.max(1, Math.round(parseCleanNumber(cols[2] ?? '') ?? 3));
+      const kmAsphalt = Math.max(0, parseCleanNumber(cols[3] ?? '') ?? 0);
+      const kmNonAsphalt = Math.max(0, parseCleanNumber(cols[4] ?? '') ?? 0);
+      const kmPumpy = Math.max(0, parseCleanNumber(cols[5] ?? '') ?? 0);
+      rows.push({
+        tempId,
+        sheet,
+        position: 'end',
+        data: {
+          name,
+          hfCode: `HF-${String(idx + 1).padStart(3, '0')}`,
+          clientId: defaults.clientId || '',
+          ltaRateId: defaults.defaultLtaRateId ?? 15,
+          hubDestination: defaults.defaultHubDest ?? 'Aden FO | Aden',
+          governorate: 'Aden',
+          monthlyLiters,
+          durationMonths,
+          kmAsphalt,
+          kmNonAsphalt,
+          kmPumpy,
+        },
+      });
+    } else if (sheet === 'rate_card') {
+      const facilityName = cols[0];
+      const waterCostM3 = Math.max(0, parseCleanNumber(cols[1] ?? '') ?? 1.0);
+      const asphaltKmRate = Math.max(0, parseCleanNumber(cols[2] ?? '') ?? 0.55);
+      const nonAsphaltKmRate = Math.max(0, parseCleanNumber(cols[3] ?? '') ?? 0.65);
+      const pumpyKmRate = Math.max(0, parseCleanNumber(cols[4] ?? '') ?? 0.8);
+      const kmAsphalt = Math.max(0, parseCleanNumber(cols[5] ?? '') ?? 10);
+      rows.push({
+        tempId,
+        sheet: 'rate_card',
+        position: 'end',
+        data: {
+          subcontractorId: defaults.subcontractorId || '',
+          facilityName,
+          governorateArea: 'Aden',
+          assignedMonthlyLiters: 100000,
+          durationMonths: 3,
+          waterCostM3,
+          asphaltKmRate,
+          nonAsphaltKmRate,
+          pumpyKmRate,
+          kmAsphalt,
+          kmNonAsphalt: 0,
+          kmPumpy: 0,
+        },
+      });
+    } else if (sheet === 'waybills') {
+      const deliveryDate = /^\d{4}-\d{2}-\d{2}$/.test(cols[0])
+        ? cols[0]
+        : new Date().toISOString().slice(0, 10);
+      const waybillNo = cols[1] || `WB-${deliveryDate.replace(/-/g, '')}-${idx + 1}`;
+      const facilityName = cols[2] || '';
+      const qtyLiters = Math.max(1000, Math.round(parseCleanNumber(cols[3] ?? '') ?? 15000));
+      const frcMgL = Math.min(5, Math.max(0, parseCleanNumber(cols[4] ?? '') ?? 0.35));
+      rows.push({
+        tempId,
+        sheet: 'waybills',
+        position: 'end',
+        data: {
+          deliveryDate,
+          waybillNo,
+          facilityId: defaults.defaultFacilityId ?? 0,
+          facilityName,
+          truckPlate: cols[5] || '',
+          driverName: cols[6] || '',
+          qtyLiters,
+          frcMgL,
+        },
+      });
+    } else if (sheet === 'sources') {
+      rows.push({
+        tempId,
+        sheet: 'sources',
+        position: 'end',
+        data: {
+          code: (cols[0] || `WS-${idx + 1}`).toUpperCase(),
+          name: cols[1] || cols[0],
+          governorate: cols[2] || 'Aden',
+          authorityApprovalNo: cols[3] || '',
+          dailyCapacityM3: Math.max(0, parseCleanNumber(cols[4] ?? '') ?? 200),
+          costPerM3Usd: Math.max(0, parseCleanNumber(cols[5] ?? '') ?? 0.5),
+        },
+      });
+    }
+  });
+  return rows;
 }
 
 export function applyFindAndReplaceToDraft(

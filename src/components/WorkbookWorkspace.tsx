@@ -39,10 +39,13 @@ import {
   Scissors,
   Search,
   Settings2,
+  ShieldAlert,
   Sigma,
   Sun,
   Trash2,
   Undo2,
+  Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
@@ -70,6 +73,8 @@ import {
   SearchableSheetCell,
   SheetEditPermissions,
   UniversalCellTarget,
+  WorkbookCellLock,
+  WorkbookLockScope,
   applyClearCellsToDraft,
   applyFillDownColumnToDraft,
   applyFillDownToDraft,
@@ -85,6 +90,10 @@ import {
   createInitialHistory,
   executeWithAbortTimeout,
   findMatchingCells,
+  findWorkbookLock,
+  isTargetLocked,
+  normalizeColKeyForLocks,
+  parseTsvToNewRows,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
@@ -195,6 +204,7 @@ interface WorkbookWorkspaceProps {
   onRefreshWorkspace?: () => void;
   onOpenControlPanel?: () => void;
   onOpenSyncHub?: () => void;
+  onOpenImport?: (entityHint?: string) => void;
 }
 
 const MONTH_NAMES_EN = [
@@ -237,6 +247,7 @@ export function WorkbookWorkspace({
   onRefreshWorkspace,
   onOpenControlPanel,
   onOpenSyncHub,
+  onOpenImport,
 }: WorkbookWorkspaceProps) {
   const { t, locale, dir } = useI18n();
   const allowedSheets = useMemo(() => getAllowedWorkbookSheetsForRole(activeRole), [activeRole]);
@@ -405,6 +416,37 @@ export function WorkbookWorkspace({
   const [historyRow, setHistoryRow] = useState<{ id: string; entityType: string; name: string } | null>(null);
   const [historyItems, setHistoryItems] = useState<AuditHistoryEntry[]>([]);
 
+  // Granular Cell / Row / Column / Sheet Locks (workbook_cell_locks)
+  const [workbookLocks, setWorkbookLocks] = useState<WorkbookCellLock[]>([]);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [lockMenuOpen, setLockMenuOpen] = useState(false);
+
+  // Split Add Data Popover + Custom Add Row Modal + Paste as New Rows Modal
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [customAddOpen, setCustomAddOpen] = useState(false);
+  const [customAddAnchor, setCustomAddAnchor] = useState<{ rowId?: string; position: 'above' | 'below' | 'end' }>({ position: 'end' });
+  const [customAddFields, setCustomAddFields] = useState<Record<string, string>>({});
+  const [customAddAllowDup, setCustomAddAllowDup] = useState(false);
+  const [pasteRowsOpen, setPasteRowsOpen] = useState(false);
+  const [pasteRowsText, setPasteRowsText] = useState('');
+
+  const loadWorkbookLocks = useCallback(async () => {
+    try {
+      const res = await fetch('/api/workbook/locks', {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { locks?: WorkbookCellLock[] };
+        if (Array.isArray(data.locks)) setWorkbookLocks(data.locks);
+      }
+    } catch { /* offline / test env */ }
+  }, []);
+
+  useEffect(() => {
+    void loadWorkbookLocks();
+  }, [loadWorkbookLocks]);
+
   const effectiveSheet: WorkbookSheetId = allowedSheets.some((s) => s.id === activeSheet)
     ? activeSheet
     : (allowedSheets[0]?.id ?? 'exec');
@@ -413,6 +455,117 @@ export function WorkbookWorkspace({
   const isClient = activeRole === 'client_portal';
   const isSub = activeRole === 'subcontractor_portal';
   const isWaterSourcePortal = activeRole === 'water_source_portal';
+
+  const activeSheetLock = useMemo(
+    () =>
+      workbookLocks.find(
+        (l) =>
+          l.lock_scope === 'sheet' &&
+          l.sheet_key === sheetToBackendKey(effectiveSheet),
+      ) ?? null,
+    [workbookLocks, effectiveSheet],
+  );
+
+  const getCellLockInfo = useCallback(
+    (sheet: EditableSheetKind, rowId: string, colKey: string): WorkbookCellLock | null =>
+      findWorkbookLock(workbookLocks, { sheet, rowId, colKey }),
+    [workbookLocks],
+  );
+
+  const formatLockTooltip = useCallback(
+    (lck: WorkbookCellLock) =>
+      t('wb.lock.tooltip', {
+        by: lck.locked_by || 'Admin',
+        date: (lck.locked_at || '').slice(0, 10),
+        reason: lck.reason || t('wb.lock.defaultReason'),
+      }),
+    [t],
+  );
+
+  const reportLockedBlock = useCallback(
+    (lck: WorkbookCellLock) => {
+      setSaveError(
+        t('wb.lock.blockedToast', {
+          by: lck.locked_by || 'Admin',
+          reason: lck.reason || t('wb.lock.defaultReason'),
+        }),
+      );
+    },
+    [t],
+  );
+
+  const handleLockTargets = useCallback(
+    async (
+      targets: Array<{ sheet_key: string; lock_scope: WorkbookLockScope; row_id?: string; col_key?: string; reason?: string }>,
+    ) => {
+      if (!isAdmin || isWriteBlocked || targets.length === 0) return;
+      setLockBusy(true);
+      setSaveError(null);
+      try {
+        const res = await fetch('/api/workbook/locks', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Idempotency-Key': createIdempotencyKey('/api/workbook/locks'),
+          },
+          body: JSON.stringify({ locks: targets }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(String((err as { detail?: string }).detail || `HTTP ${res.status}`));
+        }
+        const data = (await res.json()) as { locks?: WorkbookCellLock[] };
+        if (Array.isArray(data.locks)) setWorkbookLocks(data.locks);
+        setSaveNotice(t('wb.lock.lockedOk', { count: String(targets.length) }));
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : t('feedback.error'));
+      } finally {
+        setLockBusy(false);
+        setLockMenuOpen(false);
+      }
+    },
+    [isAdmin, isWriteBlocked, t],
+  );
+
+  const handleUnlockTargets = useCallback(
+    async (
+      payload: {
+        lock_ids?: string[];
+        locks?: Array<{ sheet_key: string; lock_scope: WorkbookLockScope; row_id?: string; col_key?: string }>;
+      },
+    ) => {
+      if (!isAdmin || isWriteBlocked) return;
+      setLockBusy(true);
+      setSaveError(null);
+      try {
+        const res = await fetch('/api/workbook/locks', {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Idempotency-Key': createIdempotencyKey('/api/workbook/locks:delete'),
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(String((err as { detail?: string }).detail || `HTTP ${res.status}`));
+        }
+        const data = (await res.json()) as { locks?: WorkbookCellLock[] };
+        if (Array.isArray(data.locks)) setWorkbookLocks(data.locks);
+        setSaveNotice(t('wb.lock.unlockedOk'));
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : t('feedback.error'));
+      } finally {
+        setLockBusy(false);
+        setLockMenuOpen(false);
+      }
+    },
+    [isAdmin, isWriteBlocked, t],
+  );
 
   const canEditClientCells = !isWriteBlocked && (isAdmin || isClient);
   const canEditVendorCells = !isWriteBlocked && isAdmin;
@@ -789,15 +942,20 @@ export function WorkbookWorkspace({
         return true;
       })
       .map((sr) => {
-        const merged = draft.subRateDrafts[sr.id] ? { ...sr, ...draft.subRateDrafts[sr.id] } : sr;
+        const patch = draft.subRateDrafts[sr.id];
+        const merged = patch ? { ...sr, ...patch } : sr;
         const fac = workspace.facilities.find((f) => f.id === merged.facilityId);
         const subObj = workspace.subcontractors.find((s) => s.subcontractorId === merged.subcontractorId);
+        const displayFacilityName = patch?.facilityName ?? fac?.name ?? `HF #${merged.facilityId}`;
         return {
           rowKey: String(sr.id),
           isStagedNew: false,
           isDeleted: isEntityDeleted('subcontractor_rate_line', String(sr.id), true),
           sr: merged,
           fac,
+          displayFacilityName,
+          draftMonthlyLiters: patch?.assignedMonthlyLiters,
+          draftDurationMonths: patch?.durationMonths,
           subLabel: subObj?.vendorName ?? merged.subcontractorName ?? workspace.branding.displayName,
         };
       });
@@ -806,8 +964,8 @@ export function WorkbookWorkspace({
     const combined = [...scoped];
     stagedAdds.forEach((add, idx) => {
       const d = add.data;
-      const facId = Number(d.facilityId ?? workspace.facilities[0]?.id ?? 0);
-      const fac = workspace.facilities.find((f) => f.id === facId);
+      const facId = d.facilityId ? Number(d.facilityId) : 0;
+      const fac = facId ? workspace.facilities.find((f) => f.id === facId) : undefined;
       const subId = String(d.subcontractorId ?? (selectedSubcontractorId !== 'all' ? selectedSubcontractorId : workspace.subcontractors[0]?.subcontractorId ?? ''));
       const subObj = workspace.subcontractors.find((s) => s.subcontractorId === subId);
       const srObj: SubcontractorRate = {
@@ -828,6 +986,9 @@ export function WorkbookWorkspace({
         isDeleted: false,
         sr: srObj,
         fac,
+        displayFacilityName: String(d.facilityName ?? fac?.name ?? ''),
+        draftMonthlyLiters: d.assignedMonthlyLiters !== undefined ? Number(d.assignedMonthlyLiters) : undefined,
+        draftDurationMonths: d.durationMonths !== undefined ? Number(d.durationMonths) : undefined,
         subLabel: subObj?.vendorName ?? workspace.branding.displayName,
       };
       if (add.anchorRowId && add.position && add.position !== 'end') {
@@ -843,12 +1004,12 @@ export function WorkbookWorkspace({
     const enriched = combined
       .filter((item) => {
         if (!q) return true;
-        const hay = `${item.subLabel} ${item.fac?.name ?? ''}`.toLowerCase();
+        const hay = `${item.subLabel} ${item.displayFacilityName}`.toLowerCase();
         return hay.includes(q);
       })
       .map((item, idx) => {
-        const assignedMonthlyLiters = item.fac?.monthlyLiters ?? 100000;
-        const durationMonths = item.fac?.durationMonths ?? 3;
+        const assignedMonthlyLiters = item.draftMonthlyLiters ?? item.fac?.monthlyLiters ?? 100000;
+        const durationMonths = item.draftDurationMonths ?? item.fac?.durationMonths ?? 3;
         const calc = computeV1SubRateLine({
           assignedMonthlyLiters,
           durationMonths,
@@ -1225,14 +1386,19 @@ export function WorkbookWorkspace({
     [],
   );
 
-  // Universal cell edit helper (updates history IMMEDIATELY onChange -> dirtyCount > 0 + syncs fx bar!)
+  // Universal cell edit helper (enforces workbookLocks + updates history IMMEDIATELY onChange -> dirtyCount > 0 + syncs fx bar!)
   const updateUniversalCell = useCallback(
     (target: UniversalCellTarget, rawValue: string) => {
+      const hitLock = isTargetLocked(workbookLocks, target);
+      if (hitLock) {
+        reportLockedBlock(hitLock);
+        return;
+      }
       setSaveNotice(null);
       setSaveError(null);
       setHistory((prev) =>
         pushSpreadsheetDraft(prev, (cur) =>
-          applySetCellValueToDraft(cur, target, rawValue, editPerms),
+          applySetCellValueToDraft(cur, target, rawValue, editPerms, workbookLocks),
         ),
       );
       setActiveCell((prev) =>
@@ -1242,19 +1408,41 @@ export function WorkbookWorkspace({
       );
       setFxInputValue(rawValue);
     },
-    [editPerms],
+    [editPerms, workbookLocks, reportLockedBlock],
   );
 
-  const patchFacilityDraft = useCallback((facId: number, patch: Partial<HealthFacility>) => {
-    setSaveNotice(null);
-    setSaveError(null);
-    setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => ({
-        ...cur,
-        facDrafts: { ...cur.facDrafts, [facId]: { ...(cur.facDrafts[facId] ?? {}), ...patch } },
-      })),
-    );
-  }, []);
+  const setRowFacilityEditMode = useCallback(
+    (rowKey: string, mode: 'rename_global' | 'reassign_row') => {
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => ({
+          ...cur,
+          facilityEditModes: { ...(cur.facilityEditModes ?? {}), [rowKey]: mode },
+        })),
+      );
+    },
+    [],
+  );
+
+  const patchFacilityDraft = useCallback(
+    (facId: number, patch: Partial<HealthFacility>) => {
+      for (const colKey of Object.keys(patch)) {
+        const hitLock = findWorkbookLock(workbookLocks, { sheet: 'budget', rowId: String(facId), colKey });
+        if (hitLock) {
+          reportLockedBlock(hitLock);
+          return;
+        }
+      }
+      setSaveNotice(null);
+      setSaveError(null);
+      setHistory((prev) =>
+        pushSpreadsheetDraft(prev, (cur) => ({
+          ...cur,
+          facDrafts: { ...cur.facDrafts, [facId]: { ...(cur.facDrafts[facId] ?? {}), ...patch } },
+        })),
+      );
+    },
+    [workbookLocks, reportLockedBlock],
+  );
 
   // Stage Soft-Delete on ANY editable row-based sheet (Undoable + Dirty-tracked!)
   const stageSoftDeleteRows = useCallback(
@@ -1330,128 +1518,254 @@ export function WorkbookWorkspace({
     [canDeleteRowsOnActiveSheet, effectiveSheet],
   );
 
-  // Stage Add / Insert Above / Insert Below Row across ALL 5 row-based editable sheets (Undoable + Dirty-tracked!)
-  const handleStageAddRow = useCallback(
+  // Open Customized Add Row Modal (NEVER blindly clones the first existing HF/Subcontractor!)
+  const openCustomAddModal = useCallback(
     (anchorRowId?: string, position: 'above' | 'below' | 'end' = 'end') => {
       if (!canAddRowsOnActiveSheet) return;
-      setSaveNotice(null);
-      setSaveError(null);
-      const tempId = `new-${effectiveSheet}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-      let addPayload: PendingRowAdd | null = null;
-
-      if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
-        const defaultLta = LTA_RATES_28[0];
-        const nextIdx = scopedFacilities.length + 1;
-        addPayload = {
-          tempId,
-          sheet: effectiveSheet,
-          anchorRowId,
-          position,
-          data: {
-            clientId: selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId,
-            facilityCode: `HF-${String(nextIdx).padStart(3, '0')}`,
-            name: `${t('wb.newFacilityPrefix')} ${nextIdx}`,
-            hubFo: defaultLta.hubFo,
-            destination: defaultLta.destination,
-            ltaRateId: defaultLta.id,
-            monthlyLiters: 100000,
-            durationMonths: 3,
-            kmAsphalt: 0,
-            kmNonAsphalt: 0,
-            kmPumpy: 0,
-          },
-        };
-      } else if (effectiveSheet === 'rate_card') {
-        const defaultFac = workspace.facilities[0];
-        addPayload = {
-          tempId,
-          sheet: 'rate_card',
-          anchorRowId,
-          position,
-          data: {
-            subcontractorId:
-              selectedSubcontractorId !== 'all'
-                ? selectedSubcontractorId
-                : workspace.subcontractors[0]?.subcontractorId,
-            facilityId: defaultFac?.id,
-            facilityName: defaultFac?.name ?? `${t('wb.newFacilityPrefix')} 1`,
-            governorateArea: defaultFac?.destination ?? 'Aden',
-            assignedMonthlyLiters: defaultFac?.monthlyLiters ?? 100000,
-            durationMonths: defaultFac?.durationMonths ?? 3,
-            waterCostM3: 0.75,
-            asphaltKmRate: 0.5,
-            nonAsphaltKmRate: 0.6,
-            pumpyKmRate: 0.75,
-            kmAsphalt: defaultFac?.kmAsphalt ?? 0,
-            kmNonAsphalt: defaultFac?.kmNonAsphalt ?? 0,
-            kmPumpy: defaultFac?.kmPumpy ?? 0,
-          },
-        };
-      } else if (effectiveSheet === 'waybills') {
-        const defaultFac = workspace.facilities[0];
-        const todayIso = `${year}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
-        addPayload = {
-          tempId,
-          sheet: 'waybills',
-          anchorRowId,
-          position,
-          data: {
-            deliveryDate: todayIso,
-            waybillNo: `WB-${todayIso.replace(/-/g, '')}-${String(waybillRows.length + 1).padStart(3, '0')}`,
-            facilityId: defaultFac?.id ?? 1,
-            facilityName: defaultFac?.name ?? 'Facility #1',
-            subcontractorId:
-              selectedSubcontractorId !== 'all'
-                ? selectedSubcontractorId
-                : workspace.subcontractors[0]?.subcontractorId,
-            truckPlate: '',
-            driverName: '',
-            qtyLiters: 10000,
-            frcMgL: 0.35,
-            tankerClean: true,
-          },
-        };
-      } else if (effectiveSheet === 'sources') {
-        const nextIdx = waterSourceRows.length + 1;
-        addPayload = {
-          tempId,
-          sheet: 'sources',
-          anchorRowId,
-          position,
-          data: {
-            code: `WS-${String(nextIdx).padStart(3, '0')}`,
-            name: `${t('vcp.sources.name')} ${nextIdx}`,
-            governorate: 'Aden',
-            authorityApprovalNo: '',
-            dailyCapacityM3: 250,
-            costPerM3Usd: 0.85,
-          },
-        };
+      if (activeSheetLock) {
+        reportLockedBlock(activeSheetLock);
+        return;
       }
-
-      if (!addPayload) return;
-      setHistory((prev) =>
-        pushSpreadsheetDraft(prev, (cur) => ({
-          ...cur,
-          pendingAdds: [...cur.pendingAdds, addPayload!],
-        })),
-      );
-      setSaveNotice(t('wb.rowAddedOk'));
+      setAddMenuOpen(false);
+      setCustomAddAnchor({ rowId: anchorRowId, position });
+      setCustomAddAllowDup(false);
+      const todayIso = `${year}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+      const defaultLta = LTA_RATES_28[0];
+      setCustomAddFields({
+        clientId: selectedClientId !== 'all' ? selectedClientId : (workspace.clients[0]?.clientId ?? ''),
+        subcontractorId: selectedSubcontractorId !== 'all' ? selectedSubcontractorId : (workspace.subcontractors[0]?.subcontractorId ?? ''),
+        facilityCode: `HF-${String(scopedFacilities.length + 1).padStart(3, '0')}`,
+        facilityName: '',
+        ltaRateId: String(defaultLta.id),
+        governorateArea: 'Aden',
+        monthlyLiters: '100000',
+        durationMonths: '3',
+        kmAsphalt: '0',
+        kmNonAsphalt: '0',
+        kmPumpy: '0',
+        waterCostM3: '1.00',
+        asphaltKmRate: '0.55',
+        nonAsphaltKmRate: '0.65',
+        pumpyKmRate: '0.80',
+        deliveryDate: todayIso,
+        waybillNo: `WB-${todayIso.replace(/-/g, '')}-${String(waybillRows.length + 1).padStart(3, '0')}`,
+        truckPlate: '',
+        driverName: '',
+        qtyLiters: '15000',
+        frcMgL: '0.35',
+        sourceCode: `WS-${String(waterSourceRows.length + 1).padStart(3, '0')}`,
+        sourceName: '',
+        permitNo: '',
+        dailyCapacityM3: '250',
+        costPerM3Usd: '0.85',
+      });
+      setCustomAddOpen(true);
     },
     [
       canAddRowsOnActiveSheet,
-      effectiveSheet,
-      scopedFacilities.length,
+      activeSheetLock,
+      reportLockedBlock,
+      year,
       selectedClientId,
       selectedSubcontractorId,
       workspace.clients,
-      workspace.facilities,
       workspace.subcontractors,
+      scopedFacilities.length,
       waybillRows.length,
       waterSourceRows.length,
-      year,
-      t,
     ],
+  );
+
+  // Live duplicate-pair detection for Custom Add Row Modal
+  const customAddDuplicateWarning = useMemo(() => {
+    const fn = (customAddFields.facilityName || '').trim().toLowerCase();
+    if (!fn) return null;
+    if (effectiveSheet === 'budget') {
+      const cid = customAddFields.clientId || '';
+      const hit = budgetRows.find(
+        (r) => !r.isDeleted && r.fac.name.trim().toLowerCase() === fn && (!cid || r.fac.clientId === cid),
+      );
+      if (hit) return t('wb.addModal.dupBudgetWarn', { name: hit.fac.name });
+    } else if (effectiveSheet === 'rate_card') {
+      const sid = customAddFields.subcontractorId || '';
+      const hit = subRateRows.find(
+        (r) =>
+          !r.isDeleted &&
+          r.displayFacilityName.trim().toLowerCase() === fn &&
+          (!sid || r.sr.subcontractorId === sid),
+      );
+      if (hit) return t('wb.addModal.dupRateWarn', { name: hit.displayFacilityName });
+    }
+    return null;
+  }, [customAddFields.facilityName, customAddFields.clientId, customAddFields.subcontractorId, effectiveSheet, budgetRows, subRateRows, t]);
+
+  const handleSubmitCustomAdd = useCallback(() => {
+    if (!canAddRowsOnActiveSheet) return;
+    if (customAddDuplicateWarning && !customAddAllowDup) return;
+    const tempId = `new-${effectiveSheet}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    let addPayload: PendingRowAdd | null = null;
+    const f = customAddFields;
+
+    if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
+      const cleanName = (f.facilityName || '').trim();
+      if (!cleanName) return;
+      const lta = LTA_RATES_28.find((x) => x.id === Number(f.ltaRateId)) ?? LTA_RATES_28[0];
+      addPayload = {
+        tempId,
+        sheet: effectiveSheet,
+        anchorRowId: customAddAnchor.rowId,
+        position: customAddAnchor.position,
+        data: {
+          clientId: f.clientId || workspace.clients[0]?.clientId,
+          facilityCode: (f.facilityCode || '').trim() || `HF-${scopedFacilities.length + 1}`,
+          name: cleanName,
+          hubFo: lta.hubFo,
+          destination: lta.destination,
+          ltaRateId: lta.id,
+          monthlyLiters: Math.max(1000, Math.round(Number(f.monthlyLiters) || 100000)),
+          durationMonths: Math.max(1, Math.round(Number(f.durationMonths) || 3)),
+          kmAsphalt: Math.max(0, Number(f.kmAsphalt) || 0),
+          kmNonAsphalt: Math.max(0, Number(f.kmNonAsphalt) || 0),
+          kmPumpy: Math.max(0, Number(f.kmPumpy) || 0),
+          allowDuplicate: customAddAllowDup,
+        },
+      };
+    } else if (effectiveSheet === 'rate_card') {
+      const cleanName = (f.facilityName || '').trim();
+      if (!cleanName) return;
+      const matchedFac = workspace.facilities.find((x) => x.name.trim().toLowerCase() === cleanName.toLowerCase());
+      addPayload = {
+        tempId,
+        sheet: 'rate_card',
+        anchorRowId: customAddAnchor.rowId,
+        position: customAddAnchor.position,
+        data: {
+          subcontractorId: f.subcontractorId || workspace.subcontractors[0]?.subcontractorId,
+          facilityId: matchedFac?.id,
+          facilityName: cleanName,
+          governorateArea: (f.governorateArea || 'Aden').trim(),
+          assignedMonthlyLiters: Math.max(1000, Math.round(Number(f.monthlyLiters) || 100000)),
+          durationMonths: Math.max(1, Math.round(Number(f.durationMonths) || 3)),
+          waterCostM3: Math.max(0, Number(f.waterCostM3) || 0),
+          asphaltKmRate: Math.max(0, Number(f.asphaltKmRate) || 0),
+          nonAsphaltKmRate: Math.max(0, Number(f.nonAsphaltKmRate) || 0),
+          pumpyKmRate: Math.max(0, Number(f.pumpyKmRate) || 0),
+          kmAsphalt: Math.max(0, Number(f.kmAsphalt) || 0),
+          kmNonAsphalt: Math.max(0, Number(f.kmNonAsphalt) || 0),
+          kmPumpy: Math.max(0, Number(f.kmPumpy) || 0),
+          allowDuplicate: customAddAllowDup,
+        },
+      };
+    } else if (effectiveSheet === 'waybills') {
+      const cleanName = (f.facilityName || '').trim();
+      const matchedFac = workspace.facilities.find((x) => x.name.trim().toLowerCase() === cleanName.toLowerCase());
+      addPayload = {
+        tempId,
+        sheet: 'waybills',
+        anchorRowId: customAddAnchor.rowId,
+        position: customAddAnchor.position,
+        data: {
+          deliveryDate: f.deliveryDate || `${year}-01-01`,
+          waybillNo: (f.waybillNo || '').trim() || `WB-${Date.now().toString().slice(-6)}`,
+          facilityId: matchedFac?.id ?? workspace.facilities[0]?.id ?? 1,
+          facilityName: cleanName || matchedFac?.name || '',
+          subcontractorId: f.subcontractorId || workspace.subcontractors[0]?.subcontractorId,
+          truckPlate: (f.truckPlate || '').trim(),
+          driverName: (f.driverName || '').trim(),
+          qtyLiters: Math.max(1000, Math.round(Number(f.qtyLiters) || 15000)),
+          frcMgL: Math.min(5, Math.max(0, Number(f.frcMgL) || 0.35)),
+          tankerClean: true,
+        },
+      };
+    } else if (effectiveSheet === 'sources') {
+      const cleanName = (f.sourceName || '').trim();
+      if (!cleanName) return;
+      addPayload = {
+        tempId,
+        sheet: 'sources',
+        anchorRowId: customAddAnchor.rowId,
+        position: customAddAnchor.position,
+        data: {
+          code: (f.sourceCode || `WS-${waterSourceRows.length + 1}`).trim().toUpperCase(),
+          name: cleanName,
+          governorate: (f.governorateArea || 'Aden').trim(),
+          authorityApprovalNo: (f.permitNo || '').trim(),
+          dailyCapacityM3: Math.max(0, Number(f.dailyCapacityM3) || 250),
+          costPerM3Usd: Math.max(0, Number(f.costPerM3Usd) || 0.85),
+        },
+      };
+    }
+
+    if (!addPayload) return;
+    setHistory((prev) =>
+      pushSpreadsheetDraft(prev, (cur) => ({
+        ...cur,
+        pendingAdds: [...cur.pendingAdds, addPayload!],
+      })),
+    );
+    setCustomAddOpen(false);
+    setSaveNotice(t('wb.rowAddedOk'));
+  }, [
+    canAddRowsOnActiveSheet,
+    customAddDuplicateWarning,
+    customAddAllowDup,
+    effectiveSheet,
+    customAddFields,
+    customAddAnchor,
+    workspace.clients,
+    workspace.facilities,
+    workspace.subcontractors,
+    scopedFacilities.length,
+    waterSourceRows.length,
+    year,
+    t,
+  ]);
+
+  const handleCommitPasteNewRows = useCallback(() => {
+    if (!canAddRowsOnActiveSheet || !pasteRowsText.trim()) return;
+    if (
+      effectiveSheet !== 'budget' &&
+      effectiveSheet !== 'rate_card' &&
+      effectiveSheet !== 'waybills' &&
+      effectiveSheet !== 'beneficiaries' &&
+      effectiveSheet !== 'sources'
+    ) {
+      return;
+    }
+    const parsed = parseTsvToNewRows(effectiveSheet, pasteRowsText, {
+      clientId: selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId,
+      subcontractorId: selectedSubcontractorId !== 'all' ? selectedSubcontractorId : workspace.subcontractors[0]?.subcontractorId,
+      defaultLtaRateId: LTA_RATES_28[0].id,
+      defaultHubDest: `${LTA_RATES_28[0].hubFo} | ${LTA_RATES_28[0].destination}`,
+      defaultFacilityId: workspace.facilities[0]?.id,
+    });
+    if (parsed.length === 0) return;
+    setHistory((prev) =>
+      pushSpreadsheetDraft(prev, (cur) => ({
+        ...cur,
+        pendingAdds: [...cur.pendingAdds, ...parsed],
+      })),
+    );
+    setPasteRowsText('');
+    setPasteRowsOpen(false);
+    setSaveNotice(t('wb.pasteRowsOk', { count: String(parsed.length) }));
+  }, [
+    canAddRowsOnActiveSheet,
+    pasteRowsText,
+    effectiveSheet,
+    selectedClientId,
+    selectedSubcontractorId,
+    workspace.clients,
+    workspace.subcontractors,
+    workspace.facilities,
+    t,
+  ]);
+
+  const handleStageAddRow = useCallback(
+    (anchorRowId?: string, position: 'above' | 'below' | 'end' = 'end') => {
+      openCustomAddModal(anchorRowId, position);
+    },
+    [openCustomAddModal],
   );
 
   // Stage Duplicate Row(s) across ALL 5 row-based editable sheets (Undoable + Dirty-tracked!)
@@ -1579,10 +1893,14 @@ export function WorkbookWorkspace({
       for (const [idStr, patch] of Object.entries(draft.facDrafts)) {
         const orig = workspace.facilities.find((f) => f.id === Number(idStr));
         const merged = { ...(orig ?? {}), ...patch } as HealthFacility;
+        const editMode = draft.facilityEditModes?.[idStr] ?? 'rename_global';
         budgetUpdates.push({
           facility_id: Number(idStr),
+          client_id: canEditVendorCells ? merged.clientId : undefined,
           facility_name: merged.name,
+          facility_edit_mode: editMode,
           hub_destination: `${merged.hubFo} | ${merged.destination}`,
+          lta_rate_id: merged.ltaRateId,
           monthly_liters: merged.monthlyLiters,
           duration_months: merged.durationMonths,
           ...(canEditVendorCells
@@ -1593,11 +1911,12 @@ export function WorkbookWorkspace({
             }
             : {}),
         });
-        if (patch.facilityCode !== undefined) {
+        if (patch.facilityCode !== undefined || patch.name !== undefined) {
           beneficiaryUpdates.push({
             facility_id: Number(idStr),
             hf_code: merged.facilityCode,
             hf_name: merged.name,
+            facility_edit_mode: editMode,
             hub_destination: `${merged.hubFo} | ${merged.destination}`,
             target_monthly_liters: merged.monthlyLiters,
             duration_months: merged.durationMonths,
@@ -1605,14 +1924,24 @@ export function WorkbookWorkspace({
         }
       }
 
-      // Existing Rate Card edits
+      // Existing Rate Card edits (including inline Subcontractor, HF, Liters, Months, KM, Rates!)
       for (const [idStr, patch] of Object.entries(draft.subRateDrafts)) {
+        const editMode = draft.facilityEditModes?.[`rc:${idStr}`] ?? 'rename_global';
         rateUpdates.push({
           id: Number(idStr),
+          subcontractor_id: patch.subcontractorId,
+          facility_name: patch.facilityName,
+          facility_edit_mode: editMode,
+          governorate_area: patch.governorateArea,
+          assigned_monthly_liters: patch.assignedMonthlyLiters,
+          duration_months: patch.durationMonths,
           water_rate_usd_m3: patch.waterCostM3,
           asphalt_rate_usd_km: patch.asphaltKmRate,
           non_asphalt_rate_usd_km: patch.nonAsphaltKmRate,
           pumpy_rate_usd_km: patch.pumpyKmRate,
+          km_asphalt: patch.kmAsphalt,
+          km_non_asphalt: patch.kmNonAsphalt,
+          km_pumpy: patch.kmPumpy,
         });
       }
 
@@ -1636,6 +1965,7 @@ export function WorkbookWorkspace({
           delivery_date: patch.deliveryDate ?? orig?.deliveryDate,
           waybill_dn_no: patch.waybillNo ?? orig?.waybillNo,
           facility_id: patch.facilityId ?? orig?.facilityId,
+          facility_name: patch.facilityName,
           truck_plate: patch.truckPlate ?? orig?.truckPlate,
           driver_name_phone: patch.driverName ?? orig?.driverName,
           qty_delivered_liters: patch.qtyLiters ?? orig?.qtyLiters,
@@ -1670,6 +2000,7 @@ export function WorkbookWorkspace({
             lta_rate_id: d.ltaRateId,
             monthly_liters: d.monthlyLiters,
             duration_months: d.durationMonths,
+            allow_duplicate: Boolean(d.allowDuplicate),
             ...(canEditVendorCells
               ? {
                 km_asphalt: d.kmAsphalt ?? 0,
@@ -1703,6 +2034,7 @@ export function WorkbookWorkspace({
             km_asphalt: d.kmAsphalt ?? 0,
             km_non_asphalt: d.kmNonAsphalt ?? 0,
             km_pumpy: d.kmPumpy ?? 0,
+            allow_duplicate: Boolean(d.allowDuplicate),
           });
         } else if (add.sheet === 'waybills') {
           waybillUpdates.push({
@@ -1943,9 +2275,16 @@ export function WorkbookWorkspace({
             ? orderedKeys.slice(srcIdx + 1)
             : [];
       if (targetRowIds.length > 0) {
+        const lockedHit = targetRowIds
+          .map((rid) => isTargetLocked(workbookLocks, { ...activeCell.target!, rowId: rid }))
+          .find(Boolean);
+        if (lockedHit) {
+          reportLockedBlock(lockedHit);
+          return;
+        }
         setHistory((prev) =>
           pushSpreadsheetDraft(prev, (cur) =>
-            applyFillDownColumnToDraft(cur, activeCell.target!, activeCell.displayValue, targetRowIds, editPerms),
+            applyFillDownColumnToDraft(cur, activeCell.target!, activeCell.displayValue, targetRowIds, editPerms, workbookLocks),
           ),
         );
         setSaveNotice(t('wb.fillDownOk', { count: String(targetRowIds.length) }));
@@ -1997,15 +2336,20 @@ export function WorkbookWorkspace({
       targets.push(activeCell.target);
     }
     if (targets.length === 0) return;
+    const lockedHit = targets.map((tgt) => isTargetLocked(workbookLocks, tgt)).find(Boolean);
+    if (lockedHit) {
+      reportLockedBlock(lockedHit);
+      return;
+    }
     setSaveNotice(null);
     setSaveError(null);
     setHistory((prev) =>
-      pushSpreadsheetDraft(prev, (cur) => applyClearCellsToDraft(cur, targets, editPerms)),
+      pushSpreadsheetDraft(prev, (cur) => applyClearCellsToDraft(cur, targets, editPerms, workbookLocks)),
     );
     const clearedDisplay =
       targets[0].sheet === 'daily_log' ? '0' : targets[0].field === 'durationMonths' ? '1' : '';
     setFxInputValue(clearedDisplay);
-  }, [canEditActiveSheet, selectedCells, activeCell, editPerms]);
+  }, [canEditActiveSheet, selectedCells, activeCell, editPerms, workbookLocks, reportLockedBlock]);
 
   // Cut (Ctrl+X): Copies + clears editable source cell(s) in 1 Undo step!
   const handleCutActive = useCallback(() => {
@@ -2029,11 +2373,21 @@ export function WorkbookWorkspace({
       // Single-cell custom field or non-tabular single value paste
       if (target?.isCustom || (!txt.includes('\t') && !txt.includes('\n') && target)) {
         if (!target) return;
+        const hitLock = isTargetLocked(workbookLocks, target);
+        if (hitLock) {
+          reportLockedBlock(hitLock);
+          return;
+        }
         setHistory((prev) =>
           pushSpreadsheetDraft(prev, (cur) =>
-            applySetCellValueToDraft(cur, target, txt.trim(), editPerms),
+            applySetCellValueToDraft(cur, target, txt.trim(), editPerms, workbookLocks),
           ),
         );
+        return;
+      }
+
+      if (activeSheetLock) {
+        reportLockedBlock(activeSheetLock);
         return;
       }
 
@@ -2044,6 +2398,7 @@ export function WorkbookWorkspace({
             applyTsvPasteToDraft(cur, orderedFacs, rowIdx, field as EditableBudgetField, txt, {
               canEditClient: canEditClientCells,
               canEditVendor: canEditVendorCells,
+              locks: workbookLocks,
             }),
           ),
         );
@@ -2053,14 +2408,14 @@ export function WorkbookWorkspace({
         const dIdx = override?.dateIdx ?? activeCell.dateIdx ?? 0;
         setHistory((prev) =>
           pushSpreadsheetDraft(prev, (cur) =>
-            applyTsvPasteToDailyLog(cur, orderedFacIds, visibleIsoDates, rowIdx, dIdx, txt, canEditDailyCells),
+            applyTsvPasteToDailyLog(cur, orderedFacIds, visibleIsoDates, rowIdx, dIdx, txt, canEditDailyCells, workbookLocks),
           ),
         );
       } else if (sheet === 'rate_card') {
         const orderedRates = subRateRows.map((r) => ({ id: r.sr.id }));
         setHistory((prev) =>
           pushSpreadsheetDraft(prev, (cur) =>
-            applyTsvPasteToRateCard(cur, orderedRates, rowIdx, field as EditableRateCardField, txt, canEditVendorCells),
+            applyTsvPasteToRateCard(cur, orderedRates, rowIdx, field as EditableRateCardField, txt, canEditVendorCells, workbookLocks),
           ),
         );
       } else if (sheet === 'waybills') {
@@ -2159,7 +2514,7 @@ export function WorkbookWorkspace({
     } else if (effectiveSheet === 'rate_card') {
       for (const r of subRateRows) {
         if (r.isDeleted) continue;
-        for (const fld of ['waterCostM3', 'asphaltKmRate', 'nonAsphaltKmRate', 'pumpyKmRate'] as EditableRateCardField[]) {
+        for (const fld of ['waterCostM3', 'asphaltKmRate', 'nonAsphaltKmRate', 'pumpyKmRate'] as const) {
           cells.push({
             address: `${fld}@R${r.excelRow}`,
             value: String(r.sr[fld]),
@@ -2190,7 +2545,7 @@ export function WorkbookWorkspace({
     } else if (effectiveSheet === 'waybills') {
       for (const r of waybillRows) {
         if (r.isDeleted || r.isSignedLocked) continue;
-        for (const fld of ['waybillNo', 'truckPlate', 'driverName'] as EditableWaybillField[]) {
+        for (const fld of ['waybillNo', 'truckPlate', 'driverName'] as const) {
           cells.push({
             address: `${fld}@${r.rowKey}`,
             value: String(r.row[fld] ?? ''),
@@ -2237,10 +2592,15 @@ export function WorkbookWorkspace({
   function handleReplaceOne() {
     if (!canEditActiveSheet || findMatches.length === 0) return;
     const safeIdx = findMatchIdx % findMatches.length;
+    const hitLock = isTargetLocked(workbookLocks, findMatches[safeIdx].target);
+    if (hitLock) {
+      reportLockedBlock(hitLock);
+      return;
+    }
     let countReplaced = 0;
     setHistory((prev) =>
       pushSpreadsheetDraft(prev, (cur) => {
-        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms, safeIdx);
+        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms, safeIdx, workbookLocks);
         countReplaced = res.replacements;
         return res.draft;
       }),
@@ -2250,10 +2610,14 @@ export function WorkbookWorkspace({
 
   function handleReplaceAll() {
     if (!canEditActiveSheet || !findText.trim()) return;
+    if (activeSheetLock) {
+      reportLockedBlock(activeSheetLock);
+      return;
+    }
     let countReplaced = 0;
     setHistory((prev) =>
       pushSpreadsheetDraft(prev, (cur) => {
-        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms);
+        const res = applyReplaceMatchesToDraft(cur, findMatches, findText, replaceText, editPerms, undefined, workbookLocks);
         countReplaced = res.replacements;
         return res.draft;
       }),
@@ -2547,10 +2911,10 @@ export function WorkbookWorkspace({
             onClick={() => void handleSaveAll()}
             title="Ctrl+S"
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded font-semibold text-xs transition-colors ${dirtyCount > 0
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm'
-                : crispLight
-                  ? 'bg-slate-200 text-slate-500 cursor-default'
-                  : 'bg-slate-800 text-slate-400 cursor-default'
+              ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm'
+              : crispLight
+                ? 'bg-slate-200 text-slate-500 cursor-default'
+                : 'bg-slate-800 text-slate-400 cursor-default'
               }`}
           >
             <Save className="w-3.5 h-3.5" />
@@ -2560,10 +2924,10 @@ export function WorkbookWorkspace({
           {/* Live Persistence Status Badge + Cancel In-Flight Save */}
           <span
             className={`px-2 py-1 rounded text-[11px] font-semibold whitespace-nowrap ${isSaving
-                ? 'bg-sky-100 text-sky-800'
-                : dirtyCount > 0
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-emerald-100 text-emerald-800'
+              ? 'bg-sky-100 text-sky-800'
+              : dirtyCount > 0
+                ? 'bg-amber-100 text-amber-800'
+                : 'bg-emerald-100 text-emerald-800'
               }`}
           >
             {isSaving
@@ -2706,18 +3070,216 @@ export function WorkbookWorkspace({
           </button>
         </div>
 
-        {/* Group 4: Rows & Columns */}
+        {/* Group 4: Rows, Add Data (Custom Row / Import / Paste Rows), Locks & Columns */}
         <div className={`flex flex-wrap items-center gap-1 pe-2 border-e ${gridBorder}`}>
-          <button
-            type="button"
-            disabled={!canAddRowsOnActiveSheet}
-            onClick={() => handleStageAddRow()}
-            title={canAddRowsOnActiveSheet ? t('wb.tool.addRow') : readOnlyTooltip}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#1B54B2] hover:bg-[#174899] text-white font-medium disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t('wb.tool.addRow')}
-          </button>
+          <div className="relative">
+            <div className="inline-flex rounded overflow-hidden">
+              <button
+                type="button"
+                disabled={!canAddRowsOnActiveSheet || Boolean(activeSheetLock)}
+                onClick={() => openCustomAddModal()}
+                title={canAddRowsOnActiveSheet ? t('wb.addModal.customRowBtn') : readOnlyTooltip}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#1B54B2] hover:bg-[#174899] text-white font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t('wb.tool.addRow')}
+              </button>
+              <button
+                type="button"
+                disabled={!canAddRowsOnActiveSheet}
+                aria-expanded={addMenuOpen}
+                aria-label={t('wb.addModal.menuLabel')}
+                onClick={() => setAddMenuOpen((v) => !v)}
+                className="px-1.5 py-1.5 bg-[#154492] hover:bg-[#103777] text-white border-s border-white/20 disabled:opacity-40"
+              >
+                ▾
+              </button>
+            </div>
+            {addMenuOpen && (
+              <div
+                role="menu"
+                className="absolute start-0 mt-1 z-50 w-60 rounded-lg border border-slate-700 bg-[#0F172A] text-slate-100 shadow-2xl p-1.5 space-y-1 text-xs text-start"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => openCustomAddModal()}
+                  className="w-full px-2.5 py-2 rounded hover:bg-slate-800 flex items-center gap-2 font-medium"
+                >
+                  <Plus className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>{t('wb.addModal.customRowBtn')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    const sheetMeta = WORKBOOK_SHEETS.find((s) => s.id === effectiveSheet);
+                    const label = sheetMeta ? t(sheetMeta.labelKey) : effectiveSheet;
+                    if (onOpenImport) onOpenImport(label);
+                    else onOpenSyncHub?.();
+                  }}
+                  className="w-full px-2.5 py-2 rounded hover:bg-emerald-950/60 text-emerald-300 flex items-center gap-2 font-medium"
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t('actionBar.importCsvXlsx')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    setPasteRowsOpen(true);
+                  }}
+                  className="w-full px-2.5 py-2 rounded hover:bg-slate-800 text-slate-200 flex items-center gap-2"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>{t('wb.addModal.pasteNewRowsBtn')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+          {isAdmin && !isReadOnlySheet && !isWriteBlocked && (
+            <div className="relative">
+              <button
+                type="button"
+                disabled={lockBusy}
+                aria-expanded={lockMenuOpen}
+                onClick={() => setLockMenuOpen((v) => !v)}
+                title={t('wb.lock.menuTitle')}
+                className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border font-medium ${
+                  activeSheetLock
+                    ? 'border-amber-500 bg-amber-100 text-amber-900'
+                    : workbookLocks.some((l) => l.sheet_key === sheetToBackendKey(effectiveSheet))
+                      ? 'border-amber-400/80 bg-amber-50 text-amber-900'
+                      : ribbonBtn
+                }`}
+              >
+                {activeSheetLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                <span className="hidden xl:inline">{t('wb.lock.btn')}</span>
+                {workbookLocks.filter((l) => l.sheet_key === sheetToBackendKey(effectiveSheet)).length > 0 && (
+                  <span className="px-1 rounded bg-amber-500/20 text-[10px] font-bold tabular-nums">
+                    {workbookLocks.filter((l) => l.sheet_key === sheetToBackendKey(effectiveSheet)).length}
+                  </span>
+                )}
+              </button>
+              {lockMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute start-0 mt-1 z-50 w-64 rounded-lg border border-slate-700 bg-[#0F172A] text-slate-100 shadow-2xl p-1.5 space-y-1 text-xs text-start"
+                >
+                  <div className="px-2.5 py-1 border-b border-slate-800 text-[11px] font-semibold text-slate-300 flex items-center justify-between">
+                    <span>{t('wb.lock.menuTitle')}</span>
+                    <button type="button" onClick={() => setLockMenuOpen(false)} className="text-slate-400 hover:text-white">
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!activeCell.target}
+                    onClick={() => {
+                      const targets = selectedCells.filter((c) => c.target).map((c) => c.target!);
+                      if (targets.length === 0 && activeCell.target) targets.push(activeCell.target);
+                      const sk = sheetToBackendKey(effectiveSheet);
+                      const lockedIds = targets
+                        .map((tgt) => isTargetLocked(workbookLocks, tgt))
+                        .filter((x): x is WorkbookCellLock => x !== null && x.lock_scope === 'cell')
+                        .map((x) => x.id);
+                      if (lockedIds.length > 0) {
+                        void handleUnlockTargets({ lock_ids: lockedIds });
+                      } else {
+                        void handleLockTargets(
+                          targets.map((tgt) => ({
+                            sheet_key: sk,
+                            lock_scope: 'cell',
+                            row_id: tgt.rowId,
+                            col_key: normalizeColKeyForLocks(tgt.isoDate || tgt.field),
+                            reason: t('wb.lock.defaultReason'),
+                          })),
+                        );
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>{t('wb.lock.toggleCell')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedRowKeys.length === 0 && !activeCell.target?.rowId}
+                    onClick={() => {
+                      const sk = sheetToBackendKey(effectiveSheet);
+                      const rowIds = selectedRowKeys.length > 0 ? selectedRowKeys : activeCell.target?.rowId ? [activeCell.target.rowId] : [];
+                      const existingRowLocks = workbookLocks.filter(
+                        (l) => l.sheet_key === sk && l.lock_scope === 'row' && rowIds.includes(l.row_id),
+                      );
+                      if (existingRowLocks.length > 0) {
+                        void handleUnlockTargets({ lock_ids: existingRowLocks.map((l) => l.id) });
+                      } else {
+                        void handleLockTargets(
+                          rowIds.map((rid) => ({
+                            sheet_key: sk,
+                            lock_scope: 'row',
+                            row_id: rid,
+                            reason: t('wb.lock.defaultReason'),
+                          })),
+                        );
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>{t('wb.lock.toggleRow')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activeCell.target?.field}
+                    onClick={() => {
+                      const sk = sheetToBackendKey(effectiveSheet);
+                      const colKey = normalizeColKeyForLocks(activeCell.target?.isoDate || activeCell.target?.field || '');
+                      const existingColLock = workbookLocks.find(
+                        (l) => l.sheet_key === sk && l.lock_scope === 'column' && l.col_key === colKey,
+                      );
+                      if (existingColLock) {
+                        void handleUnlockTargets({ lock_ids: [existingColLock.id] });
+                      } else {
+                        void handleLockTargets([
+                          { sheet_key: sk, lock_scope: 'column', col_key: colKey, reason: t('wb.lock.defaultReason') },
+                        ]);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded hover:bg-slate-800 disabled:opacity-40 flex items-center gap-2"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                    <span>{t('wb.lock.toggleColumn')}</span>
+                  </button>
+                  <div className="border-t border-slate-800 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sk = sheetToBackendKey(effectiveSheet);
+                        if (activeSheetLock) {
+                          void handleUnlockTargets({ lock_ids: [activeSheetLock.id] });
+                        } else {
+                          void handleLockTargets([
+                            { sheet_key: sk, lock_scope: 'sheet', reason: t('wb.lock.sheetProtectedReason') },
+                          ]);
+                        }
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded font-semibold flex items-center gap-2 ${
+                        activeSheetLock
+                          ? 'bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/60'
+                          : 'bg-amber-950/60 text-amber-300 hover:bg-amber-900/60'
+                      }`}
+                    >
+                      {activeSheetLock ? <Unlock className="w-3.5 h-3.5 shrink-0" /> : <ShieldAlert className="w-3.5 h-3.5 shrink-0" />}
+                      <span>{activeSheetLock ? t('wb.lock.unprotectSheet') : t('wb.lock.protectSheet')}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           {selectedRowKeys.length > 0 && canAddRowsOnActiveSheet && (
             <button
               type="button"
@@ -2861,13 +3423,12 @@ export function WorkbookWorkspace({
               }
             }}
             title={isAdmin ? t('wb.audit.title') : t('wb.ribbon.anomalies')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
-              (healthAuditData?.summary.total_anomalies ?? 0) > 0
-                ? 'border-red-500 bg-red-100 text-red-900 font-semibold'
-                : highlightAnomalies
-                  ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold'
-                  : ribbonBtn
-            }`}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${(healthAuditData?.summary.total_anomalies ?? 0) > 0
+              ? 'border-red-500 bg-red-100 text-red-900 font-semibold'
+              : highlightAnomalies
+                ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold'
+                : ribbonBtn
+              }`}
           >
             <AlertTriangle className="w-3.5 h-3.5" />
             {isAdmin && (healthAuditData?.summary.total_anomalies ?? 0) > 0 && (
@@ -2899,6 +3460,35 @@ export function WorkbookWorkspace({
           </label>
         </div>
       </div>
+
+      {/* Protected Sheet Lock Banner */}
+      {activeSheetLock && (
+        <div className="px-4 py-2 bg-amber-50 border-b border-amber-300 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="font-semibold">{t('wb.lock.sheetBannerTitle')}</span>
+            <span className="text-amber-800">{formatLockTooltip(activeSheetLock)}</span>
+          </div>
+          {isAdmin && !isWriteBlocked && (
+            <button
+              type="button"
+              disabled={lockBusy}
+              onClick={() => void handleUnlockTargets({ lock_ids: [activeSheetLock.id] })}
+              className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold inline-flex items-center gap-1"
+            >
+              <Unlock className="w-3.5 h-3.5" />
+              {t('wb.lock.unprotectSheet')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Shared Health Facility Autocomplete Datalist */}
+      <datalist id="wb-hf-datalist">
+        {workspace.facilities.map((f) => (
+          <option key={f.id} value={f.name} />
+        ))}
+      </datalist>
 
       {/* Rescued Draft Recovery Banner */}
       {hasRescuedDraft && dirtyCount === 0 && (
@@ -2997,7 +3587,7 @@ export function WorkbookWorkspace({
             {saveErrorRequestId && (
               <button
                 type="button"
-                onClick={() => navigator.clipboard?.writeText(saveErrorRequestId).catch(() => {})}
+                onClick={() => navigator.clipboard?.writeText(saveErrorRequestId).catch(() => { })}
                 title="Copy X-Request-ID"
                 className="px-1.5 py-0.5 rounded bg-red-100 border border-red-300 font-mono text-[10px] dir-ltr hover:bg-red-200"
               >
@@ -3188,12 +3778,12 @@ export function WorkbookWorkspace({
           )}
           <span
             className={`px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${activeCell.owner === 'client'
-                ? 'bg-sky-100 text-sky-900'
-                : activeCell.owner === 'vendor'
-                  ? 'bg-amber-100 text-amber-900'
-                  : activeCell.owner === 'locked'
-                    ? 'bg-slate-200 text-slate-800'
-                    : 'bg-emerald-100 text-emerald-900'
+              ? 'bg-sky-100 text-sky-900'
+              : activeCell.owner === 'vendor'
+                ? 'bg-amber-100 text-amber-900'
+                : activeCell.owner === 'locked'
+                  ? 'bg-slate-200 text-slate-800'
+                  : 'bg-emerald-100 text-emerald-900'
               }`}
           >
             {ownerBadgeLabel}
@@ -3241,12 +3831,12 @@ export function WorkbookWorkspace({
                   setFindMatchIdx(0);
                 }}
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-md border-t border-x whitespace-nowrap shrink-0 transition-colors ${isActive
-                    ? crispLight
-                      ? 'bg-white text-[#1B54B2] border-slate-300 -mb-px border-b-white'
-                      : 'bg-[#0F172A] text-sky-300 border-slate-700 -mb-px'
-                    : crispLight
-                      ? 'bg-slate-100/70 text-slate-600 border-transparent hover:bg-white/70'
-                      : 'bg-slate-900/40 text-slate-400 border-transparent hover:text-slate-200'
+                  ? crispLight
+                    ? 'bg-white text-[#1B54B2] border-slate-300 -mb-px border-b-white'
+                    : 'bg-[#0F172A] text-sky-300 border-slate-700 -mb-px'
+                  : crispLight
+                    ? 'bg-slate-100/70 text-slate-600 border-transparent hover:bg-white/70'
+                    : 'bg-slate-900/40 text-slate-400 border-transparent hover:text-slate-200'
                   }`}
               >
                 {sheet.locked && <Lock className="w-3 h-3 text-amber-600" aria-hidden="true" />}
@@ -3456,29 +4046,86 @@ export function WorkbookWorkspace({
                         </td>
                         <td
                           style={{ minWidth: `${colWidths.facility}px`, width: `${colWidths.facility}px` }}
-                          className={`py-0.5 px-2.5 border-e ${gridBorder} sticky start-8 ${clientCell}`}
-                          title={r.fac.name}
+                          className={`py-0.5 px-2.5 border-e ${gridBorder} sticky start-8 ${
+                            getCellLockInfo('budget', r.fac.rowKey, 'name') ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400/70' : clientCell
+                          }`}
+                          title={getCellLockInfo('budget', r.fac.rowKey, 'name') ? formatLockTooltip(getCellLockInfo('budget', r.fac.rowKey, 'name')!) : r.fac.name}
                         >
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              disabled={!canEditClientCells || r.isDeleted}
-                              value={r.fac.name}
-                              title={r.fac.name}
-                              onClick={(e) => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 }, e)}
-                              onFocus={() => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 })}
-                              onPaste={(e) => handleMultiCellPaste(e, rIdx, 'name')}
-                              onKeyDown={handleGridKeyDown}
-                              onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, e.target.value)}
-                              className="w-full bg-transparent outline-none font-medium"
-                            />
-                            {r.isDeleted && (
-                              <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[9px] font-bold no-underline shrink-0">
-                                {t('wb.ribbon.deletedBadge')}
-                              </span>
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              {getCellLockInfo('budget', r.fac.rowKey, 'name') && (
+                                <Lock className="w-3 h-3 text-amber-600 shrink-0" aria-hidden="true" />
+                              )}
+                              <input
+                                list="wb-hf-datalist"
+                                disabled={!canEditClientCells || r.isDeleted || Boolean(getCellLockInfo('budget', r.fac.rowKey, 'name'))}
+                                value={r.fac.name}
+                                title={r.fac.name}
+                                onClick={(e) => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted && !getCellLockInfo('budget', r.fac.rowKey, 'name'), target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 }, e)}
+                                onFocus={() => selectCell({ address: `B${r.excelRow}`, owner: 'client', formula: r.fac.name, displayValue: r.fac.name, editable: canEditClientCells && !r.isDeleted && !getCellLockInfo('budget', r.fac.rowKey, 'name'), target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, rowIdx: rIdx }, { key: `b-name-${r.fac.rowKey}`, value: r.fac.name, rowIdx: rIdx, colIdx: 1 })}
+                                onPaste={(e) => handleMultiCellPaste(e, rIdx, 'name')}
+                                onKeyDown={handleGridKeyDown}
+                                onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'name' }, e.target.value)}
+                                className="w-full bg-transparent outline-none font-medium"
+                              />
+                              {r.isDeleted && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[9px] font-bold no-underline shrink-0">
+                                  {t('wb.ribbon.deletedBadge')}
+                                </span>
+                              )}
+                            </div>
+                            {!r.fac.isStagedNew && draft.facDrafts[r.fac.id]?.name !== undefined && (
+                              <div className="flex items-center gap-1 text-[10px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setRowFacilityEditMode(String(r.fac.id), 'rename_global')}
+                                  className={`px-1.5 py-0.5 rounded font-medium ${
+                                    (draft.facilityEditModes?.[String(r.fac.id)] ?? 'rename_global') === 'rename_global'
+                                      ? 'bg-sky-600 text-white'
+                                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                                  }`}
+                                >
+                                  {t('wb.hfEdit.renameEverywhere')}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRowFacilityEditMode(String(r.fac.id), 'reassign_row')}
+                                  className={`px-1.5 py-0.5 rounded font-medium ${
+                                    draft.facilityEditModes?.[String(r.fac.id)] === 'reassign_row'
+                                      ? 'bg-amber-600 text-white'
+                                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                                  }`}
+                                >
+                                  {t('wb.hfEdit.thisRowOnly')}
+                                </button>
+                              </div>
                             )}
                           </div>
                         </td>
-                        <td className={`${cellPadY} px-2.5 border-e ${gridBorder} whitespace-nowrap text-[11px]`} title={r.clientLabel}>{r.clientLabel}</td>
+                        <td
+                          className={`py-0.5 px-2 border-e ${gridBorder} whitespace-nowrap text-[11px] ${
+                            getCellLockInfo('budget', r.fac.rowKey, 'clientId') ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400/70' : canEditVendorCells ? vendorCell : ''
+                          }`}
+                          title={getCellLockInfo('budget', r.fac.rowKey, 'clientId') ? formatLockTooltip(getCellLockInfo('budget', r.fac.rowKey, 'clientId')!) : r.clientLabel}
+                        >
+                          {canEditVendorCells && !r.isDeleted && workspace.clients.length > 0 ? (
+                            <select
+                              disabled={Boolean(getCellLockInfo('budget', r.fac.rowKey, 'clientId'))}
+                              value={r.fac.clientId ?? workspace.clients[0]?.clientId ?? ''}
+                              onFocus={() => selectCell({ address: `CL${r.excelRow}`, owner: 'vendor', formula: r.clientLabel, displayValue: r.clientLabel, editable: true, target: { sheet: 'budget', rowId: r.fac.rowKey, field: 'clientId' }, rowIdx: rIdx }, { key: `b-cl-${r.fac.rowKey}`, value: r.clientLabel, rowIdx: rIdx, colIdx: 2 })}
+                              onChange={(e) => updateUniversalCell({ sheet: 'budget', rowId: r.fac.rowKey, field: 'clientId' }, e.target.value)}
+                              className="w-full bg-transparent outline-none text-[11px] font-medium"
+                            >
+                              {workspace.clients.map((cl) => (
+                                <option key={cl.clientId} value={cl.clientId} className="text-slate-900">
+                                  {cl.clientName}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            r.clientLabel
+                          )}
+                        </td>
                         <td
                           style={{ minWidth: `${colWidths.hub}px`, width: `${colWidths.hub}px` }}
                           className={`py-0.5 px-2 border-e ${gridBorder} ${clientCell}`}
@@ -3680,7 +4327,7 @@ export function WorkbookWorkspace({
                 ) : (
                   subRateRows.map((r, rIdx) => {
                     const isSel = selectedRowKeys.includes(r.rowKey);
-                    const rateFields: Array<{ key: EditableRateCardField; col: string }> = [
+                    const rateFields: Array<{ key: 'waterCostM3' | 'asphaltKmRate' | 'nonAsphaltKmRate' | 'pumpyKmRate'; col: string }> = [
                       { key: 'waterCostM3', col: 'H' },
                       { key: 'asphaltKmRate', col: 'I' },
                       { key: 'nonAsphaltKmRate', col: 'J' },
@@ -3707,34 +4354,134 @@ export function WorkbookWorkspace({
                         <td className={`${cellPadY} px-2 border-e ${gridBorder} text-center`}>
                           <input type="checkbox" checked={isSel} onChange={() => toggleSelectRow(r.rowKey)} />
                         </td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{r.subLabel}</td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder}`} title={r.fac?.name}>{r.fac?.name ?? `HF #${r.sr.facilityId}`}</td>
-                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.assignedMonthlyLiters.toLocaleString()}</td>
-                        <td className={`${cellPadY} px-2 border-e ${gridBorder} text-end tabular-nums`}>{r.durationMonths}</td>
+                        <td
+                          className={`py-0.5 px-2 border-e ${gridBorder} font-medium ${
+                            getCellLockInfo('rate_card', r.rowKey, 'subcontractorId') ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400/70' : canEditVendorCells ? vendorCell : ''
+                          }`}
+                          title={getCellLockInfo('rate_card', r.rowKey, 'subcontractorId') ? formatLockTooltip(getCellLockInfo('rate_card', r.rowKey, 'subcontractorId')!) : r.subLabel}
+                        >
+                          {canEditVendorCells && !r.isDeleted && workspace.subcontractors.length > 0 ? (
+                            <select
+                              disabled={Boolean(getCellLockInfo('rate_card', r.rowKey, 'subcontractorId'))}
+                              value={r.sr.subcontractorId}
+                              onFocus={() => selectCell({ address: `A${r.excelRow}`, owner: 'vendor', formula: r.subLabel, displayValue: r.subLabel, editable: true, target: { sheet: 'rate_card', rowId: r.rowKey, field: 'subcontractorId' }, rowIdx: rIdx }, { key: `rc-sub-${r.rowKey}`, value: r.subLabel, rowIdx: rIdx, colIdx: 1 })}
+                              onChange={(e) => updateUniversalCell({ sheet: 'rate_card', rowId: r.rowKey, field: 'subcontractorId' }, e.target.value)}
+                              className="w-full bg-transparent outline-none text-xs font-medium"
+                            >
+                              {workspace.subcontractors.map((sub) => (
+                                <option key={sub.subcontractorId} value={sub.subcontractorId} className="text-slate-900">
+                                  {sub.vendorName}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            r.subLabel
+                          )}
+                        </td>
+                        <td
+                          className={`py-0.5 px-2.5 border-e ${gridBorder} ${
+                            getCellLockInfo('rate_card', r.rowKey, 'facilityName') ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400/70' : canEditVendorCells ? clientCell : ''
+                          }`}
+                          title={getCellLockInfo('rate_card', r.rowKey, 'facilityName') ? formatLockTooltip(getCellLockInfo('rate_card', r.rowKey, 'facilityName')!) : r.displayFacilityName}
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1">
+                              {getCellLockInfo('rate_card', r.rowKey, 'facilityName') && (
+                                <Lock className="w-3 h-3 text-amber-600 shrink-0" aria-hidden="true" />
+                              )}
+                              <input
+                                list="wb-hf-datalist"
+                                disabled={!canEditVendorCells || r.isDeleted || Boolean(getCellLockInfo('rate_card', r.rowKey, 'facilityName'))}
+                                value={r.displayFacilityName}
+                                onFocus={() => selectCell({ address: `B${r.excelRow}`, owner: 'vendor', formula: r.displayFacilityName, displayValue: r.displayFacilityName, editable: canEditVendorCells && !r.isDeleted, target: { sheet: 'rate_card', rowId: r.rowKey, field: 'facilityName' }, rowIdx: rIdx }, { key: `rc-fn-${r.rowKey}`, value: r.displayFacilityName, rowIdx: rIdx, colIdx: 2 })}
+                                onChange={(e) => updateUniversalCell({ sheet: 'rate_card', rowId: r.rowKey, field: 'facilityName' }, e.target.value)}
+                                className="w-full bg-transparent outline-none text-xs font-medium"
+                              />
+                            </div>
+                            {!r.isStagedNew && draft.subRateDrafts[r.sr.id]?.facilityName !== undefined && (
+                              <div className="flex items-center gap-1 text-[10px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setRowFacilityEditMode(`rc:${r.rowKey}`, 'rename_global')}
+                                  className={`px-1.5 py-0.5 rounded font-medium ${
+                                    (draft.facilityEditModes?.[`rc:${r.rowKey}`] ?? 'rename_global') === 'rename_global'
+                                      ? 'bg-sky-600 text-white'
+                                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                                  }`}
+                                >
+                                  {t('wb.hfEdit.renameEverywhere')}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRowFacilityEditMode(`rc:${r.rowKey}`, 'reassign_row')}
+                                  className={`px-1.5 py-0.5 rounded font-medium ${
+                                    draft.facilityEditModes?.[`rc:${r.rowKey}`] === 'reassign_row'
+                                      ? 'bg-amber-600 text-white'
+                                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                                  }`}
+                                >
+                                  {t('wb.hfEdit.thisRowOnly')}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${canEditVendorCells ? clientCell : ''}`}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="1000"
+                            disabled={!canEditVendorCells || r.isDeleted || Boolean(getCellLockInfo('rate_card', r.rowKey, 'assignedMonthlyLiters'))}
+                            value={r.assignedMonthlyLiters}
+                            onFocus={() => selectCell({ address: `D${r.excelRow}`, owner: 'vendor', formula: String(r.assignedMonthlyLiters), displayValue: String(r.assignedMonthlyLiters), editable: canEditVendorCells && !r.isDeleted, target: { sheet: 'rate_card', rowId: r.rowKey, field: 'assignedMonthlyLiters' }, rowIdx: rIdx }, { key: `rc-ml-${r.rowKey}`, value: r.assignedMonthlyLiters, rowIdx: rIdx, colIdx: 3 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'rate_card', rowId: r.rowKey, field: 'assignedMonthlyLiters' }, e.target.value)}
+                            className="w-24 bg-transparent outline-none text-end tabular-nums"
+                          />
+                        </td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} text-end tabular-nums ${canEditVendorCells ? clientCell : ''}`}>
+                          <input
+                            type="number"
+                            min="1"
+                            max="36"
+                            disabled={!canEditVendorCells || r.isDeleted || Boolean(getCellLockInfo('rate_card', r.rowKey, 'durationMonths'))}
+                            value={r.durationMonths}
+                            onFocus={() => selectCell({ address: `G${r.excelRow}`, owner: 'vendor', formula: String(r.durationMonths), displayValue: String(r.durationMonths), editable: canEditVendorCells && !r.isDeleted, target: { sheet: 'rate_card', rowId: r.rowKey, field: 'durationMonths' }, rowIdx: rIdx }, { key: `rc-dm-${r.rowKey}`, value: r.durationMonths, rowIdx: rIdx, colIdx: 4 })}
+                            onChange={(e) => updateUniversalCell({ sheet: 'rate_card', rowId: r.rowKey, field: 'durationMonths' }, e.target.value)}
+                            className="w-12 bg-transparent outline-none text-end tabular-nums"
+                          />
+                        </td>
                         {rateFields.map((rf, fIdx) => {
                           const val = r.sr[rf.key];
                           const target: UniversalCellTarget = { sheet: 'rate_card', rowId: r.rowKey, field: rf.key };
+                          const cellLock = getCellLockInfo('rate_card', r.rowKey, rf.key);
                           return (
-                            <td key={rf.key} className={`py-0.5 px-2 border-e ${gridBorder} ${vendorCell}`}>
-                              <input
-                                type="number"
-                                min="0"
-                                step="0.05"
-                                disabled={!canEditVendorCells || r.isDeleted}
-                                value={val}
-                                onClick={(e) => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx }, e)}
-                                onFocus={() => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx })}
-                                onPaste={(e) => {
-                                  const raw = e.clipboardData.getData('text/plain');
-                                  if (raw && (raw.includes('\t') || raw.includes('\n'))) {
-                                    e.preventDefault();
-                                    applyPastedText(raw, { sheet: 'rate_card', rowIdx: rIdx, field: rf.key });
-                                  }
-                                }}
-                                onKeyDown={handleGridKeyDown}
-                                onChange={(e) => updateUniversalCell(target, e.target.value)}
-                                className="w-16 bg-transparent outline-none text-end tabular-nums"
-                              />
+                            <td
+                              key={rf.key}
+                              title={cellLock ? formatLockTooltip(cellLock) : undefined}
+                              className={`py-0.5 px-2 border-e ${gridBorder} ${cellLock ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400/70' : vendorCell}`}
+                            >
+                              <div className="flex items-center justify-end gap-1">
+                                {cellLock && <Lock className="w-3 h-3 text-amber-600 shrink-0" aria-hidden="true" />}
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.05"
+                                  disabled={!canEditVendorCells || r.isDeleted || Boolean(cellLock)}
+                                  value={val}
+                                  onClick={(e) => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted && !cellLock, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx }, e)}
+                                  onFocus={() => selectCell({ address: `${rf.col}${r.excelRow}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditVendorCells && !r.isDeleted && !cellLock, target, rowIdx: rIdx }, { key: `rc-${rf.key}-${r.rowKey}`, value: val, rowIdx: rIdx, colIdx: 5 + fIdx })}
+                                  onPaste={(e) => {
+                                    const raw = e.clipboardData.getData('text/plain');
+                                    if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                      e.preventDefault();
+                                      applyPastedText(raw, { sheet: 'rate_card', rowIdx: rIdx, field: rf.key });
+                                    }
+                                  }}
+                                  onKeyDown={handleGridKeyDown}
+                                  onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                  className="w-16 bg-transparent outline-none text-end tabular-nums"
+                                />
+                              </div>
                             </td>
                           );
                         })}
@@ -3877,115 +4624,115 @@ export function WorkbookWorkspace({
                     const opaqueStickyFac = crispLight ? 'bg-slate-50 text-slate-900' : 'bg-[#0F172A] text-slate-100';
                     const opaqueStickyAuto = crispLight ? 'bg-[#EEF7F3] text-slate-900' : 'bg-[#0F241D] text-emerald-100';
                     return (
-                    <tr key={r.fac.rowKey}>
-                      <td
-                        style={{ insetInlineStart: '0px', width: '230px' }}
-                        className={`box-border ${cellPadY} px-3 border-b border-e ${gridBorder} sticky z-20 font-medium overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyFac}`}
-                        title={r.fac.name}
-                      >
-                        {r.fac.name}
-                      </td>
-                      <td
-                        style={{ insetInlineStart: '230px', width: '108px' }}
-                        onClick={(e) => selectCell({ address: `E${r.excelRow + 1}`, owner: 'auto', formula: `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})`, displayValue: r.deliveredLiters.toLocaleString(), editable: false }, { key: `dl-tl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 1 }, e)}
-                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums font-bold cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
-                      >
-                        {showFormulas ? `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})` : r.deliveredLiters.toLocaleString()}
-                      </td>
-                      <td
-                        style={{ insetInlineStart: '338px', width: '88px' }}
-                        onClick={(e) => selectCell({ address: `F${r.excelRow + 1}`, owner: 'auto', formula: `=E${r.excelRow + 1}/1000`, displayValue: r.deliveredM3.toFixed(1), editable: false }, { key: `dl-m3-${r.fac.rowKey}`, value: r.deliveredM3, rowIdx: rIdx, colIdx: 2 }, e)}
-                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
-                      >
-                        {showFormulas ? `=E${r.excelRow + 1}/1000` : r.deliveredM3.toFixed(1)}
-                      </td>
-                      <td
-                        style={{ insetInlineStart: '426px', width: '88px' }}
-                        onClick={(e) => selectCell({ address: `H${r.excelRow + 1}`, owner: 'auto', formula: `=COUNTIF(I${r.excelRow + 1}:NI${r.excelRow + 1},">0")`, displayValue: String(r.activeDays), editable: false }, { key: `dl-ad-${r.fac.rowKey}`, value: r.activeDays, rowIdx: rIdx, colIdx: 3 }, e)}
-                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
-                      >
-                        {showFormulas ? `=COUNTIF(>0)` : r.activeDays}
-                      </td>
-                      <td
-                        style={{ insetInlineStart: '514px', width: '110px' }}
-                        onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*${r.effectiveUnitRateUsdM3.toFixed(2)}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
-                        className={`box-border ${cellPadY} px-2 border-b border-e-2 ${crispLight ? 'border-e-slate-400' : 'border-e-slate-600'} ${gridBorder} sticky z-20 text-end tabular-nums font-bold dir-ltr cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
-                      >
-                        {showFormulas ? `=F${r.excelRow + 1}*D${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
-                      </td>
-                      {visibleDays.map((d, dIdx) => {
-                        const key = `${r.fac.id}|${d.isoDate}`;
-                        const val = deliveryMap.get(key) ?? 0;
-                        const target: UniversalCellTarget = {
-                          sheet: 'daily_log',
-                          rowId: r.fac.rowKey,
-                          field: d.isoDate,
-                          isoDate: d.isoDate,
-                        };
-                        const cellSelKey = `dl-cell-${r.fac.rowKey}-${d.isoDate}`;
-                        return (
-                          <td
-                            key={d.isoDate}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              selectCell(
-                                { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
-                                { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
-                              );
-                              setContextMenu({
-                                x: e.clientX,
-                                y: e.clientY,
-                                rowId: r.fac.rowKey,
-                                rowIndex: rIdx,
-                                rowName: `${r.fac.name} (${d.isoDate})`,
-                                entityType: 'facility',
-                                isDeleted: false,
-                                target,
-                              });
-                            }}
-                            className={`relative z-0 box-border p-0.5 border-b border-e ${gridBorder} ${isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
-                              } ${d.isYemenWeekend
-                                ? weekendCell
-                                : val > 0
-                                  ? 'bg-emerald-100/80 text-emerald-950 font-semibold'
-                                  : cellBase
-                              }`}
-                          >
-                            <input
-                              type="number"
-                              min="0"
-                              step="1000"
-                              disabled={!canEditDailyCells}
-                              value={val === 0 ? '' : val}
-                              placeholder="0"
-                              onClick={(e) =>
+                      <tr key={r.fac.rowKey}>
+                        <td
+                          style={{ insetInlineStart: '0px', width: '230px' }}
+                          className={`box-border ${cellPadY} px-3 border-b border-e ${gridBorder} sticky z-20 font-medium overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyFac}`}
+                          title={r.fac.name}
+                        >
+                          {r.fac.name}
+                        </td>
+                        <td
+                          style={{ insetInlineStart: '230px', width: '108px' }}
+                          onClick={(e) => selectCell({ address: `E${r.excelRow + 1}`, owner: 'auto', formula: `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})`, displayValue: r.deliveredLiters.toLocaleString(), editable: false }, { key: `dl-tl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 1 }, e)}
+                          className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums font-bold cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
+                        >
+                          {showFormulas ? `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})` : r.deliveredLiters.toLocaleString()}
+                        </td>
+                        <td
+                          style={{ insetInlineStart: '338px', width: '88px' }}
+                          onClick={(e) => selectCell({ address: `F${r.excelRow + 1}`, owner: 'auto', formula: `=E${r.excelRow + 1}/1000`, displayValue: r.deliveredM3.toFixed(1), editable: false }, { key: `dl-m3-${r.fac.rowKey}`, value: r.deliveredM3, rowIdx: rIdx, colIdx: 2 }, e)}
+                          className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
+                        >
+                          {showFormulas ? `=E${r.excelRow + 1}/1000` : r.deliveredM3.toFixed(1)}
+                        </td>
+                        <td
+                          style={{ insetInlineStart: '426px', width: '88px' }}
+                          onClick={(e) => selectCell({ address: `H${r.excelRow + 1}`, owner: 'auto', formula: `=COUNTIF(I${r.excelRow + 1}:NI${r.excelRow + 1},">0")`, displayValue: String(r.activeDays), editable: false }, { key: `dl-ad-${r.fac.rowKey}`, value: r.activeDays, rowIdx: rIdx, colIdx: 3 }, e)}
+                          className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
+                        >
+                          {showFormulas ? `=COUNTIF(>0)` : r.activeDays}
+                        </td>
+                        <td
+                          style={{ insetInlineStart: '514px', width: '110px' }}
+                          onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*${r.effectiveUnitRateUsdM3.toFixed(2)}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
+                          className={`box-border ${cellPadY} px-2 border-b border-e-2 ${crispLight ? 'border-e-slate-400' : 'border-e-slate-600'} ${gridBorder} sticky z-20 text-end tabular-nums font-bold dir-ltr cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
+                        >
+                          {showFormulas ? `=F${r.excelRow + 1}*D${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
+                        </td>
+                        {visibleDays.map((d, dIdx) => {
+                          const key = `${r.fac.id}|${d.isoDate}`;
+                          const val = deliveryMap.get(key) ?? 0;
+                          const target: UniversalCellTarget = {
+                            sheet: 'daily_log',
+                            rowId: r.fac.rowKey,
+                            field: d.isoDate,
+                            isoDate: d.isoDate,
+                          };
+                          const cellSelKey = `dl-cell-${r.fac.rowKey}-${d.isoDate}`;
+                          return (
+                            <td
+                              key={d.isoDate}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
                                 selectCell(
                                   { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
                                   { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
-                                  e,
-                                )
-                              }
-                              onFocus={() =>
-                                selectCell(
-                                  { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
-                                  { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
-                                )
-                              }
-                              onPaste={(e) => {
-                                const raw = e.clipboardData.getData('text/plain');
-                                if (raw && (raw.includes('\t') || raw.includes('\n'))) {
-                                  e.preventDefault();
-                                  applyPastedText(raw, { sheet: 'daily_log', rowIdx: rIdx, field: d.isoDate, dateIdx: dIdx });
-                                }
+                                );
+                                setContextMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  rowId: r.fac.rowKey,
+                                  rowIndex: rIdx,
+                                  rowName: `${r.fac.name} (${d.isoDate})`,
+                                  entityType: 'facility',
+                                  isDeleted: false,
+                                  target,
+                                });
                               }}
-                              onKeyDown={handleGridKeyDown}
-                              onChange={(e) => updateUniversalCell(target, e.target.value)}
-                              className="w-full px-1 py-1 bg-transparent outline-none text-end tabular-nums text-[11px]"
-                            />
-                          </td>
-                        );
-                      })}
-                    </tr>
+                              className={`relative z-0 box-border p-0.5 border-b border-e ${gridBorder} ${isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
+                                } ${d.isYemenWeekend
+                                  ? weekendCell
+                                  : val > 0
+                                    ? 'bg-emerald-100/80 text-emerald-950 font-semibold'
+                                    : cellBase
+                                }`}
+                            >
+                              <input
+                                type="number"
+                                min="0"
+                                step="1000"
+                                disabled={!canEditDailyCells}
+                                value={val === 0 ? '' : val}
+                                placeholder="0"
+                                onClick={(e) =>
+                                  selectCell(
+                                    { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
+                                    { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
+                                    e,
+                                  )
+                                }
+                                onFocus={() =>
+                                  selectCell(
+                                    { address: `${d.isoDate}@R${r.excelRow + 1}`, owner: 'vendor', formula: String(val), displayValue: String(val), editable: canEditDailyCells, target, rowIdx: rIdx, dateIdx: dIdx },
+                                    { key: cellSelKey, value: val, rowIdx: rIdx, colIdx: 5 + dIdx },
+                                  )
+                                }
+                                onPaste={(e) => {
+                                  const raw = e.clipboardData.getData('text/plain');
+                                  if (raw && (raw.includes('\t') || raw.includes('\n'))) {
+                                    e.preventDefault();
+                                    applyPastedText(raw, { sheet: 'daily_log', rowIdx: rIdx, field: d.isoDate, dateIdx: dIdx });
+                                  }
+                                }}
+                                onKeyDown={handleGridKeyDown}
+                                onChange={(e) => updateUniversalCell(target, e.target.value)}
+                                className="w-full px-1 py-1 bg-transparent outline-none text-end tabular-nums text-[11px]"
+                              />
+                            </td>
+                          );
+                        })}
+                      </tr>
                     );
                   })}
                 </tbody>
@@ -4074,7 +4821,31 @@ export function WorkbookWorkspace({
                             className="bg-transparent outline-none text-xs w-32"
                           />
                         </td>
-                        <td className={`${cellPadY} px-3 border-e ${gridBorder} font-medium`}>{item.facilityName}</td>
+                        <td className={`py-0.5 px-2 border-e ${gridBorder} font-medium ${rowEditable ? vendorCell : ''}`}>
+                          {rowEditable && workspace.facilities.length > 0 ? (
+                            <select
+                              value={d.facilityId}
+                              onFocus={() => selectCell({ address: `WB-HF@${rIdx + 1}`, owner: 'vendor', formula: item.facilityName, displayValue: item.facilityName, editable: rowEditable, target: { sheet: 'waybills', rowId: item.rowKey, field: 'facilityId' }, rowIdx: rIdx }, { key: `wb-hf-${item.rowKey}`, value: item.facilityName, rowIdx: rIdx, colIdx: 3 })}
+                              onChange={(e) => {
+                                const nextId = Number(e.target.value);
+                                const nextFac = workspace.facilities.find((f) => f.id === nextId);
+                                updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'facilityId' }, String(nextId));
+                                if (nextFac) {
+                                  updateUniversalCell({ sheet: 'waybills', rowId: item.rowKey, field: 'facilityName' }, nextFac.name);
+                                }
+                              }}
+                              className="w-full bg-transparent outline-none text-xs font-medium"
+                            >
+                              {workspace.facilities.map((fac) => (
+                                <option key={fac.id} value={fac.id} className="text-slate-900">
+                                  {fac.name}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            item.facilityName
+                          )}
+                        </td>
                         <td className={`py-0.5 px-2 border-e ${gridBorder} font-mono ${rowEditable ? vendorCell : ''}`}>
                           <input
                             disabled={!rowEditable}
@@ -4637,6 +5408,58 @@ export function WorkbookWorkspace({
           <button type="button" onClick={() => { void openRowHistory(contextMenu.rowId, contextMenu.rowName, contextMenu.entityType); setContextMenu(null); }} className="w-full px-3 py-1.5 hover:bg-slate-800 flex items-center gap-2">
             <History className="w-3.5 h-3.5 text-slate-400" /> {t('wb.historyDrawerTitle')}
           </button>
+          {isAdmin && !isReadOnlySheet && !isWriteBlocked && (
+            <>
+              <div className="my-1 border-t border-slate-800" />
+              <button
+                type="button"
+                onClick={() => {
+                  const sk = sheetToBackendKey(effectiveSheet);
+                  const colKey = normalizeColKeyForLocks(contextMenu.target?.isoDate || contextMenu.target?.field || 'name');
+                  const existing = workbookLocks.find(
+                    (l) => l.sheet_key === sk && l.lock_scope === 'cell' && l.row_id === contextMenu.rowId && l.col_key === colKey,
+                  );
+                  if (existing) void handleUnlockTargets({ lock_ids: [existing.id] });
+                  else void handleLockTargets([{ sheet_key: sk, lock_scope: 'cell', row_id: contextMenu.rowId, col_key: colKey, reason: t('wb.lock.defaultReason') }]);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 hover:bg-slate-800 text-amber-300 flex items-center gap-2"
+              >
+                <Lock className="w-3.5 h-3.5" /> {t('wb.lock.toggleCell')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const sk = sheetToBackendKey(effectiveSheet);
+                  const existing = workbookLocks.find(
+                    (l) => l.sheet_key === sk && l.lock_scope === 'row' && l.row_id === contextMenu.rowId,
+                  );
+                  if (existing) void handleUnlockTargets({ lock_ids: [existing.id] });
+                  else void handleLockTargets([{ sheet_key: sk, lock_scope: 'row', row_id: contextMenu.rowId, reason: t('wb.lock.defaultReason') }]);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 hover:bg-slate-800 text-sky-300 flex items-center gap-2"
+              >
+                <Lock className="w-3.5 h-3.5" /> {t('wb.lock.toggleRow')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const sk = sheetToBackendKey(effectiveSheet);
+                  const colKey = normalizeColKeyForLocks(contextMenu.target?.isoDate || contextMenu.target?.field || 'name');
+                  const existing = workbookLocks.find(
+                    (l) => l.sheet_key === sk && l.lock_scope === 'column' && l.col_key === colKey,
+                  );
+                  if (existing) void handleUnlockTargets({ lock_ids: [existing.id] });
+                  else void handleLockTargets([{ sheet_key: sk, lock_scope: 'column', col_key: colKey, reason: t('wb.lock.defaultReason') }]);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 hover:bg-slate-800 text-violet-300 flex items-center gap-2"
+              >
+                <Lock className="w-3.5 h-3.5" /> {t('wb.lock.toggleColumn')}
+              </button>
+            </>
+          )}
           <div className="my-1 border-t border-slate-800" />
           {canDeleteRowsOnActiveSheet && (
             contextMenu.isDeleted ? (
@@ -4931,6 +5754,303 @@ export function WorkbookWorkspace({
                 )}
               </div>
             ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* Customized Add Row Modal (Never clones random first HF/Subcontractor) */}
+      {customAddOpen && (
+        <div
+          dir={dir}
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
+          onClick={() => setCustomAddOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl rounded-xl border border-slate-700 bg-[#0F172A] text-slate-100 p-5 space-y-4 shadow-2xl text-start"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-50">{t('wb.addModal.title')}</h3>
+                <p className="text-[11px] text-slate-400">{t('wb.addModal.subtitle')}</p>
+              </div>
+              <button type="button" onClick={() => setCustomAddOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {customAddDuplicateWarning && (
+              <div className="rounded-lg border border-amber-600/70 bg-amber-950/40 px-3 py-2.5 text-xs text-amber-200 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                  <span>{customAddDuplicateWarning}</span>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={customAddAllowDup}
+                    onChange={(e) => setCustomAddAllowDup(e.target.checked)}
+                  />
+                  <span>{t('wb.addModal.allowDuplicateOverride')}</span>
+                </label>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              {(effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') && (
+                <>
+                  <label className="space-y-1 sm:col-span-2">
+                    <span className="text-slate-300 font-medium">{t('wb.col.facility')} *</span>
+                    <input
+                      list="wb-hf-datalist"
+                      autoFocus
+                      placeholder={t('wb.addModal.hfPlaceholder')}
+                      value={customAddFields.facilityName ?? ''}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, facilityName: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                    />
+                  </label>
+                  {isAdmin && workspace.clients.length > 0 && (
+                    <label className="space-y-1">
+                      <span className="text-slate-300">{t('wb.col.client')}</span>
+                      <select
+                        value={customAddFields.clientId ?? ''}
+                        onChange={(e) => setCustomAddFields((p) => ({ ...p, clientId: e.target.value }))}
+                        className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                      >
+                        {workspace.clients.map((cl) => (
+                          <option key={cl.clientId} value={cl.clientId}>{cl.clientName}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.hubDest')}</span>
+                    <select
+                      value={customAddFields.ltaRateId ?? String(LTA_RATES_28[0].id)}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, ltaRateId: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                    >
+                      {LTA_RATES_28.map((l) => (
+                        <option key={l.id} value={String(l.id)}>{l.hubFo} | {l.destination}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.litersMo')}</span>
+                    <input
+                      type="number"
+                      min="1000"
+                      step="1000"
+                      dir="ltr"
+                      value={customAddFields.monthlyLiters ?? '100000'}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, monthlyLiters: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.months')}</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="36"
+                      dir="ltr"
+                      value={customAddFields.durationMonths ?? '3'}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, durationMonths: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono"
+                    />
+                  </label>
+                  {canEditVendorCells && (
+                    <div className="sm:col-span-2 grid grid-cols-3 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-slate-300">{t('wb.col.kmAsphalt')}</span>
+                        <input type="number" min="0" step="0.5" dir="ltr" value={customAddFields.kmAsphalt ?? '0'} onChange={(e) => setCustomAddFields((p) => ({ ...p, kmAsphalt: e.target.value }))} className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-300">{t('wb.col.kmNonAsphalt')}</span>
+                        <input type="number" min="0" step="0.5" dir="ltr" value={customAddFields.kmNonAsphalt ?? '0'} onChange={(e) => setCustomAddFields((p) => ({ ...p, kmNonAsphalt: e.target.value }))} className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-300">{t('wb.col.kmPumpy')}</span>
+                        <input type="number" min="0" step="0.5" dir="ltr" value={customAddFields.kmPumpy ?? '0'} onChange={(e) => setCustomAddFields((p) => ({ ...p, kmPumpy: e.target.value }))} className="w-full px-2.5 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                      </label>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {effectiveSheet === 'rate_card' && (
+                <>
+                  <label className="space-y-1 sm:col-span-2">
+                    <span className="text-slate-300 font-medium">{t('wb.col.facility')} *</span>
+                    <input
+                      list="wb-hf-datalist"
+                      autoFocus
+                      placeholder={t('wb.addModal.hfPlaceholder')}
+                      value={customAddFields.facilityName ?? ''}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, facilityName: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.subcontractor')}</span>
+                    <select
+                      value={customAddFields.subcontractorId ?? ''}
+                      onChange={(e) => setCustomAddFields((p) => ({ ...p, subcontractorId: e.target.value }))}
+                      className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
+                    >
+                      {workspace.subcontractors.map((s) => (
+                        <option key={s.subcontractorId} value={s.subcontractorId}>{s.vendorName}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.litersMo')}</span>
+                    <input type="number" min="1000" step="1000" dir="ltr" value={customAddFields.monthlyLiters ?? '100000'} onChange={(e) => setCustomAddFields((p) => ({ ...p, monthlyLiters: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.waterRate')}</span>
+                    <input type="number" min="0" step="0.05" dir="ltr" value={customAddFields.waterCostM3 ?? '1.00'} onChange={(e) => setCustomAddFields((p) => ({ ...p, waterCostM3: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.asphaltRate')}</span>
+                    <input type="number" min="0" step="0.05" dir="ltr" value={customAddFields.asphaltKmRate ?? '0.55'} onChange={(e) => setCustomAddFields((p) => ({ ...p, asphaltKmRate: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.nonAsphaltRate')}</span>
+                    <input type="number" min="0" step="0.05" dir="ltr" value={customAddFields.nonAsphaltKmRate ?? '0.65'} onChange={(e) => setCustomAddFields((p) => ({ ...p, nonAsphaltKmRate: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('wb.col.pumpyRate')}</span>
+                    <input type="number" min="0" step="0.05" dir="ltr" value={customAddFields.pumpyKmRate ?? '0.80'} onChange={(e) => setCustomAddFields((p) => ({ ...p, pumpyKmRate: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                </>
+              )}
+
+              {effectiveSheet === 'waybills' && (
+                <>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.month')}</span>
+                    <input type="date" dir="ltr" value={customAddFields.deliveryDate ?? ''} onChange={(e) => setCustomAddFields((p) => ({ ...p, deliveryDate: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.waybillRef')}</span>
+                    <input dir="ltr" value={customAddFields.waybillNo ?? ''} onChange={(e) => setCustomAddFields((p) => ({ ...p, waybillNo: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1 sm:col-span-2">
+                    <span className="text-slate-300">{t('wb.col.facility')} *</span>
+                    <input list="wb-hf-datalist" placeholder={t('wb.addModal.hfPlaceholder')} value={customAddFields.facilityName ?? ''} onChange={(e) => setCustomAddFields((p) => ({ ...p, facilityName: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.volumeL')}</span>
+                    <input type="number" min="1000" step="1000" dir="ltr" value={customAddFields.qtyLiters ?? '15000'} onChange={(e) => setCustomAddFields((p) => ({ ...p, qtyLiters: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.frcTurb')}</span>
+                    <input type="number" min="0" max="5" step="0.05" dir="ltr" value={customAddFields.frcMgL ?? '0.35'} onChange={(e) => setCustomAddFields((p) => ({ ...p, frcMgL: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                </>
+              )}
+
+              {effectiveSheet === 'sources' && (
+                <>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.sourceCode')} *</span>
+                    <input dir="ltr" value={customAddFields.sourceCode ?? ''} onChange={(e) => setCustomAddFields((p) => ({ ...p, sourceCode: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.sourceName')} *</span>
+                    <input autoFocus value={customAddFields.sourceName ?? ''} onChange={(e) => setCustomAddFields((p) => ({ ...p, sourceName: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.governorate')}</span>
+                    <input value={customAddFields.governorateArea ?? 'Aden'} onChange={(e) => setCustomAddFields((p) => ({ ...p, governorateArea: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-300">{t('forms.col.dailyCap')}</span>
+                    <input type="number" min="0" dir="ltr" value={customAddFields.dailyCapacityM3 ?? '250'} onChange={(e) => setCustomAddFields((p) => ({ ...p, dailyCapacityM3: e.target.value }))} className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono" />
+                  </label>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomAddOpen(false);
+                  const sheetMeta = WORKBOOK_SHEETS.find((s) => s.id === effectiveSheet);
+                  const label = sheetMeta ? t(sheetMeta.labelKey) : effectiveSheet;
+                  if (onOpenImport) onOpenImport(label);
+                  else onOpenSyncHub?.();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-emerald-700/70 bg-emerald-950/30 text-emerald-200 hover:bg-emerald-900/40 text-xs font-medium"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {t('actionBar.importCsvXlsx')}
+              </button>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => setCustomAddOpen(false)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200 text-xs">
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(customAddDuplicateWarning && !customAddAllowDup)}
+                  onClick={handleSubmitCustomAdd}
+                  className="px-4 py-1.5 rounded bg-[#1B54B2] hover:bg-[#174899] text-white text-xs font-semibold disabled:opacity-40"
+                >
+                  {t('wb.addModal.confirmAdd')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Paste Multiple Rows as New Rows Modal */}
+      {pasteRowsOpen && (
+        <div
+          dir={dir}
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"
+          onClick={() => setPasteRowsOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] text-slate-100 p-5 space-y-4 shadow-2xl text-start"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-50">{t('wb.addModal.pasteNewRowsTitle')}</h3>
+                <p className="text-[11px] text-slate-400">{t('wb.addModal.pasteNewRowsHint')}</p>
+              </div>
+              <button type="button" onClick={() => setPasteRowsOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <textarea
+              rows={6}
+              value={pasteRowsText}
+              onChange={(e) => setPasteRowsText(e.target.value)}
+              placeholder={t('wb.addModal.pastePlaceholder')}
+              className="w-full p-3 rounded bg-[#0B1120] border border-slate-700 text-slate-100 font-mono text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setPasteRowsOpen(false)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200 text-xs">
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={!pasteRowsText.trim()}
+                onClick={handleCommitPasteNewRows}
+                className="px-4 py-1.5 rounded bg-[#1B54B2] hover:bg-[#174899] text-white text-xs font-semibold disabled:opacity-40"
+              >
+                {t('wb.addModal.pasteConfirm')}
+              </button>
+            </div>
           </div>
         </div>
       )}

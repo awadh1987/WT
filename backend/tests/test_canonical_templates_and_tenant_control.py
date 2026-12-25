@@ -1409,6 +1409,240 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(self.client.get("/api/forms/F-03/export-pdf?lang=ar", headers=self._auth_headers(cli_tok)).status_code, 200)
         self.assertEqual(self.client.get("/api/forms/F-09/data", headers=self._auth_headers(cli_tok)).status_code, 200)
 
+    def test_14_custom_row_hf_rename_vs_reassign_duplicate_guard_and_granular_locks(self):
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-LCK", "client_name": "Lock Test Org"}
+        ).json()["client_id"]
+        sub_id = self.client.post(
+            "/api/subcontractors", headers=self.admin_headers, json={"vendor_code": "SUB-LCK", "vendor_name": "Lock Fleet"}
+        ).json()["subcontractor_id"]
+
+        # 1. Custom row creation with brand-new custom HF name + duplicate-pair 409 guard (and allow_duplicate override)
+        r_bl1 = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "facility_name": "Custom Alpha Clinic",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 120000,
+                "duration_months": 3,
+                "km_asphalt": 8,
+            },
+        )
+        self.assertEqual(r_bl1.status_code, 201, r_bl1.text)
+        bl1 = r_bl1.json()
+        fid1 = bl1["facility_id"]
+
+        # Duplicate (client_id, facility_id) must be blocked with HTTP 409 unless allow_duplicate=True
+        r_bl_dup = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "facility_id": fid1,
+                "facility_name": "Custom Alpha Clinic",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 120000,
+                "duration_months": 3,
+            },
+        )
+        self.assertEqual(r_bl_dup.status_code, 409, r_bl_dup.text)
+
+        # Override with allow_duplicate=True succeeds
+        r_bl_dup_ok = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={
+                "client_id": c1_id,
+                "facility_id": fid1,
+                "facility_name": "Custom Alpha Clinic",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 90000,
+                "duration_months": 3,
+                "allow_duplicate": True,
+            },
+        )
+        self.assertEqual(r_bl_dup_ok.status_code, 201, r_bl_dup_ok.text)
+        bl2_id = r_bl_dup_ok.json()["id"]
+
+        # Subcontractor rate line with brand-new custom HF + duplicate-pair 409 guard
+        r_sr1 = self.client.post(
+            "/api/workbooks/v1/rate-lines",
+            headers=self.admin_headers,
+            json={
+                "subcontractor_id": sub_id,
+                "facility_id": fid1,
+                "facility_name": "Custom Alpha Clinic",
+                "governorate_area": "Aden",
+                "assigned_monthly_liters": 120000,
+                "duration_months": 3,
+                "water_rate_usd_m3": 1.0,
+                "asphalt_rate_usd_km": 0.55,
+                "km_asphalt": 8,
+            },
+        )
+        self.assertEqual(r_sr1.status_code, 201, r_sr1.text)
+        sr1_id = r_sr1.json()["id"]
+
+        r_sr_dup = self.client.post(
+            "/api/workbooks/v1/rate-lines",
+            headers=self.admin_headers,
+            json={
+                "subcontractor_id": sub_id,
+                "facility_id": fid1,
+                "facility_name": "Custom Alpha Clinic",
+                "assigned_monthly_liters": 120000,
+                "duration_months": 3,
+                "water_rate_usd_m3": 1.0,
+            },
+        )
+        self.assertEqual(r_sr_dup.status_code, 409, r_sr_dup.text)
+
+        # 2. Smart HF rename_global vs. reassign_row
+        # 2a. rename_global propagates across health_facilities, budget_lines, AND subcontractor_rate_lines!
+        r_ren = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-hf-ren-global"},
+            json={
+                "budget_updates": [
+                    {
+                        "id": bl1["id"],
+                        "facility_id": fid1,
+                        "facility_name": "Custom Alpha Hospital Global",
+                        "facility_edit_mode": "rename_global",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(r_ren.status_code, 200, r_ren.text)
+        sr_after_ren = self.tdb.fetch_one("SELECT facility_name FROM subcontractor_rate_lines WHERE id = :id", {"id": sr1_id})
+        self.assertEqual(sr_after_ren["facility_name"], "Custom Alpha Hospital Global")
+        hf_after_ren = self.tdb.fetch_one("SELECT name FROM health_facilities WHERE id = :id", {"id": fid1})
+        self.assertEqual(hf_after_ren["name"], "Custom Alpha Hospital Global")
+
+        # 2b. reassign_row on bl2 changes ONLY bl2 (creates a new HF) and leaves bl1 & sr1 untouched!
+        r_reas = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-hf-reassign"},
+            json={
+                "budget_updates": [
+                    {
+                        "id": bl2_id,
+                        "facility_name": "Standalone Beta Clinic",
+                        "facility_edit_mode": "reassign_row",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(r_reas.status_code, 200, r_reas.text)
+        bl1_check = self.tdb.fetch_one("SELECT facility_id, facility_name FROM budget_lines WHERE id = :id", {"id": bl1["id"]})
+        bl2_check = self.tdb.fetch_one("SELECT facility_id, facility_name FROM budget_lines WHERE id = :id", {"id": bl2_id})
+        self.assertEqual(bl1_check["facility_name"], "Custom Alpha Hospital Global")
+        self.assertEqual(bl2_check["facility_name"], "Standalone Beta Clinic")
+        self.assertNotEqual(int(bl1_check["facility_id"]), int(bl2_check["facility_id"]))
+
+        # 3. Granular Cell, Row, Column & Sheet Locks + 423 Enforcement on batch-save & universal-import
+        # Non-admin denied locking (403)
+        _, cli_tok = self._create_and_login_user(
+            role="client_portal", email="cli_lck@org.ye", full_name="Cli Lck", client_id=c1_id
+        )
+        r_cli_lck = self.client.post(
+            "/api/workbook/locks",
+            headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-cli-lck-403"},
+            json={"locks": [{"sheet_key": "budget_breakdown", "lock_scope": "sheet"}]},
+        )
+        self.assertEqual(r_cli_lck.status_code, 403)
+
+        # 3a. Cell lock on (budget_breakdown, row bl1, col monthly_liters) -> 423 on batch-save
+        r_cell_lck = self.client.post(
+            "/api/workbook/locks",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-lck-cell-1"},
+            json={
+                "locks": [
+                    {
+                        "sheet_key": "budget_breakdown",
+                        "lock_scope": "cell",
+                        "row_id": str(bl1["id"]),
+                        "col_key": "monthly_liters",
+                        "reason": "Approved budget freeze",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(r_cell_lck.status_code, 200, r_cell_lck.text)
+        cell_lock_id = r_cell_lck.json()["locked"][0]["id"]
+
+        r_blocked_save = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-save-blocked-423"},
+            json={"budget_updates": [{"id": bl1["id"], "monthly_liters": 250000}]},
+        )
+        self.assertEqual(r_blocked_save.status_code, 423, r_blocked_save.text)
+        meta = r_blocked_save.json().get("locked_target") or {}
+        self.assertEqual(meta.get("sheet_key"), "budget_breakdown")
+        self.assertEqual(meta.get("col_key"), "monthly_liters")
+        self.assertEqual(meta.get("reason"), "Approved budget freeze")
+
+        # Unlock cell -> save now succeeds cleanly!
+        r_unlk = self.client.request(
+            "DELETE",
+            "/api/workbook/locks",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-unlk-cell-1"},
+            json={"lock_ids": [cell_lock_id]},
+        )
+        self.assertEqual(r_unlk.status_code, 200, r_unlk.text)
+
+        r_ok_save = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-save-unlk-ok"},
+            json={"budget_updates": [{"id": bl1["id"], "monthly_liters": 150000}]},
+        )
+        self.assertEqual(r_ok_save.status_code, 200, r_ok_save.text)
+
+        # 3b. Sheet lock on water_sources blocks universal-import with HTTP 423 until unlocked!
+        r_sheet_lck = self.client.post(
+            "/api/workbook/locks",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-lck-sheet-ws"},
+            json={
+                "locks": [
+                    {
+                        "sheet_key": "water_sources",
+                        "lock_scope": "sheet",
+                        "reason": "Audit freeze on water sources",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(r_sheet_lck.status_code, 200, r_sheet_lck.text)
+        ws_lock_id = r_sheet_lck.json()["locked"][0]["id"]
+
+        ws_csv = b"Code,Water Source Name,Governorate,Daily Capacity (m3),Cost (USD/m3)\nWS-LCK1,Locked Well,Aden,250,0.60\n"
+        r_imp_423 = self.client.post(
+            "/api/workbook/universal-import?import_mode=merge_update",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-imp-423"},
+            files={"file": ("ws_locked.csv", ws_csv, "text/csv")},
+        )
+        self.assertEqual(r_imp_423.status_code, 423, r_imp_423.text)
+        self.assertEqual((r_imp_423.json().get("locked_target") or {}).get("sheet_key"), "water_sources")
+
+        # Unlock sheet -> universal-import succeeds cleanly!
+        self.assertEqual(
+            self.client.request(
+                "DELETE",
+                "/api/workbook/locks",
+                headers={**self.admin_headers, "Idempotency-Key": "idem-unlk-sheet-ws"},
+                json={"lock_ids": [ws_lock_id]},
+            ).status_code,
+            200,
+        )
+        r_imp_ok = self.client.post(
+            "/api/workbook/universal-import?import_mode=merge_update",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-imp-ok-after-unlk"},
+            files={"file": ("ws_locked.csv", ws_csv, "text/csv")},
+        )
+        self.assertEqual(r_imp_ok.status_code, 200, r_imp_ok.text)
+
 
 if __name__ == "__main__":
     unittest.main()

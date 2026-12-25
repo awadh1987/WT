@@ -3,6 +3,7 @@ import test from 'node:test';
 import { HealthFacility } from '../types/erp';
 import {
   SheetEditPermissions,
+  WorkbookCellLock,
   applyClearCellsToDraft,
   applyFillDownColumnToDraft,
   applyFillDownToDraft,
@@ -19,6 +20,9 @@ import {
   createInitialHistory,
   executeWithAbortTimeout,
   findMatchingCells,
+  findWorkbookLock,
+  isTargetLocked,
+  parseTsvToNewRows,
   pushSpreadsheetDraft,
   redoSpreadsheetHistory,
   resetSpreadsheetHistory,
@@ -379,4 +383,126 @@ test('executeWithAbortTimeout resets isSaving via finally on timeout, error, and
     /cancelled/i,
   );
   assert.equal(saving, false, 'isSaving must ALWAYS reset after manual cancel');
+});
+
+test('spreadsheetEngine lock guards block edit, clear, paste, fill-down, and find/replace on locked cells/rows/columns/sheets', () => {
+  const locks: WorkbookCellLock[] = [
+    {
+      id: 'lck-cell-1',
+      sheet_key: 'budget_breakdown',
+      lock_scope: 'cell',
+      row_id: '1',
+      col_key: 'monthly_liters',
+      reason: 'Approved budget freeze',
+      locked_by: 'admin@wac.ye',
+      locked_at: '2026-12-25T10:00:00Z',
+    },
+    {
+      id: 'lck-row-2',
+      sheet_key: 'budget_breakdown',
+      lock_scope: 'row',
+      row_id: '2',
+      col_key: '',
+      reason: 'Row signed off',
+      locked_by: 'admin@wac.ye',
+      locked_at: '2026-12-25T10:00:00Z',
+    },
+    {
+      id: 'lck-col-rc',
+      sheet_key: 'subcontractor_rate_card',
+      lock_scope: 'column',
+      row_id: '',
+      col_key: 'water_rate_usd_m3',
+      reason: 'Water tariff fixed',
+      locked_by: 'admin@wac.ye',
+      locked_at: '2026-12-25T10:00:00Z',
+    },
+    {
+      id: 'lck-sheet-dl',
+      sheet_key: 'daily_delivery_log',
+      lock_scope: 'sheet',
+      row_id: '',
+      col_key: '',
+      reason: 'Audit freeze',
+      locked_by: 'admin@wac.ye',
+      locked_at: '2026-12-25T10:00:00Z',
+    },
+  ];
+
+  // Lock matching across aliases (monthlyLiters <-> monthly_liters, waterCostM3 <-> water_rate_usd_m3)
+  assert.equal(findWorkbookLock(locks, { sheet: 'budget', rowId: '1', colKey: 'monthlyLiters' })?.id, 'lck-cell-1');
+  assert.equal(findWorkbookLock(locks, { sheet: 'budget', rowId: '1', colKey: 'kmAsphalt' }), null);
+  assert.equal(findWorkbookLock(locks, { sheet: 'budget', rowId: '2', colKey: 'kmAsphalt' })?.id, 'lck-row-2');
+  assert.equal(findWorkbookLock(locks, { sheet: 'rate_card', rowId: '99', colKey: 'waterCostM3' })?.id, 'lck-col-rc');
+  assert.equal(isTargetLocked(locks, { sheet: 'daily_log', rowId: '1', field: '2026-12-01', isoDate: '2026-12-01' })?.id, 'lck-sheet-dl');
+
+  const base = createInitialHistory().present;
+
+  // 1. Direct cell edit blocked on locked cell, allowed on unlocked sibling cell
+  const blockedEdit = applySetCellValueToDraft(base, { sheet: 'budget', rowId: '1', field: 'monthlyLiters' }, '999000', ADMIN_PERMS, locks);
+  assert.equal(blockedEdit.facDrafts[1], undefined);
+  const okEdit = applySetCellValueToDraft(base, { sheet: 'budget', rowId: '1', field: 'kmAsphalt' }, '15', ADMIN_PERMS, locks);
+  assert.equal(okEdit.facDrafts[1]?.kmAsphalt, 15);
+
+  // 2. Clear blocked on locked cell & locked row
+  const blockedClear = applyClearCellsToDraft(
+    base,
+    [
+      { sheet: 'budget', rowId: '1', field: 'monthlyLiters' },
+      { sheet: 'budget', rowId: '2', field: 'kmAsphalt' },
+    ],
+    ADMIN_PERMS,
+    locks,
+  );
+  assert.equal(blockedClear.facDrafts[1], undefined);
+  assert.equal(blockedClear.facDrafts[2], undefined);
+
+  // 3. Fill Down skips locked row 2 while updating unlocked row 3
+  const filled = applyFillDownColumnToDraft(
+    base,
+    { sheet: 'budget', rowId: '1', field: 'kmAsphalt' },
+    '18',
+    ['2', '3'],
+    ADMIN_PERMS,
+    locks,
+  );
+  assert.equal(filled.facDrafts[2], undefined, 'Locked row 2 must not be modified by Fill Down');
+  assert.equal(filled.facDrafts[3]?.kmAsphalt, 18, 'Unlocked row 3 should receive Fill Down');
+
+  // 4. TSV Paste skips locked cells/rows/columns/sheets cleanly
+  const pastedBudget = applyTsvPasteToDraft(base, SAMPLE_FACILITIES, 0, 'monthlyLiters', '250000\t5\n300000\t6', {
+    canEditClient: true,
+    canEditVendor: true,
+    locks,
+  });
+  assert.equal(pastedBudget.facDrafts[1]?.monthlyLiters, undefined, 'Locked cell monthlyLiters must be skipped');
+  assert.equal(pastedBudget.facDrafts[1]?.durationMonths, 5, 'Unlocked adjacent cell durationMonths should paste');
+  assert.equal(pastedBudget.facDrafts[2], undefined, 'Locked row 2 must be completely skipped');
+
+  const pastedDaily = applyTsvPasteToDailyLog(base, [1], ['2026-12-01'], 0, 0, '20000', true, locks);
+  assert.equal(pastedDaily.cellDrafts['1|2026-12-01'], undefined, 'Locked sheet daily_log must block TSV paste');
+
+  const pastedRc = applyTsvPasteToRateCard(base, [{ id: 10 }], 0, 'waterCostM3', '1.99\t0.77', true, locks);
+  assert.equal(pastedRc.subRateDrafts[10]?.waterCostM3, undefined, 'Locked column waterCostM3 must be skipped');
+  assert.equal(pastedRc.subRateDrafts[10]?.asphaltKmRate, 0.77, 'Unlocked column asphaltKmRate should paste');
+
+  // 5. Find & Replace skips locked row 2
+  const matches = [
+    { address: 'B7', value: 'Al-Sadaqa Hospital', target: { sheet: 'budget' as const, rowId: '1', field: 'name' } },
+    { address: 'B8', value: 'Zinjibar Hospital', target: { sheet: 'budget' as const, rowId: '2', field: 'name' } },
+  ];
+  const rep = applyReplaceMatchesToDraft(base, matches, 'Hospital', 'Center', ADMIN_PERMS, undefined, locks);
+  assert.equal(rep.replacements, 1);
+  assert.equal(rep.draft.facDrafts[1]?.name, 'Al-Sadaqa Center');
+  assert.equal(rep.draft.facDrafts[2], undefined);
+
+  // 6. parseTsvToNewRows builds customized rows cleanly across sheets
+  const newBudgetRows = parseTsvToNewRows('budget', 'Custom Rural Clinic\t150000\t6\t14\t2\t0\nNew District Center\t80000\t3\t5\t0\t1', {
+    clientId: 'cl-1',
+  });
+  assert.equal(newBudgetRows.length, 2);
+  assert.equal(newBudgetRows[0].data.name, 'Custom Rural Clinic');
+  assert.equal(newBudgetRows[0].data.monthlyLiters, 150000);
+  assert.equal(newBudgetRows[1].data.name, 'New District Center');
+  assert.equal(newBudgetRows[1].data.kmPumpy, 1);
 });

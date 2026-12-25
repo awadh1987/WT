@@ -1253,3 +1253,17 @@ CREATE INDEX IF NOT EXISTS idx_gl_je_ref ON gl_journal_entries(reference_type, r
 CREATE INDEX IF NOT EXISTS idx_gl_lines_journal ON gl_journal_lines(journal_id);
 CREATE INDEX IF NOT EXISTS idx_gl_lines_acct ON gl_journal_lines(account_code);
 CREATE INDEX IF NOT EXISTS idx_bank_stmt_status ON bank_statement_lines(gl_account_code, match_status, statement_date);
+
+-- Granular Cell / Row / Column / Sheet Locking Registry
+CREATE TABLE IF NOT EXISTS workbook_cell_locks (
+    id VARCHAR(64) PRIMARY KEY,
+    sheet_key VARCHAR(64) NOT NULL,
+    lock_scope VARCHAR(16) NOT NULL CHECK (lock_scope IN ('cell', 'row', 'column', 'sheet')),
+    row_id VARCHAR(128) NOT NULL DEFAULT '',
+    col_key VARCHAR(128) NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    locked_by VARCHAR(255) NOT NULL,
+    locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (sheet_key, lock_scope, row_id, col_key)
+);
+CREATE INDEX IF NOT EXISTS idx_wb_cell_locks_sheet ON workbook_cell_locks(sheet_key, lock_scope);
