@@ -19,6 +19,7 @@ import {
 import { clearFormDraft, loadFormDraft, saveFormDraft } from '../utils/draftQueue';
 import { useAsyncLock, useUnsavedChangesGuard } from '../hooks/useAsyncLock';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { ActionButton } from './ActionButton';
 import { RequestIdErrorBanner } from './OfflineQueueBanner';
 
@@ -83,9 +84,10 @@ export function PaymentModal({
   onClose,
   onSubmit,
 }: PaymentModalProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isAr = locale === 'ar';
   const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
 
   const [fxRateMap, setFxRateMap] = useState<Record<string, number>>(DEFAULT_FX_RATES_MAP);
   const [currency, setCurrency] = useState<CurrencyCode>('USD');
@@ -307,29 +309,39 @@ export function PaymentModal({
 
       const finalRef = transferRef.trim() || `REF-${Date.now().toString().slice(-6)}`;
       try {
-        await onSubmit({
-          amountUsd: usdEquivalent,
-          currency,
-          fxRegime: activeRegime,
-          fxRateToUsd: activeFxRate,
-          amountOriginal: parsedAmount,
-          amountUsdEquivalent: usdEquivalent,
-          paymentMethod,
-          paymentMethodOther: paymentMethod === 'other' ? paymentMethodOther.trim() : undefined,
-          walletProvider: walletProvider.trim() || undefined,
-          senderName: senderName.trim() || undefined,
-          senderPhoneOrWalletId: senderPhoneOrWalletId.trim() || undefined,
-          transferRef: finalRef,
-          exchangeOffice: exchangeOffice.trim() || undefined,
-          referenceNo: finalRef,
-          receiptName: receiptName || undefined,
-          receiptAttachmentRef,
-          receiptMime,
-          receiptSizeBytes,
-          confirmDuplicateRef,
-          notes: notes.trim() || undefined,
-          autoConfirm,
-        });
+        await runWithFeedback(
+          async () => {
+            await onSubmit({
+              amountUsd: usdEquivalent,
+              currency,
+              fxRegime: activeRegime,
+              fxRateToUsd: activeFxRate,
+              amountOriginal: parsedAmount,
+              amountUsdEquivalent: usdEquivalent,
+              paymentMethod,
+              paymentMethodOther: paymentMethod === 'other' ? paymentMethodOther.trim() : undefined,
+              walletProvider: walletProvider.trim() || undefined,
+              senderName: senderName.trim() || undefined,
+              senderPhoneOrWalletId: senderPhoneOrWalletId.trim() || undefined,
+              transferRef: finalRef,
+              exchangeOffice: exchangeOffice.trim() || undefined,
+              referenceNo: finalRef,
+              receiptName: receiptName || undefined,
+              receiptAttachmentRef,
+              receiptMime,
+              receiptSizeBytes,
+              confirmDuplicateRef,
+              notes: notes.trim() || undefined,
+              autoConfirm,
+            });
+          },
+          {
+            label: t('feedback.submittingPayment'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: isAr ? 'تم تسجيل الدفعة بنجاح' : 'Payment recorded successfully',
+          },
+        );
         clearFormDraft(tenantSlug, draftKey);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to record payment.');

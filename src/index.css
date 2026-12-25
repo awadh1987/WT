@@ -89,11 +89,66 @@
   animation: wts-pan-scroll 14s ease-in-out infinite alternate;
 }
 
+/* 12-Segment Radial Processing Cycle */
+@keyframes wts-cycle-tick {
+  0% {
+    opacity: 1;
+    filter: drop-shadow(0 0 4px var(--brand-primary));
+  }
+  8.33% {
+    opacity: 0.92;
+  }
+  45% {
+    opacity: 0.24;
+    filter: none;
+  }
+  100% {
+    opacity: 0.14;
+    filter: none;
+  }
+}
+
+@keyframes wts-reduced-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes wts-status-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.wts-cycle-tick {
+  animation: wts-cycle-tick 1.08s linear infinite;
+}
+
+.wts-status-pop {
+  animation: wts-status-pop 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wts-motion-ken-burns,
   .wts-motion-pan-scroll {
     animation: none !important;
     transform: none !important;
+  }
+  .wts-cycle-tick {
+    animation: wts-reduced-pulse 1.8s ease-in-out infinite !important;
+    animation-delay: 0s !important;
+    filter: none !important;
+  }
+  .wts-status-pop {
+    animation: none !important;
   }
 }
 

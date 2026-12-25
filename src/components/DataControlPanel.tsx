@@ -40,6 +40,7 @@ import {
 import { clearFormDraft, loadFormDraft, saveFormDraft } from '../utils/draftQueue';
 import { createIdempotencyKey, formatApiError, useAsyncLock } from '../hooks/useAsyncLock';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { ActionButton } from './ActionButton';
 import { RequestIdErrorBanner } from './OfflineQueueBanner';
 
@@ -116,9 +117,10 @@ export function DataControlPanel({
   readOnly = false,
   initialItems,
 }: DataControlPanelProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isAr = locale === 'ar';
   const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback, setProgress } = useProcessingFeedback();
 
   const [panelTab, setPanelTab] = useState<'catalog' | 'approvals' | 'reconciliation' | 'governance'>('catalog');
   const [displayCurrency, setDisplayCurrency] = useState<CurrencyCode>('USD');
@@ -304,34 +306,46 @@ export function DataControlPanel({
     await runLocked('dc-create', async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch<OperationalItem>('/api/data-control/items', {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({
-          item_type: cType,
-          code: cCode.trim().toUpperCase(),
-          name: cName.trim(),
-          name_ar: cNameAr.trim() || undefined,
-          unit: cUnit.trim() || 'm3',
-          qty: Number(cQty) || 0,
-          unit_price: Number(cUnitPrice) || 0,
-          currency: cCurrency,
-          fx_regime: cCurrency === 'YER' ? cRegime : 'STANDARD',
-          status: cStatus,
-          accounting_period: cPeriod,
-        }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const created = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<OperationalItem>('/api/data-control/items', {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({
+                item_type: cType,
+                code: cCode.trim().toUpperCase(),
+                name: cName.trim(),
+                name_ar: cNameAr.trim() || undefined,
+                unit: cUnit.trim() || 'm3',
+                qty: Number(cQty) || 0,
+                unit_price: Number(cUnitPrice) || 0,
+                currency: cCurrency,
+                fx_regime: cCurrency === 'YER' ? cRegime : 'STANDARD',
+                status: cStatus,
+                accounting_period: cPeriod,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Created item ${cCode.trim().toUpperCase()}`,
+          },
+        );
+        clearFormDraft(tenantSlug, 'data-control:create-item');
+        setShowCreate(false);
+        setCCode('');
+        setCName('');
+        setCNameAr('');
+        setNotice(`Created item ${created.code} (v${created.version}).`);
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to create item.');
       }
-      clearFormDraft(tenantSlug, 'data-control:create-item');
-      setShowCreate(false);
-      setCCode('');
-      setCName('');
-      setCNameAr('');
-      setNotice(`Created item ${res.data.code} (v${res.data.version}).`);
-      await loadAll();
     });
   }
 
@@ -341,23 +355,35 @@ export function DataControlPanel({
     await runLocked(`dc-edit:${editTarget.id}`, async () => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch<OperationalItem>(`/api/data-control/items/${encodeURIComponent(editTarget.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          version: editTarget.version,
-          name: eName.trim(),
-          name_ar: eNameAr.trim() || null,
-          unit: eUnit.trim() || editTarget.unit,
-          description: eDesc.trim() || null,
-        }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const updated = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<OperationalItem>(`/api/data-control/items/${encodeURIComponent(editTarget.id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                version: editTarget.version,
+                name: eName.trim(),
+                name_ar: eNameAr.trim() || null,
+                unit: eUnit.trim() || editTarget.unit,
+                description: eDesc.trim() || null,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Updated ${editTarget.code}`,
+          },
+        );
+        setEditTarget(null);
+        setNotice(`Updated metadata for ${updated.code} (now v${updated.version}).`);
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to update item.');
       }
-      setEditTarget(null);
-      setNotice(`Updated metadata for ${res.data.code} (now v${res.data.version}).`);
-      await loadAll();
     });
   }
 
@@ -367,34 +393,46 @@ export function DataControlPanel({
     await runLocked(`dc-amend:${amendTarget.id}`, async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch<{ item: OperationalItem; amendment: AmendmentRecord; dual_approval_pending: boolean }>(
-        `/api/data-control/items/${encodeURIComponent(amendTarget.id)}/amend`,
-        {
-          method: 'POST',
-          idempotencyKey,
-          body: JSON.stringify({
-            version: amendTarget.version,
-            reason: aReason.trim(),
-            name: aName.trim(),
-            qty: Number(aQty),
-            unit_price: Number(aUnitPrice),
-            currency: aCurrency,
-            fx_regime: aCurrency === 'YER' ? aRegime : 'STANDARD',
-            supervisor_override_reason: aSupervisorOverride.trim() || undefined,
-          }),
-        },
-      );
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<{ item: OperationalItem; amendment: AmendmentRecord; dual_approval_pending: boolean }>(
+              `/api/data-control/items/${encodeURIComponent(amendTarget.id)}/amend`,
+              {
+                method: 'POST',
+                idempotencyKey,
+                body: JSON.stringify({
+                  version: amendTarget.version,
+                  reason: aReason.trim(),
+                  name: aName.trim(),
+                  qty: Number(aQty),
+                  unit_price: Number(aUnitPrice),
+                  currency: aCurrency,
+                  fx_regime: aCurrency === 'YER' ? aRegime : 'STANDARD',
+                  supervisor_override_reason: aSupervisorOverride.trim() || undefined,
+                }),
+              },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.amending'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Recorded amendment for ${amendTarget.code}`,
+          },
+        );
+        setAmendTarget(null);
+        setNotice(
+          data.dual_approval_pending
+            ? `High-value amendment queued for Maker-Checker second approval (delta $${data.amendment.delta_usd_equivalent.toFixed(2)}).`
+            : `Formal amendment recorded for ${data.item.code} (v${data.item.version}).`,
+        );
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to amend item.');
       }
-      setAmendTarget(null);
-      setNotice(
-        res.data.dual_approval_pending
-          ? `High-value amendment queued for Maker-Checker second approval (delta $${res.data.amendment.delta_usd_equivalent.toFixed(2)}).`
-          : `Formal amendment recorded for ${res.data.item.code} (v${res.data.item.version}).`,
-      );
-      await loadAll();
     });
   }
 
@@ -402,17 +440,28 @@ export function DataControlPanel({
     await runLocked(`dc-approve:${amendmentId}`, async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch(`/api/data-control/amendments/${encodeURIComponent(amendmentId)}/approve`, {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({ decision, supervisor_override_reason: overrideReason || undefined }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await dcFetch(`/api/data-control/amendments/${encodeURIComponent(amendmentId)}/approve`, {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({ decision, supervisor_override_reason: overrideReason || undefined }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: t('feedback.amending'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Amendment ${decision === 'approve' ? 'approved' : 'rejected'}`,
+          },
+        );
+        setNotice(`Amendment ${decision === 'approve' ? 'approved and applied' : 'rejected'}.`);
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to decide amendment.');
       }
-      setNotice(`Amendment ${decision === 'approve' ? 'approved and applied' : 'rejected'}.`);
-      await loadAll();
     });
   }
 
@@ -422,22 +471,34 @@ export function DataControlPanel({
     await runLocked(`dc-del:${deleteTarget.id}`, async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch<OperationalItem>(
-        `/api/data-control/items/${encodeURIComponent(deleteTarget.id)}/soft-delete`,
-        {
-          method: 'POST',
-          idempotencyKey,
-          body: JSON.stringify({ version: deleteTarget.version, reason: deleteReason.trim() }),
-        },
-      );
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const deleted = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<OperationalItem>(
+              `/api/data-control/items/${encodeURIComponent(deleteTarget.id)}/soft-delete`,
+              {
+                method: 'POST',
+                idempotencyKey,
+                body: JSON.stringify({ version: deleteTarget.version, reason: deleteReason.trim() }),
+              },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.deleting'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Soft-deleted ${deleteTarget.code}`,
+          },
+        );
+        setDeleteTarget(null);
+        setDeleteReason('');
+        setNotice(`Soft-deleted ${deleted.code}. Can be restored at any time while period is open.`);
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to soft-delete item.');
       }
-      setDeleteTarget(null);
-      setDeleteReason('');
-      setNotice(`Soft-deleted ${res.data.code}. Can be restored at any time while period is open.`);
-      await loadAll();
     });
   }
 
@@ -445,31 +506,58 @@ export function DataControlPanel({
     await runLocked(`dc-restore:${item.id}`, async ({ idempotencyKey }) => {
       setError(null);
       setNotice(null);
-      const res = await dcFetch<OperationalItem>(
-        `/api/data-control/items/${encodeURIComponent(item.id)}/restore`,
-        {
-          method: 'POST',
-          idempotencyKey,
-          body: JSON.stringify({ version: item.version, reason: 'Restored via Data Control Panel' }),
-        },
-      );
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const restored = await runWithFeedback(
+          async () => {
+            const res = await dcFetch<OperationalItem>(
+              `/api/data-control/items/${encodeURIComponent(item.id)}/restore`,
+              {
+                method: 'POST',
+                idempotencyKey,
+                body: JSON.stringify({ version: item.version, reason: 'Restored via Data Control Panel' }),
+              },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: t('feedback.restoring'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Restored ${item.code}`,
+          },
+        );
+        setNotice(`Restored ${restored.code} (v${restored.version}).`);
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to restore item.');
       }
-      setNotice(`Restored ${res.data.code} (v${res.data.version}).`);
-      await loadAll();
     });
   }
 
   async function openHistory(item: OperationalItem) {
-    const res = await dcFetch<{
-      item: OperationalItem;
-      amendments: AmendmentRecord[];
-      audit_events: Array<{ id: string; actor_role: string; action: string; reason?: string; created_at: string }>;
-    }>(`/api/data-control/items/${encodeURIComponent(item.id)}/history`);
-    if (res.ok) setHistoryData(res.data);
-    else setError(res.error);
+    try {
+      const data = await runWithFeedback(
+        async () => {
+          const res = await dcFetch<{
+            item: OperationalItem;
+            amendments: AmendmentRecord[];
+            audit_events: Array<{ id: string; actor_role: string; action: string; reason?: string; created_at: string }>;
+          }>(`/api/data-control/items/${encodeURIComponent(item.id)}/history`);
+          if (!res.ok) throw new Error(res.error);
+          return res.data;
+        },
+        {
+          label: t('feedback.loadingWindow'),
+          mode: 'subtle',
+          delayShowMs: 120,
+          allowEscape: true,
+        },
+      );
+      setHistoryData(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load history.');
+    }
   }
 
   function parseCsvRows(csvText: string): Array<Record<string, string>> {
@@ -497,26 +585,40 @@ export function DataControlPanel({
         setError('Provide at least one CSV data row under the header row.');
         return;
       }
-      const res = await dcFetch<{
-        total_rows: number;
-        valid_rows: number;
-        invalid_rows: number;
-        preview: Array<{ row_index: number; code: string; name: string; valid: boolean; errors: string[]; amount_usd_equivalent?: number }>;
-        created_count: number;
-      }>('/api/data-control/items/import', {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({ dry_run: dryRun, rows }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      setImportPreview(res.data);
-      if (!dryRun) {
-        setNotice(`Imported ${res.data.created_count} operational item(s) successfully.`);
-        setShowImport(false);
-        await loadAll();
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            setProgress(dryRun ? 'Validating CSV rows...' : `Importing ${rows.length} row(s)...`, 35);
+            const res = await dcFetch<{
+              total_rows: number;
+              valid_rows: number;
+              invalid_rows: number;
+              preview: Array<{ row_index: number; code: string; name: string; valid: boolean; errors: string[]; amount_usd_equivalent?: number }>;
+              created_count: number;
+            }>('/api/data-control/items/import', {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({ dry_run: dryRun, rows }),
+            });
+            setProgress('Finalizing catalog...', 90);
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: dryRun ? 'Running import dry-run validation...' : t('feedback.syncingExcel'),
+            mode: dryRun ? 'subtle' : 'blocking',
+            delayShowMs: dryRun ? 100 : 0,
+            successMessage: dryRun ? undefined : `Imported ${rows.length} operational item(s)`,
+          },
+        );
+        setImportPreview(data);
+        if (!dryRun) {
+          setNotice(`Imported ${data.created_count} operational item(s) successfully.`);
+          setShowImport(false);
+          await loadAll();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Import failed.');
       }
     });
   }

@@ -32,6 +32,7 @@ import {
 } from '../utils/excelWorkbook';
 import { normalizeWtsRole } from '../utils/wtsFivePortal';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 
 type TemplateProfile = 'Client_Budget_v9' | 'Subcontractor_Template_v1';
 type SyncDataset = 'deliveries' | FivePortalExcelDataset;
@@ -91,6 +92,7 @@ export function ExcelRoundTripModal({
   onClose,
 }: ExcelRoundTripModalProps) {
   const { t, dir } = useI18n();
+  const { runWithFeedback, setProgress } = useProcessingFeedback();
   const effectivePortalRole: WtsPortalRole = portalRole ?? normalizeWtsRole(role) ?? 'vendor_admin';
   const allowedAdapters = getAllowedAdapterProfilesForRole(effectivePortalRole);
   const resolvedInitialProfile: WorkbookAdapterProfile = allowedAdapters.some(
@@ -437,18 +439,32 @@ export function ExcelRoundTripModal({
     if (!file) return;
     setSelectedFile(file.name);
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      const targetClientId = clientId !== 'all' ? clientId : undefined;
-      const targetSubId = subcontractorId !== 'all' ? subcontractorId : undefined;
-      const parsed = await parseDeliveriesFromXlsxBytes({
-        bytes: buf,
-        filename: file.name,
-        workspace,
-        clientId: targetClientId,
-        subcontractorId: targetSubId,
-        vendorCode: matchedSub?.vendorCode,
-        quarantineInvalidRows: true,
-      });
+      const parsed = await runWithFeedback(
+        async () => {
+          setProgress('Reading workbook bytes...', 25);
+          const buf = new Uint8Array(await file.arrayBuffer());
+          setProgress('Validating sheets & firewall rules...', 65);
+          const targetClientId = clientId !== 'all' ? clientId : undefined;
+          const targetSubId = subcontractorId !== 'all' ? subcontractorId : undefined;
+          const result = await parseDeliveriesFromXlsxBytes({
+            bytes: buf,
+            filename: file.name,
+            workspace,
+            clientId: targetClientId,
+            subcontractorId: targetSubId,
+            vendorCode: matchedSub?.vendorCode,
+            quarantineInvalidRows: true,
+          });
+          setProgress('Validation complete', 100);
+          return result;
+        },
+        {
+          label: t('feedback.syncingExcel'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Validated ${file.name}`,
+        },
+      );
       setPreviewSheet(parsed.sourceSheet);
       setPreviewRows(parsed.accepted);
       setQuarantinedRows(parsed.quarantined);

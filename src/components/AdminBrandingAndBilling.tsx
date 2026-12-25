@@ -9,6 +9,7 @@ import { BANK_OPTIONS, formatPaymentMethodLabel, formatUsd } from '../utils/erpL
 import { buildPrintableReceiptHtml, formatCurrencyAmount, getPaymentMethodDisplayLabel } from '../utils/fxAndWallets';
 import { useAsyncLock, useUnsavedChangesGuard } from '../hooks/useAsyncLock';
 import { useI18n } from '../i18n/I18nContext';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { ActionButton } from './ActionButton';
 import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
 import { RequestIdErrorBanner } from './OfflineQueueBanner';
@@ -43,6 +44,8 @@ export function AdminBrandingSettings({
   const [supportEmail, setSupportEmail] = useState(branding.supportEmail);
   const [supportPhone, setSupportPhone] = useState(branding.supportPhone);
   const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
+  const { t } = useI18n();
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -70,29 +73,39 @@ export function AdminBrandingSettings({
         return;
       }
       try {
-        await Promise.resolve(
-          onSaveBranding({
-            ...branding,
-            displayName: displayName.trim(),
-            logoUrl: logoUrl.trim(),
-            faviconUrl: faviconUrl.trim() || logoUrl.trim(),
-            primaryColor,
-            secondaryColor,
-            accentColor,
-            invoicePrefixClient: prefixClient.trim() || 'INV-CL-',
-            invoicePrefixSub: prefixSub.trim() || 'INV-SUB-',
-            taxId: taxId.trim(),
-            bankDetails: {
-              ...branding.bankDetails,
-              bankName: bankSelect === 'Other' ? bankOther.trim() : bankSelect,
-              accountName: displayName.trim(),
-              accountNumber: accountNumber.trim(),
-              ibanOrSwift: ibanOrSwift.trim(),
-            },
-            footerText: footerText.trim(),
-            supportEmail: supportEmail.trim(),
-            supportPhone: supportPhone.trim(),
-          }),
+        await runWithFeedback(
+          async () => {
+            await Promise.resolve(
+              onSaveBranding({
+                ...branding,
+                displayName: displayName.trim(),
+                logoUrl: logoUrl.trim(),
+                faviconUrl: faviconUrl.trim() || logoUrl.trim(),
+                primaryColor,
+                secondaryColor,
+                accentColor,
+                invoicePrefixClient: prefixClient.trim() || 'INV-CL-',
+                invoicePrefixSub: prefixSub.trim() || 'INV-SUB-',
+                taxId: taxId.trim(),
+                bankDetails: {
+                  ...branding.bankDetails,
+                  bankName: bankSelect === 'Other' ? bankOther.trim() : bankSelect,
+                  accountName: displayName.trim(),
+                  accountNumber: accountNumber.trim(),
+                  ibanOrSwift: ibanOrSwift.trim(),
+                },
+                footerText: footerText.trim(),
+                supportEmail: supportEmail.trim(),
+                supportPhone: supportPhone.trim(),
+              }),
+            );
+          },
+          {
+            label: t('feedback.saving'),
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Saved white-label branding for ${subdomain}`,
+          },
         );
         setSavedMsg(
           `Saved white-label branding for ${subdomain}, updated CSS theme tokens, document title, favicon, and synced Control Plane metadata.`,

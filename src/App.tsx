@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, startTransition, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Building2,
@@ -38,6 +38,8 @@ import { ClientPortal } from './components/ClientPortal';
 import { DataControlPanel } from './components/DataControlPanel';
 import { DeliveryMatrix365 } from './components/DeliveryMatrix365';
 import type { PaymentSubmitPayload } from './components/PaymentModal';
+import { BrandedSuspenseFallback } from './components/ui/BrandedProcessingOverlay';
+import { useProcessingFeedback } from './context/ProcessingFeedbackContext';
 import { clearAllFormDrafts } from './utils/draftQueue';
 import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
@@ -458,6 +460,7 @@ const SEED_DEMO_DATA_ENABLED =
 
 export default function App() {
   const { t, dir, locale, setLocale } = useI18n();
+  const { runWithFeedback, setBrandContext } = useProcessingFeedback();
   const [datasets, setDatasets] = useState<Record<string, TenantWorkspaceData>>(() =>
     INITIAL_STRICT_AUTH && !SEED_DEMO_DATA_ENABLED
       ? createCleanProductionDatasets(CONFIGURED_ROOT_DOMAIN)
@@ -660,6 +663,12 @@ export default function App() {
         faviconUrl: '',
         isPlatformRoot: true,
       });
+      setBrandContext({
+        brandName: 'WTS ERP',
+        logoUrl: '/assets/wts_logo.png',
+        primaryColor: '#1B54B2',
+        accentColor: '#14B8A6',
+      });
       return () => {
         cancelled = true;
       };
@@ -668,6 +677,12 @@ export default function App() {
     const localTenant = datasets[hostKey];
     if (localTenant) {
       applyBrandingObject(localTenant.branding);
+      setBrandContext({
+        brandName: localTenant.branding.displayName,
+        logoUrl: localTenant.branding.logoUrl,
+        primaryColor: localTenant.branding.primaryColor,
+        accentColor: localTenant.branding.accentColor,
+      });
       setLogoError(false);
 
       // Sync from FastAPI GET /api/public/tenant-info if reachable in full-stack mode
@@ -687,6 +702,12 @@ export default function App() {
           accentColor: accent,
           faviconUrl,
           isPlatformRoot: false,
+        });
+        setBrandContext({
+          brandName: orgName,
+          logoUrl,
+          primaryColor: primary,
+          accentColor: accent,
         });
 
         setDatasets((prev) => {
@@ -1372,11 +1393,19 @@ export default function App() {
       };
     }
 
-    const res = await loginWithCredentials({
-      email,
-      password,
-      expectedSlug: hostKey,
-    });
+    const res = await runWithFeedback(
+      () =>
+        loginWithCredentials({
+          email,
+          password,
+          expectedSlug: hostKey,
+        }),
+      {
+        label: t('feedback.signingIn'),
+        mode: 'blocking',
+        delayShowMs: 0,
+      },
+    );
     if (!res.ok || !('session' in res)) {
       setAuthSession(null);
       setActiveRole(null);
@@ -1398,12 +1427,21 @@ export default function App() {
   }
 
   async function handleLogout() {
-    clearAllFormDrafts();
-    if (INITIAL_STRICT_AUTH) {
-      await logoutSession();
-    }
-    setAuthSession(null);
-    resetPortalState(null);
+    await runWithFeedback(
+      async () => {
+        clearAllFormDrafts();
+        if (INITIAL_STRICT_AUTH) {
+          await logoutSession();
+        }
+        setAuthSession(null);
+        resetPortalState(null);
+      },
+      {
+        label: t('feedback.signingOut'),
+        mode: 'blocking',
+        delayShowMs: 0,
+      },
+    );
   }
 
   function handleEnterPortal(role: WtsPortalRole) {
@@ -1534,12 +1572,15 @@ export default function App() {
     return (
       <Suspense
         fallback={
-          <div
-            dir="ltr"
-            className="min-h-screen bg-[#0B1120] text-slate-200 flex items-center justify-center p-6 text-sm"
-          >
-            Loading WTS Platform Control Plane...
-          </div>
+          <BrandedSuspenseFallback
+            brand={{
+              brandName: 'WTS ERP',
+              logoUrl: '/assets/wts_logo.png',
+              primaryColor: '#1B54B2',
+              accentColor: '#14B8A6',
+            }}
+            label={t('feedback.loadingWindow')}
+          />
         }
       >
         <SuperAdminConsole rootDomain={CONFIGURED_ROOT_DOMAIN} />
@@ -1552,19 +1593,15 @@ export default function App() {
   // ---------------------------------------------------------------------------
   if (INITIAL_STRICT_AUTH && hostKey !== 'root' && authChecking) {
     return (
-      <div
-        dir={dir}
-        className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-6"
-      >
-        <div className="max-w-sm w-full rounded-lg border border-slate-800 bg-[#0F172A] p-6 text-center space-y-3">
-          <div className="w-9 h-9 mx-auto rounded-md bg-slate-800 flex items-center justify-center text-sky-400">
-            <Shield className="w-5 h-5" aria-hidden="true" />
-          </div>
-          <p className="text-sm font-medium text-slate-200">
-            {t('vendorLogin.verifyingSession')}
-          </p>
-        </div>
-      </div>
+      <BrandedSuspenseFallback
+        brand={{
+          brandName: activeTenant?.branding.displayName || 'WTS ERP',
+          logoUrl: activeTenant?.branding.logoUrl,
+          primaryColor: activeTenant?.branding.primaryColor || '#1B54B2',
+          accentColor: activeTenant?.branding.accentColor,
+        }}
+        label={t('vendorLogin.verifyingSession')}
+      />
     );
   }
 
@@ -2011,6 +2048,12 @@ export default function App() {
     setGateAlert(null);
     enforceBillingGate();
     applyBrandingObject(updated);
+    setBrandContext({
+      brandName: updated.displayName,
+      logoUrl: updated.logoUrl,
+      primaryColor: updated.primaryColor,
+      accentColor: updated.accentColor,
+    });
     updateActiveTenant((cur) => ({
       ...cur,
       info: {
@@ -2785,7 +2828,9 @@ export default function App() {
                     type="button"
                     aria-current={isActive ? 'page' : undefined}
                     onClick={() => {
-                      setActiveTab(item.id);
+                      startTransition(() => {
+                        setActiveTab(item.id);
+                      });
                       setGateAlert(null);
                       setMobileMenuOpen(false);
                     }}

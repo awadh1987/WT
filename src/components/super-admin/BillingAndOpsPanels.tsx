@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CONTROL_PLANE_TABLES, DATA_PLANE_TABLES } from '../../data/phase1Schema';
 import { useAsyncLock } from '../../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../../context/ProcessingFeedbackContext';
 import { SchemaExplorer } from '../SchemaExplorer';
 import { formatCurrencyAmount } from '../../utils/fxAndWallets';
 import {
@@ -53,6 +54,7 @@ export function BillingAndPlansPanel({
 }) {
   const canEdit = platformRole === 'owner' || platformRole === 'billing_ops';
   const { runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
   const [subTab, setSubTab] = useState<'payments' | 'plans' | 'fx'>('payments');
   const [payments, setPayments] = useState<PlatformPaymentRow[]>([]);
   const [fxRates, setFxRates] = useState<PlatformFxRateRow[]>([]);
@@ -97,26 +99,38 @@ export function BillingAndPlansPanel({
     await runLocked(`fx-save:${fxQuote}:${fxRegime}`, async ({ idempotencyKey }) => {
       setNotice(null);
       setError(null);
-      const res = await saFetch<PlatformFxRateRow>('/api/platform/fx-rates', {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({
-          quote_currency: fxQuote,
-          fx_regime: fxQuote === 'YER' ? fxRegime : 'STANDARD',
-          rate_to_usd: Number(fxRateInput),
-          source: fxSource.trim() || 'platform_admin',
-          notes: fxNotes.trim() || undefined,
-        }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            const res = await saFetch<PlatformFxRateRow>('/api/platform/fx-rates', {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({
+                quote_currency: fxQuote,
+                fx_regime: fxQuote === 'YER' ? fxRegime : 'STANDARD',
+                rate_to_usd: Number(fxRateInput),
+                source: fxSource.trim() || 'platform_admin',
+                notes: fxNotes.trim() || undefined,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: `Publishing ${fxQuote}/${fxRegime} FX rate...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Published FX rate 1 USD = ${fxRateInput} ${fxQuote}`,
+          },
+        );
+        setNotice(
+          `Updated active FX rate: 1 USD = ${data.rate_to_usd} ${data.quote_currency} (${data.fx_regime}). Historical posted totals remain untouched.`,
+        );
+        setFxNotes('');
+        await loadFxRates();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to publish FX rate.');
       }
-      setNotice(
-        `Updated active FX rate: 1 USD = ${res.data.rate_to_usd} ${res.data.quote_currency} (${res.data.fx_regime}). Historical posted totals remain untouched.`,
-      );
-      setFxNotes('');
-      await loadFxRates();
     });
   }
 
@@ -131,30 +145,43 @@ export function BillingAndPlansPanel({
       setNotice(null);
       setError(null);
       setBusyId(paymentId);
-      const res = await saFetch<{ receipt_ref: string | null; tenant_slug: string; tenant_status: string }>(
-        `/api/platform/payments/${encodeURIComponent(paymentId)}/review`,
-        {
-          method: 'POST',
-          idempotencyKey,
-          body: JSON.stringify({
-            decision,
-            note: reviewNote.trim() || (decision === 'approve' ? 'Verified settlement' : ''),
-          }),
-        },
-      );
-      setBusyId(null);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            const res = await saFetch<{ receipt_ref: string | null; tenant_slug: string; tenant_status: string }>(
+              `/api/platform/payments/${encodeURIComponent(paymentId)}/review`,
+              {
+                method: 'POST',
+                idempotencyKey,
+                body: JSON.stringify({
+                  decision,
+                  note: reviewNote.trim() || (decision === 'approve' ? 'Verified settlement' : ''),
+                }),
+              },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: decision === 'approve' ? 'Verifying payment & unlocking subscription...' : 'Recording payment rejection...',
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: decision === 'approve' ? 'Payment approved & subscription extended' : 'Payment rejected',
+          },
+        );
+        setReviewNote('');
+        setNotice(
+          decision === 'approve'
+            ? `Approved payment (${data.receipt_ref ?? 'verified'}); tenant ${data.tenant_slug} is now '${data.tenant_status}'.`
+            : `Payment ${paymentId} rejected.`,
+        );
+        await loadPayments();
+        onReloadGlobal();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to review payment.');
+      } finally {
+        setBusyId(null);
       }
-      setReviewNote('');
-      setNotice(
-        decision === 'approve'
-          ? `Approved payment (${res.data.receipt_ref ?? 'verified'}); tenant ${res.data.tenant_slug} is now '${res.data.tenant_status}'.`
-          : `Payment ${paymentId} rejected.`,
-      );
-      await loadPayments();
-      onReloadGlobal();
     });
   }
 
@@ -849,24 +876,41 @@ export function DatabaseAndBackupsPanel({
     if (!selectedSlug && tenants.length > 0) setSelectedSlug(tenants[0].slug);
   }, [tenants, selectedSlug]);
 
+  const { runWithFeedback: runBackupFeedback, setProgress: setBackupProgress } = useProcessingFeedback();
+
   async function handleRunBackup(e: FormEvent) {
     e.preventDefault();
     if (!selectedSlug) return;
     setBusy(true);
     setNotice(null);
     setError(null);
-    const res = await saFetch<PlatformBackupRow>(
-      `/api/platform/tenants/${encodeURIComponent(selectedSlug)}/backup`,
-      { method: 'POST', body: JSON.stringify({ notes: backupNotes.trim() || undefined }) },
-    );
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    try {
+      const data = await runBackupFeedback(
+        async () => {
+          setBackupProgress(`Dumping tenant_${selectedSlug} via pg_dump...`, 35);
+          const res = await saFetch<PlatformBackupRow>(
+            `/api/platform/tenants/${encodeURIComponent(selectedSlug)}/backup`,
+            { method: 'POST', body: JSON.stringify({ notes: backupNotes.trim() || undefined }) },
+          );
+          setBackupProgress('Computing SHA-256 integrity checksum...', 85);
+          if (!res.ok) throw new Error(res.error);
+          return res.data;
+        },
+        {
+          label: `Running PostgreSQL backup for ${selectedSlug}...`,
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Backup completed for ${selectedSlug}`,
+        },
+      );
+      setBackupNotes('');
+      setNotice(`Backup created for ${data.db_name} (${formatBytes(data.file_size_bytes)}).`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backup failed.');
+    } finally {
+      setBusy(false);
     }
-    setBackupNotes('');
-    setNotice(`Backup created for ${res.data.db_name} (${formatBytes(res.data.file_size_bytes)}).`);
-    await load();
   }
 
   return (
@@ -1236,22 +1280,36 @@ export function SecurityAndAccountPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOwner]);
 
+  const { runWithFeedback: runSecFeedback } = useProcessingFeedback();
+
   async function handleChangePassword(e: FormEvent) {
     e.preventDefault();
     setNotice(null);
     setError(null);
-    const res = await saFetch<{ user: SuperAdminUser; session_version: number }>(
-      '/api/platform/auth/change-password',
-      { method: 'POST', body: JSON.stringify({ current_password: curPw, new_password: newPw }) },
-    );
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    try {
+      const data = await runSecFeedback(
+        async () => {
+          const res = await saFetch<{ user: SuperAdminUser; session_version: number }>(
+            '/api/platform/auth/change-password',
+            { method: 'POST', body: JSON.stringify({ current_password: curPw, new_password: newPw }) },
+          );
+          if (!res.ok) throw new Error(res.error);
+          return res.data;
+        },
+        {
+          label: 'Rotating password & refreshing secure session...',
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: 'Password updated successfully',
+        },
+      );
+      setCurPw('');
+      setNewPw('');
+      onUserUpdated(data.user);
+      setNotice(`Password rotated and session cookie refreshed (session v${data.session_version}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rotate password.');
     }
-    setCurPw('');
-    setNewPw('');
-    onUserUpdated(res.data.user);
-    setNotice(`Password rotated and session cookie refreshed (session v${res.data.session_version}).`);
   }
 
   async function handleLogoutAll() {
@@ -1282,18 +1340,29 @@ export function SecurityAndAccountPanel({
     e.preventDefault();
     setNotice(null);
     setError(null);
-    const res = await saFetch<{ totp_enabled: boolean }>('/api/platform/auth/totp/verify', {
-      method: 'POST',
-      body: JSON.stringify({ code: totpCode.trim() }),
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    try {
+      await runSecFeedback(
+        async () => {
+          const res = await saFetch<{ totp_enabled: boolean }>('/api/platform/auth/totp/verify', {
+            method: 'POST',
+            body: JSON.stringify({ code: totpCode.trim() }),
+          });
+          if (!res.ok) throw new Error(res.error);
+        },
+        {
+          label: 'Verifying 2FA TOTP authenticator code...',
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: 'TOTP Two-Factor Authentication enabled',
+        },
+      );
+      setTotpSetup(null);
+      setTotpCode('');
+      onUserUpdated({ ...user, totp_enabled: true });
+      setNotice('TOTP Two-Factor Authentication is now enabled on your account.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid TOTP code.');
     }
-    setTotpSetup(null);
-    setTotpCode('');
-    onUserUpdated({ ...user, totp_enabled: true });
-    setNotice('TOTP Two-Factor Authentication is now enabled on your account.');
   }
 
   async function handleDisableTotp(e: FormEvent) {

@@ -1,5 +1,5 @@
 import { ButtonHTMLAttributes, ReactNode } from 'react';
-import { Loader2 } from 'lucide-react';
+import { TwelveSegmentSpinner } from './ui/BrandedProcessingOverlay';
 
 interface ActionButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   loading?: boolean;
@@ -9,7 +9,7 @@ interface ActionButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 /**
  * Reusable double-click-safe mutation button that automatically disables itself,
- * sets `aria-busy`, and shows a clean spinner while an async mutation is in flight.
+ * sets `aria-busy`, and renders a crisp 12-segment cycle indicator while in flight.
  */
 export function ActionButton({
   loading = false,
@@ -29,7 +29,7 @@ export function ActionButton({
       className={`inline-flex items-center justify-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed ${className}`}
       {...rest}
     >
-      {loading && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />}
+      {loading && <TwelveSegmentSpinner size={14} color="currentColor" />}
       <span>{loading && loadingLabel ? loadingLabel : children}</span>
     </button>
   );

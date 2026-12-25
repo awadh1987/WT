@@ -26,6 +26,8 @@ import {
 } from 'lucide-react';
 import { applyWhiteLabelTheme } from '../services/tenantTheme';
 import { SESSION_EXPIRED_EVENT, useAsyncLock } from '../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { BrandedSuspenseFallback } from './ui/BrandedProcessingOverlay';
 import { ActionButton } from './ActionButton';
 import {
   AnnouncementsPanel,
@@ -68,6 +70,7 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
   const L = SA_LABELS[saLocale];
 
   const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback, setBrandContext } = useProcessingFeedback();
   const [checking, setChecking] = useState(true);
   const [user, setUser] = useState<SuperAdminUser | null>(null);
   const [email, setEmail] = useState('');
@@ -124,7 +127,13 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
       isPlatformRoot: true,
       customTitle: 'WTS ERP — Platform Super Admin',
     });
-  }, []);
+    setBrandContext({
+      brandName: 'WTS ERP',
+      logoUrl: '/assets/wts_logo.png',
+      primaryColor: '#1B54B2',
+      accentColor: '#14B8A6',
+    });
+  }, [setBrandContext]);
 
   async function loadControlPlaneData(opts?: { page?: number }) {
     setLoadingData(true);
@@ -135,19 +144,31 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     if (tenantStatusFilter !== 'all') qs.set('status', tenantStatusFilter);
     if (tenantPlanFilter !== 'all') qs.set('plan', tenantPlanFilter);
 
-    const [ovRes, tRes, rRes, pRes] = await Promise.all([
-      saFetch<PlatformOverview>('/api/platform/overview'),
-      saFetch<{ tenants: PlatformTenantSummary[]; total: number }>(`/api/platform/tenants?${qs.toString()}`),
-      saFetch<{ requests: OnboardingRequestRow[] }>('/api/platform/onboarding/requests'),
-      saFetch<{ plans: PlatformBillingPlan[] }>('/api/platform/plans'),
-    ]);
-    if (ovRes.ok) setOverview(ovRes.data);
-    if (tRes.ok) {
-      setTenants(tRes.data.tenants);
-      setTenantsTotal(tRes.data.total);
-    }
-    if (rRes.ok) setRequests(rRes.data.requests);
-    if (pRes.ok) setPlans(pRes.data.plans);
+    await runWithFeedback(
+      async () => {
+        const [ovRes, tRes, rRes, pRes] = await Promise.all([
+          saFetch<PlatformOverview>('/api/platform/overview'),
+          saFetch<{ tenants: PlatformTenantSummary[]; total: number }>(`/api/platform/tenants?${qs.toString()}`),
+          saFetch<{ requests: OnboardingRequestRow[] }>('/api/platform/onboarding/requests'),
+          saFetch<{ plans: PlatformBillingPlan[] }>('/api/platform/plans'),
+        ]);
+        if (ovRes.ok) setOverview(ovRes.data);
+        if (tRes.ok) {
+          setTenants(tRes.data.tenants);
+          setTenantsTotal(tRes.data.total);
+        }
+        if (rRes.ok) setRequests(rRes.data.requests);
+        if (pRes.ok) setPlans(pRes.data.plans);
+      },
+      {
+        label: saLocale === 'ar' ? 'جاري تحديث بيانات لوحة التحكم...' : 'Refreshing control plane telemetry...',
+        mode: 'subtle',
+        delayShowMs: 120,
+        allowEscape: true,
+      },
+    ).catch(() => {
+      // handled cleanly by state
+    });
     setLoadingData(false);
   }
 
@@ -203,35 +224,57 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     }
     await runLocked('sa-login', async ({ idempotencyKey }) => {
       setSubmitting(true);
-      const res = await saFetch<{ user: SuperAdminUser }>('/api/platform/auth/login', {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          password,
-          totp_code: totpCode.trim() || undefined,
-        }),
-      });
-      setSubmitting(false);
-      if (!res.ok || !res.data?.user) {
-        setAuthError(res.ok ? 'Invalid super_admin credentials.' : res.error);
-        return;
+      try {
+        const res = await runWithFeedback(
+          () =>
+            saFetch<{ user: SuperAdminUser }>('/api/platform/auth/login', {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({
+                email: email.trim().toLowerCase(),
+                password,
+                totp_code: totpCode.trim() || undefined,
+              }),
+            }),
+          {
+            label: totpCode.trim()
+              ? saLocale === 'ar' ? 'جاري التحقق من رمز المصادقة الثنائية...' : 'Verifying 2FA authentication code...'
+              : saLocale === 'ar' ? 'جاري تسجيل الدخول إلى لوحة التحكم...' : 'Signing into platform control plane...',
+            mode: 'blocking',
+            delayShowMs: 0,
+          },
+        );
+        if (!res.ok || !res.data?.user) {
+          setAuthError(res.ok ? 'Invalid super_admin credentials.' : res.error);
+          return;
+        }
+        setPassword('');
+        setTotpCode('');
+        setUser(res.data.user);
+        void loadControlPlaneData();
+      } finally {
+        setSubmitting(false);
       }
-      setPassword('');
-      setTotpCode('');
-      setUser(res.data.user);
-      void loadControlPlaneData();
     });
   }
 
   async function handleLogout() {
     await runLocked('sa-logout', async () => {
-      await saFetch('/api/platform/auth/logout', { method: 'POST' });
-      setUser(null);
-      setOverview(null);
-      setTenants([]);
-      setRequests([]);
-      setPlans([]);
+      await runWithFeedback(
+        async () => {
+          await saFetch('/api/platform/auth/logout', { method: 'POST' });
+          setUser(null);
+          setOverview(null);
+          setTenants([]);
+          setRequests([]);
+          setPlans([]);
+        },
+        {
+          label: saLocale === 'ar' ? 'جاري تأمين الجلسة وتسجيل الخروج...' : 'Securing session & signing out...',
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
+      );
     });
   }
 
@@ -239,22 +282,35 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
     await runLocked(`onboarding:${requestId}`, async ({ idempotencyKey }) => {
       setActionNotice(null);
       setActionError(null);
-      const res = await saFetch(`/api/platform/onboarding/requests/${encodeURIComponent(requestId)}/review`, {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({
-          decision,
-          reason: onboardingNote.trim() || undefined,
-          dry_run: onboardingDryRun,
-        }),
-      });
-      if (!res.ok) {
-        setActionError(res.error);
-        return;
+      try {
+        await runWithFeedback(
+          async () => {
+            const res = await saFetch(`/api/platform/onboarding/requests/${encodeURIComponent(requestId)}/review`, {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({
+                decision,
+                reason: onboardingNote.trim() || undefined,
+                dry_run: onboardingDryRun,
+              }),
+            });
+            if (!res.ok) throw new Error(res.error);
+          },
+          {
+            label: decision === 'approve'
+              ? 'Provisioning & approving vendor onboarding...'
+              : 'Recording onboarding rejection...',
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Onboarding request updated (${decision})`,
+          },
+        );
+        setOnboardingNote('');
+        setActionNotice(`Onboarding request ${requestId} updated (${decision}).`);
+        await loadControlPlaneData();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Unable to review onboarding request.');
       }
-      setOnboardingNote('');
-      setActionNotice(`Onboarding request ${requestId} updated (${decision}).`);
-      await loadControlPlaneData();
     });
   }
 
@@ -272,11 +328,15 @@ export function SuperAdminConsole({ rootDomain }: { rootDomain: string }) {
 
   if (checking) {
     return (
-      <div dir={saDir} className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-6">
-        <div className="rounded-lg border border-slate-800 bg-[#0F172A] px-6 py-5 text-sm text-slate-300">
-          Verifying super_admin session...
-        </div>
-      </div>
+      <BrandedSuspenseFallback
+        brand={{
+          brandName: 'WTS ERP',
+          logoUrl: '/assets/wts_logo.png',
+          primaryColor: '#1B54B2',
+          accentColor: '#14B8A6',
+        }}
+        label={saLocale === 'ar' ? 'جاري التحقق من جلسة المشرف العام...' : 'Verifying super_admin session...'}
+      />
     );
   }
 

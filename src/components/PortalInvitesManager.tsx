@@ -4,6 +4,7 @@ import { InvitePortalRole, PortalInviteLink, TenantWorkspaceData } from '../type
 import { buildPortalSubdomain, listVisibleInvites } from '../utils/portalInvites';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 
 const INVITE_ROLE_META: Record<
   InvitePortalRole,
@@ -79,6 +80,7 @@ export function PortalInvitesManager({
 }: PortalInvitesManagerProps) {
   const { t } = useI18n();
   const { runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
   const isClientActor = actorRole === 'client_portal';
   const defaultRole: InvitePortalRole = isClientActor ? 'beneficiary_portal' : 'client_portal';
 
@@ -157,22 +159,30 @@ export function PortalInvitesManager({
       }
 
       const effectiveRole: InvitePortalRole = isClientActor ? 'beneficiary_portal' : portalRole;
-      const res = await Promise.resolve(
-        onCreateInvite({
-          portalRole: effectiveRole,
-          label: label.trim() || `${INVITE_ROLE_META[effectiveRole].label} Invite`,
-          inviteEmail: inviteEmail.trim() || undefined,
-          clientId:
-            effectiveRole === 'client_portal' || effectiveRole === 'beneficiary_portal'
-              ? effectiveClientId
-              : undefined,
-          subcontractorId: effectiveRole === 'subcontractor_portal' ? subcontractorId : undefined,
-          sourceId: effectiveRole === 'water_source_portal' ? sourceId : undefined,
-          beneficiaryId: effectiveRole === 'beneficiary_portal' ? Number(beneficiaryId) : undefined,
-          ttlHours: Number(ttlHours) || 72,
-          singleUse,
-          maxUses: singleUse ? 1 : Number(maxUses) || 5,
-        }),
+      const res = await runWithFeedback(
+        () =>
+          Promise.resolve(
+            onCreateInvite({
+              portalRole: effectiveRole,
+              label: label.trim() || `${INVITE_ROLE_META[effectiveRole].label} Invite`,
+              inviteEmail: inviteEmail.trim() || undefined,
+              clientId:
+                effectiveRole === 'client_portal' || effectiveRole === 'beneficiary_portal'
+                  ? effectiveClientId
+                  : undefined,
+              subcontractorId: effectiveRole === 'subcontractor_portal' ? subcontractorId : undefined,
+              sourceId: effectiveRole === 'water_source_portal' ? sourceId : undefined,
+              beneficiaryId: effectiveRole === 'beneficiary_portal' ? Number(beneficiaryId) : undefined,
+              ttlHours: Number(ttlHours) || 72,
+              singleUse,
+              maxUses: singleUse ? 1 : Number(maxUses) || 5,
+            }),
+          ),
+        {
+          label: t('feedback.creatingInvite'),
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
       );
 
       if (!res.ok || !res.invite) {

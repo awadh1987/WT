@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAsyncLock, useUnsavedChangesGuard } from '../../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../../context/ProcessingFeedbackContext';
 import {
   DomainVerifyResult,
   PlatformBackupRow,
@@ -49,6 +50,7 @@ export function ProvisionTenantModal({
   onProvisioned: () => void;
 }) {
   const { runLocked } = useAsyncLock();
+  const { runWithFeedback, setProgress } = useProcessingFeedback();
   const [slug, setSlug] = useState('');
   const [orgName, setOrgName] = useState('');
   const [planCode, setPlanCode] = useState('pro');
@@ -79,38 +81,53 @@ export function ProvisionTenantModal({
     await runLocked('provision-tenant', async ({ idempotencyKey }) => {
       setError(null);
       setSubmitting(true);
-      const res = await saFetch<{
-        slug: string;
-        subdomain: string;
-        db_name: string;
-        admin_email: string;
-        dry_run: boolean;
-        initial_admin_password: string | null;
-      }>('/api/platform/tenants', {
-        method: 'POST',
-        idempotencyKey,
-        body: JSON.stringify({
-          slug: slug.trim().toLowerCase(),
-          org_name: orgName.trim(),
-          plan_code: planCode,
-          billing_cycle: billingCycle,
-          trial_days: Number(trialDays) || 0,
-          admin_email: adminEmail.trim() || undefined,
-          admin_full_name: adminName.trim() || 'Tenant Administrator',
-          brand_primary: brandPrimary,
-          brand_secondary: brandSecondary,
-          brand_accent: brandAccent,
-          dry_run: dryRun,
-        }),
-      });
-      setSubmitting(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      setResult(res.data);
-      if (!res.data.dry_run) {
-        onProvisioned();
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            setProgress(dryRun ? 'Validating slug, DNS & schema plan...' : `Creating isolated database tenant_${slug.trim().toLowerCase()}...`, 40);
+            const res = await saFetch<{
+              slug: string;
+              subdomain: string;
+              db_name: string;
+              admin_email: string;
+              dry_run: boolean;
+              initial_admin_password: string | null;
+            }>('/api/platform/tenants', {
+              method: 'POST',
+              idempotencyKey,
+              body: JSON.stringify({
+                slug: slug.trim().toLowerCase(),
+                org_name: orgName.trim(),
+                plan_code: planCode,
+                billing_cycle: billingCycle,
+                trial_days: Number(trialDays) || 0,
+                admin_email: adminEmail.trim() || undefined,
+                admin_full_name: adminName.trim() || 'Tenant Administrator',
+                brand_primary: brandPrimary,
+                brand_secondary: brandSecondary,
+                brand_accent: brandAccent,
+                dry_run: dryRun,
+              }),
+            });
+            setProgress('Finalizing tenant registry & cache...', 90);
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: dryRun ? 'Running tenant provisioning dry-run...' : `Provisioning isolated tenant ${slug.trim().toLowerCase()}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: dryRun ? 'Dry-run validation passed' : `Provisioned tenant ${slug.trim().toLowerCase()}`,
+          },
+        );
+        setResult(data);
+        if (!data.dry_run) {
+          onProvisioned();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Provisioning failed.');
+      } finally {
+        setSubmitting(false);
       }
     });
   }
@@ -382,6 +399,7 @@ export function TenantDetailDrawer({
   const canEditBilling = platformRole === 'owner' || platformRole === 'billing_ops';
   const isOwner = platformRole === 'owner';
   const { runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
 
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [detail, setDetail] = useState<PlatformTenantDetail | null>(null);
@@ -621,16 +639,29 @@ export function TenantDetailDrawer({
       setNotice(null);
       setError(null);
       setBusy(true);
-      const res = await saFetch<DomainVerifyResult>(
-        `/api/platform/tenants/${encodeURIComponent(slug)}/verify-domain`,
-        { method: 'POST' },
-      );
-      setBusy(false);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+      try {
+        const data = await runWithFeedback(
+          async () => {
+            const res = await saFetch<DomainVerifyResult>(
+              `/api/platform/tenants/${encodeURIComponent(slug)}/verify-domain`,
+              { method: 'POST' },
+            );
+            if (!res.ok) throw new Error(res.error);
+            return res.data;
+          },
+          {
+            label: `Verifying DNS, TLS & subdomain health for ${slug}...`,
+            mode: 'blocking',
+            delayShowMs: 0,
+            successMessage: `Verified domain health for ${slug}`,
+          },
+        );
+        setDomainCheck(data);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Domain verification failed.');
+      } finally {
+        setBusy(false);
       }
-      setDomainCheck(res.data);
     });
   }
 
