@@ -1,11 +1,10 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Check, CreditCard, Eye, FileText, ShieldAlert, X } from 'lucide-react';
+import { Check, CreditCard, Eye, FileText, Printer, ShieldAlert, X } from 'lucide-react';
 import {
   Client,
   ClientInvoice,
   Contract,
   InvoicePayment,
-  PaymentMethodCode,
   PortalRole,
   Subcontractor,
   SubcontractorInvoice,
@@ -19,8 +18,9 @@ import {
   getFacilitySubUnitRate,
   partitionDeliveriesByPodGate,
 } from '../utils/erpLogic';
+import { buildPrintableReceiptHtml, formatCurrencyAmount, getPaymentMethodDisplayLabel } from '../utils/fxAndWallets';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
-import { PaymentModal } from './PaymentModal';
+import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
 
 interface InvoicingModuleProps {
   mode: 'client' | 'subcontractor';
@@ -51,18 +51,13 @@ interface InvoicingModuleProps {
     waybillBundleRef?: string;
   }) => SubcontractorInvoice;
   onReviewSubInvoice: (invoiceId: string, decision: 'approved' | 'rejected') => void;
-  onRecordPayment: (params: {
-    invoiceType: 'client' | 'subcontractor';
-    invoiceId: string;
-    invoiceNo: string;
-    amountUsd: number;
-    paymentMethod: PaymentMethodCode;
-    paymentMethodOther?: string;
-    referenceNo: string;
-    receiptName?: string;
-    notes?: string;
-    autoConfirm: boolean;
-  }) => void;
+  onRecordPayment: (
+    params: PaymentSubmitPayload & {
+      invoiceType: 'client' | 'subcontractor';
+      invoiceId: string;
+      invoiceNo: string;
+    },
+  ) => void;
   onDecidePayment: (paymentId: string, decision: 'confirmed' | 'rejected') => void;
 }
 
@@ -956,25 +951,37 @@ export function InvoicingModule({
                 <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
                   <th className="py-2.5 px-4">Date</th>
                   <th className="py-2.5 px-4">Invoice / Cert</th>
-                  <th className="py-2.5 px-4">Method</th>
+                  <th className="py-2.5 px-4">Method &amp; Wallet</th>
                   <th className="py-2.5 px-4">Reference</th>
-                  <th className="py-2.5 px-4 text-right">Amount (USD)</th>
+                  <th className="py-2.5 px-4 text-right">Amount (USD / FX)</th>
                   <th className="py-2.5 px-4">Status</th>
-                  {role === 'wac_admin' && <th className="py-2.5 px-4 text-right">Confirm</th>}
+                  <th className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {filteredPayments.map((pay: InvoicePayment) => (
                   <tr key={pay.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-4 font-mono text-slate-400">{pay.paidAt}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-200">{pay.invoiceNo}</td>
-                    <td className="py-2.5 px-4 text-slate-300">{formatPaymentMethodLabel(pay)}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-400">
-                      {pay.referenceNo}
+                    <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-400">{pay.paidAt}</td>
+                    <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-200">{pay.invoiceNo}</td>
+                    <td className="py-2.5 px-4 text-slate-300">
+                      <div>{formatPaymentMethodLabel(pay)}</div>
+                      {(pay.senderName || pay.exchangeOffice) && (
+                        <div className="text-[11px] text-slate-500">
+                          {[pay.senderName, pay.senderPhoneOrWalletId, pay.exchangeOffice].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-400">
+                      {pay.transferRef || pay.referenceNo}
                       {pay.receiptName ? ` · ${pay.receiptName}` : ''}
                     </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
-                      {formatUsd(pay.amountUsd)}
+                    <td dir="ltr" className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
+                      <div>{formatUsd(pay.amountUsd)}</div>
+                      {pay.currency && pay.currency !== 'USD' && pay.amountOriginal && (
+                        <div className="text-[10px] text-sky-300">
+                          {formatCurrencyAmount(pay.amountOriginal, pay.currency)} ({pay.fxRegime || 'SANAA'})
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-4 capitalize font-medium">
                       <span
@@ -989,28 +996,60 @@ export function InvoicingModule({
                         {pay.status}
                       </span>
                     </td>
-                    {role === 'wac_admin' && (
-                      <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
-                        {pay.status === 'pending' && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => onDecidePayment(pay.id, 'confirmed')}
-                              className="px-2.5 py-1 text-emerald-300 bg-emerald-950/60 border border-emerald-800/70 rounded"
-                            >
-                              Confirm
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDecidePayment(pay.id, 'rejected')}
-                              className="px-2.5 py-1 text-red-300 bg-red-950/50 border border-red-800/60 rounded"
-                            >
-                              Reject
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    )}
+                    <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                      {role === 'wac_admin' && pay.status === 'pending' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onDecidePayment(pay.id, 'confirmed')}
+                            className="px-2.5 py-1 text-emerald-300 bg-emerald-950/60 border border-emerald-800/70 rounded"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDecidePayment(pay.id, 'rejected')}
+                            className="px-2.5 py-1 text-red-300 bg-red-950/50 border border-red-800/60 rounded"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const html = buildPrintableReceiptHtml({
+                            orgName: workspace.branding.displayName,
+                            brandColor: workspace.branding.primaryColor,
+                            title: 'Invoice Payment Receipt',
+                            receiptRef: pay.receiptRef || `IRCP-${pay.id.slice(0, 8).toUpperCase()}`,
+                            status: pay.status,
+                            counterparty: pay.invoiceNo,
+                            paymentMethodLabel: getPaymentMethodDisplayLabel(pay.paymentMethod, 'en', pay.paymentMethodOther),
+                            currency: pay.currency || 'USD',
+                            amountOriginal: pay.amountOriginal ?? pay.amountUsd,
+                            amountUsdEquivalent: pay.amountUsdEquivalent ?? pay.amountUsd,
+                            fxRegime: pay.fxRegime || 'STANDARD',
+                            fxRateToUsd: pay.fxRateToUsd ?? 1,
+                            transferRef: pay.transferRef || pay.referenceNo,
+                            walletProvider: pay.walletProvider,
+                            senderName: pay.senderName,
+                            senderPhoneOrWalletId: pay.senderPhoneOrWalletId,
+                            exchangeOffice: pay.exchangeOffice,
+                            postedAt: pay.paidAt,
+                            notes: pay.notes,
+                          });
+                          const w = window.open('', '_blank', 'noopener,noreferrer');
+                          if (w) {
+                            w.document.write(html);
+                            w.document.close();
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded border border-slate-700 bg-slate-900 text-slate-200 hover:text-white"
+                      >
+                        <Printer className="w-3 h-3" /> Receipt
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1044,6 +1083,9 @@ export function InvoicingModule({
           }
           subtitle={`${paymentTarget.type === 'client' ? 'Invoice' : 'Certificate'} ${paymentTarget.invoiceNo} · Remaining ${formatUsd(paymentTarget.remainingUsd)}`}
           defaultAmountUsd={paymentTarget.remainingUsd}
+          tenantSlug={workspace.info.slug || 'default'}
+          draftKey={`invoice-payment:${paymentTarget.id}`}
+          existingTransferRefs={workspace.payments.map((p) => p.transferRef || p.referenceNo)}
           counterpartyLabel={paymentTarget.counterpartyLabel}
           counterpartyName={paymentTarget.counterpartyName}
           netPayableBreakdown={paymentTarget.netPayableBreakdown}
@@ -1065,7 +1107,7 @@ export function InvoicingModule({
               });
               setPaymentTarget(null);
               setActionSuccess(
-                `Recorded ${formatUsd(data.amountUsd)} payment on ${paymentTarget.invoiceNo}.`,
+                `Recorded ${formatCurrencyAmount(data.amountOriginal, data.currency)} (${formatUsd(data.amountUsd)} USD eq.) payment on ${paymentTarget.invoiceNo}.`,
               );
             } catch (err) {
               setActionError(err instanceof Error ? err.message : 'Unable to record payment.');

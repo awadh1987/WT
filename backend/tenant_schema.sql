@@ -155,6 +155,10 @@ CREATE TABLE IF NOT EXISTS health_facilities (
     km_pumpy NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (km_pumpy >= 0),
     road_type_other VARCHAR(120),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -224,6 +228,10 @@ CREATE TABLE IF NOT EXISTS client_invoices (
     contract_id UUID REFERENCES contracts(contract_id) ON DELETE RESTRICT,
     client_name VARCHAR(255) NOT NULL,
     currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_original NUMERIC(16,2),
+    amount_usd_equivalent NUMERIC(14,2),
     period_start DATE NOT NULL,
     period_end DATE NOT NULL,
     total_liters INT NOT NULL DEFAULT 0 CHECK (total_liters >= 0),
@@ -238,6 +246,10 @@ CREATE TABLE IF NOT EXISTS client_invoices (
         CHECK (status IN ('draft', 'issued', 'partially_paid', 'paid', 'overdue', 'void')),
     pdf_url VARCHAR(500),
     notes TEXT,
+    version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (period_end >= period_start)
 );
@@ -271,6 +283,11 @@ CREATE TABLE IF NOT EXISTS subcontractor_invoices (
     client_id UUID REFERENCES clients(client_id) ON DELETE RESTRICT,
     contract_id UUID REFERENCES contracts(contract_id) ON DELETE RESTRICT,
     billing_period VARCHAR(64),
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_original NUMERIC(16,2),
+    amount_usd_equivalent NUMERIC(14,2),
     period_start DATE NOT NULL,
     period_end DATE NOT NULL,
     total_liters INT NOT NULL DEFAULT 0 CHECK (total_liters >= 0),
@@ -288,6 +305,10 @@ CREATE TABLE IF NOT EXISTS subcontractor_invoices (
     waybill_bundle_url VARCHAR(500),
     pdf_url VARCHAR(500),
     notes TEXT,
+    version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (period_end >= period_start)
 );
@@ -321,11 +342,30 @@ CREATE TABLE IF NOT EXISTS invoice_payments (
     invoice_type VARCHAR(16) NOT NULL CHECK (invoice_type IN ('client', 'subcontractor')),
     invoice_id UUID NOT NULL,
     amount_usd NUMERIC(12,2) NOT NULL CHECK (amount_usd > 0),
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    amount_original NUMERIC(16,2),
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'
+        CHECK (fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_usd_equivalent NUMERIC(14,2),
     payment_method VARCHAR(32) NOT NULL
-        CHECK (payment_method IN ('bank_transfer', 'kuraimi', 'wire_usd', 'cash', 'cheque', 'other')),
+        CHECK (payment_method IN (
+            'USD_BANK_WIRE', 'BANK_TRANSFER', 'AL_KURAIMI_MKURAIMI', 'JAWALI',
+            'FLOOSAK', 'ONECASH', 'CASH_OFFICE', 'EXCHANGE_HOUSE',
+            'bank_transfer', 'kuraimi', 'wire_usd', 'cash', 'cheque', 'other'
+        )),
     payment_method_other VARCHAR(120),
+    wallet_provider VARCHAR(80),
+    sender_name VARCHAR(160),
+    sender_phone_or_wallet_id VARCHAR(120),
+    transfer_ref VARCHAR(150),
+    exchange_office VARCHAR(150),
     reference_no VARCHAR(150),
     receipt_url VARCHAR(500),
+    receipt_attachment_ref VARCHAR(500),
+    receipt_mime VARCHAR(80),
+    receipt_size_bytes BIGINT,
+    receipt_ref VARCHAR(120),
     paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     recorded_by UUID REFERENCES users(id),
     status VARCHAR(24) NOT NULL DEFAULT 'pending'
@@ -538,6 +578,10 @@ CREATE TABLE IF NOT EXISTS settlement_ledger (
     client_amount_usd NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (client_amount_usd >= 0),
     subcontractor_amount_usd NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (subcontractor_amount_usd >= 0),
     gross_margin_usd NUMERIC(12,2) NOT NULL DEFAULT 0,
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_usd_equivalent NUMERIC(14,2),
     client_invoice_green_light VARCHAR(24) NOT NULL DEFAULT 'locked'
         CHECK (client_invoice_green_light IN ('locked', 'green_lit', 'invoiced', 'paid')),
     subcontractor_payout_status VARCHAR(24) NOT NULL DEFAULT 'pending_proof'
@@ -609,6 +653,105 @@ CREATE INDEX IF NOT EXISTS idx_settlement_ledger_parties ON settlement_ledger(cl
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_time ON access_audit_logs(tenant_id, outcome, created_at);
 CREATE INDEX IF NOT EXISTS idx_portal_invites_tenant_role ON portal_invite_links(tenant_id, portal_role, status);
 CREATE INDEX IF NOT EXISTS idx_portal_invites_client ON portal_invite_links(tenant_id, client_id, portal_role);
+
+-- ============================================================================
+-- Unified Data Control Panel, Immutable Amendments, Period Locks & ERP Settings
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS tenant_erp_settings (
+    id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    default_currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    default_fx_regime VARCHAR(24) NOT NULL DEFAULT 'SANAA'
+        CHECK (default_fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    fx_override_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reconciliation_tolerance_pct NUMERIC(5,2) NOT NULL DEFAULT 2.00 CHECK (reconciliation_tolerance_pct >= 0),
+    reconciliation_tolerance_m3 NUMERIC(8,3) NOT NULL DEFAULT 0.500 CHECK (reconciliation_tolerance_m3 >= 0),
+    dual_approval_threshold_usd NUMERIC(14,2) NOT NULL DEFAULT 5000.00 CHECK (dual_approval_threshold_usd >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS operational_items (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    item_type VARCHAR(32) NOT NULL
+        CHECK (item_type IN (
+            'lta_item', 'facility', 'water_source', 'tank_capacity',
+            'dispatch_line_item', 'invoice_item'
+        )),
+    code VARCHAR(80) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    name_ar VARCHAR(255),
+    description TEXT,
+    unit VARCHAR(32) NOT NULL DEFAULT 'm3',
+    qty NUMERIC(14,3) NOT NULL DEFAULT 0 CHECK (qty >= 0),
+    unit_price NUMERIC(14,4) NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'
+        CHECK (fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_usd_equivalent NUMERIC(14,2) NOT NULL DEFAULT 0,
+    status VARCHAR(32) NOT NULL DEFAULT 'active'
+        CHECK (status IN ('draft', 'active', 'settled', 'invoiced', 'archived')),
+    accounting_period VARCHAR(7),
+    source_table VARCHAR(64),
+    source_record_id VARCHAR(120),
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    version INT NOT NULL DEFAULT 1 CHECK (version >= 1),
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
+    created_by VARCHAR(255),
+    updated_by VARCHAR(255),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS amendments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    entity_type VARCHAR(48) NOT NULL,
+    entity_id VARCHAR(120) NOT NULL,
+    version_before INT NOT NULL,
+    version_after INT NOT NULL,
+    reason TEXT NOT NULL,
+    before_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    after_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    diff_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD',
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    delta_usd_equivalent NUMERIC(14,2) NOT NULL DEFAULT 0,
+    requires_dual_approval BOOLEAN NOT NULL DEFAULT FALSE,
+    approval_status VARCHAR(32) NOT NULL DEFAULT 'applied'
+        CHECK (approval_status IN ('pending_second_approval', 'applied', 'rejected')),
+    supervisor_override_reason TEXT,
+    approved_by VARCHAR(255),
+    approved_at TIMESTAMPTZ,
+    actor_id VARCHAR(120),
+    actor_email VARCHAR(255) NOT NULL,
+    actor_role VARCHAR(48) NOT NULL,
+    request_id VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS accounting_period_locks (
+    period_yyyy_mm VARCHAR(7) PRIMARY KEY,
+    status VARCHAR(16) NOT NULL DEFAULT 'closed'
+        CHECK (status IN ('open', 'closed')),
+    closed_by VARCHAR(255),
+    closed_at TIMESTAMPTZ,
+    close_reason TEXT,
+    reopened_by VARCHAR(255),
+    reopened_at TIMESTAMPTZ,
+    reopen_reason TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_operational_items_type_status ON operational_items(item_type, status, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_operational_items_code ON operational_items(code);
+CREATE INDEX IF NOT EXISTS idx_amendments_entity ON amendments(entity_type, entity_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_amendments_approval ON amendments(approval_status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoice_payments_transfer_ref ON invoice_payments(transfer_ref);
+
+INSERT INTO tenant_erp_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 -- ============================================================================
 -- Reference Seed Data: 28 Locked Regional LTA Rate Rows (LRPS-9176019)

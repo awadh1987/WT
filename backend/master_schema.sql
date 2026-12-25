@@ -91,11 +91,29 @@ CREATE TABLE IF NOT EXISTS platform_payments (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     amount_usd NUMERIC(12,2) NOT NULL CHECK (amount_usd > 0),
+    currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    amount_original NUMERIC(16,2),
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'
+        CHECK (fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000 CHECK (fx_rate_to_usd > 0),
+    amount_usd_equivalent NUMERIC(14,2),
     payment_method VARCHAR(32) NOT NULL
-        CHECK (payment_method IN ('bank_transfer', 'kuraimi', 'wire_usd', 'cash', 'cheque', 'other')),
+        CHECK (payment_method IN (
+            'USD_BANK_WIRE', 'BANK_TRANSFER', 'AL_KURAIMI_MKURAIMI', 'JAWALI',
+            'FLOOSAK', 'ONECASH', 'CASH_OFFICE', 'EXCHANGE_HOUSE',
+            'bank_transfer', 'kuraimi', 'wire_usd', 'cash', 'cheque', 'other'
+        )),
     payment_method_other VARCHAR(120),
+    wallet_provider VARCHAR(80),
+    sender_name VARCHAR(160),
+    sender_phone_or_wallet_id VARCHAR(120),
+    transfer_ref VARCHAR(150),
+    exchange_office VARCHAR(150),
     payment_ref VARCHAR(150),
     receipt_url VARCHAR(500),
+    receipt_attachment_ref VARCHAR(500),
+    receipt_mime VARCHAR(80),
+    receipt_size_bytes BIGINT,
     receipt_ref VARCHAR(120),
     billing_cycle VARCHAR(24),
     rejection_reason TEXT,
@@ -106,6 +124,22 @@ CREATE TABLE IF NOT EXISTS platform_payments (
     notes TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (payment_method <> 'other' OR (payment_method_other IS NOT NULL AND length(trim(payment_method_other)) > 0))
+);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    base_currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+    quote_currency VARCHAR(8) NOT NULL
+        CHECK (quote_currency IN ('USD', 'YER', 'SAR', 'EUR', 'AED', 'GBP')),
+    fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'
+        CHECK (fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    rate_to_usd NUMERIC(14,4) NOT NULL CHECK (rate_to_usd > 0),
+    effective_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    source VARCHAR(120) NOT NULL DEFAULT 'platform_manual',
+    notes TEXT,
+    created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS vendor_onboarding_requests (
@@ -222,6 +256,8 @@ CREATE INDEX IF NOT EXISTS idx_platform_audit_logs_created ON platform_audit_log
 CREATE INDEX IF NOT EXISTS idx_platform_audit_logs_tenant ON platform_audit_logs(target_tenant, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_platform_backups_tenant ON platform_backups(tenant_slug, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_platform_announcements_active ON platform_announcements(is_active, target_scope);
+CREATE INDEX IF NOT EXISTS idx_fx_rates_active_lookup ON fx_rates(quote_currency, fx_regime, is_active, effective_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_payments_transfer_ref ON platform_payments(transfer_ref);
 
 -- Seed platform billing tiers
 INSERT INTO billing_plans (code, name, monthly_price_usd, annual_price_usd, max_facilities, max_subcontractors, max_users, max_storage_mb, features_json) VALUES
@@ -318,3 +354,14 @@ WHERE t.slug = 'wac'
   AND NOT EXISTS (
       SELECT 1 FROM platform_subscriptions ps WHERE ps.tenant_id = t.id
   );
+
+-- Seed baseline FX rates (units of quote_currency per 1 USD) for dual-rate Yemen reality
+INSERT INTO fx_rates (
+    id, base_currency, quote_currency, fx_regime, rate_to_usd, source, notes, created_by, is_active
+) VALUES
+    ('33333333-3333-4333-8333-333333333301', 'USD', 'USD', 'STANDARD', 1.0000, 'system_anchor', 'USD base reporting currency', 'system', TRUE),
+    ('33333333-3333-4333-8333-333333333302', 'USD', 'YER', 'SANAA',    535.0000, 'cby_sanaa_reference', 'Yemeni Rial — Sanaa monetary regime reference', 'system', TRUE),
+    ('33333333-3333-4333-8333-333333333303', 'USD', 'YER', 'ADEN',     2050.0000, 'cby_aden_reference', 'Yemeni Rial — Aden monetary regime reference', 'system', TRUE),
+    ('33333333-3333-4333-8333-333333333304', 'USD', 'YER', 'STANDARD', 535.0000, 'default_yer_reference', 'Yemeni Rial — default reference', 'system', TRUE),
+    ('33333333-3333-4333-8333-333333333305', 'USD', 'SAR', 'STANDARD', 3.7500, 'sama_peg', 'Saudi Riyal peg', 'system', TRUE)
+ON CONFLICT (id) DO NOTHING;

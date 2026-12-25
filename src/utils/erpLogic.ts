@@ -21,12 +21,20 @@ export const BUDGET_WARNING_PCT = 85;
 export const BUDGET_HARD_CAP_PCT = 100;
 
 export const PAYMENT_METHODS: PaymentMethodOption[] = [
-  { code: 'bank_transfer', label: 'Bank Transfer' },
-  { code: 'kuraimi', label: 'Al-Kuraimi Islamic Microfinance Bank' },
-  { code: 'wire_usd', label: 'International Wire (USD)' },
-  { code: 'cheque', label: 'Cheque' },
-  { code: 'cash', label: 'Cash' },
-  { code: 'other', label: 'Other (Specify)' },
+  { code: 'AL_KURAIMI_MKURAIMI', label: 'Al-Kuraimi / mKuraimi', labelAr: 'بنك الكريمي / إم كريمي', category: 'wallet', requiresWalletFields: true, walletProviderDefault: 'Al-Kuraimi / mKuraimi' },
+  { code: 'JAWALI', label: 'Jawali Wallet', labelAr: 'محفظة جوالي', category: 'wallet', requiresWalletFields: true, walletProviderDefault: 'Jawali' },
+  { code: 'FLOOSAK', label: 'Floosak Wallet', labelAr: 'محفظة فلوسك', category: 'wallet', requiresWalletFields: true, walletProviderDefault: 'Floosak' },
+  { code: 'ONECASH', label: 'ONE Cash Wallet', labelAr: 'محفظة ون كاش', category: 'wallet', requiresWalletFields: true, walletProviderDefault: 'ONE Cash' },
+  { code: 'EXCHANGE_HOUSE', label: 'Exchange House (Al-Amqi / Al-Najm)', labelAr: 'حوالة صرافة (العمقي / النجم)', category: 'exchange', requiresExchangeOffice: true },
+  { code: 'BANK_TRANSFER', label: 'Local Bank Transfer', labelAr: 'تحويل بنكي محلي', category: 'bank' },
+  { code: 'USD_BANK_WIRE', label: 'USD International Wire (SWIFT)', labelAr: 'تحويل بنكي دولي بالدولار (سويفت)', category: 'bank' },
+  { code: 'CASH_OFFICE', label: 'Cash Office Voucher', labelAr: 'دفع نقدي عبر المكتب / الخزينة', category: 'cash' },
+  { code: 'bank_transfer', label: 'Bank Transfer', labelAr: 'تحويل بنكي', category: 'bank' },
+  { code: 'kuraimi', label: 'Al-Kuraimi Islamic Microfinance Bank', labelAr: 'بنك الكريمي للتمويل الأصغر الإسلامي', category: 'wallet' },
+  { code: 'wire_usd', label: 'International Wire (USD)', labelAr: 'تحويل دولي بالدولار', category: 'bank' },
+  { code: 'cheque', label: 'Cheque', labelAr: 'شيك بنكي', category: 'bank' },
+  { code: 'cash', label: 'Cash', labelAr: 'نقدي', category: 'cash' },
+  { code: 'other', label: 'Other (Specify)', labelAr: 'طريقة أخرى (حدد)', category: 'other' },
 ];
 
 export const HUB_OPTIONS = [

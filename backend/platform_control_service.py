@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+import data_control_service as dc_svc
 from db_adapter import DBAdapter, ServiceError, validate_db_name, validate_safe_url
 from idempotency import get_current_request_id
 from manage_super_admin import generate_strong_password, validate_strong_password
@@ -66,7 +67,7 @@ BACKUP_DIR = Path(os.getenv("WTS_BACKUP_DIR", "/var/backups/wts"))
 SSL_CERT_PATH = Path(
     os.getenv("WTS_SSL_CERT_PATH", "/etc/letsencrypt/live/wts-ye.online/fullchain.pem")
 )
-SCHEMA_MIGRATION_VERSION = "2026.12.v3.2"
+SCHEMA_MIGRATION_VERSION = "2026.12.v3.4"
 
 _SENSITIVE_AUDIT_KEYS = frozenset(
     {
@@ -293,10 +294,53 @@ def ensure_master_schema_upgrades(master_db: DBAdapter) -> None:
         "ALTER TABLE tenants ADD CONSTRAINT tenants_subscription_status_check CHECK (subscription_status IN ('trial', 'active', 'past_due', 'suspended', 'archived'))",
         "ALTER TABLE platform_subscriptions DROP CONSTRAINT IF EXISTS platform_subscriptions_status_check",
         "ALTER TABLE platform_subscriptions ADD CONSTRAINT platform_subscriptions_status_check CHECK (status IN ('trial', 'active', 'past_due', 'suspended', 'archived'))",
-        # platform_payments receipt_ref, billing_cycle, rejection_reason
+        # platform_payments receipt_ref, billing_cycle, rejection_reason + Yemeni local wallets & FX snapshot
         "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS receipt_ref VARCHAR(120)",
         "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(24)",
         "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS rejection_reason TEXT",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS currency VARCHAR(8) NOT NULL DEFAULT 'USD'",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS amount_original NUMERIC(16,2)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS fx_rate_to_usd NUMERIC(14,4) NOT NULL DEFAULT 1.0000",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS amount_usd_equivalent NUMERIC(14,2)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS wallet_provider VARCHAR(80)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS sender_name VARCHAR(160)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS sender_phone_or_wallet_id VARCHAR(120)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS transfer_ref VARCHAR(150)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS exchange_office VARCHAR(150)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS receipt_attachment_ref VARCHAR(500)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS receipt_mime VARCHAR(80)",
+        "ALTER TABLE platform_payments ADD COLUMN IF NOT EXISTS receipt_size_bytes BIGINT",
+        "ALTER TABLE platform_payments DROP CONSTRAINT IF EXISTS platform_payments_payment_method_check",
+        "ALTER TABLE platform_payments ADD CONSTRAINT platform_payments_payment_method_check CHECK (payment_method IN ('USD_BANK_WIRE', 'BANK_TRANSFER', 'AL_KURAIMI_MKURAIMI', 'JAWALI', 'FLOOSAK', 'ONECASH', 'CASH_OFFICE', 'EXCHANGE_HOUSE', 'bank_transfer', 'kuraimi', 'wire_usd', 'cash', 'cheque', 'other'))",
+        "CREATE INDEX IF NOT EXISTS idx_platform_payments_transfer_ref ON platform_payments(transfer_ref)",
+        """
+        CREATE TABLE IF NOT EXISTS fx_rates (
+            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            base_currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+            quote_currency VARCHAR(8) NOT NULL
+                CHECK (quote_currency IN ('USD', 'YER', 'SAR', 'EUR', 'AED', 'GBP')),
+            fx_regime VARCHAR(24) NOT NULL DEFAULT 'STANDARD'
+                CHECK (fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+            rate_to_usd NUMERIC(14,4) NOT NULL CHECK (rate_to_usd > 0),
+            effective_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            source VARCHAR(120) NOT NULL DEFAULT 'platform_manual',
+            notes TEXT,
+            created_by VARCHAR(255) NOT NULL DEFAULT 'system',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_fx_rates_active_lookup ON fx_rates(quote_currency, fx_regime, is_active, effective_at DESC)",
+        """
+        INSERT INTO fx_rates (id, base_currency, quote_currency, fx_regime, rate_to_usd, source, notes, created_by, is_active) VALUES
+            ('33333333-3333-4333-8333-333333333301', 'USD', 'USD', 'STANDARD', 1.0000, 'system_anchor', 'USD base reporting currency', 'system', TRUE),
+            ('33333333-3333-4333-8333-333333333302', 'USD', 'YER', 'SANAA', 535.0000, 'cby_sanaa_reference', 'Yemeni Rial — Sanaa monetary regime reference', 'system', TRUE),
+            ('33333333-3333-4333-8333-333333333303', 'USD', 'YER', 'ADEN', 2050.0000, 'cby_aden_reference', 'Yemeni Rial — Aden monetary regime reference', 'system', TRUE),
+            ('33333333-3333-4333-8333-333333333304', 'USD', 'YER', 'STANDARD', 535.0000, 'default_yer_reference', 'Yemeni Rial — default reference', 'system', TRUE),
+            ('33333333-3333-4333-8333-333333333305', 'USD', 'SAR', 'STANDARD', 3.7500, 'sama_peg', 'Saudi Riyal peg', 'system', TRUE)
+        ON CONFLICT (id) DO NOTHING
+        """,
         # New tables
         """
         CREATE TABLE IF NOT EXISTS platform_audit_logs (
@@ -979,6 +1023,7 @@ def get_platform_readiness(master_db: DBAdapter) -> dict[str, Any]:
         "platform_backups",
         "platform_announcements",
         "platform_idempotency_keys",
+        "fx_rates",
     )
     missing: list[str] = []
     try:
@@ -2051,10 +2096,21 @@ def list_platform_payments(
                 "tenant_org_name": str(r["tenant_org_name"]),
                 "plan_tier": str(r.get("plan_tier") or ""),
                 "amount_usd": float(r["amount_usd"]),
+                "currency": str(r.get("currency") or "USD"),
+                "amount_original": float(r["amount_original"]) if r.get("amount_original") is not None else float(r["amount_usd"]),
+                "fx_regime": str(r.get("fx_regime") or "STANDARD"),
+                "fx_rate_to_usd": float(r["fx_rate_to_usd"]) if r.get("fx_rate_to_usd") is not None else 1.0,
+                "amount_usd_equivalent": float(r["amount_usd_equivalent"]) if r.get("amount_usd_equivalent") is not None else float(r["amount_usd"]),
                 "payment_method": str(r["payment_method"]),
                 "payment_method_other": r.get("payment_method_other"),
-                "payment_ref": r.get("payment_ref"),
+                "wallet_provider": r.get("wallet_provider"),
+                "sender_name": r.get("sender_name"),
+                "sender_phone_or_wallet_id": r.get("sender_phone_or_wallet_id"),
+                "transfer_ref": r.get("transfer_ref") or r.get("payment_ref"),
+                "exchange_office": r.get("exchange_office"),
+                "payment_ref": r.get("payment_ref") or r.get("transfer_ref"),
                 "receipt_url": r.get("receipt_url"),
+                "receipt_attachment_ref": r.get("receipt_attachment_ref"),
                 "receipt_ref": r.get("receipt_ref"),
                 "billing_cycle": r.get("billing_cycle"),
                 "status": str(r["status"]),
@@ -2956,3 +3012,123 @@ def export_platform_audit_logs_csv(
         for a in data["logs"]
     ]
     return render_safe_csv(headers, rows)
+
+
+# ---------------------------------------------------------------------------
+# 15. Cross-Tenant Catalog Inspector, Period Reopen & Branded Receipts
+# ---------------------------------------------------------------------------
+
+
+def inspect_tenant_catalog_readonly(
+    master_db: DBAdapter,
+    tenant_manager: Any,
+    *,
+    actor: Mapping[str, Any],
+    slug: str,
+    item_type: Optional[str] = None,
+    include_deleted: bool = False,
+    ip_address: Optional[str] = None,
+) -> dict[str, Any]:
+    """Audited read-only inspection of a tenant's operational items, amendments, and accounting periods."""
+    tenant, tdb, should_close = _open_tenant_for_support(master_db, tenant_manager, slug)
+    try:
+        catalog = dc_svc.list_operational_items(
+            tdb,
+            item_type=item_type,
+            include_deleted=include_deleted,
+            page=1,
+            page_size=200,
+        )
+        periods = dc_svc.list_accounting_periods(tdb)
+        settings = dc_svc.get_tenant_erp_settings(tdb)
+        recent_amendments = [
+            dc_svc._serialize_amendment(a)
+            for a in tdb.fetch_all("SELECT * FROM amendments ORDER BY created_at DESC LIMIT 50")
+        ]
+    finally:
+        if should_close:
+            tdb.close()
+
+    write_platform_audit_log(
+        master_db,
+        actor=actor,
+        action="tenant.catalog_inspected",
+        target_tenant=slug,
+        after_state={"item_count": catalog["total"], "period_count": len(periods)},
+        reason="Super Admin read-only catalog inspection",
+        ip_address=ip_address,
+    )
+    master_db.commit()
+    return {
+        "tenant_slug": str(tenant["slug"]),
+        "org_name": str(tenant["org_name"]),
+        "items": catalog["items"],
+        "total": catalog["total"],
+        "recent_amendments": recent_amendments,
+        "accounting_periods": periods,
+        "erp_settings": settings,
+    }
+
+
+def reopen_tenant_accounting_period(
+    master_db: DBAdapter,
+    tenant_manager: Any,
+    *,
+    actor: Mapping[str, Any],
+    slug: str,
+    period_yyyy_mm: str,
+    reason: str,
+    ip_address: Optional[str] = None,
+) -> dict[str, Any]:
+    """Super Admin-only audited reopen of a tenant's closed accounting period."""
+    tenant, tdb, should_close = _open_tenant_for_support(master_db, tenant_manager, slug)
+    try:
+        reopened = dc_svc.reopen_accounting_period(
+            tdb,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            period_yyyy_mm=period_yyyy_mm,
+            reason=reason,
+        )
+    finally:
+        if should_close:
+            tdb.close()
+
+    write_platform_audit_log(
+        master_db,
+        actor=actor,
+        action="tenant.accounting_period_reopened",
+        target_tenant=slug,
+        before_state={"period_yyyy_mm": period_yyyy_mm, "status": "closed"},
+        after_state={"period_yyyy_mm": period_yyyy_mm, "status": "open"},
+        reason=reason,
+        ip_address=ip_address,
+    )
+    master_db.commit()
+    return {
+        "tenant_slug": str(tenant["slug"]),
+        "period": reopened,
+    }
+
+
+def get_platform_payment_receipt_html(master_db: DBAdapter, payment_id: str) -> str:
+    pay = master_db.fetch_one(
+        """
+        SELECT p.*, t.slug AS tenant_slug, t.org_name AS tenant_org_name
+        FROM platform_payments p
+        JOIN tenants t ON t.id = p.tenant_id
+        WHERE p.id = :pid
+        """,
+        {"pid": payment_id},
+    )
+    if not pay:
+        raise ServiceError(404, "Platform payment record not found.")
+    receipt_ref = str(pay.get("receipt_ref") or f"RCP-PENDING-{str(pay['id'])[:8].upper()}")
+    return dc_svc.render_payment_receipt_html(
+        org_name="WTS ERP Platform Billing",
+        brand_primary="#1B54B2",
+        receipt_title="SaaS Subscription Payment Receipt",
+        receipt_ref=receipt_ref,
+        payment=pay,
+        counterparty=f"{pay['tenant_org_name']} ({pay['tenant_slug']})",
+    )

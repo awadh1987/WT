@@ -1,12 +1,14 @@
 import { FormEvent, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Coins,
   Database,
   Download,
   KeyRound,
   LogOut,
   Megaphone,
   Plus,
+  Printer,
   Shield,
   ShieldCheck,
   Trash2,
@@ -16,12 +18,14 @@ import {
 import { CONTROL_PLANE_TABLES, DATA_PLANE_TABLES } from '../../data/phase1Schema';
 import { useAsyncLock } from '../../hooks/useAsyncLock';
 import { SchemaExplorer } from '../SchemaExplorer';
+import { formatCurrencyAmount } from '../../utils/fxAndWallets';
 import {
   PlatformAnnouncementRow,
   PlatformAuditLog,
   PlatformBackupRow,
   PlatformBillingPlan,
   PlatformDbStatus,
+  PlatformFxRateRow,
   PlatformOperatorRow,
   PlatformPaymentRow,
   PlatformRole,
@@ -49,8 +53,14 @@ export function BillingAndPlansPanel({
 }) {
   const canEdit = platformRole === 'owner' || platformRole === 'billing_ops';
   const { runLocked } = useAsyncLock();
-  const [subTab, setSubTab] = useState<'payments' | 'plans'>('payments');
+  const [subTab, setSubTab] = useState<'payments' | 'plans' | 'fx'>('payments');
   const [payments, setPayments] = useState<PlatformPaymentRow[]>([]);
+  const [fxRates, setFxRates] = useState<PlatformFxRateRow[]>([]);
+  const [fxQuote, setFxQuote] = useState<'YER' | 'SAR' | 'USD'>('YER');
+  const [fxRegime, setFxRegime] = useState<'SANAA' | 'ADEN' | 'STANDARD'>('SANAA');
+  const [fxRateInput, setFxRateInput] = useState('535.0000');
+  const [fxSource, setFxSource] = useState('cby_market_update');
+  const [fxNotes, setFxNotes] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [methodFilter, setMethodFilter] = useState('all');
   const [tenantFilter, setTenantFilter] = useState('');
@@ -71,10 +81,44 @@ export function BillingAndPlansPanel({
     if (res.ok) setPayments(res.data.payments);
   }
 
+  async function loadFxRates() {
+    const res = await saFetch<{ rates: PlatformFxRateRow[] }>('/api/platform/fx-rates');
+    if (res.ok) setFxRates(res.data.rates || []);
+  }
+
   useEffect(() => {
     void loadPayments();
+    void loadFxRates();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusFilter, methodFilter]);
+
+  async function handleSaveFxRate(e: FormEvent) {
+    e.preventDefault();
+    await runLocked(`fx-save:${fxQuote}:${fxRegime}`, async ({ idempotencyKey }) => {
+      setNotice(null);
+      setError(null);
+      const res = await saFetch<PlatformFxRateRow>('/api/platform/fx-rates', {
+        method: 'POST',
+        idempotencyKey,
+        body: JSON.stringify({
+          quote_currency: fxQuote,
+          fx_regime: fxQuote === 'YER' ? fxRegime : 'STANDARD',
+          rate_to_usd: Number(fxRateInput),
+          source: fxSource.trim() || 'platform_admin',
+          notes: fxNotes.trim() || undefined,
+        }),
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNotice(
+        `Updated active FX rate: 1 USD = ${res.data.rate_to_usd} ${res.data.quote_currency} (${res.data.fx_regime}). Historical posted totals remain untouched.`,
+      );
+      setFxNotes('');
+      await loadFxRates();
+    });
+  }
 
   useEffect(() => {
     const map: Record<string, PlatformBillingPlan> = {};
@@ -173,6 +217,16 @@ export function BillingAndPlansPanel({
           >
             Plans &amp; Pricing Catalog ({plans.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('fx')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md ${
+              subTab === 'fx' ? 'bg-sky-700 text-white' : 'bg-[#0F172A] border border-slate-800 text-slate-300'
+            }`}
+          >
+            <Coins className="w-3.5 h-3.5" />
+            FX Rates (USD / YER / SAR)
+          </button>
         </div>
 
         {subTab === 'payments' && (
@@ -216,10 +270,18 @@ export function BillingAndPlansPanel({
               className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
             >
               <option value="all">All Methods</option>
-              <option value="kuraimi">Al-Kuraimi</option>
-              <option value="wire_usd">Wire USD</option>
-              <option value="bank_transfer">Bank Transfer</option>
-              <option value="cash">Cash</option>
+              <option value="AL_KURAIMI_MKURAIMI">Al-Kuraimi / mKuraimi</option>
+              <option value="JAWALI">Jawali Wallet</option>
+              <option value="FLOOSAK">Floosak Wallet</option>
+              <option value="ONECASH">ONE Cash Wallet</option>
+              <option value="EXCHANGE_HOUSE">Exchange House</option>
+              <option value="CASH_OFFICE">Cash Office</option>
+              <option value="BANK_TRANSFER">Local Bank Transfer</option>
+              <option value="USD_BANK_WIRE">USD Bank Wire</option>
+              <option value="kuraimi">Legacy: Al-Kuraimi</option>
+              <option value="wire_usd">Legacy: Wire USD</option>
+              <option value="bank_transfer">Legacy: Bank Transfer</option>
+              <option value="cash">Legacy: Cash</option>
               <option value="other">Other</option>
             </select>
             <input
@@ -248,8 +310,8 @@ export function BillingAndPlansPanel({
                   <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400">
                     <th className="py-3 px-4 text-start">Date</th>
                     <th className="py-3 px-4 text-start">Tenant</th>
-                    <th className="py-3 px-4 text-start">Method &amp; Ref</th>
-                    <th className="py-3 px-4 text-end">Amount (USD)</th>
+                    <th className="py-3 px-4 text-start">Method, Wallet &amp; Ref</th>
+                    <th className="py-3 px-4 text-end">Amount / FX Snapshot</th>
                     <th className="py-3 px-4 text-start">Status / Receipt</th>
                     {canEdit && <th className="py-3 px-4 text-start">Review</th>}
                   </tr>
@@ -264,12 +326,29 @@ export function BillingAndPlansPanel({
                         <div className="font-medium text-slate-100">{p.tenant_org_name}</div>
                         <div dir="ltr" className="font-mono text-[11px] text-slate-400 text-start">{p.tenant_slug}</div>
                       </td>
-                      <td className="py-3 px-4">
-                        <div className="text-slate-200 font-medium uppercase">{p.payment_method_other || p.payment_method}</div>
-                        <div dir="ltr" className="font-mono text-[11px] text-slate-400 text-start">{p.payment_ref || '—'}</div>
+                      <td className="py-3 px-4 space-y-0.5">
+                        <div className="text-slate-200 font-medium">{p.payment_method_other || p.payment_method}</div>
+                        <div dir="ltr" className="font-mono text-[11px] text-sky-300 text-start">
+                          Ref: {p.transfer_ref || p.payment_ref || '—'}
+                        </div>
+                        {(p.wallet_provider || p.exchange_office) && (
+                          <div className="text-[11px] text-slate-400">
+                            {p.wallet_provider || p.exchange_office}
+                          </div>
+                        )}
+                        {(p.sender_name || p.sender_phone_or_wallet_id) && (
+                          <div className="text-[11px] text-slate-400">
+                            {p.sender_name || ''}{p.sender_phone_or_wallet_id ? ` · ${p.sender_phone_or_wallet_id}` : ''}
+                          </div>
+                        )}
                       </td>
-                      <td dir="ltr" className="py-3 px-4 text-end font-mono font-semibold text-slate-100">
-                        ${p.amount_usd.toFixed(2)}
+                      <td dir="ltr" className="py-3 px-4 text-end font-mono tabular-nums">
+                        <div className="font-semibold text-slate-100">${p.amount_usd.toFixed(2)} USD</div>
+                        {p.currency && p.currency !== 'USD' && p.amount_original != null && (
+                          <div className="text-[10px] text-sky-300">
+                            {formatCurrencyAmount(p.amount_original, p.currency)} ({p.fx_regime || 'STANDARD'} @ {p.fx_rate_to_usd})
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 space-y-1">
                         <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-mono uppercase ${statusBadgeClass(p.status)}`}>
@@ -277,6 +356,16 @@ export function BillingAndPlansPanel({
                         </span>
                         {p.receipt_ref && <div dir="ltr" className="font-mono text-[11px] text-emerald-300 text-start">{p.receipt_ref}</div>}
                         {p.rejection_reason && <div className="text-[11px] text-red-300">{p.rejection_reason}</div>}
+                        <div>
+                          <a
+                            href={`${getPlatformApiBase()}/api/platform/payments/${encodeURIComponent(p.id)}/receipt`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200 underline"
+                          >
+                            <Printer className="w-3 h-3" /> Receipt
+                          </a>
+                        </div>
                       </td>
                       {canEdit && (
                         <td className="py-3 px-4">
@@ -313,6 +402,92 @@ export function BillingAndPlansPanel({
                       </td>
                     </tr>
                   )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : subTab === 'fx' ? (
+        <div className="space-y-5">
+          {canEdit && (
+            <form onSubmit={handleSaveFxRate} className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-4 text-xs">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">Publish Platform FX Rate (Audited)</h3>
+                <p className="text-slate-400 mt-0.5">
+                  Updates the active conversion rate for new transactions only. Historical posted invoices, payments, settlements, and amendments retain their frozen posting-time FX snapshot.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+                <label className="space-y-1">
+                  <span className="text-slate-400">Quote Currency</span>
+                  <select value={fxQuote} onChange={(e) => setFxQuote(e.target.value as 'YER' | 'SAR' | 'USD')} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                    <option value="YER">YER (Yemeni Rial)</option>
+                    <option value="SAR">SAR (Saudi Riyal)</option>
+                    <option value="USD">USD (Base)</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Regime</span>
+                  <select value={fxQuote === 'YER' ? fxRegime : 'STANDARD'} disabled={fxQuote !== 'YER'} onChange={(e) => setFxRegime(e.target.value as 'SANAA' | 'ADEN' | 'STANDARD')} className="w-full px-3 py-2 font-mono bg-[#0B1120] border border-slate-700 rounded text-slate-100">
+                    <option value="SANAA">SANAA</option>
+                    <option value="ADEN">ADEN</option>
+                    <option value="STANDARD">STANDARD</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Units per 1 USD</span>
+                  <input type="number" dir="ltr" step="0.0001" min="0.0001" required value={fxRateInput} onChange={(e) => setFxRateInput(e.target.value)} className="w-full px-3 py-2 font-mono tabular-nums bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Source</span>
+                  <input type="text" value={fxSource} onChange={(e) => setFxSource(e.target.value)} className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-400">Audit Note</span>
+                  <input type="text" value={fxNotes} onChange={(e) => setFxNotes(e.target.value)} placeholder="Market reference note" className="w-full px-3 py-2 bg-[#0B1120] border border-slate-700 rounded text-slate-100" />
+                </label>
+              </div>
+              <button type="submit" className="px-4 py-2 rounded bg-sky-700 hover:bg-sky-600 text-white font-medium">
+                Publish Active FX Rate
+              </button>
+            </form>
+          )}
+
+          <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-start border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400">
+                    <th className="py-2.5 px-4 text-start">Pair / Regime</th>
+                    <th className="py-2.5 px-4 text-end">Rate (per 1 USD)</th>
+                    <th className="py-2.5 px-4 text-start">Status</th>
+                    <th className="py-2.5 px-4 text-start">Source &amp; Actor</th>
+                    <th className="py-2.5 px-4 text-start">Effective At</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {fxRates.map((fx) => (
+                    <tr key={fx.id}>
+                      <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-100 font-semibold text-start">
+                        USD/{fx.quote_currency} · <span className="text-sky-300">{fx.fx_regime}</span>
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 text-end font-mono tabular-nums text-slate-100">
+                        {fx.rate_to_usd.toFixed(4)} {fx.quote_currency}
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase ${fx.is_active ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800' : 'bg-slate-800 text-slate-400'}`}>
+                          {fx.is_active ? 'active' : 'historical'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-300">
+                        <div>{fx.source}</div>
+                        <div className="text-[11px] text-slate-500">{fx.created_by}{fx.notes ? ` · ${fx.notes}` : ''}</div>
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-400 text-start">
+                        {formatDateTime(fx.effective_at)}
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>

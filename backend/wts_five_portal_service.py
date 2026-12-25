@@ -18,6 +18,7 @@ from auth import (
     has_party_scope_access,
     normalize_role,
 )
+import data_control_service as dc_svc
 from db_adapter import DBAdapter, ServiceError
 from idempotency import get_current_request_id
 from tenant_provisioner import hash_password_scrypt
@@ -2079,6 +2080,9 @@ def _upsert_settlement_for_trip(
     sub_payout: Optional[str] = None,
     reference_no: Optional[str] = None,
     notes: Optional[str] = None,
+    currency: Optional[str] = None,
+    fx_regime: Optional[str] = None,
+    master_db: Optional[DBAdapter] = None,
 ) -> dict[str, Any]:
     existing = tenant_db.fetch_one(
         "SELECT * FROM settlement_ledger WHERE trip_id = :tid",
@@ -2089,6 +2093,17 @@ def _upsert_settlement_for_trip(
         c_amt = _round_2(client_amount_usd if client_amount_usd is not None else existing["client_amount_usd"])
         s_amt = _round_2(sub_amount_usd if sub_amount_usd is not None else existing["subcontractor_amount_usd"])
         margin = _round_2(c_amt - s_amt)
+        fx_cur = str(existing.get("currency") or "USD")
+        fx_reg = str(existing.get("fx_regime") or "STANDARD")
+        fx_rate = float(existing.get("fx_rate_to_usd") or 1.0)
+        if currency and existing.get("amount_usd_equivalent") is None:
+            snap = dc_svc.resolve_fx_snapshot(
+                master_db, tenant_db, currency=currency, fx_regime=fx_regime, amount_usd=c_amt or s_amt
+            )
+            fx_cur, fx_reg, fx_rate = snap["currency"], snap["fx_regime"], snap["fx_rate_to_usd"]
+        amt_eq = existing.get("amount_usd_equivalent")
+        if amt_eq is None:
+            amt_eq = _round_2(c_amt if c_amt > 0 else s_amt)
         tenant_db.execute(
             """
             UPDATE settlement_ledger
@@ -2097,6 +2112,10 @@ def _upsert_settlement_for_trip(
                 client_amount_usd = :camt,
                 subcontractor_amount_usd = :samt,
                 gross_margin_usd = :margin,
+                currency = :cur,
+                fx_regime = :reg,
+                fx_rate_to_usd = :rate,
+                amount_usd_equivalent = :usd_eq,
                 client_invoice_green_light = :gl,
                 subcontractor_payout_status = :sp,
                 reference_no = :ref,
@@ -2110,6 +2129,10 @@ def _upsert_settlement_for_trip(
                 "camt": c_amt,
                 "samt": s_amt,
                 "margin": margin,
+                "cur": fx_cur,
+                "reg": fx_reg,
+                "rate": fx_rate,
+                "usd_eq": amt_eq,
                 "gl": green_light or existing["client_invoice_green_light"],
                 "sp": sub_payout or existing["subcontractor_payout_status"],
                 "ref": reference_no or existing.get("reference_no"),
@@ -2123,6 +2146,13 @@ def _upsert_settlement_for_trip(
     c_amt = _round_2(client_amount_usd or 0)
     s_amt = _round_2(sub_amount_usd or 0)
     margin = _round_2(c_amt - s_amt)
+    snap = dc_svc.resolve_fx_snapshot(
+        master_db,
+        tenant_db,
+        currency=currency or "USD",
+        fx_regime=fx_regime,
+        amount_usd=c_amt if c_amt > 0 else s_amt,
+    )
     sl_id = str(uuid.uuid4())
     tenant_db.execute(
         """
@@ -2130,12 +2160,14 @@ def _upsert_settlement_for_trip(
             id, tenant_id, trip_id, client_id, subcontractor_id,
             vendor_bank_account_id, subcontractor_bank_account_id,
             client_amount_usd, subcontractor_amount_usd, gross_margin_usd,
+            currency, fx_regime, fx_rate_to_usd, amount_usd_equivalent,
             client_invoice_green_light, subcontractor_payout_status,
             reference_no, notes, updated_at
         )
         VALUES (
             :id, :tenant_id, :trip_id, :client_id, :subcontractor_id,
             :vba, :sba, :camt, :samt, :margin,
+            :cur, :reg, :rate, :usd_eq,
             :gl, :sp, :ref, :notes, :now
         )
         """,
@@ -2150,6 +2182,10 @@ def _upsert_settlement_for_trip(
             "camt": c_amt,
             "samt": s_amt,
             "margin": margin,
+            "cur": snap["currency"],
+            "reg": snap["fx_regime"],
+            "rate": snap["fx_rate_to_usd"],
+            "usd_eq": snap["amount_usd_equivalent"],
             "gl": green_light or str(trip.get("client_invoice_green_light") or "locked"),
             "sp": sub_payout or str(trip.get("subcontractor_payout_status") or "pending_proof"),
             "ref": reference_no,

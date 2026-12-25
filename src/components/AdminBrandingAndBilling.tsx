@@ -1,15 +1,17 @@
 import { FormEvent, useState } from 'react';
-import { Check, CreditCard } from 'lucide-react';
+import { Check, CreditCard, Printer } from 'lucide-react';
 import { BILLING_PLANS } from '../data/phase1Schema';
 import {
-  PaymentMethodCode,
   TenantBranding,
   TenantWorkspaceData,
 } from '../types/erp';
 import { BANK_OPTIONS, formatPaymentMethodLabel, formatUsd } from '../utils/erpLogic';
+import { buildPrintableReceiptHtml, formatCurrencyAmount, getPaymentMethodDisplayLabel } from '../utils/fxAndWallets';
 import { useAsyncLock, useUnsavedChangesGuard } from '../hooks/useAsyncLock';
+import { useI18n } from '../i18n/I18nContext';
 import { ActionButton } from './ActionButton';
-import { PaymentModal } from './PaymentModal';
+import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
+import { RequestIdErrorBanner } from './OfflineQueueBanner';
 
 interface AdminBrandingProps {
   branding: TenantBranding;
@@ -356,22 +358,49 @@ export function AdminBrandingSettings({
 
 interface AdminBillingPageProps {
   workspace: TenantWorkspaceData;
-  onSubmitPlatformPayment: (data: {
-    amountUsd: number;
-    paymentMethod: PaymentMethodCode;
-    paymentMethodOther?: string;
-    referenceNo: string;
-    receiptName?: string;
-  }) => void | Promise<void>;
+  onSubmitPlatformPayment: (data: PaymentSubmitPayload) => void | Promise<void>;
 }
 
 export function AdminBillingPage({
   workspace,
   onSubmitPlatformPayment,
 }: AdminBillingPageProps) {
+  const { locale } = useI18n();
   const [showPayModal, setShowPayModal] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  function openReceiptWindow(pp: TenantWorkspaceData['platformPayments'][number]) {
+    if (pp.id && !pp.id.startsWith('pp-')) {
+      window.open(`/api/billing/payments/${encodeURIComponent(pp.id)}/receipt`, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const html = buildPrintableReceiptHtml({
+      orgName: 'WTS ERP Platform Billing',
+      brandColor: workspace.branding.primaryColor,
+      title: 'SaaS Subscription Payment Receipt',
+      receiptRef: pp.receiptRef || `RCP-${pp.id.slice(0, 8).toUpperCase()}`,
+      status: pp.status,
+      counterparty: workspace.branding.displayName,
+      paymentMethodLabel: getPaymentMethodDisplayLabel(pp.paymentMethod, locale, pp.paymentMethodOther),
+      currency: pp.currency || 'USD',
+      amountOriginal: pp.amountOriginal ?? pp.amountUsd,
+      amountUsdEquivalent: pp.amountUsdEquivalent ?? pp.amountUsd,
+      fxRegime: pp.fxRegime || 'STANDARD',
+      fxRateToUsd: pp.fxRateToUsd ?? 1,
+      transferRef: pp.transferRef || pp.paymentRef,
+      walletProvider: pp.walletProvider,
+      senderName: pp.senderName,
+      senderPhoneOrWalletId: pp.senderPhoneOrWalletId,
+      exchangeOffice: pp.exchangeOffice,
+      postedAt: pp.createdAt,
+    });
+    const w = window.open('', '_blank', 'noopener,noreferrer');
+    if (w) {
+      w.document.write(html);
+      w.document.close();
+    }
+  }
 
   const activePlan =
     BILLING_PLANS.find((p) => p.code === workspace.info.planCode) ?? BILLING_PLANS[2];
@@ -486,11 +515,7 @@ export function AdminBillingPage({
         </div>
       </div>
 
-      {submitError && (
-        <p role="alert" className="text-xs text-red-300 bg-red-950/40 border border-red-900/60 rounded-md px-4 py-3">
-          {submitError}
-        </p>
-      )}
+      <RequestIdErrorBanner error={submitError} />
       {notice && (
         <p role="status" className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-900/60 rounded-md px-4 py-3">
           {notice}
@@ -542,31 +567,56 @@ export function AdminBillingPage({
             <thead>
               <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
                 <th className="py-2.5 px-4">Date</th>
-                <th className="py-2.5 px-4">Payment Method</th>
-                <th className="py-2.5 px-4">Reference</th>
-                <th className="py-2.5 px-4 text-right">Amount (USD)</th>
+                <th className="py-2.5 px-4">Payment Method / Wallet</th>
+                <th className="py-2.5 px-4">Reference &amp; Sender</th>
+                <th className="py-2.5 px-4 text-right">Amount / FX Snapshot</th>
                 <th className="py-2.5 px-4">Verification</th>
+                <th className="py-2.5 px-4 text-right">Receipt</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {workspace.platformPayments.map((pp) => (
                 <tr key={pp.id}>
-                  <td className="py-2.5 px-4 font-mono text-slate-400">{pp.createdAt}</td>
+                  <td dir="ltr" className="py-2.5 px-4 font-mono text-slate-400">{pp.createdAt}</td>
                   <td className="py-2.5 px-4 text-slate-200">
-                    {formatPaymentMethodLabel({
-                      paymentMethod: pp.paymentMethod,
-                      paymentMethodOther: pp.paymentMethodOther,
-                    })}
+                    <div>
+                      {formatPaymentMethodLabel({
+                        paymentMethod: pp.paymentMethod,
+                        paymentMethodOther: pp.paymentMethodOther,
+                      })}
+                    </div>
+                    {(pp.walletProvider || pp.exchangeOffice) && (
+                      <div className="text-[11px] text-slate-400">{pp.walletProvider || pp.exchangeOffice}</div>
+                    )}
                   </td>
                   <td className="py-2.5 px-4 font-mono text-slate-400">
-                    {pp.paymentRef}
-                    {pp.receiptName ? ` · ${pp.receiptName}` : ''}
+                    <div dir="ltr">{pp.transferRef || pp.paymentRef}</div>
+                    {(pp.senderName || pp.senderPhoneOrWalletId) && (
+                      <div className="text-[11px] font-sans text-slate-500">
+                        {[pp.senderName, pp.senderPhoneOrWalletId].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    {pp.receiptName ? <div className="text-[11px] text-slate-500">{pp.receiptName}</div> : null}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
-                    {formatUsd(pp.amountUsd)}
+                  <td dir="ltr" className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
+                    <div>{formatUsd(pp.amountUsd)}</div>
+                    {pp.currency && pp.currency !== 'USD' && pp.amountOriginal && (
+                      <div className="text-[10px] text-sky-300">
+                        {formatCurrencyAmount(pp.amountOriginal, pp.currency)} ({pp.fxRegime || 'SANAA'})
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 px-4 capitalize font-medium text-emerald-400">
                     {pp.status}
+                  </td>
+                  <td className="py-2.5 px-4 text-right">
+                    <button
+                      type="button"
+                      onClick={() => openReceiptWindow(pp)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded border border-slate-700 bg-slate-900 text-slate-200 hover:text-white"
+                    >
+                      <Printer className="w-3 h-3" /> Receipt
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -577,9 +627,12 @@ export function AdminBillingPage({
 
       {showPayModal && (
         <PaymentModal
-          title="Submit Platform Subscription Payment"
+          title={locale === 'ar' ? 'إرسال دفعة اشتراك المنصة' : 'Submit Platform Subscription Payment'}
           subtitle={`${activePlan.name} Plan (${formatUsd(activePlan.monthlyPriceUsd)}/mo)`}
           defaultAmountUsd={activePlan.monthlyPriceUsd}
+          tenantSlug={workspace.info.slug || 'default'}
+          draftKey="platform-subscription-payment"
+          existingTransferRefs={workspace.platformPayments.map((p) => p.transferRef || p.paymentRef)}
           onClose={() => setShowPayModal(false)}
           onSubmit={async (data) => {
             setSubmitError(null);
@@ -587,7 +640,7 @@ export function AdminBillingPage({
               await onSubmitPlatformPayment(data);
               setShowPayModal(false);
               setNotice(
-                `Submitted ${formatUsd(data.amountUsd)} subscription settlement (${data.referenceNo}). Verification pending.`,
+                `Submitted ${formatCurrencyAmount(data.amountOriginal, data.currency)} (${formatUsd(data.amountUsd)} USD eq.) subscription settlement (${data.referenceNo}). Verification pending.`,
               );
             } catch (err) {
               setSubmitError(err instanceof Error ? err.message : 'Unable to submit payment.');

@@ -17,18 +17,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Mapping, Optional
 
 from auth import create_host_bound_token, infer_portal_role_from_host, normalize_role
+import data_control_service as dc_svc
 from db_adapter import DBAdapter, ServiceError, validate_safe_url
 from tenant_provisioner import validate_hex_color, verify_password_scrypt
 
-PAYMENT_METHODS = [
-    {"code": "bank_transfer", "label": "Bank Transfer"},
-    {"code": "kuraimi", "label": "Al-Kuraimi Islamic Microfinance Bank"},
-    {"code": "wire_usd", "label": "International Wire (USD)"},
-    {"code": "cheque", "label": "Cheque"},
-    {"code": "cash", "label": "Cash"},
-    {"code": "other", "label": "Other (Specify)"},
-]
-VALID_PAYMENT_METHOD_CODES = {m["code"] for m in PAYMENT_METHODS}
+PAYMENT_METHODS = dc_svc.ALL_PAYMENT_METHODS
+VALID_PAYMENT_METHOD_CODES = set(dc_svc.PAYMENT_METHOD_MAP.keys()) | set(
+    dc_svc.PAYMENT_METHOD_LOWER_LOOKUP.keys()
+)
 VALID_DELIVERY_STATUSES = {"Pending", "Verified", "Rejected"}
 VALID_SUB_REVIEW_DECISIONS = {"approved", "rejected"}
 VALID_RATE_TYPES = {"per_m3", "per_trip"}
@@ -1469,6 +1465,7 @@ def create_delivery(
         raise ServiceError(400, "facility_id and delivery_date are required.")
     if qty_liters < 0:
         raise ServiceError(400, "qty_liters must be >= 0.")
+    dc_svc.assert_period_open(tenant_db, delivery_date[:7])
 
     frc_input = payload.get("frc_chlorine_ppm")
     if frc_input is None:
@@ -1642,10 +1639,12 @@ def verify_delivery(
     if status not in VALID_DELIVERY_STATUSES:
         raise ServiceError(400, f"Invalid status '{status}'. Must be one of {sorted(VALID_DELIVERY_STATUSES)}.")
     existing = tenant_db.fetch_one(
-        "SELECT id FROM daily_deliveries WHERE id = :id", {"id": delivery_id}
+        "SELECT id, delivery_date FROM daily_deliveries WHERE id = :id", {"id": delivery_id}
     )
     if not existing:
         raise ServiceError(404, f"Delivery {delivery_id} not found.")
+    if existing.get("delivery_date"):
+        dc_svc.assert_period_open(tenant_db, _iso_date(existing["delivery_date"])[:7])
 
     tenant_db.execute(
         """
@@ -1673,11 +1672,14 @@ def verify_delivery(
 def generate_client_invoice(
     tenant_db: DBAdapter,
     payload: Mapping[str, Any],
+    master_db: Optional[DBAdapter] = None,
 ) -> dict[str, Any]:
     period_start = _iso_date(payload.get("period_start", ""))
     period_end = _iso_date(payload.get("period_end", ""))
     if not period_start or not period_end or period_end < period_start:
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
+    dc_svc.assert_period_open(tenant_db, period_start[:7])
+    dc_svc.assert_period_open(tenant_db, period_end[:7])
 
     client_id = payload.get("client_id")
     contract_id = payload.get("contract_id")
@@ -1865,15 +1867,25 @@ def generate_client_invoice(
     if is_credit_adjustment:
         notes = f"[CREDIT/ADJUSTMENT: {adjustment_reason}] {notes or ''}".strip()
 
+    fx = dc_svc.resolve_fx_snapshot(
+        master_db,
+        tenant_db,
+        currency=currency,
+        fx_regime=payload.get("fx_regime"),
+        amount_usd=total_usd,
+    )
+
     tenant_db.execute(
         """
         INSERT INTO client_invoices (
-            id, invoice_no, client_id, contract_id, client_name, currency,
+            id, invoice_no, client_id, contract_id, client_name,
+            currency, fx_regime, fx_rate_to_usd, amount_original, amount_usd_equivalent,
             period_start, period_end,
             total_liters, total_m3, subtotal_usd, vat_or_fee_usd, tax_usd, total_usd,
             paid_usd, due_date, status, notes
         ) VALUES (
-            :id, :invoice_no, :client_id, :contract_id, :client_name, :currency,
+            :id, :invoice_no, :client_id, :contract_id, :client_name,
+            :currency, :fx_regime, :fx_rate_to_usd, :amount_original, :amount_usd_equivalent,
             :period_start, :period_end,
             :total_liters, :total_m3, :subtotal_usd, :vat_or_fee_usd, :tax_usd, :total_usd,
             0, :due_date, 'draft', :notes
@@ -1885,7 +1897,11 @@ def generate_client_invoice(
             "client_id": client_id,
             "contract_id": contract_id,
             "client_name": client_name,
-            "currency": currency,
+            "currency": fx["currency"],
+            "fx_regime": fx["fx_regime"],
+            "fx_rate_to_usd": fx["fx_rate_to_usd"],
+            "amount_original": fx["amount_original"],
+            "amount_usd_equivalent": fx["amount_usd_equivalent"],
             "period_start": period_start,
             "period_end": period_end,
             "total_liters": total_liters,
@@ -1993,11 +2009,14 @@ def submit_subcontractor_invoice(
     *,
     subcontractor_id: str,
     payload: Mapping[str, Any],
+    master_db: Optional[DBAdapter] = None,
 ) -> dict[str, Any]:
     period_start = _iso_date(payload.get("period_start", ""))
     period_end = _iso_date(payload.get("period_end", ""))
     if not period_start or not period_end or period_end < period_start:
         raise ServiceError(400, "Valid period_start and period_end (end >= start) are required.")
+    dc_svc.assert_period_open(tenant_db, period_start[:7])
+    dc_svc.assert_period_open(tenant_db, period_end[:7])
 
     waybill_bundle_url = validate_safe_url(payload.get("waybill_bundle_url"), "waybill_bundle_url")
     retention_usd = float(payload.get("retention_usd", 0.0))
@@ -2188,17 +2207,29 @@ def submit_subcontractor_invoice(
         date.fromisoformat(period_end) + timedelta(days=21)
     ).isoformat()
 
+    fx = dc_svc.resolve_fx_snapshot(
+        master_db,
+        tenant_db,
+        currency=payload.get("currency") or "USD",
+        fx_regime=payload.get("fx_regime"),
+        amount_usd=net_payable_usd,
+    )
+
     tenant_db.execute(
         """
         INSERT INTO subcontractor_invoices (
             id, invoice_no, cert_no, subcontractor_id, vendor_code, vendor_name,
-            client_id, contract_id, billing_period, period_start, period_end,
+            client_id, contract_id, billing_period,
+            currency, fx_regime, fx_rate_to_usd, amount_original, amount_usd_equivalent,
+            period_start, period_end,
             total_liters, total_m3, gross_amount_usd, retention_usd, penalties_usd,
             advances_usd, net_payable_usd, total_usd, paid_usd, due_date,
             status, waybill_bundle_url, notes
         ) VALUES (
             :id, :invoice_no, :cert_no, :sub_id, :vendor_code, :vendor_name,
-            :client_id, :contract_id, :billing_period, :period_start, :period_end,
+            :client_id, :contract_id, :billing_period,
+            :currency, :fx_regime, :fx_rate_to_usd, :amount_original, :amount_usd_equivalent,
+            :period_start, :period_end,
             :total_liters, :total_m3, :gross_amount_usd, :retention_usd, :penalties_usd,
             :advances_usd, :net_payable_usd, :total_usd, 0, :due_date,
             'submitted', :waybill_bundle_url, :notes
@@ -2214,6 +2245,11 @@ def submit_subcontractor_invoice(
             "client_id": client_id,
             "contract_id": contract_id,
             "billing_period": billing_period,
+            "currency": fx["currency"],
+            "fx_regime": fx["fx_regime"],
+            "fx_rate_to_usd": fx["fx_rate_to_usd"],
+            "amount_original": fx["amount_original"],
+            "amount_usd_equivalent": fx["amount_usd_equivalent"],
             "period_start": period_start,
             "period_end": period_end,
             "total_liters": total_liters,
@@ -2319,16 +2355,10 @@ def review_subcontractor_invoice(
 # ---------------------------------------------------------------------------
 
 def _validate_payment_method(method: str, method_other: Optional[str]) -> tuple[str, Optional[str]]:
-    cleaned = str(method or "").strip().lower()
-    if cleaned not in VALID_PAYMENT_METHOD_CODES:
-        raise ServiceError(
-            400,
-            f"Unsupported payment_method '{method}'. Allowed: {sorted(VALID_PAYMENT_METHOD_CODES)}.",
-        )
-    other_clean = str(method_other).strip() if method_other else None
-    if cleaned == "other" and not other_clean:
-        raise ServiceError(400, "payment_method_other is required when payment_method is 'other'.")
-    return cleaned, other_clean
+    meta = dc_svc.validate_payment_method_and_metadata(
+        {"payment_method": method, "payment_method_other": method_other}
+    )
+    return str(meta["payment_method"]), meta["payment_method_other"]
 
 
 def _sync_invoice_paid_totals(tenant_db: DBAdapter, invoice_type: str, invoice_id: str) -> None:
@@ -2366,6 +2396,7 @@ def record_invoice_payment(
     *,
     actor: Mapping[str, Any],
     payload: Mapping[str, Any],
+    master_db: Optional[DBAdapter] = None,
 ) -> dict[str, Any]:
     invoice_type = str(payload.get("invoice_type", "")).strip().lower()
     if invoice_type not in ("client", "subcontractor"):
@@ -2379,13 +2410,40 @@ def record_invoice_payment(
         raise ServiceError(403, "Subcontractors cannot record payouts; view payouts via GET /api/subcontractor/payouts.")
 
     invoice_id = str(payload.get("invoice_id", "")).strip()
-    amount_usd = float(payload.get("amount_usd", 0))
-    if amount_usd <= 0:
-        raise ServiceError(400, "amount_usd must be > 0.")
+    currency = dc_svc.normalize_currency(payload.get("currency") or "USD")
+    fx_regime = dc_svc.normalize_fx_regime(payload.get("fx_regime"), currency)
 
-    method, method_other = _validate_payment_method(
-        str(payload.get("payment_method", "")),
-        payload.get("payment_method_other"),
+    raw_orig = payload.get("amount_original")
+    raw_usd = payload.get("amount_usd")
+    if raw_orig is not None and float(raw_orig) > 0:
+        fx = dc_svc.resolve_fx_snapshot(
+            master_db,
+            tenant_db,
+            currency=currency,
+            fx_regime=fx_regime,
+            amount_original=float(raw_orig),
+        )
+    elif raw_usd is not None and float(raw_usd) > 0:
+        fx = dc_svc.resolve_fx_snapshot(
+            master_db,
+            tenant_db,
+            currency=currency,
+            fx_regime=fx_regime,
+            amount_usd=float(raw_usd),
+        )
+    else:
+        raise ServiceError(400, "amount_usd or amount_original must be > 0.")
+
+    amount_usd = float(fx["amount_usd_equivalent"])
+    if amount_usd <= 0:
+        raise ServiceError(400, "Resolved USD equivalent amount must be > 0.")
+
+    pm = dc_svc.validate_payment_method_and_metadata(payload)
+    dup_warning = dc_svc.check_duplicate_payment_reference(
+        tenant_db,
+        table="invoice_payments",
+        transfer_ref=pm["transfer_ref"],
+        confirm_duplicate_ref=bool(payload.get("confirm_duplicate_ref", False)),
     )
     receipt_url = validate_safe_url(payload.get("receipt_url"), "receipt_url")
 
@@ -2421,16 +2479,27 @@ def record_invoice_payment(
     # Admin-recorded payments can be auto-confirmed when auto_confirm=True; client submissions start pending
     status = "confirmed" if (role in ADMIN_ROLES and bool(payload.get("auto_confirm", False))) else "pending"
     payment_id = str(uuid.uuid4())
+    receipt_ref = (
+        f"IRCP-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{payment_id[:6].upper()}"
+        if status == "confirmed"
+        else None
+    )
     tenant_db.execute(
         """
         INSERT INTO invoice_payments (
             id, invoice_type, invoice_id, amount_usd,
+            currency, amount_original, fx_regime, fx_rate_to_usd, amount_usd_equivalent,
             payment_method, payment_method_other,
-            reference_no, receipt_url, recorded_by, status, notes
+            wallet_provider, sender_name, sender_phone_or_wallet_id, transfer_ref, exchange_office,
+            reference_no, receipt_url, receipt_attachment_ref, receipt_mime, receipt_size_bytes,
+            receipt_ref, recorded_by, status, notes
         ) VALUES (
             :id, :invoice_type, :invoice_id, :amount_usd,
+            :currency, :amount_original, :fx_regime, :fx_rate_to_usd, :amount_usd_equivalent,
             :payment_method, :payment_method_other,
-            :reference_no, :receipt_url, :recorded_by, :status, :notes
+            :wallet_provider, :sender_name, :sender_phone_or_wallet_id, :transfer_ref, :exchange_office,
+            :reference_no, :receipt_url, :receipt_attachment_ref, :receipt_mime, :receipt_size_bytes,
+            :receipt_ref, :recorded_by, :status, :notes
         )
         """,
         {
@@ -2438,10 +2507,24 @@ def record_invoice_payment(
             "invoice_type": invoice_type,
             "invoice_id": invoice_id,
             "amount_usd": _round_money(amount_usd),
-            "payment_method": method,
-            "payment_method_other": method_other,
-            "reference_no": payload.get("reference_no"),
+            "currency": fx["currency"],
+            "amount_original": fx["amount_original"],
+            "fx_regime": fx["fx_regime"],
+            "fx_rate_to_usd": fx["fx_rate_to_usd"],
+            "amount_usd_equivalent": fx["amount_usd_equivalent"],
+            "payment_method": pm["payment_method"],
+            "payment_method_other": pm["payment_method_other"],
+            "wallet_provider": pm["wallet_provider"],
+            "sender_name": pm["sender_name"],
+            "sender_phone_or_wallet_id": pm["sender_phone_or_wallet_id"],
+            "transfer_ref": pm["transfer_ref"],
+            "exchange_office": pm["exchange_office"],
+            "reference_no": payload.get("reference_no") or pm["transfer_ref"],
             "receipt_url": receipt_url,
+            "receipt_attachment_ref": pm["receipt_attachment_ref"],
+            "receipt_mime": pm["receipt_mime"],
+            "receipt_size_bytes": pm["receipt_size_bytes"],
+            "receipt_ref": receipt_ref,
             "recorded_by": str(actor["sub"]),
             "status": status,
             "notes": notes_final,
@@ -2450,7 +2533,10 @@ def record_invoice_payment(
     if status == "confirmed":
         _sync_invoice_paid_totals(tenant_db, invoice_type, invoice_id)
     tenant_db.commit()
-    return tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
+    created = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id}) or {}
+    if dup_warning:
+        created["duplicate_reference_warning"] = dup_warning
+    return created
 
 
 def confirm_invoice_payment(
@@ -2531,8 +2617,11 @@ def get_tenant_billing_status(
     )
     payments = master_db.fetch_all(
         """
-        SELECT id, amount_usd, payment_method, payment_method_other,
-               payment_ref, receipt_url, status, created_at, verified_at
+        SELECT id, amount_usd, currency, amount_original, fx_regime, fx_rate_to_usd, amount_usd_equivalent,
+               payment_method, payment_method_other, wallet_provider, sender_name,
+               sender_phone_or_wallet_id, transfer_ref, exchange_office,
+               payment_ref, receipt_url, receipt_attachment_ref, receipt_ref,
+               status, rejection_reason, created_at, verified_at
         FROM platform_payments
         WHERE tenant_id = :tenant_id
         ORDER BY created_at DESC
@@ -2550,37 +2639,92 @@ def get_tenant_billing_status(
 
 
 def submit_platform_payment(
-    master_db: DBAdapter, tenant: Mapping[str, Any], payload: Mapping[str, Any]
+    master_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    tenant_db: Optional[DBAdapter] = None,
 ) -> dict[str, Any]:
-    amount_usd = float(payload.get("amount_usd", 0))
+    currency = dc_svc.normalize_currency(payload.get("currency") or "USD")
+    fx_regime = dc_svc.normalize_fx_regime(payload.get("fx_regime"), currency)
+    raw_orig = payload.get("amount_original")
+    raw_usd = payload.get("amount_usd")
+    if raw_orig is not None and float(raw_orig) > 0:
+        fx = dc_svc.resolve_fx_snapshot(
+            master_db,
+            tenant_db,
+            currency=currency,
+            fx_regime=fx_regime,
+            amount_original=float(raw_orig),
+        )
+    elif raw_usd is not None and float(raw_usd) > 0:
+        fx = dc_svc.resolve_fx_snapshot(
+            master_db,
+            tenant_db,
+            currency=currency,
+            fx_regime=fx_regime,
+            amount_usd=float(raw_usd),
+        )
+    else:
+        raise ServiceError(400, "amount_usd or amount_original must be > 0.")
+
+    amount_usd = float(fx["amount_usd_equivalent"])
     if amount_usd <= 0:
-        raise ServiceError(400, "amount_usd must be > 0.")
-    method, method_other = _validate_payment_method(
-        str(payload.get("payment_method", "")),
-        payload.get("payment_method_other"),
+        raise ServiceError(400, "Resolved USD equivalent amount must be > 0.")
+
+    pm = dc_svc.validate_payment_method_and_metadata(payload)
+    dup_warning = dc_svc.check_duplicate_payment_reference(
+        master_db,
+        table="platform_payments",
+        transfer_ref=pm["transfer_ref"],
+        confirm_duplicate_ref=bool(payload.get("confirm_duplicate_ref", False)),
     )
     receipt_url = validate_safe_url(payload.get("receipt_url"), "receipt_url")
     payment_id = str(uuid.uuid4())
     master_db.execute(
         """
         INSERT INTO platform_payments (
-            id, tenant_id, amount_usd, payment_method, payment_method_other,
-            payment_ref, receipt_url, status, notes
+            id, tenant_id, amount_usd,
+            currency, amount_original, fx_regime, fx_rate_to_usd, amount_usd_equivalent,
+            payment_method, payment_method_other,
+            wallet_provider, sender_name, sender_phone_or_wallet_id, transfer_ref, exchange_office,
+            payment_ref, receipt_url, receipt_attachment_ref, receipt_mime, receipt_size_bytes,
+            billing_cycle, status, notes
         ) VALUES (
-            :id, :tenant_id, :amount_usd, :payment_method, :payment_method_other,
-            :payment_ref, :receipt_url, 'pending', :notes
+            :id, :tenant_id, :amount_usd,
+            :currency, :amount_original, :fx_regime, :fx_rate_to_usd, :amount_usd_equivalent,
+            :payment_method, :payment_method_other,
+            :wallet_provider, :sender_name, :sender_phone_or_wallet_id, :transfer_ref, :exchange_office,
+            :payment_ref, :receipt_url, :receipt_attachment_ref, :receipt_mime, :receipt_size_bytes,
+            :billing_cycle, 'pending', :notes
         )
         """,
         {
             "id": payment_id,
             "tenant_id": str(tenant["id"]),
             "amount_usd": _round_money(amount_usd),
-            "payment_method": method,
-            "payment_method_other": method_other,
-            "payment_ref": payload.get("payment_ref"),
+            "currency": fx["currency"],
+            "amount_original": fx["amount_original"],
+            "fx_regime": fx["fx_regime"],
+            "fx_rate_to_usd": fx["fx_rate_to_usd"],
+            "amount_usd_equivalent": fx["amount_usd_equivalent"],
+            "payment_method": pm["payment_method"],
+            "payment_method_other": pm["payment_method_other"],
+            "wallet_provider": pm["wallet_provider"],
+            "sender_name": pm["sender_name"],
+            "sender_phone_or_wallet_id": pm["sender_phone_or_wallet_id"],
+            "transfer_ref": pm["transfer_ref"],
+            "exchange_office": pm["exchange_office"],
+            "payment_ref": payload.get("payment_ref") or pm["transfer_ref"],
             "receipt_url": receipt_url,
+            "receipt_attachment_ref": pm["receipt_attachment_ref"],
+            "receipt_mime": pm["receipt_mime"],
+            "receipt_size_bytes": pm["receipt_size_bytes"],
+            "billing_cycle": payload.get("billing_cycle"),
             "notes": payload.get("notes"),
         },
     )
     master_db.commit()
-    return master_db.fetch_one("SELECT * FROM platform_payments WHERE id = :id", {"id": payment_id}) or {}
+    created = master_db.fetch_one("SELECT * FROM platform_payments WHERE id = :id", {"id": payment_id}) or {}
+    if dup_warning:
+        created["duplicate_reference_warning"] = dup_warning
+    return created

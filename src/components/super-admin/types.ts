@@ -205,10 +205,21 @@ export interface PlatformPaymentRow {
   tenant_org_name: string;
   plan_tier: string;
   amount_usd: number;
+  currency?: string;
+  amount_original?: number | null;
+  fx_regime?: string;
+  fx_rate_to_usd?: number;
+  amount_usd_equivalent?: number | null;
   payment_method: string;
   payment_method_other: string | null;
+  wallet_provider?: string | null;
+  sender_name?: string | null;
+  sender_phone_or_wallet_id?: string | null;
+  transfer_ref?: string | null;
+  exchange_office?: string | null;
   payment_ref: string | null;
   receipt_url: string | null;
+  receipt_attachment_ref?: string | null;
   receipt_ref: string | null;
   billing_cycle: string | null;
   status: 'pending' | 'verified' | 'rejected';
@@ -216,6 +227,20 @@ export interface PlatformPaymentRow {
   rejection_reason: string | null;
   verified_by_email: string | null;
   verified_at: string | null;
+  created_at: string;
+}
+
+export interface PlatformFxRateRow {
+  id: string;
+  base_currency: string;
+  quote_currency: string;
+  fx_regime: 'STANDARD' | 'SANAA' | 'ADEN';
+  rate_to_usd: number;
+  effective_at: string;
+  source: string;
+  notes: string | null;
+  created_by: string;
+  is_active: boolean;
   created_at: string;
 }
 

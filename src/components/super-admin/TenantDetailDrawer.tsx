@@ -364,7 +364,7 @@ export function ProvisionTenantModal({
   );
 }
 
-type DrawerTab = 'overview' | 'quotas' | 'flags' | 'branding' | 'users' | 'backups' | 'archive';
+type DrawerTab = 'overview' | 'quotas' | 'flags' | 'branding' | 'users' | 'backups' | 'catalog' | 'archive';
 
 export function TenantDetailDrawer({
   slug,
@@ -424,6 +424,49 @@ export function TenantDetailDrawer({
   // Archive
   const [confirmSlug, setConfirmSlug] = useState('');
   const [archiveReason, setArchiveReason] = useState('');
+
+  // Audited read-only Catalog Inspector & Accounting Period Reopen
+  const [catalogData, setCatalogData] = useState<{
+    items: Array<{ id: string; code: string; item_type: string; name: string; qty: number; unit: string; unit_price: number; currency: string; fx_regime: string; amount_usd_equivalent: number; status: string; version: number; deleted_at: string | null }>;
+    accounting_periods: Array<{ period_yyyy_mm: string; status: string; closed_by: string | null; close_reason: string | null; reopened_by: string | null; reopen_reason: string | null }>;
+    recent_amendments: Array<{ id: string; entity_id: string; reason: string; delta_usd_equivalent: number; actor_email: string; approval_status: string; created_at: string }>;
+  } | null>(null);
+  const [reopenReason, setReopenReason] = useState('');
+
+  async function loadCatalogInspector() {
+    const res = await saFetch<NonNullable<typeof catalogData>>(
+      `/api/platform/tenants/${encodeURIComponent(slug)}/catalog?include_deleted=true`,
+    );
+    if (res.ok) setCatalogData(res.data);
+  }
+
+  async function handleReopenPeriod(periodYyyyMm: string) {
+    if (reopenReason.trim().length < 5) {
+      setError('Enter a detailed reopen reason (>= 5 characters) before reopening a closed period.');
+      return;
+    }
+    await runLocked(`reopen-period:${slug}:${periodYyyyMm}`, async ({ idempotencyKey }) => {
+      setError(null);
+      setNotice(null);
+      setBusy(true);
+      const res = await saFetch(
+        `/api/platform/tenants/${encodeURIComponent(slug)}/accounting-periods/${encodeURIComponent(periodYyyyMm)}/reopen`,
+        {
+          method: 'POST',
+          idempotencyKey,
+          body: JSON.stringify({ reason: reopenReason.trim() }),
+        },
+      );
+      setBusy(false);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setReopenReason('');
+      setNotice(`Reopened accounting period ${periodYyyyMm} for ${slug} (audited in platform & tenant logs).`);
+      await loadCatalogInspector();
+    });
+  }
 
   async function loadDetail() {
     setLoading(true);
@@ -736,6 +779,7 @@ export function TenantDetailDrawer({
               { id: 'branding', label: 'Branding & Domain' },
               { id: 'users', label: `Users (${detail?.users.length ?? 0})` },
               { id: 'backups', label: 'Usage & Backups' },
+              { id: 'catalog', label: 'Catalog & Periods' },
               ...(isOwner ? [{ id: 'archive' as const, label: 'Archive' }] : []),
             ] as Array<{ id: DrawerTab; label: string }>
           ).map((t) => (
@@ -746,6 +790,9 @@ export function TenantDetailDrawer({
                 setTab(t.id);
                 setNotice(null);
                 setError(null);
+                if (t.id === 'catalog' && !catalogData) {
+                  void loadCatalogInspector();
+                }
               }}
               className={`px-3 py-1.5 text-xs rounded-md transition ${
                 tab === t.id
@@ -1233,6 +1280,105 @@ export function TenantDetailDrawer({
                         ))}
                       </div>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {tab === 'catalog' && (
+                <div className="space-y-6 text-xs">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-100">Read-Only Audited Catalog &amp; Period Locks</h3>
+                      <p className="text-slate-400">
+                        Inspect operational items &amp; amendments in <code className="font-mono">{detail.tenant.db_name}</code> (access is recorded in Platform Audit Logs).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadCatalogInspector()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 text-slate-200 hover:text-white"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                    </button>
+                  </div>
+
+                  {/* Accounting Period Locks with Super Admin Reopen */}
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1120] p-4 space-y-3">
+                    <div className="font-semibold text-slate-200 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-amber-400" />
+                      Accounting Period Locks ({catalogData?.accounting_periods.length ?? 0})
+                    </div>
+                    {canEditBilling && (
+                      <input
+                        type="text"
+                        value={reopenReason}
+                        onChange={(e) => setReopenReason(e.target.value)}
+                        placeholder="Mandatory audit reason to reopen a closed month (>= 5 chars)..."
+                        className="w-full px-3 py-2 rounded bg-[#0F172A] border border-slate-700 text-slate-100"
+                      />
+                    )}
+                    <div className="space-y-1.5">
+                      {(catalogData?.accounting_periods || []).map((p) => (
+                        <div key={p.period_yyyy_mm} className="flex items-center justify-between rounded bg-[#0F172A] px-3 py-2 border border-slate-800">
+                          <div>
+                            <span dir="ltr" className="font-mono font-semibold text-slate-100">{p.period_yyyy_mm}</span>
+                            <span className="ms-2 text-slate-400">{p.close_reason || p.reopen_reason || ''}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase ${p.status === 'closed' ? 'bg-red-950/70 text-red-300 border border-red-800' : 'bg-emerald-950/70 text-emerald-300 border border-emerald-800'}`}>
+                              {p.status}
+                            </span>
+                            {canEditBilling && p.status === 'closed' && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleReopenPeriod(p.period_yyyy_mm)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-600 text-white"
+                              >
+                                <Unlock className="w-3 h-3" /> Reopen
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                      {(catalogData?.accounting_periods || []).length === 0 && (
+                        <div className="text-slate-500">No accounting periods locked for this tenant.</div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Operational Items Snapshot */}
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1120] overflow-hidden">
+                    <div className="px-4 py-2.5 border-b border-slate-800 font-semibold text-slate-200">
+                      Operational Items ({catalogData?.items.length ?? 0})
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-start border-collapse text-[11px]">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400">
+                            <th className="py-2 px-3 text-start">Code</th>
+                            <th className="py-2 px-3 text-start">Name</th>
+                            <th className="py-2 px-3 text-end">Qty</th>
+                            <th className="py-2 px-3 text-end">USD Eq.</th>
+                            <th className="py-2 px-3 text-start">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {(catalogData?.items || []).map((it) => (
+                            <tr key={it.id} className={it.deleted_at ? 'opacity-60' : ''}>
+                              <td dir="ltr" className="py-2 px-3 font-mono text-slate-200 text-start">{it.code}</td>
+                              <td className="py-2 px-3 text-slate-200">{it.name}</td>
+                              <td dir="ltr" className="py-2 px-3 text-end font-mono tabular-nums text-slate-300">{it.qty} {it.unit}</td>
+                              <td dir="ltr" className="py-2 px-3 text-end font-mono tabular-nums text-slate-100">${it.amount_usd_equivalent.toFixed(2)}</td>
+                              <td className="py-2 px-3 font-mono">{it.deleted_at ? 'deleted' : it.status} (v{it.version})</td>
+                            </tr>
+                          ))}
+                          {(catalogData?.items || []).length === 0 && (
+                            <tr><td colSpan={5} className="py-6 text-center text-slate-500">No items in tenant catalog.</td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </div>
               )}

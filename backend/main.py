@@ -15,11 +15,12 @@ from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import comms_chat_webhooks_service as comms_svc
+import data_control_service as dc_svc
 import erp_service as svc
 import excel_service as excel_svc
 import idempotency as idem
@@ -405,6 +406,7 @@ class ClientInvoiceGenerateRequest(BaseModel):
     contract_id: Optional[str] = None
     client_name: Optional[str] = None
     currency: Optional[str] = None
+    fx_regime: Optional[str] = None
     facility_ids: Optional[list[int]] = None
     tax_usd: float = Field(0.0, ge=0)
     vat_or_fee_usd: float = Field(0.0, ge=0)
@@ -424,6 +426,8 @@ class SubcontractorInvoiceSubmitRequest(BaseModel):
     vendor_name: Optional[str] = None
     cert_no: Optional[str] = None
     billing_period: Optional[str] = None
+    currency: Optional[str] = "USD"
+    fx_regime: Optional[str] = None
     retention_usd: float = Field(0.0, ge=0)
     penalties_usd: float = Field(0.0, ge=0)
     advances_usd: float = Field(0.0, ge=0)
@@ -441,11 +445,23 @@ class SubcontractorInvoiceReviewRequest(BaseModel):
 class InvoicePaymentCreateRequest(BaseModel):
     invoice_type: str  # client | subcontractor
     invoice_id: str
-    amount_usd: float = Field(..., gt=0)
+    amount_usd: Optional[float] = Field(default=None, gt=0)
+    currency: str = "USD"
+    fx_regime: Optional[str] = None
+    amount_original: Optional[float] = Field(default=None, gt=0)
     payment_method: str
     payment_method_other: Optional[str] = None
+    wallet_provider: Optional[str] = Field(default=None, max_length=80)
+    sender_name: Optional[str] = Field(default=None, max_length=160)
+    sender_phone_or_wallet_id: Optional[str] = Field(default=None, max_length=120)
+    transfer_ref: Optional[str] = Field(default=None, max_length=150)
+    exchange_office: Optional[str] = Field(default=None, max_length=150)
     reference_no: Optional[str] = None
     receipt_url: Optional[str] = None
+    receipt_attachment_ref: Optional[str] = Field(default=None, max_length=500)
+    receipt_mime: Optional[str] = Field(default=None, max_length=80)
+    receipt_size_bytes: Optional[int] = Field(default=None, ge=0)
+    confirm_duplicate_ref: bool = False
     notes: Optional[str] = None
     auto_confirm: bool = False
     override_balance_cap: bool = False
@@ -457,11 +473,24 @@ class PaymentDecisionRequest(BaseModel):
 
 
 class PlatformPaymentCreateRequest(BaseModel):
-    amount_usd: float = Field(..., gt=0)
+    amount_usd: Optional[float] = Field(default=None, gt=0)
+    currency: str = "USD"
+    fx_regime: Optional[str] = None
+    amount_original: Optional[float] = Field(default=None, gt=0)
     payment_method: str
     payment_method_other: Optional[str] = None
+    wallet_provider: Optional[str] = Field(default=None, max_length=80)
+    sender_name: Optional[str] = Field(default=None, max_length=160)
+    sender_phone_or_wallet_id: Optional[str] = Field(default=None, max_length=120)
+    transfer_ref: Optional[str] = Field(default=None, max_length=150)
+    exchange_office: Optional[str] = Field(default=None, max_length=150)
     payment_ref: Optional[str] = None
     receipt_url: Optional[str] = None
+    receipt_attachment_ref: Optional[str] = Field(default=None, max_length=500)
+    receipt_mime: Optional[str] = Field(default=None, max_length=80)
+    receipt_size_bytes: Optional[int] = Field(default=None, ge=0)
+    billing_cycle: Optional[str] = None
+    confirm_duplicate_ref: bool = False
     notes: Optional[str] = None
 
 
@@ -476,6 +505,17 @@ def _run_master_migrations_on_startup():
             db = tenant_manager.get_master_db()
             try:
                 platform_svc.ensure_master_schema_upgrades(db)
+                tenants = db.fetch_all("SELECT db_name FROM tenants WHERE is_active = TRUE")
+                for t in tenants:
+                    try:
+                        tdb = tenant_manager.get_tenant_db(str(t["db_name"]))
+                        try:
+                            dc_svc.ensure_tenant_schema_upgrades(tdb)
+                        finally:
+                            if tenant_manager._custom_tenant_factory is None:
+                                tdb.close()
+                    except Exception:
+                        pass
             finally:
                 if tenant_manager._custom_master_factory is None:
                     db.close()
@@ -485,7 +525,7 @@ def _run_master_migrations_on_startup():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "3.3.0", "mode": "multi-tenant-isolated-db"}
+    return {"status": "ok", "version": "3.4.0", "mode": "multi-tenant-isolated-db"}
 
 
 @app.get("/ready")
@@ -609,7 +649,7 @@ def billing_submit_payment(
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
-    tenant, _ = require_tenant_context(request)
+    tenant, tenant_db = require_tenant_context(request)
     body = payload.model_dump()
     return _run_idempotent(
         request,
@@ -619,7 +659,7 @@ def billing_submit_payment(
         payload=body,
         status_code=200,
         master_db=master_db,
-        handler=lambda: svc.submit_platform_payment(master_db, tenant, body),
+        handler=lambda: svc.submit_platform_payment(master_db, tenant, body, tenant_db=tenant_db),
     )
 
 
@@ -910,7 +950,7 @@ def admin_generate_client_invoice(
         payload=body,
         status_code=201,
         master_db=master_db,
-        handler=lambda: svc.generate_client_invoice(tenant_db, body),
+        handler=lambda: svc.generate_client_invoice(tenant_db, body, master_db=master_db),
     )
 
 
@@ -992,7 +1032,7 @@ def admin_record_payment(
         payload=body,
         status_code=201,
         master_db=master_db,
-        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=body),
+        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=body, master_db=master_db),
     )
 
 
@@ -1100,7 +1140,7 @@ def client_submit_payment(
         payload=data,
         status_code=201,
         master_db=master_db,
-        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=data),
+        handler=lambda: svc.record_invoice_payment(tenant_db, actor=actor, payload=data, master_db=master_db),
     )
 
 
@@ -1214,7 +1254,7 @@ def subcontractor_submit_invoice(
         status_code=201,
         master_db=master_db,
         handler=lambda: svc.submit_subcontractor_invoice(
-            tenant_db, subcontractor_id=actor["sub"], payload=body
+            tenant_db, subcontractor_id=actor["sub"], payload=body, master_db=master_db
         ),
     )
 
@@ -2763,10 +2803,21 @@ class PlatformPaymentOut(StrictModel):
     tenant_org_name: str
     plan_tier: str
     amount_usd: float
+    currency: str = "USD"
+    amount_original: Optional[float] = None
+    fx_regime: str = "STANDARD"
+    fx_rate_to_usd: float = 1.0
+    amount_usd_equivalent: Optional[float] = None
     payment_method: str
     payment_method_other: Optional[str] = None
+    wallet_provider: Optional[str] = None
+    sender_name: Optional[str] = None
+    sender_phone_or_wallet_id: Optional[str] = None
+    transfer_ref: Optional[str] = None
+    exchange_office: Optional[str] = None
     payment_ref: Optional[str] = None
     receipt_url: Optional[str] = None
+    receipt_attachment_ref: Optional[str] = None
     receipt_ref: Optional[str] = None
     billing_cycle: Optional[str] = None
     status: str
@@ -4316,6 +4367,601 @@ def dispatch_webhook_route(
         payload=payload.payload,
         simulate_failure=payload.simulate_failure,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 12: Unified Data Control Panel, YER/FX Engine, Local Wallets & Guardrails
+# ---------------------------------------------------------------------------
+
+
+class FxRateUpsertPayload(BaseModel):
+    quote_currency: str
+    fx_regime: str = "STANDARD"
+    rate_to_usd: float = Field(..., gt=0)
+    effective_at: Optional[str] = None
+    source: Optional[str] = Field(default="platform_admin", max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class TenantErpSettingsUpdatePayload(BaseModel):
+    default_currency: Optional[str] = None
+    default_fx_regime: Optional[str] = None
+    fx_overrides: Optional[dict[str, float]] = None
+    reconciliation_tolerance_pct: Optional[float] = Field(default=None, ge=0, le=100)
+    reconciliation_tolerance_m3: Optional[float] = Field(default=None, ge=0)
+    dual_approval_threshold_usd: Optional[float] = Field(default=None, ge=0)
+
+
+class OperationalItemCreatePayload(BaseModel):
+    item_type: str
+    code: str = Field(..., min_length=1, max_length=80)
+    name: str = Field(..., min_length=1, max_length=255)
+    name_ar: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    unit: str = Field(default="m3", max_length=32)
+    qty: float = Field(default=0, ge=0)
+    unit_price: float = Field(default=0, ge=0)
+    currency: str = Field(default="USD", max_length=8)
+    fx_regime: Optional[str] = Field(default=None, max_length=24)
+    status: str = Field(default="active", max_length=32)
+    accounting_period: Optional[str] = Field(default=None, max_length=7)
+    source_table: Optional[str] = Field(default=None, max_length=64)
+    source_record_id: Optional[str] = Field(default=None, max_length=120)
+    metadata: Optional[dict[str, Any]] = None
+
+
+class OperationalItemPatchPayload(BaseModel):
+    version: int = Field(..., ge=1)
+    name: Optional[str] = Field(default=None, max_length=255)
+    name_ar: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    unit: Optional[str] = Field(default=None, max_length=32)
+    status: Optional[str] = Field(default=None, max_length=32)
+    qty: Optional[float] = Field(default=None, ge=0)
+    unit_price: Optional[float] = Field(default=None, ge=0)
+    currency: Optional[str] = Field(default=None, max_length=8)
+    fx_regime: Optional[str] = Field(default=None, max_length=24)
+    metadata: Optional[dict[str, Any]] = None
+
+
+class OperationalItemAmendPayload(BaseModel):
+    version: int = Field(..., ge=1)
+    reason: str = Field(..., min_length=3, max_length=1000)
+    name: Optional[str] = Field(default=None, max_length=255)
+    name_ar: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    unit: Optional[str] = Field(default=None, max_length=32)
+    qty: Optional[float] = Field(default=None, ge=0)
+    unit_price: Optional[float] = Field(default=None, ge=0)
+    currency: Optional[str] = Field(default=None, max_length=8)
+    fx_regime: Optional[str] = Field(default=None, max_length=24)
+    status: Optional[str] = Field(default=None, max_length=32)
+    accounting_period: Optional[str] = Field(default=None, max_length=7)
+    require_dual_approval: bool = False
+    supervisor_override_reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class AmendmentApprovalPayload(BaseModel):
+    decision: str  # approve | reject
+    supervisor_override_reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class OperationalItemSoftDeletePayload(BaseModel):
+    version: int = Field(..., ge=1)
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class OperationalItemRestorePayload(BaseModel):
+    version: int = Field(..., ge=1)
+    reason: Optional[str] = Field(default="Restored from archive", max_length=500)
+
+
+class OperationalItemImportPayload(BaseModel):
+    dry_run: bool = True
+    rows: list[dict[str, Any]]
+
+
+class AccountingPeriodReasonPayload(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+def _require_any_authenticated_user(
+    request: Request,
+    master_db: DBAdapter = Depends(get_master_db),
+) -> dict[str, Any]:
+    if request.state.is_platform_root or request.state.tenant is None:
+        return require_platform_operator(request, master_db)
+    tenant, tenant_db = require_tenant_context(request)
+    try:
+        return authenticate_request_context(
+            method=request.method,
+            headers=request.headers,
+            cookies=request.cookies,
+            incoming_host=request.state.host,
+            tenant=tenant,
+            allowed_roles=set(ALL_PORTAL_ROLES),
+            tenant_db=tenant_db,
+        )
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+# --- FX Rates Engine ---
+
+@app.get("/api/platform/fx-rates")
+def platform_get_fx_rates(
+    active_only: bool = Query(default=False),
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return dc_svc.list_platform_fx_rates(master_db, active_only=active_only)
+
+
+@app.post("/api/platform/fx-rates", status_code=201)
+def platform_upsert_fx_rate(
+    payload: FxRateUpsertPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope="platform",
+        endpoint="POST:/api/platform/fx-rates",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: dc_svc.upsert_platform_fx_rate(
+            master_db,
+            actor=actor,
+            payload=body,
+            audit_writer=platform_svc.write_platform_audit_log,
+            ip_address=_extract_client_ip(request),
+        ),
+    )
+
+
+@app.get("/api/fx-rates/current")
+def current_fx_rates(
+    request: Request,
+    _actor: dict[str, Any] = Depends(_require_any_authenticated_user),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return dc_svc.get_current_fx_rates(master_db, request.state.tenant_db)
+
+
+# --- Tenant ERP Settings, Waybill-to-Invoice Reconciliation & Accounting Period Locks ---
+
+@app.get("/api/admin/erp-settings")
+def admin_get_erp_settings(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.get_tenant_erp_settings(tenant_db)
+
+
+@app.patch("/api/admin/erp-settings")
+def admin_update_erp_settings(
+    payload: TenantErpSettingsUpdatePayload,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.update_tenant_erp_settings(
+        tenant_db, payload=payload.model_dump(exclude_none=True)
+    )
+
+
+@app.get("/api/admin/reconciliation/waybill-vs-invoice")
+def admin_waybill_invoice_reconciliation(
+    request: Request,
+    period_start: Optional[str] = Query(default=None),
+    period_end: Optional[str] = Query(default=None),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.get_waybill_invoice_reconciliation(
+        tenant_db, period_start=period_start, period_end=period_end
+    )
+
+
+@app.get("/api/admin/accounting-periods")
+def admin_list_accounting_periods(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"periods": dc_svc.list_accounting_periods(tenant_db)}
+
+
+@app.post("/api/admin/accounting-periods/{period_yyyy_mm}/close")
+def admin_close_accounting_period(
+    period_yyyy_mm: str,
+    payload: AccountingPeriodReasonPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return dc_svc.close_accounting_period(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        period_yyyy_mm=period_yyyy_mm,
+        reason=payload.reason,
+    )
+
+
+@app.post("/api/platform/tenants/{slug}/accounting-periods/{period_yyyy_mm}/reopen")
+def platform_reopen_tenant_period(
+    slug: str,
+    period_yyyy_mm: str,
+    payload: AccountingPeriodReasonPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_platform_roles("owner", "billing_ops")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.reopen_tenant_accounting_period(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        period_yyyy_mm=period_yyyy_mm,
+        reason=payload.reason,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+# --- Unified Item / Name / Qty Data Control API ---
+
+@app.get("/api/data-control/items")
+def data_control_list_items(
+    request: Request,
+    q: Optional[str] = Query(default=None),
+    item_type: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    include_deleted: bool = Query(default=False),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=500),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.list_operational_items(
+        tenant_db,
+        q=q,
+        item_type=item_type,
+        status=status,
+        include_deleted=include_deleted,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/data-control/items/export")
+def data_control_export_items(
+    request: Request,
+    item_type: Optional[str] = Query(default=None),
+    include_deleted: bool = Query(default=False),
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    csv_body = dc_svc.export_operational_items_csv(
+        tenant_db, item_type=item_type, include_deleted=include_deleted
+    )
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wts_operational_items.csv"'},
+    )
+
+
+@app.post("/api/data-control/items/import")
+def data_control_import_items(
+    payload: OperationalItemImportPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    if payload.dry_run:
+        return dc_svc.import_operational_items(
+            tenant_db,
+            master_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            rows=payload.rows,
+            dry_run=True,
+        )
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/data-control/items/import",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: dc_svc.import_operational_items(
+            tenant_db,
+            master_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            rows=payload.rows,
+            dry_run=False,
+        ),
+    )
+
+
+@app.post("/api/data-control/items", status_code=201)
+def data_control_create_item(
+    payload: OperationalItemCreatePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/data-control/items",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: dc_svc.create_operational_item(
+            tenant_db,
+            master_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            payload=body,
+        ),
+    )
+
+
+@app.patch("/api/data-control/items/{item_id}")
+def data_control_patch_item(
+    item_id: str,
+    payload: OperationalItemPatchPayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return dc_svc.patch_operational_item(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        item_id=item_id,
+        payload=payload.model_dump(exclude_none=True),
+    )
+
+
+@app.post("/api/data-control/items/{item_id}/amend")
+def data_control_amend_item(
+    item_id: str,
+    payload: OperationalItemAmendPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/data-control/items/{item_id}/amend",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: dc_svc.amend_operational_item(
+            tenant_db,
+            master_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            item_id=item_id,
+            payload=body,
+        ),
+    )
+
+
+@app.post("/api/data-control/amendments/{amendment_id}/approve")
+def data_control_decide_amendment(
+    amendment_id: str,
+    payload: AmendmentApprovalPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/data-control/amendments/{amendment_id}/approve",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: dc_svc.decide_pending_amendment(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            amendment_id=amendment_id,
+            decision=payload.decision,
+            supervisor_override_reason=payload.supervisor_override_reason,
+        ),
+    )
+
+
+@app.post("/api/data-control/items/{item_id}/soft-delete")
+def data_control_soft_delete_item(
+    item_id: str,
+    payload: OperationalItemSoftDeletePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/data-control/items/{item_id}/soft-delete",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: dc_svc.soft_delete_operational_item(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            item_id=item_id,
+            version=payload.version,
+            reason=payload.reason,
+        ),
+    )
+
+
+@app.post("/api/data-control/items/{item_id}/restore")
+def data_control_restore_item(
+    item_id: str,
+    payload: OperationalItemRestorePayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/data-control/items/{item_id}/restore",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: dc_svc.restore_operational_item(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+            item_id=item_id,
+            version=payload.version,
+            reason=payload.reason,
+        ),
+    )
+
+
+@app.get("/api/data-control/items/{item_id}/history")
+def data_control_item_history(
+    item_id: str,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.get_operational_item_history(tenant_db, item_id)
+
+
+# --- Super Admin Read-Only Audited Cross-Tenant Catalog Inspector ---
+
+@app.get("/api/platform/tenants/{slug}/catalog")
+def platform_inspect_tenant_catalog(
+    slug: str,
+    request: Request,
+    item_type: Optional[str] = Query(default=None),
+    include_deleted: bool = Query(default=False),
+    actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return platform_svc.inspect_tenant_catalog_readonly(
+        master_db,
+        tenant_manager,
+        actor=actor,
+        slug=slug,
+        item_type=item_type,
+        include_deleted=include_deleted,
+        ip_address=_extract_client_ip(request),
+    )
+
+
+# --- Safe Payment Receipt Uploads & Branded Print-Ready HTML Receipts ---
+
+@app.post("/api/payments/receipts/upload", status_code=201)
+async def upload_payment_receipt(
+    request: Request,
+    file: UploadFile = File(...),
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, _ = require_tenant_context(request)
+    content = await file.read(dc_svc.MAX_RECEIPT_BYTES + 1)
+    return dc_svc.save_receipt_attachment(
+        tenant_slug=str(tenant["slug"]),
+        filename=file.filename or "receipt",
+        content_type=file.content_type or "",
+        content=content,
+    )
+
+
+@app.get("/api/payments/{payment_id}/receipt", response_class=HTMLResponse)
+def tenant_invoice_payment_receipt(
+    payment_id: str,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES, *CLIENT_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    pay = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id})
+    if not pay:
+        raise HTTPException(status_code=404, detail="Payment not found.")
+    branding = tenant_db.fetch_one("SELECT display_name, primary_color FROM tenant_branding WHERE id = 1") or {}
+    inv_table = "client_invoices" if pay["invoice_type"] == "client" else "subcontractor_invoices"
+    inv = tenant_db.fetch_one(f"SELECT invoice_no FROM {inv_table} WHERE id = :id", {"id": str(pay["invoice_id"])})
+    counterparty = f"Invoice {inv['invoice_no']}" if inv else f"{pay['invoice_type']} invoice"
+    receipt_ref = str(pay.get("receipt_ref") or f"IRCP-{str(pay['id'])[:8].upper()}")
+    html_body = dc_svc.render_payment_receipt_html(
+        org_name=str(branding.get("display_name") or tenant.get("org_name") or "WTS ERP"),
+        brand_primary=str(branding.get("primary_color") or tenant.get("brand_primary") or "#1B54B2"),
+        receipt_title="Verified Invoice Payment Receipt",
+        receipt_ref=receipt_ref,
+        payment=pay,
+        counterparty=counterparty,
+    )
+    return HTMLResponse(content=html_body)
+
+
+@app.get("/api/billing/payments/{payment_id}/receipt", response_class=HTMLResponse)
+def tenant_platform_payment_receipt(
+    payment_id: str,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, _ = require_tenant_context(request)
+    pay = master_db.fetch_one(
+        "SELECT id FROM platform_payments WHERE id = :pid AND tenant_id = :tid",
+        {"pid": payment_id, "tid": str(tenant["id"])},
+    )
+    if not pay:
+        raise HTTPException(status_code=404, detail="Subscription payment receipt not found.")
+    return HTMLResponse(content=platform_svc.get_platform_payment_receipt_html(master_db, payment_id))
+
+
+@app.get("/api/platform/payments/{payment_id}/receipt", response_class=HTMLResponse)
+def platform_admin_payment_receipt(
+    payment_id: str,
+    _actor: dict[str, Any] = Depends(require_platform_operator),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    return HTMLResponse(content=platform_svc.get_platform_payment_receipt_html(master_db, payment_id))
+
 
 
 

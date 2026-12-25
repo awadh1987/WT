@@ -35,7 +35,10 @@ import { AdminBillingPage, AdminBrandingSettings } from './components/AdminBrand
 import { BeneficiaryPortal } from './components/BeneficiaryPortal';
 import { BillingGateBanner } from './components/BillingGateBanner';
 import { ClientPortal } from './components/ClientPortal';
+import { DataControlPanel } from './components/DataControlPanel';
 import { DeliveryMatrix365 } from './components/DeliveryMatrix365';
+import type { PaymentSubmitPayload } from './components/PaymentModal';
+import { clearAllFormDrafts } from './utils/draftQueue';
 import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FacilitiesAndRates } from './components/FacilitiesAndRates';
@@ -182,6 +185,7 @@ type PortalTab =
   | 'waybill-log'
   | 'year-calendar'
   | 'facilities'
+  | 'data-control'
   | 'client-invoices'
   | 'sub-invoices'
   | 'branding'
@@ -278,6 +282,13 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     roles: WTS_PORTAL_ROLES,
   },
   // Forms, Finance & Governance
+  {
+    id: 'data-control',
+    label: 'Item & Qty Data Control',
+    group: 'governance',
+    icon: Shield,
+    roles: ['vendor_admin'],
+  },
   {
     id: 'facilities',
     label: 'Facilities & Rate Cards',
@@ -874,6 +885,7 @@ export default function App() {
   // Hydrate real tenant operational data from FastAPI in strict production mode
   useEffect(() => {
     if (!INITIAL_STRICT_AUTH || !authSession || hostKey === 'root') return;
+    const activeAuthSession = authSession;
     let cancelled = false;
 
     async function hydrateFromBackend() {
@@ -886,8 +898,8 @@ export default function App() {
         const [usersRes, billingRes, invitesRes, sourcesRes, tankersRes, tripsRes, capasRes, settlementsRes] =
           await Promise.all([
             fetch('/api/users', opts).catch(() => null),
-            authSession.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
-            authSession.role === 'vendor_admin' || authSession.role === 'client_portal'
+            activeAuthSession.role === 'vendor_admin' ? fetch('/api/billing/status', opts).catch(() => null) : Promise.resolve(null),
+            activeAuthSession.role === 'vendor_admin' || activeAuthSession.role === 'client_portal'
               ? fetch('/api/invites', opts).catch(() => null)
               : Promise.resolve(null),
             fetch('/api/water-sources', opts).catch(() => null),
@@ -1386,6 +1398,7 @@ export default function App() {
   }
 
   async function handleLogout() {
+    clearAllFormDrafts();
     if (INITIAL_STRICT_AUTH) {
       await logoutSession();
     }
@@ -1878,18 +1891,13 @@ export default function App() {
     }));
   }
 
-  function handleRecordPayment(params: {
-    invoiceType: 'client' | 'subcontractor';
-    invoiceId: string;
-    invoiceNo: string;
-    amountUsd: number;
-    paymentMethod: PaymentMethodCode;
-    paymentMethodOther?: string;
-    referenceNo: string;
-    receiptName?: string;
-    notes?: string;
-    autoConfirm: boolean;
-  }) {
+  function handleRecordPayment(
+    params: PaymentSubmitPayload & {
+      invoiceType: 'client' | 'subcontractor';
+      invoiceId: string;
+      invoiceNo: string;
+    },
+  ) {
     setGateAlert(null);
     enforceBillingGate();
     validatePaymentInput({
@@ -1905,10 +1913,21 @@ export default function App() {
       invoiceId: params.invoiceId,
       invoiceNo: params.invoiceNo,
       amountUsd: params.amountUsd,
+      currency: params.currency,
+      amountOriginal: params.amountOriginal,
+      fxRegime: params.fxRegime,
+      fxRateToUsd: params.fxRateToUsd,
+      amountUsdEquivalent: params.amountUsdEquivalent,
       paymentMethod: params.paymentMethod,
       paymentMethodOther: params.paymentMethodOther,
+      walletProvider: params.walletProvider,
+      senderName: params.senderName,
+      senderPhoneOrWalletId: params.senderPhoneOrWalletId,
+      transferRef: params.transferRef,
+      exchangeOffice: params.exchangeOffice,
       referenceNo: params.referenceNo,
       receiptName: params.receiptName,
+      receiptAttachmentRef: params.receiptAttachmentRef,
       paidAt: new Date().toISOString().slice(0, 10),
       status: isConfirmed ? 'confirmed' : 'pending',
       notes: params.notes,
@@ -2009,18 +2028,13 @@ export default function App() {
     }));
   }
 
-  async function handleSubmitPlatformPayment(data: {
-    amountUsd: number;
-    paymentMethod: PaymentMethodCode;
-    paymentMethodOther?: string;
-    referenceNo: string;
-    receiptName?: string;
-  }) {
+  async function handleSubmitPlatformPayment(data: PaymentSubmitPayload) {
     validatePaymentInput({
       amountUsd: data.amountUsd,
       paymentMethod: data.paymentMethod,
       paymentMethodOther: data.paymentMethodOther,
     });
+    let createdServerId: string | undefined;
     if (INITIAL_STRICT_AUTH && authSession) {
       const idemKey = createIdempotencyKey('billing-pay');
       const res = await fetch('/api/billing/payments', {
@@ -2034,10 +2048,22 @@ export default function App() {
         },
         body: JSON.stringify({
           amount_usd: data.amountUsd,
+          currency: data.currency,
+          fx_regime: data.fxRegime,
+          amount_original: data.amountOriginal,
           payment_method: data.paymentMethod,
           payment_method_other: data.paymentMethodOther,
+          wallet_provider: data.walletProvider,
+          sender_name: data.senderName,
+          sender_phone_or_wallet_id: data.senderPhoneOrWalletId,
+          transfer_ref: data.transferRef || data.referenceNo,
+          exchange_office: data.exchangeOffice,
           payment_ref: data.referenceNo,
-          notes: data.receiptName ? `Receipt: ${data.receiptName}` : undefined,
+          receipt_attachment_ref: data.receiptAttachmentRef,
+          receipt_mime: data.receiptMime,
+          receipt_size_bytes: data.receiptSizeBytes,
+          confirm_duplicate_ref: data.confirmDuplicateRef ?? false,
+          notes: data.notes || (data.receiptName ? `Receipt: ${data.receiptName}` : undefined),
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -2049,17 +2075,30 @@ export default function App() {
         }
         throw new Error(formatApiError(res.status, errBody.detail, reqId));
       }
+      const okJson = (await res.json().catch(() => ({}))) as { id?: string };
+      createdServerId = okJson.id;
     }
     updateActiveTenant((cur) => ({
       ...cur,
       platformPayments: [
         {
-          id: `pp-${Date.now()}`,
+          id: createdServerId || `pp-${Date.now()}`,
           amountUsd: data.amountUsd,
+          currency: data.currency,
+          amountOriginal: data.amountOriginal,
+          fxRegime: data.fxRegime,
+          fxRateToUsd: data.fxRateToUsd,
+          amountUsdEquivalent: data.amountUsdEquivalent,
           paymentMethod: data.paymentMethod,
           paymentMethodOther: data.paymentMethodOther,
+          walletProvider: data.walletProvider,
+          senderName: data.senderName,
+          senderPhoneOrWalletId: data.senderPhoneOrWalletId,
+          transferRef: data.transferRef || data.referenceNo,
+          exchangeOffice: data.exchangeOffice,
           paymentRef: data.referenceNo,
           receiptName: data.receiptName,
+          receiptAttachmentRef: data.receiptAttachmentRef,
           status: 'pending',
           createdAt: new Date().toISOString().slice(0, 10),
         },
@@ -3374,6 +3413,13 @@ export default function App() {
                 sourceId: boundSourceId,
                 beneficiaryId: boundBeneficiaryId,
               }}
+            />
+          )}
+
+          {activeRole === 'vendor_admin' && activeTab === 'data-control' && (
+            <DataControlPanel
+              key={`dc-${activeTenant.info.slug}`}
+              tenantSlug={activeTenant.info.slug || 'default'}
             />
           )}
 

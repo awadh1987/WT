@@ -31,7 +31,18 @@ export type SubcontractorInvoiceStatus =
   | 'paid'
   | 'rejected';
 
+export type CurrencyCode = 'USD' | 'YER' | 'SAR';
+export type FxRegime = 'STANDARD' | 'SANAA' | 'ADEN';
+
 export type PaymentMethodCode =
+  | 'USD_BANK_WIRE'
+  | 'BANK_TRANSFER'
+  | 'AL_KURAIMI_MKURAIMI'
+  | 'JAWALI'
+  | 'FLOOSAK'
+  | 'ONECASH'
+  | 'CASH_OFFICE'
+  | 'EXCHANGE_HOUSE'
   | 'bank_transfer'
   | 'kuraimi'
   | 'wire_usd'
@@ -42,6 +53,127 @@ export type PaymentMethodCode =
 export interface PaymentMethodOption {
   code: PaymentMethodCode;
   label: string;
+  labelAr?: string;
+  category?: 'bank' | 'wallet' | 'exchange' | 'cash' | 'other';
+  requiresWalletFields?: boolean;
+  requiresExchangeOffice?: boolean;
+  walletProviderDefault?: string;
+}
+
+export interface FxRateEntry {
+  id?: string;
+  base_currency: string;
+  quote_currency: CurrencyCode | string;
+  fx_regime: FxRegime;
+  rate_to_usd: number;
+  effective_at: string;
+  source: string;
+  notes?: string | null;
+  created_by?: string;
+  is_active?: boolean;
+  is_tenant_override?: boolean;
+}
+
+export type OperationalItemType =
+  | 'lta_item'
+  | 'facility'
+  | 'water_source'
+  | 'tank_capacity'
+  | 'dispatch_line_item'
+  | 'invoice_item';
+
+export type OperationalItemStatus = 'draft' | 'active' | 'settled' | 'invoiced' | 'archived';
+
+export interface OperationalItem {
+  id: string;
+  item_type: OperationalItemType;
+  code: string;
+  name: string;
+  name_ar?: string | null;
+  description?: string | null;
+  unit: string;
+  qty: number;
+  unit_price: number;
+  line_total_original: number;
+  currency: CurrencyCode | string;
+  fx_regime: FxRegime;
+  fx_rate_to_usd: number;
+  amount_usd_equivalent: number;
+  status: OperationalItemStatus;
+  accounting_period?: string | null;
+  source_table?: string | null;
+  source_record_id?: string | null;
+  metadata?: Record<string, unknown>;
+  version: number;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  delete_reason?: string | null;
+  created_by?: string | null;
+  updated_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AmendmentRecord {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  version_before: number;
+  version_after: number;
+  reason: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  diff: Record<string, { before: unknown; after: unknown }>;
+  currency: string;
+  fx_regime: FxRegime;
+  fx_rate_to_usd: number;
+  delta_usd_equivalent: number;
+  requires_dual_approval: boolean;
+  approval_status: 'pending_second_approval' | 'applied' | 'rejected';
+  supervisor_override_reason?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  actor_id?: string | null;
+  actor_email: string;
+  actor_role: string;
+  request_id?: string | null;
+  created_at: string;
+}
+
+export interface AccountingPeriodLock {
+  period_yyyy_mm: string;
+  status: 'open' | 'closed';
+  closed_by?: string | null;
+  closed_at?: string | null;
+  close_reason?: string | null;
+  reopened_by?: string | null;
+  reopened_at?: string | null;
+  reopen_reason?: string | null;
+}
+
+export interface TenantErpSettings {
+  default_currency: CurrencyCode | string;
+  default_fx_regime: FxRegime;
+  fx_overrides: Record<string, number>;
+  reconciliation_tolerance_pct: number;
+  reconciliation_tolerance_m3: number;
+  dual_approval_threshold_usd: number;
+  updated_at?: string;
+}
+
+export interface WaybillReconciliationRow {
+  facility_id: number;
+  facility_code?: string | null;
+  facility_name: string;
+  dispatched_m3: number;
+  delivered_signed_m3: number;
+  billed_client_m3: number;
+  billed_subcontractor_m3: number;
+  variance_dispatch_vs_delivered_m3: number;
+  variance_delivered_vs_billed_m3: number;
+  variance_dispatch_vs_delivered_pct: number;
+  variance_delivered_vs_billed_pct: number;
+  status: 'reconciled' | 'mismatch';
 }
 
 export interface Client {
@@ -271,10 +403,22 @@ export interface InvoicePayment {
   invoiceId: string;
   invoiceNo: string;
   amountUsd: number;
+  currency?: CurrencyCode | string;
+  amountOriginal?: number;
+  fxRegime?: FxRegime;
+  fxRateToUsd?: number;
+  amountUsdEquivalent?: number;
   paymentMethod: PaymentMethodCode;
   paymentMethodOther?: string;
+  walletProvider?: string;
+  senderName?: string;
+  senderPhoneOrWalletId?: string;
+  transferRef?: string;
+  exchangeOffice?: string;
   referenceNo: string;
   receiptName?: string;
+  receiptAttachmentRef?: string;
+  receiptRef?: string;
   paidAt: string;
   status: 'pending' | 'confirmed' | 'rejected';
   notes?: string;
@@ -283,10 +427,22 @@ export interface InvoicePayment {
 export interface PlatformPaymentRecord {
   id: string;
   amountUsd: number;
+  currency?: CurrencyCode | string;
+  amountOriginal?: number;
+  fxRegime?: FxRegime;
+  fxRateToUsd?: number;
+  amountUsdEquivalent?: number;
   paymentMethod: PaymentMethodCode;
   paymentMethodOther?: string;
+  walletProvider?: string;
+  senderName?: string;
+  senderPhoneOrWalletId?: string;
+  transferRef?: string;
+  exchangeOffice?: string;
   paymentRef: string;
   receiptName?: string;
+  receiptAttachmentRef?: string;
+  receiptRef?: string;
   status: 'pending' | 'verified' | 'rejected';
   createdAt: string;
 }
