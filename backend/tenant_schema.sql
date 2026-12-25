@@ -787,6 +787,9 @@ CREATE TABLE IF NOT EXISTS budget_lines (
     total_period_cost_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
     remarks TEXT,
     version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_by VARCHAR(255),
     updated_by VARCHAR(255),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -835,6 +838,9 @@ CREATE TABLE IF NOT EXISTS subcontractor_rate_lines (
     earned_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
     remaining_balance_usd NUMERIC(16,2) NOT NULL DEFAULT 0,
     version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -863,8 +869,22 @@ CREATE TABLE IF NOT EXISTS waybill_trip_logs (
     daily_delivery_id BIGINT,
     remarks TEXT,
     entered_by VARCHAR(255),
+    version INT NOT NULL DEFAULT 1,
+    deleted_at TIMESTAMPTZ,
+    deleted_by VARCHAR(255),
+    delete_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    filename VARCHAR(255) NOT NULL,
+    workbook_year INT NOT NULL DEFAULT 2026,
+    sheet_summary_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    discrepancies_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    imported_by VARCHAR(255) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_budget_lines_client ON budget_lines(client_id, facility_id);

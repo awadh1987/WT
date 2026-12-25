@@ -1,4 +1,4 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, CheckSquare, Copy, FileSpreadsheet, Plus, RotateCcw, Square, Sparkles, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { useAsyncLock } from '../hooks/useAsyncLock';
@@ -90,6 +90,18 @@ export function DeliveryMatrix365({
   const [quickFillLiters, setQuickFillLiters] = useState('20000');
   const [showLogModal, setShowLogModal] = useState(false);
   const [showExcelModal, setShowExcelModal] = useState(false);
+
+  useEffect(() => {
+    if (!showLogModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowLogModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showLogModal]);
 
   const clientMap = useMemo(() => {
     const m = new Map<string, Client>();

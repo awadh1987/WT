@@ -5386,5 +5386,159 @@ def workbook_v1_periodic_reports(
     )
 
 
+# --- Multi-Sheet Workbook Dry-Run Preview & Atomic Commit Endpoints ---
+
+
+@app.post("/api/excel/workbook/preview")
+async def excel_multisheet_preview(
+    request: Request,
+    file: UploadFile = File(...),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
+    return excel_svc.preview_multisheet_workbook(
+        tenant_db, tenant, actor=actor, content=content, filename=file.filename or "upload.xlsx"
+    )
+
+
+@app.post("/api/excel/workbook/import")
+async def excel_multisheet_import(
+    request: Request,
+    response: Response,
+    file: UploadFile = File(...),
+    selected_sheets: Optional[str] = Query(default=None),
+    client_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    content = await file.read(excel_svc.MAX_XLSX_UPLOAD_BYTES + 1)
+    sheet_list = [s.strip() for s in selected_sheets.split(",") if s.strip()] if selected_sheets else None
+    idem_payload = {
+        "filename": file.filename or "upload.xlsx",
+        "size": len(content),
+        "selected_sheets": sheet_list,
+        "client_id": client_id,
+        "subcontractor_id": subcontractor_id,
+    }
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/excel/workbook/import",
+        payload=idem_payload,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: excel_svc.import_multisheet_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            content=content,
+            filename=file.filename or "upload.xlsx",
+            selected_sheets=sheet_list,
+            client_id=client_id,
+            subcontractor_id=subcontractor_id,
+        ),
+    )
+
+
+# --- Row-Level Audited Amend, Soft-Delete, Restore & History Endpoints ---
+
+
+class WorkbookEntityAmendPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    reason: str
+    expected_version: Optional[int] = None
+    patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkbookEntitySoftDeletePayload(BaseModel):
+    reason: Optional[str] = ""
+
+
+@app.post("/api/workbooks/entities/{entity_type}/{entity_id}/amend")
+def workbook_entity_amend(
+    entity_type: str,
+    entity_id: int,
+    payload: WorkbookEntityAmendPayload,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    body = payload.model_dump()
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint=f"POST:/api/workbooks/entities/{entity_type}/{entity_id}/amend",
+        payload=body,
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.amend_workbook_entity(
+            tenant_db,
+            actor,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            patch=payload.patch,
+            reason=payload.reason,
+            expected_version=payload.expected_version,
+        ),
+    )
+
+
+@app.post("/api/workbooks/entities/{entity_type}/{entity_id}/soft-delete")
+def workbook_entity_soft_delete(
+    entity_type: str,
+    entity_id: int,
+    payload: WorkbookEntitySoftDeletePayload,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.soft_delete_workbook_entity(
+        tenant_db,
+        actor,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        reason=payload.reason or "",
+    )
+
+
+@app.post("/api/workbooks/entities/{entity_type}/{entity_id}/restore")
+def workbook_entity_restore(
+    entity_type: str,
+    entity_id: int,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.restore_workbook_entity(
+        tenant_db,
+        actor,
+        entity_type=entity_type,
+        entity_id=entity_id,
+    )
+
+
+@app.get("/api/workbooks/entities/{entity_type}/{entity_id}/history")
+def workbook_entity_history(
+    entity_type: str,
+    entity_id: int,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.get_workbook_entity_history(
+        tenant_db,
+        actor,
+        entity_type=entity_type,
+        entity_id=entity_id,
+    )
+
+
 
 

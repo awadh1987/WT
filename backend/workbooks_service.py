@@ -258,6 +258,28 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "CREATE INDEX IF NOT EXISTS idx_sub_rate_lines_sub ON subcontractor_rate_lines(subcontractor_id, facility_id)",
             "CREATE INDEX IF NOT EXISTS idx_waybill_logs_date_fac ON waybill_trip_logs(delivery_date, facility_id)",
             "CREATE INDEX IF NOT EXISTS idx_waybill_logs_sub ON waybill_trip_logs(subcontractor_id, delivery_date)",
+            # Soft-delete columns for native workbook ledgers (idempotent on live DBs)
+            "ALTER TABLE budget_lines ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE budget_lines ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
+            "ALTER TABLE budget_lines ADD COLUMN IF NOT EXISTS delete_reason TEXT",
+            "ALTER TABLE subcontractor_rate_lines ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE subcontractor_rate_lines ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
+            "ALTER TABLE subcontractor_rate_lines ADD COLUMN IF NOT EXISTS delete_reason TEXT",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS delete_reason TEXT",
+            "ALTER TABLE waybill_trip_logs ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1",
+            """
+            CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                filename VARCHAR(255) NOT NULL,
+                workbook_year INT NOT NULL DEFAULT 2026,
+                sheet_summary_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                discrepancies_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                imported_by VARCHAR(255) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
         ]
     else:
         statements = [
@@ -286,6 +308,9 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 total_period_cost_usd REAL NOT NULL DEFAULT 0,
                 remarks TEXT,
                 version INTEGER NOT NULL DEFAULT 1,
+                deleted_at TEXT,
+                deleted_by TEXT,
+                delete_reason TEXT,
                 created_by TEXT,
                 updated_by TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -335,6 +360,9 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 earned_usd REAL NOT NULL DEFAULT 0,
                 remaining_balance_usd REAL NOT NULL DEFAULT 0,
                 version INTEGER NOT NULL DEFAULT 1,
+                deleted_at TEXT,
+                deleted_by TEXT,
+                delete_reason TEXT,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """,
@@ -362,8 +390,50 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
                 daily_delivery_id INTEGER,
                 remarks TEXT,
                 entered_by TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                deleted_at TEXT,
+                deleted_by TEXT,
+                delete_reason TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
+                id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                workbook_year INTEGER NOT NULL DEFAULT 2026,
+                sheet_summary_json TEXT NOT NULL DEFAULT '[]',
+                discrepancies_json TEXT NOT NULL DEFAULT '[]',
+                imported_by TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS amendments (
+                id TEXT PRIMARY KEY,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                version_before INTEGER NOT NULL,
+                version_after INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                before_json TEXT NOT NULL DEFAULT '{}',
+                after_json TEXT NOT NULL DEFAULT '{}',
+                diff_json TEXT NOT NULL DEFAULT '{}',
+                currency TEXT NOT NULL DEFAULT 'USD',
+                fx_regime TEXT NOT NULL DEFAULT 'STANDARD',
+                fx_rate_to_usd REAL NOT NULL DEFAULT 1.0,
+                delta_usd_equivalent REAL NOT NULL DEFAULT 0,
+                requires_dual_approval INTEGER NOT NULL DEFAULT 0,
+                approval_status TEXT NOT NULL DEFAULT 'applied',
+                supervisor_override_reason TEXT,
+                approved_by TEXT,
+                approved_at TEXT,
+                actor_id TEXT,
+                actor_email TEXT NOT NULL,
+                actor_role TEXT NOT NULL,
+                request_id TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """,
         ]
@@ -638,6 +708,8 @@ def create_v9_budget_line(
     tenant_db: DBAdapter,
     actor: Mapping[str, Any],
     payload: Mapping[str, Any],
+    *,
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -801,7 +873,8 @@ def create_v9_budget_line(
         )
         row = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = last_insert_rowid()")
 
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     res = dict(row) if row else params
     res["lta_asphalt_km_rate"] = lta["asphalt_km_rate"]
     res["lta_non_asphalt_km_rate"] = lta["non_asphalt_km_rate"]
@@ -815,6 +888,8 @@ def update_v9_budget_line(
     actor: Mapping[str, Any],
     line_id: int,
     payload: Mapping[str, Any],
+    *,
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -928,7 +1003,8 @@ def update_v9_budget_line(
             },
         )
 
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     updated = tenant_db.fetch_one("SELECT * FROM budget_lines WHERE id = :id", {"id": int(line_id)})
     res = dict(updated) if updated else update_params
     res["lta_asphalt_km_rate"] = lta["asphalt_km_rate"]
@@ -1143,6 +1219,7 @@ def upsert_v1_rate_line(
     payload: Mapping[str, Any],
     *,
     line_id: Optional[int] = None,
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -1359,7 +1436,8 @@ def upsert_v1_rate_line(
             )
 
     _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id, subcontractor_id=sub_id)
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
     row = tenant_db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE id = :id", {"id": saved_id})
     return dict(row) if row else params
 
@@ -1591,6 +1669,8 @@ def create_waybill_trip_log(
     tenant_db: DBAdapter,
     actor: Mapping[str, Any],
     payload: Mapping[str, Any],
+    *,
+    autocommit: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
@@ -1707,7 +1787,8 @@ def create_waybill_trip_log(
 
     _sync_waybill_to_daily_delivery(tenant_db, fac_id, delivery_date)
     _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fac_id, subcontractor_id=sub_id)
-    tenant_db.commit()
+    if autocommit:
+        tenant_db.commit()
 
     saved = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": new_id})
     return dict(saved) if saved else params
@@ -1949,4 +2030,510 @@ def build_periodic_report_rollup(
             "share_of_annual_pct": 100.0 if annual_liters > 0 else 0.0,
             "target_liters_annual": monthly_target_liters * 12,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Row-Level Audited Amend, Soft-Delete / Restore & Version History
+# ---------------------------------------------------------------------------
+
+
+def _record_entity_amendment(
+    tenant_db: DBAdapter,
+    *,
+    entity_type: str,
+    entity_id: str,
+    version_before: int,
+    version_after: int,
+    reason: str,
+    before_obj: Mapping[str, Any],
+    after_obj: Mapping[str, Any],
+    actor: Mapping[str, Any],
+    delta_usd: float = 0.0,
+) -> dict[str, Any]:
+    diff: dict[str, dict[str, Any]] = {}
+    all_keys = set(before_obj.keys()) | set(after_obj.keys())
+    for k in sorted(all_keys):
+        b_val = before_obj.get(k)
+        a_val = after_obj.get(k)
+        if str(b_val) != str(a_val):
+            diff[k] = {"before": b_val, "after": a_val}
+
+    amend_id = str(uuid.uuid4())
+    actor_email = str(actor.get("email") or actor.get("sub") or actor.get("role") or "system")
+    actor_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or "vendor_admin"))
+    actor_id = str(actor.get("sub") or actor.get("id") or "")
+    params = {
+        "id": amend_id,
+        "entity_type": entity_type,
+        "entity_id": str(entity_id),
+        "version_before": int(version_before),
+        "version_after": int(version_after),
+        "reason": reason.strip(),
+        "before_json": json.dumps(dict(before_obj), default=str),
+        "after_json": json.dumps(dict(after_obj), default=str),
+        "diff_json": json.dumps(diff, default=str),
+        "delta_usd_equivalent": round(float(delta_usd), 2),
+        "actor_id": actor_id or None,
+        "actor_email": actor_email,
+        "actor_role": actor_role,
+    }
+    tenant_db.execute(
+        """
+        INSERT INTO amendments (
+            id, entity_type, entity_id, version_before, version_after, reason,
+            before_json, after_json, diff_json, delta_usd_equivalent,
+            actor_id, actor_email, actor_role
+        ) VALUES (
+            :id, :entity_type, :entity_id, :version_before, :version_after, :reason,
+            :before_json, :after_json, :diff_json, :delta_usd_equivalent,
+            :actor_id, :actor_email, :actor_role
+        )
+        """,
+        params,
+    )
+    return {
+        "id": amend_id,
+        "entity_type": entity_type,
+        "entity_id": str(entity_id),
+        "version_before": int(version_before),
+        "version_after": int(version_after),
+        "reason": reason.strip(),
+        "diff": diff,
+        "actor_email": actor_email,
+        "actor_role": actor_role,
+    }
+
+
+def amend_workbook_entity(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    entity_type: str,
+    entity_id: int,
+    patch: Mapping[str, Any],
+    reason: str,
+    expected_version: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Formal audited amendment for Facilities, Budget Lines, Subcontractor Rate Lines, and Waybills.
+    Strictly blocks direct mutations of locked LTA rates (403) and enforces party field RBAC + version lock (409).
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        raise ServiceError(400, "A formal amendment reason (at least 3 characters) is required.")
+
+    if entity_type == "lta_rate":
+        raise ServiceError(
+            403,
+            f"UNICEF LTA Rate #{entity_id} (LRPS-9176019) is contract-locked and read-only. "
+            "Submit a platform/contract versioned update instead of amending inline.",
+        )
+
+    if entity_type == "facility":
+        if role not in ("vendor_admin", "client_portal"):
+            raise ServiceError(403, f"Role '{role}' cannot amend facility records.")
+        keys = {k for k, v in patch.items() if v is not None}
+        if keys & LOCKED_V9_COMPUTED_OR_LTA_FIELDS:
+            raise ServiceError(403, "Locked LTA or auto-calculated fields cannot be directly amended.")
+        if role == "client_portal" and (keys & WAC_ONLY_KM_FIELDS):
+            raise ServiceError(403, "Client (WHO) role cannot amend WAC road-distance (KM) fields.")
+
+        existing = tenant_db.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": int(entity_id)})
+        if not existing:
+            raise ServiceError(404, f"Facility #{entity_id} not found.")
+        cur_ver = _to_int(existing.get("version"), 1)
+        if expected_version is not None and int(expected_version) != cur_ver:
+            raise ServiceError(409, f"Version conflict on facility #{entity_id}: expected v{expected_version}, found v{cur_ver}.")
+
+        new_name = str(patch.get("name", existing["name"])).strip() or existing["name"]
+        new_lta_id = _to_int(patch.get("lta_rate_id", existing.get("lta_rate_id")), 1)
+        lta = _resolve_lta_rate(tenant_db, lta_rate_id=new_lta_id)
+        new_ml = max(1000, _to_int(patch.get("monthly_liters", existing["monthly_liters"]), 100000))
+        new_dur = max(1, _to_int(patch.get("duration_months", existing["duration_months"]), 1))
+        new_kma = _to_float(patch.get("km_asphalt", existing["km_asphalt"]))
+        new_kmna = _to_float(patch.get("km_non_asphalt", existing["km_non_asphalt"]))
+        new_kmp = _to_float(patch.get("km_pumpy", existing["km_pumpy"]))
+
+        next_ver = cur_ver + 1
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET name = :name,
+                hub_fo = :hub_fo,
+                destination = :destination,
+                lta_rate_id = :lta_id,
+                monthly_liters = :ml,
+                duration_months = :dur,
+                km_asphalt = :kma,
+                km_non_asphalt = :kmna,
+                km_pumpy = :kmp,
+                version = :ver
+            WHERE id = :id
+            """,
+            {
+                "id": int(entity_id),
+                "name": new_name,
+                "hub_fo": lta["hub_fo"],
+                "destination": lta["destination"],
+                "lta_id": lta["id"],
+                "ml": new_ml,
+                "dur": new_dur,
+                "kma": new_kma,
+                "kmna": new_kmna,
+                "kmp": new_kmp,
+                "ver": next_ver,
+            },
+        )
+        # Keep linked budget_line synced if present
+        linked_bl = tenant_db.fetch_one("SELECT id FROM budget_lines WHERE facility_id = :fid ORDER BY id LIMIT 1", {"fid": int(entity_id)})
+        if linked_bl:
+            update_v9_budget_line(
+                tenant_db,
+                actor,
+                int(linked_bl["id"]),
+                {
+                    "facility_name": new_name,
+                    "lta_rate_id": lta["id"],
+                    "hub_destination": lta["lookup_key"],
+                    "monthly_liters": new_ml,
+                    "duration_months": new_dur,
+                    **({"km_asphalt": new_kma, "km_non_asphalt": new_kmna, "km_pumpy": new_kmp} if role == "vendor_admin" else {}),
+                },
+                autocommit=False,
+            )
+        after = dict(tenant_db.fetch_one("SELECT * FROM health_facilities WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type="facility",
+            entity_id=str(entity_id),
+            version_before=cur_ver,
+            version_after=next_ver,
+            reason=clean_reason,
+            before_obj=dict(existing),
+            after_obj=after,
+            actor=actor,
+        )
+        tenant_db.commit()
+        return {"entity": after, "amendment": amend}
+
+    if entity_type == "subcontractor_rate_line":
+        if role != "vendor_admin":
+            raise ServiceError(403, "Only Vendor Admin can amend Subcontractor Rate Card lines.")
+        existing = tenant_db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE id = :id", {"id": int(entity_id)})
+        if not existing:
+            raise ServiceError(404, f"Subcontractor rate line #{entity_id} not found.")
+        cur_ver = _to_int(existing.get("version"), 1)
+        if expected_version is not None and int(expected_version) != cur_ver:
+            raise ServiceError(409, f"Version conflict on subcontractor_rate_line #{entity_id}.")
+        updated = upsert_v1_rate_line(tenant_db, actor, patch, line_id=int(entity_id), autocommit=False)
+        delta_usd = _to_float(updated.get("contracted_payable_usd")) - _to_float(existing.get("contracted_payable_usd"))
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type="subcontractor_rate_line",
+            entity_id=str(entity_id),
+            version_before=cur_ver,
+            version_after=_to_int(updated.get("version"), cur_ver + 1),
+            reason=clean_reason,
+            before_obj=dict(existing),
+            after_obj=updated,
+            actor=actor,
+            delta_usd=delta_usd,
+        )
+        tenant_db.commit()
+        return {"entity": updated, "amendment": amend}
+
+    if entity_type == "waybill":
+        if role not in ("vendor_admin", "subcontractor_portal"):
+            raise ServiceError(403, f"Role '{role}' cannot amend waybill records.")
+        existing = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(entity_id)})
+        if not existing:
+            raise ServiceError(404, f"Waybill #{entity_id} not found.")
+        if str(existing.get("receiver_sign_status")) == "Signed" and role != "vendor_admin":
+            raise ServiceError(409, f"Waybill #{entity_id} is already Signed and locked; only Vendor Admin can submit a formal amendment.")
+        cur_ver = _to_int(existing.get("version"), 1)
+        next_ver = cur_ver + 1
+        new_qty = max(1, _to_int(patch.get("qty_delivered_liters", existing["qty_delivered_liters"]), 1))
+        new_frc = patch.get("frc_chlorine_mg_l", existing.get("frc_chlorine_mg_l"))
+        new_plate = str(patch.get("truck_plate", existing.get("truck_plate") or "")).strip()
+        new_driver = str(patch.get("driver_name_phone", existing.get("driver_name_phone") or "")).strip()
+        new_remarks = patch.get("remarks", existing.get("remarks"))
+        tenant_db.execute(
+            """
+            UPDATE waybill_trip_logs
+            SET qty_delivered_liters = :qty,
+                frc_chlorine_mg_l = :frc,
+                truck_plate = :plate,
+                driver_name_phone = :driver,
+                remarks = :remarks,
+                version = :ver,
+                updated_at = :ts
+            WHERE id = :id
+            """,
+            {
+                "id": int(entity_id),
+                "qty": new_qty,
+                "frc": _to_float(new_frc) if new_frc is not None and str(new_frc) != "" else None,
+                "plate": new_plate,
+                "driver": new_driver,
+                "remarks": new_remarks,
+                "ver": next_ver,
+                "ts": _now_iso(),
+            },
+        )
+        if existing.get("facility_id") and existing.get("delivery_date"):
+            _sync_waybill_to_daily_delivery(tenant_db, int(existing["facility_id"]), str(existing["delivery_date"])[:10])
+            _recompute_subcontractor_rate_line_earnings(
+                tenant_db, facility_id=int(existing["facility_id"]), subcontractor_id=existing.get("subcontractor_id")
+            )
+        after = dict(tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend = _record_entity_amendment(
+            tenant_db,
+            entity_type="waybill",
+            entity_id=str(entity_id),
+            version_before=cur_ver,
+            version_after=next_ver,
+            reason=clean_reason,
+            before_obj=dict(existing),
+            after_obj=after,
+            actor=actor,
+        )
+        tenant_db.commit()
+        return {"entity": after, "amendment": amend}
+
+    raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
+
+
+def soft_delete_workbook_entity(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    entity_type: str,
+    entity_id: int,
+    reason: str = "",
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if entity_type == "lta_rate":
+        raise ServiceError(403, "Locked UNICEF LTA Rates (LRPS-9176019) cannot be deleted.")
+    if role != "vendor_admin":
+        raise ServiceError(403, f"Only Vendor Admin can soft-delete '{entity_type}' records.")
+
+    table_map = {
+        "facility": "health_facilities",
+        "budget_line": "budget_lines",
+        "subcontractor_rate_line": "subcontractor_rate_lines",
+        "waybill": "waybill_trip_logs",
+    }
+    table = table_map.get(entity_type)
+    if not table:
+        raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
+
+    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)})
+    if not existing:
+        raise ServiceError(404, f"{entity_type} #{entity_id} not found.")
+
+    # Referential integrity guards: block deletion if referenced by posted invoices or signed waybills
+    if entity_type == "facility":
+        try:
+            signed_wb = tenant_db.fetch_one(
+                "SELECT COUNT(*) AS c FROM waybill_trip_logs WHERE facility_id = :fid AND receiver_sign_status = 'Signed' AND deleted_at IS NULL",
+                {"fid": int(entity_id)},
+            )
+            if _to_int((signed_wb or {}).get("c"), 0) > 0:
+                raise ServiceError(
+                    409,
+                    f"Cannot delete facility #{entity_id}: referenced by signed waybill receipts. Restore/void waybills first.",
+                )
+        except ServiceError:
+            raise
+        except Exception:
+            pass
+        try:
+            posted_inv = tenant_db.fetch_one(
+                """
+                SELECT COUNT(*) AS c
+                FROM client_invoice_lines cil
+                JOIN client_invoices ci ON ci.id = cil.invoice_id
+                WHERE cil.facility_id = :fid AND ci.status IN ('issued', 'partially_paid', 'paid')
+                """,
+                {"fid": int(entity_id)},
+            )
+            if _to_int((posted_inv or {}).get("c"), 0) > 0:
+                raise ServiceError(
+                    409,
+                    f"Cannot delete facility #{entity_id}: referenced by posted/paid client invoices.",
+                )
+        except ServiceError:
+            raise
+        except Exception:
+            pass
+    elif entity_type == "waybill":
+        if str(existing.get("receiver_sign_status")) == "Signed":
+            raise ServiceError(409, f"Cannot delete waybill #{entity_id}: receipt is already Signed and locked.")
+
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    now_ts = _now_iso()
+    cur_ver = _to_int(existing.get("version"), 1)
+    next_ver = cur_ver + 1
+    clean_reason = (reason or "Soft-deleted by operator").strip()
+
+    if entity_type == "facility":
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET deleted_at = :ts, deleted_by = :by, delete_reason = :reason, is_active = :active, version = :ver
+            WHERE id = :id
+            """,
+            {
+                "id": int(entity_id),
+                "ts": now_ts,
+                "by": actor_email,
+                "reason": clean_reason,
+                "active": False if tenant_db.is_sqlalchemy else 0,
+                "ver": next_ver,
+            },
+        )
+    else:
+        tenant_db.execute(
+            f"""
+            UPDATE {table}
+            SET deleted_at = :ts, deleted_by = :by, delete_reason = :reason, version = :ver
+            WHERE id = :id
+            """,
+            {"id": int(entity_id), "ts": now_ts, "by": actor_email, "reason": clean_reason, "ver": next_ver},
+        )
+
+    after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
+    amend = _record_entity_amendment(
+        tenant_db,
+        entity_type=entity_type,
+        entity_id=str(entity_id),
+        version_before=cur_ver,
+        version_after=next_ver,
+        reason=f"[SOFT-DELETE] {clean_reason}",
+        before_obj=dict(existing),
+        after_obj=after,
+        actor=actor,
+    )
+    tenant_db.commit()
+    return {"entity": after, "amendment": amend}
+
+
+def restore_workbook_entity(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    entity_type: str,
+    entity_id: int,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, f"Only Vendor Admin can restore '{entity_type}' records.")
+
+    table_map = {
+        "facility": "health_facilities",
+        "budget_line": "budget_lines",
+        "subcontractor_rate_line": "subcontractor_rate_lines",
+        "waybill": "waybill_trip_logs",
+    }
+    table = table_map.get(entity_type)
+    if not table:
+        raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
+
+    existing = tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)})
+    if not existing:
+        raise ServiceError(404, f"{entity_type} #{entity_id} not found.")
+
+    cur_ver = _to_int(existing.get("version"), 1)
+    next_ver = cur_ver + 1
+    if entity_type == "facility":
+        tenant_db.execute(
+            """
+            UPDATE health_facilities
+            SET deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, is_active = :active, version = :ver
+            WHERE id = :id
+            """,
+            {"id": int(entity_id), "active": True if tenant_db.is_sqlalchemy else 1, "ver": next_ver},
+        )
+    else:
+        tenant_db.execute(
+            f"""
+            UPDATE {table}
+            SET deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, version = :ver
+            WHERE id = :id
+            """,
+            {"id": int(entity_id), "ver": next_ver},
+        )
+    after = dict(tenant_db.fetch_one(f"SELECT * FROM {table} WHERE id = :id", {"id": int(entity_id)}) or {})
+    amend = _record_entity_amendment(
+        tenant_db,
+        entity_type=entity_type,
+        entity_id=str(entity_id),
+        version_before=cur_ver,
+        version_after=next_ver,
+        reason="[RESTORE] Restored soft-deleted record",
+        before_obj=dict(existing),
+        after_obj=after,
+        actor=actor,
+    )
+    tenant_db.commit()
+    return {"entity": after, "amendment": amend}
+
+
+def get_workbook_entity_history(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    entity_type: str,
+    entity_id: int,
+) -> dict[str, Any]:
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if entity_type == "lta_rate" and role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot inspect LTA rate history.")
+    if entity_type == "subcontractor_rate_line" and role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot inspect subcontractor rate history.")
+
+    rows = tenant_db.fetch_all(
+        """
+        SELECT id, entity_type, entity_id, version_before, version_after, reason,
+               diff_json, actor_email, actor_role, created_at
+        FROM amendments
+        WHERE entity_type = :et AND entity_id = :eid
+        ORDER BY created_at DESC
+        """,
+        {"et": entity_type, "eid": str(entity_id)},
+    )
+    history = []
+    for r in rows:
+        raw_diff = r.get("diff_json")
+        if isinstance(raw_diff, str):
+            try:
+                parsed_diff = json.loads(raw_diff)
+            except ValueError:
+                parsed_diff = {}
+        else:
+            parsed_diff = raw_diff or {}
+        history.append(
+            {
+                "id": str(r["id"]),
+                "version_before": int(r["version_before"]),
+                "version_after": int(r["version_after"]),
+                "reason": r["reason"],
+                "diff": parsed_diff,
+                "actor_email": r["actor_email"],
+                "actor_role": r["actor_role"],
+                "created_at": str(r["created_at"]),
+            }
+        )
+    return {
+        "entity_type": entity_type,
+        "entity_id": int(entity_id),
+        "locked": entity_type == "lta_rate",
+        "contract_ref": "LRPS-9176019" if entity_type == "lta_rate" else None,
+        "history": history,
     }

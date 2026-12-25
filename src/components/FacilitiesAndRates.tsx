@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { FileSpreadsheet, Lock, Plus, RotateCcw } from 'lucide-react';
+import { FileEdit, FileSpreadsheet, History, Lock, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { HealthFacility, PortalRole, TenantWorkspaceData } from '../types/erp';
 import {
@@ -18,6 +18,15 @@ import { useI18n } from '../i18n/I18nContext';
 import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
+import {
+  AmendFieldSpec,
+  RestoreRowButton,
+  RowAmendModal,
+  RowHistoryModal,
+  RowSoftDeleteModal,
+  WorkbookEntityType,
+  restoreWorkbookEntityRequest,
+} from './ui/RowAuditActionModals';
 
 interface NativeV1RateLine {
   id: number;
@@ -43,6 +52,8 @@ interface NativeV1RateLine {
   delivered_liters: number;
   earned_usd: number;
   remaining_balance_usd: number;
+  version?: number;
+  deleted_at?: string | null;
 }
 
 interface FacilitiesAndRatesProps {
@@ -74,6 +85,26 @@ export function FacilitiesAndRates({
   const [subTab, setSubTab] = useState<'facilities' | 'lta' | 'sub-rates'>(initialSubTab);
   const [showAddForm, setShowAddForm] = useState(false);
   const [pendingEdits, setPendingEdits] = useState<Record<number, Partial<HealthFacility>>>({});
+  const [showDeletedFacilities, setShowDeletedFacilities] = useState(false);
+  const [showDeletedSubRates, setShowDeletedSubRates] = useState(false);
+  const [deletedFacilityIds, setDeletedFacilityIds] = useState<Set<number>>(() => new Set());
+  const [amendTarget, setAmendTarget] = useState<{
+    entityType: WorkbookEntityType;
+    entityId: number;
+    entityTitle: string;
+    version?: number;
+    fields: AmendFieldSpec[];
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    entityType: WorkbookEntityType;
+    entityId: number;
+    entityTitle: string;
+  } | null>(null);
+  const [historyTarget, setHistoryTarget] = useState<{
+    entityType: WorkbookEntityType;
+    entityId: number;
+    entityTitle: string;
+  } | null>(null);
 
   // Native WAC Subcontractor v1 Rate Card state
   const [v1RateLines, setV1RateLines] = useState<NativeV1RateLine[]>([]);
@@ -219,6 +250,8 @@ export function FacilitiesAndRates({
 
   const filteredFacilities = useMemo(() => {
     return workspace.facilities.filter((f) => {
+      const isSoftDeleted = deletedFacilityIds.has(f.id) || f.isActive === false;
+      if (!showDeletedFacilities && isSoftDeleted) return false;
       const matchesClient = !clientFilter || f.clientId === clientFilter;
       const matchesSub =
         !subFilter ||
@@ -227,7 +260,7 @@ export function FacilitiesAndRates({
         );
       return matchesClient && matchesSub;
     });
-  }, [workspace.facilities, workspace.subcontractorRates, clientFilter, subFilter]);
+  }, [workspace.facilities, workspace.subcontractorRates, clientFilter, subFilter, showDeletedFacilities, deletedFacilityIds]);
 
   const filteredSubRates = useMemo(() => {
     return workspace.subcontractorRates.filter((sr) => {
@@ -347,17 +380,29 @@ export function FacilitiesAndRates({
 
       {subTab === 'facilities' && (
         <div className="space-y-6">
-          {/* v9 Party Field Legend Banner */}
-          <div className="flex flex-wrap items-center gap-2 text-[11px] rounded-lg border border-slate-800 bg-[#0F172A]/80 px-3.5 py-2">
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-sky-200 font-medium">
-              {t('rbac.whoInput')}: Facility, Hub/Destination, Monthly L, Months
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-200 font-medium">
-              {t('rbac.wacInput')}: KM Asphalt / Non-Asphalt / Pumpy
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200 font-medium">
-              <Lock className="w-3 h-3" /> {t('rbac.ltaLocked')}: LRPS-9176019 &amp; {t('rbac.autoCalc')}
-            </span>
+          {/* v9 Party Field Legend Banner + Show Deleted Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-lg border border-slate-800 bg-[#0F172A]/80 px-3.5 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-sky-200 font-medium">
+                {t('rbac.whoInput')}: Facility, Hub/Destination, Monthly L, Months
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-200 font-medium">
+                {t('rbac.wacInput')}: KM Asphalt / Non-Asphalt / Pumpy
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200 font-medium">
+                <Lock className="w-3 h-3" /> {t('rbac.ltaLocked')}: LRPS-9176019 &amp; {t('rbac.autoCalc')}
+              </span>
+            </div>
+            {role === 'wac_admin' && (
+              <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showDeletedFacilities}
+                  onChange={(e) => setShowDeletedFacilities(e.target.checked)}
+                />
+                <span>{t('rowActions.showDeleted')}</span>
+              </label>
+            )}
           </div>
 
           {showAddForm && canEditWhoFields && (
@@ -624,12 +669,13 @@ export function FacilitiesAndRates({
                         <span className="text-[9px] text-amber-400 font-normal">{t('rbac.autoCalc')}</span>
                       </th>
                     )}
+                    <th className="py-2.5 px-4 text-right">{t('rowActions.actions')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredFacilities.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-12 px-4 text-center">
+                      <td colSpan={10} className="py-12 px-4 text-center">
                         <div className="max-w-md mx-auto space-y-3">
                           <div className="text-sm font-semibold text-slate-100">
                             {workspace.facilities.length > 0
@@ -917,6 +963,83 @@ export function FacilitiesAndRates({
                               </div>
                             </td>
                           )}
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {canEditWhoFields && !deletedFacilityIds.has(origFac.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAmendTarget({
+                                      entityType: 'facility',
+                                      entityId: origFac.id,
+                                      entityTitle: origFac.name,
+                                      fields: [
+                                        { key: 'name', label: 'Facility Name (WHO)', type: 'text', value: origFac.name },
+                                        { key: 'monthly_liters', label: 'Monthly Liters (WHO)', type: 'number', value: origFac.monthlyLiters, min: 1000, step: 1000 },
+                                        { key: 'duration_months', label: 'Duration Months (WHO)', type: 'number', value: origFac.durationMonths, min: 1, step: 1 },
+                                        { key: 'km_asphalt', label: 'KM Asphalt (WAC)', type: 'number', value: origFac.kmAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                        { key: 'km_non_asphalt', label: 'KM Non-Asphalt (WAC)', type: 'number', value: origFac.kmNonAsphalt, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                        { key: 'km_pumpy', label: 'KM Pumpy (WAC)', type: 'number', value: origFac.kmPumpy, min: 0, step: 0.5, readOnly: !canEditWacFields },
+                                      ],
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-sky-700/60 bg-sky-950/60 text-sky-200 hover:bg-sky-900/60"
+                                >
+                                  <FileEdit className="w-3 h-3" aria-hidden="true" />
+                                  {t('rowActions.amend')}
+                                </button>
+                              )}
+                              {role === 'wac_admin' &&
+                                (deletedFacilityIds.has(origFac.id) || origFac.isActive === false ? (
+                                  <RestoreRowButton
+                                    label={t('rowActions.restore')}
+                                    onClick={() => {
+                                      void runWithFeedback(
+                                        async () => {
+                                          await restoreWorkbookEntityRequest('facility', origFac.id).catch(() => undefined);
+                                          setDeletedFacilityIds((prev) => {
+                                            const next = new Set(prev);
+                                            next.delete(origFac.id);
+                                            return next;
+                                          });
+                                          await Promise.resolve(onUpdateFacility?.(origFac.id, { isActive: true }));
+                                        },
+                                        { label: t('feedback.saving'), mode: 'blocking', delayShowMs: 0, successMessage: `Restored ${origFac.name}` },
+                                      );
+                                    }}
+                                  />
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDeleteTarget({
+                                        entityType: 'facility',
+                                        entityId: origFac.id,
+                                        entityTitle: origFac.name,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-red-800/60 bg-red-950/50 text-red-200 hover:bg-red-900/60"
+                                  >
+                                    <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                    {t('rowActions.softDelete')}
+                                  </button>
+                                ))}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setHistoryTarget({
+                                    entityType: 'facility',
+                                    entityId: origFac.id,
+                                    entityTitle: origFac.name,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+                              >
+                                <History className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                                {t('rowActions.history')}
+                              </button>
+                            </div>
+                          </td>
                         </tr>
                       );
                     })
@@ -980,20 +1103,32 @@ export function FacilitiesAndRates({
                   Water $/m³ + Road KM rates → auto-computed Total $/m³, $/L, Monthly Payable, Earned &amp; Remaining Balance. Strictly blocked (HTTP 403) from Client Portal.
                 </p>
               </div>
-              {role === 'wac_admin' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAddV1Form((v) => !v);
-                    setV1Error(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
-                  style={{ backgroundColor: 'var(--brand-primary)' }}
-                >
-                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                  Add Subcontractor Rate Line
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {role === 'wac_admin' && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showDeletedSubRates}
+                      onChange={(e) => setShowDeletedSubRates(e.target.checked)}
+                    />
+                    <span>{t('rowActions.showDeleted')}</span>
+                  </label>
+                )}
+                {role === 'wac_admin' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddV1Form((v) => !v);
+                      setV1Error(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    Add Subcontractor Rate Line
+                  </button>
+                )}
+              </div>
             </div>
 
             {v1Error && (
@@ -1170,11 +1305,14 @@ export function FacilitiesAndRates({
                       <th className="py-2.5 px-3 text-right">Contracted Payable</th>
                       <th className="py-2.5 px-3 text-right">Earned USD</th>
                       <th className="py-2.5 px-4 text-right">Remaining Balance</th>
+                      <th className="py-2.5 px-4 text-right">{t('rowActions.actions')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {v1RateLines.map((ln) => (
-                      <tr key={ln.id} className="hover:bg-slate-800/30">
+                    {v1RateLines
+                      .filter((ln) => showDeletedSubRates || !ln.deleted_at)
+                      .map((ln) => (
+                      <tr key={ln.id} className={ln.deleted_at ? 'bg-red-950/20 opacity-70' : 'hover:bg-slate-800/30'}>
                         <td className="py-2.5 px-4 text-slate-100">
                           <div className="font-medium">{ln.facility_name}</div>
                           <div className="text-[10px] text-slate-400">{ln.governorate_area || '—'}</div>
@@ -1200,6 +1338,79 @@ export function FacilitiesAndRates({
                         </td>
                         <td dir="ltr" className="py-2.5 px-4 text-right font-mono tabular-nums text-amber-300 font-medium">
                           {formatUsd(Number(ln.remaining_balance_usd))}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {role === 'wac_admin' && !ln.deleted_at && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAmendTarget({
+                                    entityType: 'subcontractor_rate_line',
+                                    entityId: ln.id,
+                                    entityTitle: ln.facility_name,
+                                    version: ln.version,
+                                    fields: [
+                                      { key: 'assigned_monthly_liters', label: 'Assigned Monthly (L)', type: 'number', value: ln.assigned_monthly_liters, min: 1000, step: 1000 },
+                                      { key: 'duration_months', label: 'Duration (Months)', type: 'number', value: ln.duration_months, min: 1, step: 1 },
+                                      { key: 'water_rate_usd_m3', label: 'Water ($/m³)', type: 'number', value: ln.water_rate_usd_m3, min: 0, step: 0.05 },
+                                      { key: 'asphalt_rate_usd_km', label: 'Asphalt ($/km)', type: 'number', value: ln.asphalt_rate_usd_km, min: 0, step: 0.05 },
+                                      { key: 'km_asphalt', label: 'KM Asphalt', type: 'number', value: ln.km_asphalt, min: 0, step: 0.5 },
+                                      { key: 'km_non_asphalt', label: 'KM Non-Asphalt', type: 'number', value: ln.km_non_asphalt, min: 0, step: 0.5 },
+                                    ],
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-sky-700/60 bg-sky-950/60 text-sky-200 hover:bg-sky-900/60"
+                              >
+                                <FileEdit className="w-3 h-3" aria-hidden="true" />
+                                {t('rowActions.amend')}
+                              </button>
+                            )}
+                            {role === 'wac_admin' &&
+                              (ln.deleted_at ? (
+                                <RestoreRowButton
+                                  label={t('rowActions.restore')}
+                                  onClick={() => {
+                                    void runWithFeedback(
+                                      async () => {
+                                        await restoreWorkbookEntityRequest('subcontractor_rate_line', ln.id);
+                                        await loadV1RateLines();
+                                      },
+                                      { label: t('feedback.saving'), mode: 'blocking', delayShowMs: 0, successMessage: `Restored ${ln.facility_name}` },
+                                    );
+                                  }}
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDeleteTarget({
+                                      entityType: 'subcontractor_rate_line',
+                                      entityId: ln.id,
+                                      entityTitle: ln.facility_name,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-red-800/60 bg-red-950/50 text-red-200 hover:bg-red-900/60"
+                                >
+                                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                  {t('rowActions.softDelete')}
+                                </button>
+                              ))}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setHistoryTarget({
+                                  entityType: 'subcontractor_rate_line',
+                                  entityId: ln.id,
+                                  entityTitle: ln.facility_name,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+                            >
+                              <History className="w-3 h-3 text-slate-400" aria-hidden="true" />
+                              {t('rowActions.history')}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1315,6 +1526,59 @@ export function FacilitiesAndRates({
           </div>
         </div>
         </div>
+      )}
+
+      {amendTarget && (
+        <RowAmendModal
+          open={true}
+          entityType={amendTarget.entityType}
+          entityId={amendTarget.entityId}
+          entityTitle={amendTarget.entityTitle}
+          version={amendTarget.version}
+          fields={amendTarget.fields}
+          onClose={() => setAmendTarget(null)}
+          onSuccess={(patch) => {
+            if (amendTarget.entityType === 'facility' && onUpdateFacility) {
+              const mapped: Partial<HealthFacility> = {};
+              if (patch.name !== undefined) mapped.name = String(patch.name);
+              if (patch.monthly_liters !== undefined) mapped.monthlyLiters = Number(patch.monthly_liters);
+              if (patch.duration_months !== undefined) mapped.durationMonths = Number(patch.duration_months);
+              if (patch.km_asphalt !== undefined) mapped.kmAsphalt = Number(patch.km_asphalt);
+              if (patch.km_non_asphalt !== undefined) mapped.kmNonAsphalt = Number(patch.km_non_asphalt);
+              if (patch.km_pumpy !== undefined) mapped.kmPumpy = Number(patch.km_pumpy);
+              void onUpdateFacility(amendTarget.entityId, mapped);
+            } else if (amendTarget.entityType === 'subcontractor_rate_line') {
+              void loadV1RateLines();
+            }
+          }}
+        />
+      )}
+
+      {deleteTarget && (
+        <RowSoftDeleteModal
+          open={true}
+          entityType={deleteTarget.entityType}
+          entityId={deleteTarget.entityId}
+          entityTitle={deleteTarget.entityTitle}
+          onClose={() => setDeleteTarget(null)}
+          onSuccess={() => {
+            if (deleteTarget.entityType === 'facility') {
+              setDeletedFacilityIds((prev) => new Set([...prev, deleteTarget.entityId]));
+            } else if (deleteTarget.entityType === 'subcontractor_rate_line') {
+              void loadV1RateLines();
+            }
+          }}
+        />
+      )}
+
+      {historyTarget && (
+        <RowHistoryModal
+          open={true}
+          entityType={historyTarget.entityType}
+          entityId={historyTarget.entityId}
+          entityTitle={historyTarget.entityTitle}
+          onClose={() => setHistoryTarget(null)}
+        />
       )}
     </div>
   );

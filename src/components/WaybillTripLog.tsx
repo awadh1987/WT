@@ -4,10 +4,13 @@ import {
   ClipboardList,
   Download,
   Droplets,
+  FileEdit,
+  History,
   Lock,
   Plus,
   Search,
   ShieldAlert,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -16,6 +19,14 @@ import { ToolScope, WaybillLogRow, buildWaybillTripLog } from '../utils/operatio
 import { useI18n } from '../i18n/I18nContext';
 import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import {
+  AmendFieldSpec,
+  RestoreRowButton,
+  RowAmendModal,
+  RowHistoryModal,
+  RowSoftDeleteModal,
+  restoreWorkbookEntityRequest,
+} from './ui/RowAuditActionModals';
 
 interface NativeWaybillRecord {
   id: number;
@@ -37,6 +48,8 @@ interface NativeWaybillRecord {
   source_frc_mg_l?: number | null;
   source_confirmed_by?: string | null;
   remarks?: string | null;
+  version?: number;
+  deleted_at?: string | null;
 }
 
 interface WaybillTripLogProps {
@@ -79,6 +92,15 @@ export function WaybillTripLog({
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const [sourceLiters, setSourceLiters] = useState('20000');
   const [sourceFrc, setSourceFrc] = useState('0.45');
+  const [showDeletedWaybills, setShowDeletedWaybills] = useState(false);
+  const [amendWb, setAmendWb] = useState<{
+    id: number;
+    title: string;
+    version?: number;
+    fields: AmendFieldSpec[];
+  } | null>(null);
+  const [deleteWb, setDeleteWb] = useState<{ id: number; title: string } | null>(null);
+  const [historyWb, setHistoryWb] = useState<{ id: number; title: string } | null>(null);
 
   const canCreateWaybill =
     scope.role === 'vendor_admin' || scope.role === 'subcontractor_portal';
@@ -119,6 +141,8 @@ export function WaybillTripLog({
 
   type EnrichedRow = WaybillLogRow & {
     nativeId?: number;
+    version?: number;
+    deletedAt?: string | null;
     driverNamePhone?: string;
     tankerClean?: boolean;
     receiverLocked?: boolean;
@@ -131,6 +155,7 @@ export function WaybillTripLog({
     const seenKeys = new Set<string>();
 
     for (const nr of nativeRows) {
+      if (!showDeletedWaybills && nr.deleted_at) continue;
       const dateStr = String(nr.delivery_date || '').slice(0, 10);
       const key = `${nr.waybill_dn_no}|${dateStr}`;
       seenKeys.add(key);
@@ -142,6 +167,8 @@ export function WaybillTripLog({
       merged.push({
         rowId: `native-wb-${nr.id}`,
         nativeId: nr.id,
+        version: nr.version,
+        deletedAt: nr.deleted_at ?? null,
         recordKind: 'delivery',
         date: dateStr,
         waybillRef: nr.waybill_dn_no,
@@ -174,7 +201,7 @@ export function WaybillTripLog({
       }
     }
     return merged.sort((a, b) => b.date.localeCompare(a.date));
-  }, [nativeRows, workspaceRows]);
+  }, [nativeRows, workspaceRows, showDeletedWaybills]);
 
   const showClientCol = scope.role === 'vendor_admin' || scope.role === 'client_portal';
   const showTruckCol = scope.role === 'vendor_admin' || scope.role === 'subcontractor_portal';
@@ -623,6 +650,13 @@ export function WaybillTripLog({
               className="flex-1 min-w-[220px] px-3 py-2 text-xs rounded bg-[#0B1120] border border-slate-700 text-slate-100"
             />
             <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="px-3 py-2 text-xs font-medium text-slate-300 border border-slate-700 hover:bg-slate-800 rounded-md"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
               type="submit"
               disabled={isLocked('create-waybill')}
               className="px-4 py-2 text-xs font-medium text-white rounded-md disabled:opacity-50"
@@ -690,7 +724,18 @@ export function WaybillTripLog({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg">
+        <div className="flex flex-wrap items-center gap-2">
+          {scope.role === 'vendor_admin' && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showDeletedWaybills}
+                onChange={(e) => setShowDeletedWaybills(e.target.checked)}
+              />
+              <span>{t('rowActions.showDeleted')}</span>
+            </label>
+          )}
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0F172A] border border-slate-800 rounded-lg">
           {(
             [
               { key: 'all', label: 'All' },
@@ -715,6 +760,7 @@ export function WaybillTripLog({
               {f.label}
             </button>
           ))}
+          </div>
         </div>
       </div>
 
@@ -931,6 +977,62 @@ export function WaybillTripLog({
                             </button>
                           )
                         )}
+                        {row.nativeId && canCreateWaybill && !row.deletedAt && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAmendWb({
+                                id: row.nativeId!,
+                                title: row.waybillRef,
+                                version: row.version,
+                                fields: [
+                                  { key: 'qty_delivered_liters', label: 'Qty Delivered (L)', type: 'number', value: Math.round(row.volumeReceivedL), min: 500, step: 500 },
+                                  { key: 'frc_chlorine_mg_l', label: 'FRC (mg/L)', type: 'number', value: row.frcMgL ?? 0.4, min: 0, step: 0.05 },
+                                  { key: 'truck_plate', label: 'Truck Plate', type: 'text', value: row.plateNo ?? '' },
+                                  { key: 'driver_name_phone', label: 'Driver Name & Phone', type: 'text', value: row.driverNamePhone ?? '' },
+                                  { key: 'remarks', label: 'Remarks', type: 'text', value: row.remarks ?? '' },
+                                ],
+                              })
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-sky-700/60 bg-sky-950/50 text-sky-200 hover:bg-sky-900/60"
+                          >
+                            <FileEdit className="w-3 h-3" />
+                            {t('rowActions.amend')}
+                          </button>
+                        )}
+                        {row.nativeId && scope.role === 'vendor_admin' &&
+                          (row.deletedAt ? (
+                            <RestoreRowButton
+                              label={t('rowActions.restore')}
+                              onClick={() => {
+                                void runWithFeedback(
+                                  async () => {
+                                    await restoreWorkbookEntityRequest('waybill', row.nativeId!);
+                                    await loadNativeWaybills();
+                                  },
+                                  { label: t('feedback.saving'), mode: 'blocking', delayShowMs: 0, successMessage: `Restored ${row.waybillRef}` },
+                                );
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteWb({ id: row.nativeId!, title: row.waybillRef })}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-red-800/60 bg-red-950/50 text-red-200 hover:bg-red-900/60"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          ))}
+                        {row.nativeId && (
+                          <button
+                            type="button"
+                            onClick={() => setHistoryWb({ id: row.nativeId!, title: row.waybillRef })}
+                            aria-label={t('rowActions.history')}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+                          >
+                            <History className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -940,6 +1042,42 @@ export function WaybillTripLog({
           </table>
         </div>
       </div>
+
+      {amendWb && (
+        <RowAmendModal
+          open={true}
+          entityType="waybill"
+          entityId={amendWb.id}
+          entityTitle={amendWb.title}
+          version={amendWb.version}
+          fields={amendWb.fields}
+          onClose={() => setAmendWb(null)}
+          onSuccess={() => {
+            void loadNativeWaybills();
+          }}
+        />
+      )}
+      {deleteWb && (
+        <RowSoftDeleteModal
+          open={true}
+          entityType="waybill"
+          entityId={deleteWb.id}
+          entityTitle={deleteWb.title}
+          onClose={() => setDeleteWb(null)}
+          onSuccess={() => {
+            void loadNativeWaybills();
+          }}
+        />
+      )}
+      {historyWb && (
+        <RowHistoryModal
+          open={true}
+          entityType="waybill"
+          entityId={historyWb.id}
+          entityTitle={historyWb.title}
+          onClose={() => setHistoryWb(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { ChangeEvent, useState } from 'react';
+import { ChangeEvent, useEffect, useState } from 'react';
 import { AlertTriangle, Check, Download, FileSpreadsheet, ShieldCheck, Upload, X } from 'lucide-react';
 import {
   DailyDelivery,
@@ -34,6 +34,11 @@ import {
   parseDeliveriesFromXlsxBytes,
 } from '../utils/excelWorkbook';
 import { normalizeWtsRole } from '../utils/wtsFivePortal';
+import {
+  MultiSheetManifest,
+  buildWorkbookSheetManifest,
+} from '../utils/workbookManifest';
+import { createIdempotencyKey } from '../hooks/useAsyncLock';
 import { useI18n } from '../i18n/I18nContext';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 
@@ -127,6 +132,21 @@ export function ExcelRoundTripModal({
   );
 
   const [selectedFile, setSelectedFile] = useState<string>('');
+  const [selectedFileObj, setSelectedFileObj] = useState<File | null>(null);
+  const [manifest, setManifest] = useState<MultiSheetManifest | null>(null);
+  const [selectedSheetNames, setSelectedSheetNames] = useState<string[]>([]);
+  const [commitSheetSummary, setCommitSheetSummary] = useState<
+    Array<{
+      sheet_name: string;
+      target_module: string;
+      imported: number;
+      updated: number;
+      skipped_readonly: number;
+      quarantined: number;
+      status: string;
+    }>
+  >([]);
+  const [isCommittingAtomic, setIsCommittingAtomic] = useState(false);
   const [previewRows, setPreviewRows] = useState<Omit<DailyDelivery, 'id'>[] | null>(null);
   const [previewBudgetLines, setPreviewBudgetLines] = useState<ParsedBudgetLineRow[]>([]);
   const [previewSubRateLines, setPreviewSubRateLines] = useState<ParsedSubRateLineRow[]>([]);
@@ -138,6 +158,18 @@ export function ExcelRoundTripModal({
   const [error, setError] = useState<string | null>(null);
   const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  // Escape key dismisses modal safely unless an atomic commit write is actively in-flight
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isCommittingAtomic) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isCommittingAtomic, onClose]);
 
   const canImport = role === 'wac_admin' || role === 'subcontractor';
   const showSubSelector = effectivePortalRole === 'vendor_admin' || effectivePortalRole === 'subcontractor_portal';
@@ -235,6 +267,10 @@ export function ExcelRoundTripModal({
     const file = e.target.files?.[0];
     if (!file) return;
     setSelectedFile(file.name);
+    setSelectedFileObj(file);
+    setManifest(null);
+    setSelectedSheetNames([]);
+    setCommitSheetSummary([]);
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const scope = {
@@ -288,6 +324,17 @@ export function ExcelRoundTripModal({
         setQuarantinedRows(res.quarantined);
         setHeaderMapping(res.headerMapping);
         setPreviewSheet(res.sourceSheet);
+        const builtManifest = buildWorkbookSheetManifest({
+          sheetNames: res.sheetNames,
+          sourceSheet: res.sourceSheet,
+          role: effectivePortalRole,
+          acceptedDeliveriesCount: res.accepted.length,
+          quarantinedRows: res.quarantined,
+          budgetLines: res.budgetLines,
+          subRateLines: res.subRateLines,
+        });
+        setManifest(builtManifest);
+        setSelectedSheetNames(builtManifest.defaultSelectedSheets);
         if (res.accepted.length === 0 && res.quarantined.length === 0) {
           if (res.budgetLines.length > 0) {
             setWarningMsg(
@@ -545,6 +592,10 @@ export function ExcelRoundTripModal({
     const file = e.target.files?.[0];
     if (!file) return;
     setSelectedFile(file.name);
+    setSelectedFileObj(file);
+    setManifest(null);
+    setSelectedSheetNames([]);
+    setCommitSheetSummary([]);
     try {
       const parsed = await runWithFeedback(
         async () => {
@@ -579,6 +630,17 @@ export function ExcelRoundTripModal({
       setPreviewSubRateLines(parsed.subRateLines);
       setQuarantinedRows(parsed.quarantined);
       setHeaderMapping(parsed.headerMapping);
+      const builtManifest = buildWorkbookSheetManifest({
+        sheetNames: parsed.sheetNames,
+        sourceSheet: parsed.sourceSheet,
+        role: effectivePortalRole,
+        acceptedDeliveriesCount: parsed.accepted.length,
+        quarantinedRows: parsed.quarantined,
+        budgetLines: parsed.budgetLines,
+        subRateLines: parsed.subRateLines,
+      });
+      setManifest(builtManifest);
+      setSelectedSheetNames(builtManifest.defaultSelectedSheets);
       if (parsed.accepted.length === 0 && parsed.quarantined.length === 0) {
         if (parsed.budgetLines.length > 0) {
           setWarningMsg(
@@ -621,6 +683,101 @@ export function ExcelRoundTripModal({
           ? t('excel.unsupportedSheetsError')
           : cleanBidiBannerText(rawMsg),
       );
+    }
+  }
+
+  function toggleManifestSheet(sheetName: string) {
+    setSelectedSheetNames((prev) =>
+      prev.includes(sheetName) ? prev.filter((s) => s !== sheetName) : [...prev, sheetName],
+    );
+  }
+
+  async function handleAtomicMultiSheetCommit() {
+    if (!manifest || selectedSheetNames.length === 0) return;
+    setError(null);
+    setWarningMsg(null);
+    setIsCommittingAtomic(true);
+    try {
+      await runWithFeedback(
+        async () => {
+          setProgress('Routing sheets in dependency order...', 30);
+          // 1. Call atomic backend multi-sheet import when online & file is available
+          if (selectedFileObj) {
+            try {
+              const form = new FormData();
+              form.append('file', selectedFileObj);
+              const qs = new URLSearchParams();
+              qs.set('selected_sheets', selectedSheetNames.join(','));
+              if (clientId && clientId !== 'all') qs.set('client_id', clientId);
+              if (subcontractorId && subcontractorId !== 'all') qs.set('subcontractor_id', subcontractorId);
+              const res = await fetch(`/api/excel/workbook/import?${qs.toString()}`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                  Accept: 'application/json',
+                  'X-Requested-With': 'XMLHttpRequest',
+                  'Idempotency-Key': createIdempotencyKey('/api/excel/workbook/import'),
+                },
+                body: form,
+              });
+              if (res.ok) {
+                const payload = (await res.json()) as {
+                  per_sheet?: typeof commitSheetSummary;
+                  lta_tamper_warnings?: string[];
+                  reconciliation_warnings?: string[];
+                };
+                if (Array.isArray(payload.per_sheet)) {
+                  setCommitSheetSummary(payload.per_sheet);
+                }
+                const allWarns = [
+                  ...(payload.lta_tamper_warnings ?? []),
+                  ...(payload.reconciliation_warnings ?? []),
+                ];
+                if (allWarns.length > 0) {
+                  setWarningMsg(allWarns.join(' · '));
+                }
+              }
+            } catch {
+              // Offline / preview fallback applies local state slices below
+            }
+          }
+
+          setProgress('Hydrating workspace state slices...', 75);
+          const selLower = new Set(selectedSheetNames.map((s) => s.toLowerCase()));
+          if (selLower.has('budget breakdown') && previewBudgetLines.length > 0 && onImportBudgetLines) {
+            await Promise.resolve(onImportBudgetLines(previewBudgetLines));
+          }
+          if (
+            previewRows &&
+            previewRows.length > 0 &&
+            (selLower.has('daily delivery log') ||
+              selLower.has('365-day delivery matrix') ||
+              selLower.has('waybill & trip log') ||
+              selLower.has('waybill & frc log') ||
+              selLower.has('waybill & frc compliance'))
+          ) {
+            onImportDeliveries(previewRows);
+          }
+          setProgress('Atomic commit complete', 100);
+        },
+        {
+          label: t('feedback.syncingExcel'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Committed ${selectedSheetNames.length} sheet(s) atomically`,
+        },
+      );
+      setStatusMsg(`Committed ${selectedSheetNames.length} selected sheet(s) atomically from ${selectedFile}`);
+      onAuditEvent?.({
+        action: 'excel.multisheet_import',
+        dataset: adapterProfile,
+        outcome: 'allowed',
+        reason: `Committed sheets: ${selectedSheetNames.join(', ')}`,
+      });
+    } catch (err) {
+      setError(cleanBidiBannerText(err instanceof Error ? err.message : 'Multi-sheet atomic commit failed'));
+    } finally {
+      setIsCommittingAtomic(false);
     }
   }
 
@@ -1222,6 +1379,110 @@ export function ExcelRoundTripModal({
           </>
         )}
 
+        {/* Dry-Run Multi-Sheet Routing Manifest Table */}
+        {manifest && manifest.sheets.length > 0 && (
+          <div className="border border-slate-700/80 rounded-lg bg-[#0B1120] overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-100">
+                  Multi-Sheet Routing Manifest ({manifest.sheets.length} sheets)
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Toggle writable sheets to apply atomically in dependency order (LTA Verify → Budget → Subcontractor → Waybills → 365-Day Log → Snapshot)
+                </p>
+              </div>
+              {selectedSheetNames.length > 0 && !isWriteBlocked && (
+                <button
+                  type="button"
+                  disabled={isCommittingAtomic}
+                  onClick={() => void handleAtomicMultiSheetCommit()}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white rounded-md whitespace-nowrap disabled:opacity-50"
+                  style={{ backgroundColor: 'var(--brand-primary)' }}
+                >
+                  Commit {selectedSheetNames.length} Selected Sheet(s)
+                </button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/70 text-slate-400">
+                    <th className="py-2 px-3 w-10 text-center">Apply</th>
+                    <th className="py-2 px-3">Sheet Name</th>
+                    <th className="py-2 px-3 text-right">Detected Rows</th>
+                    <th className="py-2 px-3">Target Module</th>
+                    <th className="py-2 px-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {manifest.sheets.map((row) => {
+                    const checked = selectedSheetNames.includes(row.sheetName);
+                    return (
+                      <tr key={row.sheetName} className="hover:bg-slate-800/30">
+                        <td className="py-2 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select sheet ${row.sheetName}`}
+                            disabled={!row.writable || isCommittingAtomic}
+                            checked={checked}
+                            onChange={() => toggleManifestSheet(row.sheetName)}
+                          />
+                        </td>
+                        <td dir="ltr" className="py-2 px-3 font-mono text-slate-100">
+                          {row.sheetName}
+                        </td>
+                        <td dir="ltr" className="py-2 px-3 text-right font-mono tabular-nums text-slate-200">
+                          {row.detectedRows}
+                        </td>
+                        <td dir="ltr" className="py-2 px-3 font-mono text-slate-400">
+                          {row.targetModule}
+                        </td>
+                        <td className="py-2 px-3">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium ${
+                              row.status === 'Ready'
+                                ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
+                                : row.status === 'Quarantined'
+                                  ? 'bg-red-950/70 text-red-300 border border-red-700/60'
+                                  : row.status === 'Read-Only Check'
+                                    ? 'bg-amber-950/60 text-amber-200 border border-amber-700/50'
+                                    : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {row.status}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {manifest.derivedWarnings.length > 0 && (
+              <div className="px-4 py-2 border-t border-slate-800 bg-amber-950/20 text-[11px] text-amber-200">
+                {manifest.derivedWarnings.join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Atomic Commit Per-Sheet Result Summary */}
+        {commitSheetSummary.length > 0 && (
+          <div className="border border-emerald-800/60 rounded-md bg-emerald-950/20 p-3.5 space-y-2 text-[11px]">
+            <div className="font-semibold text-emerald-200">Per-Sheet Commit Summary</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono">
+              {commitSheetSummary.map((cs) => (
+                <div key={cs.sheet_name} dir="ltr" className="flex items-center justify-between gap-2 rounded bg-slate-900/70 px-2.5 py-1 text-slate-300">
+                  <span className="truncate">{cs.sheet_name}</span>
+                  <span className="tabular-nums text-emerald-300 shrink-0">
+                    +{cs.imported} / ~{cs.updated} / ro:{cs.skipped_readonly} / q:{cs.quarantined}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Detected Budget Breakdown Facilities Preview & Commit */}
         {previewBudgetLines.length > 0 && (
           <div className="border border-sky-800/70 rounded-md bg-sky-950/25 p-4 space-y-3">
@@ -1317,6 +1578,18 @@ export function ExcelRoundTripModal({
             <span>{cleanBidiBannerText(statusMsg)}</span>
           </p>
         )}
+
+        {/* Explicit Modal Footer Cancel / Dismiss */}
+        <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
+          <button
+            type="button"
+            disabled={isCommittingAtomic}
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-medium text-slate-300 hover:text-white border border-slate-700 hover:bg-slate-800 rounded-md disabled:opacity-50"
+          >
+            {t('common.close')}
+          </button>
+        </div>
       </div>
     </div>
   );

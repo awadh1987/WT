@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Lock, Search } from 'lucide-react';
+import { History, Lock, Search } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { HealthFacility, PortalRole, SubcontractorRate } from '../types/erp';
 import {
@@ -7,6 +7,8 @@ import {
   getEffectiveClientUnitRate,
   getFacilitySubUnitRate,
 } from '../utils/erpLogic';
+import { useI18n } from '../i18n/I18nContext';
+import { RowHistoryModal } from './ui/RowAuditActionModals';
 
 const HUBS = ['All Hubs', 'Aden FO', 'Mukalla FO', "Sana'a FO", 'Ibb FO', 'Hodeidah FO', "Sa'ada FO"];
 
@@ -31,8 +33,10 @@ export function LtaRateTable({
   subcontractorRates = [],
   selectedSubcontractorId,
 }: LtaRateTableProps) {
+  const { t } = useI18n();
   const [selectedHub, setSelectedHub] = useState<string>('All Hubs');
   const [query, setQuery] = useState<string>('');
+  const [historyTarget, setHistoryTarget] = useState<{ id: number; title: string } | null>(null);
 
   const showVendorMargin = role === 'wac_admin';
 
@@ -168,6 +172,7 @@ export function LtaRateTable({
                     </>
                   )}
                   <th className="py-2.5 px-4 text-right">Valid Until</th>
+                  <th className="py-2.5 px-4 text-right">{t('rowActions.actions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 text-sm">
@@ -269,6 +274,25 @@ export function LtaRateTable({
                       <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap">
                         {row.validUntil}
                       </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span
+                            title={t('rowActions.lockedLtaHint')}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-[10px] font-medium text-amber-300"
+                          >
+                            <Lock className="w-3 h-3" aria-hidden="true" />
+                            Locked
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setHistoryTarget({ id: row.id, title: row.lookupKey })}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[10px] font-medium text-slate-200"
+                          >
+                            <History className="w-3 h-3 text-sky-400" aria-hidden="true" />
+                            {t('rowActions.history')}
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
@@ -277,6 +301,16 @@ export function LtaRateTable({
           </div>
         )}
       </div>
+
+      {historyTarget && (
+        <RowHistoryModal
+          open={true}
+          entityType="lta_rate"
+          entityId={historyTarget.id}
+          entityTitle={historyTarget.title}
+          onClose={() => setHistoryTarget(null)}
+        />
+      )}
     </div>
   );
 }

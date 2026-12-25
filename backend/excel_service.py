@@ -3004,3 +3004,910 @@ def import_adapter_workbook(
     }
 
 
+# ---------------------------------------------------------------------------
+# Phase 6: Full Multi-Sheet Workbook Dry-Run Manifest & Atomic Ingestion Engine
+# ---------------------------------------------------------------------------
+
+MULTISHEET_ROUTING_SPEC: dict[str, dict[str, Any]] = {
+    "unicef lta rates (ref)": {"target_module": "lta_rates (Read-Only Verify)", "writable": False, "order": 1},
+    "reference lta rates": {"target_module": "lta_rates (Read-Only Verify)", "writable": False, "order": 1},
+    "budget breakdown": {"target_module": "health_facilities + budget_lines", "writable": True, "order": 2},
+    "subcontractor rate card": {"target_module": "subcontractor_contracts + subcontractor_rate_lines", "writable": True, "order": 3},
+    "waybill & trip log": {"target_module": "waybill_trip_logs -> daily_deliveries + earned_usd", "writable": True, "order": 4},
+    "waybill & frc log": {"target_module": "waybill_trip_logs -> daily_deliveries", "writable": True, "order": 4},
+    "waybill & frc compliance": {"target_module": "waybill_trip_logs -> daily_deliveries", "writable": True, "order": 4},
+    "daily delivery log": {"target_module": "daily_deliveries (365-Day Matrix)", "writable": True, "order": 5},
+    "365-day delivery matrix": {"target_module": "daily_deliveries (365-Day Matrix)", "writable": True, "order": 5},
+    "year calendar": {"target_module": "workbook_reconciliation_snapshots (Synced Year)", "writable": False, "order": 6},
+    "periodic reports": {"target_module": "workbook_reconciliation_snapshots (Rollup Audit)", "writable": False, "order": 6},
+    "executive dashboard": {"target_module": "workbook_reconciliation_snapshots (KPI Audit)", "writable": False, "order": 6},
+}
+
+
+def _detect_workbook_year(sheets: Mapping[str, list[list[Any]]]) -> int:
+    for sname in ("Year Calendar", "Daily Delivery Log", "365-Day Delivery Matrix"):
+        rows = sheets.get(sname) or []
+        for row in rows[:8]:
+            for idx, cell in enumerate(row[:6]):
+                if str(cell or "").strip().upper().startswith("YEAR") and idx + 1 < len(row):
+                    try:
+                        yr = int(float(row[idx + 1]))
+                        if 2020 <= yr <= 2100:
+                            return yr
+                    except (TypeError, ValueError):
+                        pass
+                ds = normalize_excel_date(cell)
+                if ds and len(ds) >= 4:
+                    try:
+                        yr = int(ds[:4])
+                        if 2020 <= yr <= 2100:
+                            return yr
+                    except ValueError:
+                        pass
+    return 2026
+
+
+def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[str, Any]:
+    """Extracts structured rows from every recognized sheet in a v9_3 / v9_2 / v1 / legacy workbook."""
+    by_lower = {k.strip().lower(): k for k in sheets.keys()}
+
+    def _get(name: str) -> tuple[Optional[str], list[list[Any]]]:
+        actual = by_lower.get(name.lower())
+        return (actual, sheets[actual]) if actual else (None, [])
+
+    # 1. LTA rows
+    lta_sheet_name, lta_raw = _get("UNICEF LTA Rates (Ref)")
+    if not lta_sheet_name:
+        lta_sheet_name, lta_raw = _get("Reference LTA Rates")
+    lta_parsed: list[dict[str, Any]] = []
+    if lta_raw:
+        first_norm = [normalize_header_key(c) for c in lta_raw[0]]
+        if "destination" in first_norm and "water_cost_m3" in first_norm:
+            i_hub = first_norm.index("hub_fo") if "hub_fo" in first_norm else -1
+            i_dest = first_norm.index("destination")
+            i_w = first_norm.index("water_cost_m3")
+            i_a = first_norm.index("asphalt_km_rate") if "asphalt_km_rate" in first_norm else -1
+            i_na = first_norm.index("non_asphalt_km_rate") if "non_asphalt_km_rate" in first_norm else -1
+            i_p = first_norm.index("pumpy_km_rate") if "pumpy_km_rate" in first_norm else -1
+            for r in lta_raw[1:]:
+                if i_dest >= len(r) or not r[i_dest]:
+                    continue
+                hub = str(r[i_hub]).strip() if i_hub >= 0 and i_hub < len(r) and r[i_hub] else ""
+                dest = str(r[i_dest]).strip()
+                try:
+                    lta_parsed.append({
+                        "lookup_key": f"{hub} | {dest}" if hub else dest,
+                        "destination": dest,
+                        "water_cost_m3": float(r[i_w]) if i_w < len(r) and r[i_w] is not None else 0.0,
+                        "asphalt_km_rate": float(r[i_a]) if i_a >= 0 and i_a < len(r) and r[i_a] is not None else 0.0,
+                        "non_asphalt_km_rate": float(r[i_na]) if i_na >= 0 and i_na < len(r) and r[i_na] is not None else 0.0,
+                        "pumpy_km_rate": float(r[i_p]) if i_p >= 0 and i_p < len(r) and r[i_p] is not None else 0.0,
+                    })
+                except (TypeError, ValueError):
+                    pass
+        else:
+            for r in lta_raw[4:]:
+                if len(r) < 7 or not r[2]:
+                    continue
+                hub = str(r[0] or "").strip()
+                dest = str(r[2] or "").strip()
+                try:
+                    lta_parsed.append({
+                        "lookup_key": f"{hub} | {dest}" if hub else dest,
+                        "destination": dest,
+                        "water_cost_m3": float(r[3]),
+                        "asphalt_km_rate": float(r[4]),
+                        "non_asphalt_km_rate": float(r[5]),
+                        "pumpy_km_rate": float(r[6]),
+                    })
+                except (TypeError, ValueError):
+                    pass
+
+    # 2. Budget Breakdown
+    b_sheet_name, b_raw = _get("Budget Breakdown")
+    budget_parsed: list[dict[str, Any]] = []
+    if b_raw:
+        first_norm = [normalize_header_key(c) for c in b_raw[0]]
+        if "facility_name" in first_norm and "monthly_liters" in first_norm:
+            i_name = first_norm.index("facility_name")
+            i_hub = first_norm.index("hub_fo") if "hub_fo" in first_norm else -1
+            i_dest = first_norm.index("destination") if "destination" in first_norm else -1
+            i_hd = first_norm.index("hub_destination") if "hub_destination" in first_norm else -1
+            i_lit = first_norm.index("monthly_liters")
+            i_dur = first_norm.index("duration_months") if "duration_months" in first_norm else -1
+            i_kma = first_norm.index("km_asphalt") if "km_asphalt" in first_norm else -1
+            i_kmna = first_norm.index("km_non_asphalt") if "km_non_asphalt" in first_norm else -1
+            i_kmp = first_norm.index("km_pumpy") if "km_pumpy" in first_norm else -1
+            for r_idx, r in enumerate(b_raw[1:], start=2):
+                if i_name >= len(r):
+                    continue
+                fname = clean_imported_text(r[i_name], 255)
+                if not fname or fname.lower().startswith("total"):
+                    continue
+                try:
+                    liters = int(float(r[i_lit])) if i_lit < len(r) and r[i_lit] is not None else 0
+                except (TypeError, ValueError):
+                    liters = 0
+                if liters <= 0:
+                    continue
+                hd = (
+                    str(r[i_hd]).strip()
+                    if i_hd >= 0 and i_hd < len(r) and r[i_hd]
+                    else f"{str(r[i_hub]).strip() if i_hub >= 0 and i_hub < len(r) and r[i_hub] else 'Aden FO'} | {str(r[i_dest]).strip() if i_dest >= 0 and i_dest < len(r) and r[i_dest] else 'Aden'}"
+                )
+                budget_parsed.append({
+                    "row": r_idx,
+                    "facility_name": fname,
+                    "hub_destination": hd,
+                    "monthly_liters": liters,
+                    "duration_months": max(1, int(float(r[i_dur]))) if i_dur >= 0 and i_dur < len(r) and r[i_dur] else 1,
+                    "km_asphalt": float(r[i_kma]) if i_kma >= 0 and i_kma < len(r) and r[i_kma] is not None else 0.0,
+                    "km_non_asphalt": float(r[i_kmna]) if i_kmna >= 0 and i_kmna < len(r) and r[i_kmna] is not None else 0.0,
+                    "km_pumpy": float(r[i_kmp]) if i_kmp >= 0 and i_kmp < len(r) and r[i_kmp] is not None else 0.0,
+                })
+        else:
+            start_idx = 6
+            for idx in range(min(len(b_raw), 10)):
+                joined = " ".join(str(c or "") for c in b_raw[idx]).lower()
+                if "liter / mo" in joined or "km asphalt" in joined:
+                    start_idx = idx + 1
+                    break
+            for r_idx, r in enumerate(b_raw[start_idx:], start=start_idx + 1):
+                if len(r) < 4:
+                    continue
+                fname = clean_imported_text(r[1], 255)
+                if not fname or fname.lower().startswith("total") or fname.lower().startswith("grand total"):
+                    continue
+                try:
+                    liters = int(float(r[3])) if r[3] is not None else 0
+                except (TypeError, ValueError):
+                    liters = 0
+                if liters <= 0:
+                    continue
+                def _flt(pos: int) -> float:
+                    if len(r) <= pos or r[pos] is None or str(r[pos]).strip() == "":
+                        return 0.0
+                    try:
+                        return float(r[pos])
+                    except (TypeError, ValueError):
+                        return 0.0
+                budget_parsed.append({
+                    "row": r_idx,
+                    "facility_name": fname,
+                    "hub_destination": clean_imported_text(r[2], 200) or "Aden FO | Aden",
+                    "monthly_liters": liters,
+                    "duration_months": max(1, int(float(r[5]))) if len(r) > 5 and r[5] is not None else 1,
+                    "km_asphalt": _flt(8),
+                    "km_non_asphalt": _flt(11),
+                    "km_pumpy": _flt(14),
+                })
+
+    # 3. Subcontractor Rate Card
+    s_sheet_name, s_raw = _get("Subcontractor Rate Card")
+    sub_parsed: list[dict[str, Any]] = []
+    sub_contract_name = ""
+    if s_raw:
+        first_norm = [normalize_header_key(c) for c in s_raw[0]]
+        if "assigned_monthly_liters" in first_norm or "water_cost_m3" in first_norm:
+            i_name = first_norm.index("facility_name") if "facility_name" in first_norm else (first_norm.index("site_code") if "site_code" in first_norm else -1)
+            i_gov = first_norm.index("governorate_area") if "governorate_area" in first_norm else (first_norm.index("destination") if "destination" in first_norm else -1)
+            i_lit = first_norm.index("assigned_monthly_liters") if "assigned_monthly_liters" in first_norm else -1
+            i_dur = first_norm.index("duration_months") if "duration_months" in first_norm else -1
+            i_w = first_norm.index("water_cost_m3") if "water_cost_m3" in first_norm else -1
+            i_a = first_norm.index("asphalt_km_rate") if "asphalt_km_rate" in first_norm else -1
+            i_na = first_norm.index("non_asphalt_km_rate") if "non_asphalt_km_rate" in first_norm else -1
+            i_p = first_norm.index("pumpy_km_rate") if "pumpy_km_rate" in first_norm else -1
+            i_kma = first_norm.index("km_asphalt") if "km_asphalt" in first_norm else -1
+            i_kmna = first_norm.index("km_non_asphalt") if "km_non_asphalt" in first_norm else -1
+            i_kmp = first_norm.index("km_pumpy") if "km_pumpy" in first_norm else -1
+            for r_idx, r in enumerate(s_raw[1:], start=2):
+                fname = clean_imported_text(r[i_name], 255) if i_name >= 0 and i_name < len(r) else None
+                if not fname or fname.lower().startswith("total"):
+                    continue
+                def _fn(idx: int, dflt: float = 0.0) -> float:
+                    if idx < 0 or idx >= len(r) or r[idx] is None or str(r[idx]).strip() == "":
+                        return dflt
+                    try:
+                        return float(r[idx])
+                    except (TypeError, ValueError):
+                        return dflt
+                sub_parsed.append({
+                    "row": r_idx,
+                    "facility_name": fname,
+                    "governorate_area": clean_imported_text(r[i_gov], 160) if i_gov >= 0 and i_gov < len(r) else "",
+                    "assigned_monthly_liters": max(1000, int(round(_fn(i_lit, 100000)))),
+                    "duration_months": max(1, int(round(_fn(i_dur, 12)))),
+                    "water_rate_usd_m3": _fn(i_w),
+                    "asphalt_rate_usd_km": _fn(i_a),
+                    "non_asphalt_rate_usd_km": _fn(i_na),
+                    "pumpy_rate_usd_km": _fn(i_p),
+                    "km_asphalt": _fn(i_kma),
+                    "km_non_asphalt": _fn(i_kmna),
+                    "km_pumpy": _fn(i_kmp),
+                })
+        else:
+            for row_hdr in s_raw[:5]:
+                for c_idx, cell in enumerate(row_hdr[:4]):
+                    if "subcontractor name" in str(cell or "").lower() and c_idx + 1 < len(row_hdr):
+                        cand = str(row_hdr[c_idx + 1] or "").strip()
+                        if cand and not cand.startswith("["):
+                            sub_contract_name = cand
+            start_idx = 6
+            for idx in range(min(len(s_raw), 10)):
+                joined = " ".join(str(c or "") for c in s_raw[idx]).lower()
+                if "liters / mo" in joined or "water cost" in joined:
+                    start_idx = idx + 1
+                    break
+            for r_idx, r in enumerate(s_raw[start_idx:], start=start_idx + 1):
+                if len(r) < 4:
+                    continue
+                fname = clean_imported_text(r[1], 255)
+                if not fname or fname.lower().startswith("total"):
+                    continue
+                def _fv(pos: int, dflt: float = 0.0) -> float:
+                    if len(r) <= pos or r[pos] is None or str(r[pos]).strip() == "":
+                        return dflt
+                    try:
+                        return float(r[pos])
+                    except (TypeError, ValueError):
+                        return dflt
+                liters = int(round(_fv(3, 0)))
+                if liters <= 0:
+                    continue
+                sub_parsed.append({
+                    "row": r_idx,
+                    "facility_name": fname,
+                    "governorate_area": clean_imported_text(r[2], 160) or "",
+                    "assigned_monthly_liters": liters,
+                    "duration_months": max(1, int(round(_fv(6, 12)))),
+                    "water_rate_usd_m3": _fv(7),
+                    "asphalt_rate_usd_km": _fv(8),
+                    "non_asphalt_rate_usd_km": _fv(9),
+                    "pumpy_rate_usd_km": _fv(10),
+                    "km_asphalt": _fv(11),
+                    "km_non_asphalt": _fv(12),
+                    "km_pumpy": 0.0,
+                })
+
+    # 4. Waybill & Trip Log (or legacy Waybill & FRC)
+    wb_sheet_name = None
+    wb_raw: list[list[Any]] = []
+    for cand in ("Waybill & Trip Log", "Waybill & FRC Log", "Waybill & FRC Compliance"):
+        sn, rows = _get(cand)
+        if sn:
+            wb_sheet_name, wb_raw = sn, rows
+            break
+    waybills_parsed: list[dict[str, Any]] = []
+    waybills_quarantined: list[dict[str, Any]] = []
+    if wb_raw:
+        best_idx = 0
+        best_map = map_workbook_headers(wb_raw[0])
+        for idx in range(1, min(len(wb_raw), 8)):
+            cm = map_workbook_headers(wb_raw[idx])
+            if len(cm) > len(best_map):
+                best_idx, best_map = idx, cm
+        for r_idx, row in enumerate(wb_raw[best_idx + 1 :], start=best_idx + 2):
+            if not row or not any(v is not None and str(v).strip() != "" for v in row[1:]):
+                continue
+            def _gc(key: str, fb: Optional[int] = None) -> Any:
+                idx = best_map.get(key, fb)
+                return row[idx] if idx is not None and idx < len(row) else None
+            iso_dt = normalize_excel_date(_gc("delivery_date", 0))
+            if not iso_dt:
+                waybills_quarantined.append({"row": r_idx, "error_code": "INVALID_DATE", "reason": f"Invalid date '{_gc('delivery_date', 0)}'"})
+                continue
+            raw_qty = _gc("qty_liters")
+            raw_m3 = _gc("delivered_m3")
+            try:
+                qty_l = int(round(float(raw_qty))) if raw_qty is not None and str(raw_qty).strip() != "" else int(round(float(raw_m3) * 1000))
+            except (TypeError, ValueError):
+                waybills_quarantined.append({"row": r_idx, "error_code": "INVALID_QUANTITY", "reason": f"Invalid quantity '{raw_qty or raw_m3}'"})
+                continue
+            if qty_l <= 0:
+                waybills_quarantined.append({"row": r_idx, "error_code": "NEGATIVE_QUANTITY", "reason": f"Quantity must be > 0 (got {qty_l})"})
+                continue
+            raw_frc = _gc("frc_chlorine_ppm")
+            frc_val = None
+            if raw_frc is not None and str(raw_frc).strip() != "":
+                try:
+                    frc_val = float(raw_frc)
+                except (TypeError, ValueError):
+                    pass
+            waybills_parsed.append({
+                "row": r_idx,
+                "delivery_date": iso_dt,
+                "waybill_dn_no": clean_imported_text(_gc("waybill_no"), 120) or f"DN-{iso_dt.replace('-', '')}-{r_idx}",
+                "facility_id": _gc("facility_id"),
+                "facility_name": clean_imported_text(_gc("facility_name"), 255) or "",
+                "facility_code": clean_imported_text(_gc("facility_code"), 64) or "",
+                "truck_plate": clean_imported_text(_gc("truck_plate"), 64) or "",
+                "driver_name_phone": clean_imported_text(_gc("driver_name"), 200) or "",
+                "qty_delivered_liters": qty_l,
+                "frc_chlorine_mg_l": frc_val,
+                "tanker_clean": _parse_yes_no_flag(_gc("tanker_clean"), True),
+                "receiver_sign_status": "Signed" if str(_gc("status") or "").strip().lower() in ("signed", "verified") else "Pending",
+                "remarks": clean_imported_text(_gc("remarks"), 300),
+            })
+
+    # 5. Daily Delivery Log (or 365-Day Delivery Matrix)
+    mat_sheet_name, mat_raw = _get("Daily Delivery Log")
+    if not mat_sheet_name:
+        mat_sheet_name, mat_raw = _get("365-Day Delivery Matrix")
+    matrix_cells: list[dict[str, Any]] = []
+    matrix_quarantined: list[dict[str, Any]] = []
+    wb_year = _detect_workbook_year(sheets)
+    if mat_raw:
+        is_legacy = (mat_sheet_name or "").strip().lower() == "365-day delivery matrix"
+        def _hdr_dt(v: Any) -> Optional[str]:
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if not (36526 <= float(v) <= 73050):
+                    return None
+            elif isinstance(v, str) and re.fullmatch(r"\d+(\.\d+)?", v.strip()):
+                if not (36526 <= float(v.strip()) <= 73050):
+                    return None
+            return normalize_excel_date(v)
+        date_cols: list[tuple[int, str]] = []
+        date_hdr_idx = 0
+        for r_i in range(min(len(mat_raw), 8)):
+            cands = [(ci, ds) for ci, cell in enumerate(mat_raw[r_i]) if (ds := _hdr_dt(cell))]
+            if len(cands) > len(date_cols):
+                date_cols, date_hdr_idx = cands, r_i
+        start_row = 4 if is_legacy else date_hdr_idx + 1
+        if not date_cols:
+            date_cols = [(8 + i, d["iso_date"]) for i, d in enumerate(build_365_day_headers(wb_year))]
+            start_row = min(len(mat_raw), 7)
+        for r_idx, row in enumerate(mat_raw[start_row:], start=start_row + 1):
+            if not row or all(v is None or str(v).strip() == "" for v in row):
+                continue
+            col0 = str(row[0] if len(row) > 0 and row[0] is not None else "").strip()
+            col1 = str(row[1] if len(row) > 1 and row[1] is not None else "").strip()
+            if not col1 and not col0.isdigit():
+                continue
+            if col0.lower().startswith("total") or col1.lower().startswith("total"):
+                continue
+            for col_idx, iso_dt in date_cols:
+                if col_idx >= len(row) or row[col_idx] is None or str(row[col_idx]).strip() == "":
+                    continue
+                try:
+                    qty = int(round(float(row[col_idx])))
+                except (TypeError, ValueError):
+                    matrix_quarantined.append({"row": r_idx, "error_code": "INVALID_QUANTITY", "reason": f"Non-numeric matrix cell '{row[col_idx]}' on {iso_dt}"})
+                    continue
+                if qty < 0:
+                    matrix_quarantined.append({"row": r_idx, "error_code": "NEGATIVE_QUANTITY", "reason": f"Negative matrix liters {qty} on {iso_dt}"})
+                    continue
+                if qty > 0:
+                    matrix_cells.append({
+                        "row": r_idx,
+                        "raw_id": row[0] if len(row) > 0 else None,
+                        "raw_name": row[1] if len(row) > 1 else None,
+                        "delivery_date": iso_dt,
+                        "qty_liters": qty,
+                    })
+
+    # 6. Derived totals in Periodic Reports / Executive Dashboard for reconciliation check
+    pr_sheet_name, pr_raw = _get("Periodic Reports")
+    derived_periodic_liters: Optional[int] = None
+    if pr_raw:
+        for r in pr_raw:
+            if r and "annual total" in str(r[0] or "").lower():
+                for cell in r[1:4]:
+                    if isinstance(cell, (int, float)) and cell > 0:
+                        derived_periodic_liters = int(round(float(cell)))
+                        break
+
+    return {
+        "workbook_year": wb_year,
+        "lta_sheet_name": lta_sheet_name,
+        "lta_rows": lta_parsed,
+        "budget_sheet_name": b_sheet_name,
+        "budget_rows": budget_parsed,
+        "sub_sheet_name": s_sheet_name,
+        "sub_contract_name": sub_contract_name,
+        "sub_rows": sub_parsed,
+        "waybill_sheet_name": wb_sheet_name,
+        "waybill_rows": waybills_parsed,
+        "waybill_quarantined": waybills_quarantined,
+        "matrix_sheet_name": mat_sheet_name,
+        "matrix_cells": matrix_cells,
+        "matrix_quarantined": matrix_quarantined,
+        "periodic_sheet_name": pr_sheet_name,
+        "derived_periodic_liters": derived_periodic_liters,
+    }
+
+
+def _verify_lta_rows_against_db(tenant_db: DBAdapter, lta_rows: list[dict[str, Any]]) -> list[str]:
+    warnings: list[str] = []
+    if not lta_rows:
+        return warnings
+    db_lta = tenant_db.fetch_all("SELECT lookup_key, destination, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate FROM lta_rates")
+    by_key = {str(r["lookup_key"]).strip().lower(): r for r in db_lta}
+    for row in lta_rows:
+        matched = by_key.get(row["lookup_key"].strip().lower())
+        if not matched:
+            continue
+        for fld in ("water_cost_m3", "asphalt_km_rate", "non_asphalt_km_rate", "pumpy_km_rate"):
+            db_val = float(matched[fld])
+            up_val = float(row[fld])
+            if abs(db_val - up_val) > 0.001:
+                warnings.append(
+                    f"Locked LTA mismatch on '{row['lookup_key']}' ({fld}: uploaded {up_val} vs locked {db_val}) — locked rate preserved"
+                )
+    return warnings
+
+
+def preview_multisheet_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    content: bytes,
+    filename: str = "upload.xlsx",
+) -> dict[str, Any]:
+    """Dry-run parses every sheet in a workbook and returns per-sheet routing manifest & warnings without writing to DB."""
+    from auth import normalize_role
+
+    sheets = parse_xlsx_sheets(content, filename)
+    extracted = _extract_multisheet_payloads(sheets)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    lta_warnings = _verify_lta_rows_against_db(tenant_db, extracted["lta_rows"])
+    derived_warnings: list[str] = []
+
+    sum_matrix_l = sum(c["qty_liters"] for c in extracted["matrix_cells"])
+    sum_wb_l = sum(w["qty_delivered_liters"] for w in extracted["waybill_rows"])
+    server_expected_l = max(sum_matrix_l, sum_wb_l)
+    if extracted["derived_periodic_liters"] is not None and abs(extracted["derived_periodic_liters"] - server_expected_l) > 0:
+        derived_warnings.append(
+            f"Periodic Reports total ({extracted['derived_periodic_liters']:,} L) differs from logged sheet deliveries ({server_expected_l:,} L)"
+        )
+
+    manifest: list[dict[str, Any]] = []
+    for sname in sheets.keys():
+        norm = sname.strip().lower()
+        spec = MULTISHEET_ROUTING_SPEC.get(norm)
+        if not spec:
+            manifest.append({
+                "sheet_name": sname,
+                "target_module": "Unrecognized Sheet",
+                "detected_rows": max(0, len(sheets[sname]) - 1),
+                "writable": False,
+                "default_selected": False,
+                "status": "Quarantined",
+                "warnings": ["Unrecognized sheet name; ignored during import"],
+            })
+            continue
+
+        detected = 0
+        warnings_s: list[str] = []
+        writable = bool(spec["writable"])
+        if norm in ("unicef lta rates (ref)", "reference lta rates"):
+            detected = len(extracted["lta_rows"])
+            warnings_s.extend(lta_warnings)
+            status = "Read-Only Check"
+        elif norm == "budget breakdown":
+            detected = len(extracted["budget_rows"])
+            if role not in ("vendor_admin", "client_portal"):
+                writable = False
+                warnings_s.append(f"Role '{role}' cannot write Budget Breakdown")
+            status = "Ready" if (detected > 0 and writable) else ("Read-Only Check" if not writable else "Empty")
+        elif norm == "subcontractor rate card":
+            detected = len(extracted["sub_rows"])
+            if role != "vendor_admin":
+                writable = False
+                warnings_s.append("Only Vendor Admin can author Subcontractor Rate Card")
+            status = "Ready" if (detected > 0 and writable) else ("Read-Only Check" if not writable else "Empty")
+        elif norm in ("waybill & trip log", "waybill & frc log", "waybill & frc compliance"):
+            detected = len(extracted["waybill_rows"])
+            if extracted["waybill_quarantined"]:
+                warnings_s.append(f"{len(extracted['waybill_quarantined'])} malformed waybill row(s) quarantined")
+            if role not in ("vendor_admin", "subcontractor_portal"):
+                writable = False
+            status = "Quarantined" if (detected == 0 and extracted["waybill_quarantined"]) else ("Ready" if detected > 0 and writable else "Empty")
+        elif norm in ("daily delivery log", "365-day delivery matrix"):
+            detected = len(extracted["matrix_cells"])
+            if extracted["matrix_quarantined"]:
+                warnings_s.append(f"{len(extracted['matrix_quarantined'])} invalid matrix cell(s) detected")
+            if role not in ("vendor_admin", "subcontractor_portal"):
+                writable = False
+            status = "Quarantined" if (detected == 0 and extracted["matrix_quarantined"]) else ("Ready" if detected > 0 and writable else "Empty")
+        else:
+            detected = max(0, len(sheets[sname]) - 1)
+            if norm == "periodic reports":
+                warnings_s.extend(derived_warnings)
+            status = "Read-Only Check"
+
+        manifest.append({
+            "sheet_name": sname,
+            "target_module": spec["target_module"],
+            "detected_rows": detected,
+            "writable": writable,
+            "default_selected": writable and detected > 0,
+            "status": status,
+            "warnings": warnings_s,
+            "order": spec["order"],
+        })
+
+    manifest.sort(key=lambda item: item.get("order", 99))
+    return {
+        "filename": filename,
+        "workbook_year": extracted["workbook_year"],
+        "sheet_count": len(sheets),
+        "sheets": manifest,
+        "lta_tamper_warnings": lta_warnings,
+        "derived_warnings": derived_warnings,
+        "budget_rows_preview": extracted["budget_rows"][:10],
+        "sub_rows_preview": extracted["sub_rows"][:10],
+    }
+
+
+def import_multisheet_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    content: bytes,
+    filename: str = "upload.xlsx",
+    selected_sheets: Optional[list[str]] = None,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    allow_lta_mutation: bool = False,
+) -> dict[str, Any]:
+    """
+    Atomically routes all selected sheets in dependency order inside ONE single tenant DB transaction:
+    1) UNICEF LTA Rates (Ref) verify only (never mutates locked LTA; 403 if allow_lta_mutation=True)
+    2) Budget Breakdown -> health_facilities + budget_lines
+    3) Subcontractor Rate Card -> subcontractor_contracts + subcontractor_rate_lines
+    4) Waybill & Trip Log -> waybill_trip_logs -> daily_deliveries + earned_usd rollups
+    5) Daily Delivery Log -> daily_deliveries 365-day cells
+    6) Year Calendar & Periodic Reports -> workbook_reconciliation_snapshots
+    Rolls back atomically if any sheet write fails or contains invalid negative payloads.
+    """
+    import json as _json
+    from auth import normalize_role
+    import workbooks_service as wb_svc
+
+    if allow_lta_mutation:
+        raise ServiceError(403, "Locked UNICEF LTA Rates (LRPS-9176019) cannot be mutated via Excel import.")
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    sheets = parse_xlsx_sheets(content, filename)
+    extracted = _extract_multisheet_payloads(sheets)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+
+    selected_lower = (
+        {s.strip().lower() for s in selected_sheets}
+        if selected_sheets is not None
+        else {k.strip().lower() for k in sheets.keys()}
+    )
+
+    per_sheet: list[dict[str, Any]] = []
+    lta_warnings = _verify_lta_rows_against_db(tenant_db, extracted["lta_rows"])
+    derived_warnings: list[str] = []
+
+    try:
+        # 1. UNICEF LTA Rates (Ref): verify/audit only, NEVER mutate locked LTA rates
+        if extracted["lta_sheet_name"]:
+            per_sheet.append({
+                "sheet_name": extracted["lta_sheet_name"],
+                "target_module": "lta_rates (Read-Only Verify)",
+                "imported": 0,
+                "updated": 0,
+                "skipped_readonly": len(extracted["lta_rows"]),
+                "quarantined": 0,
+                "status": "Tamper Warning" if lta_warnings else "Verified Read-Only",
+            })
+
+        # 2. Budget Breakdown -> health_facilities + budget_lines
+        if extracted["budget_sheet_name"] and extracted["budget_sheet_name"].strip().lower() in selected_lower:
+            if role not in ("vendor_admin", "client_portal"):
+                raise ServiceError(403, f"Role '{role}' is not allowed to import Budget Breakdown.")
+            b_imp = 0
+            b_upd = 0
+            for bl in extracted["budget_rows"]:
+                if bl["km_asphalt"] < 0 or bl["km_non_asphalt"] < 0 or bl["km_pumpy"] < 0:
+                    raise ServiceError(400, f"Budget Breakdown row {bl['row']}: negative road distance KM is invalid.")
+                payload_bl: dict[str, Any] = {
+                    "client_id": client_id,
+                    "facility_name": bl["facility_name"],
+                    "hub_destination": bl["hub_destination"],
+                    "monthly_liters": bl["monthly_liters"],
+                    "duration_months": bl["duration_months"],
+                }
+                if role == "vendor_admin":
+                    payload_bl["km_asphalt"] = bl["km_asphalt"]
+                    payload_bl["km_non_asphalt"] = bl["km_non_asphalt"]
+                    payload_bl["km_pumpy"] = bl["km_pumpy"]
+                existing_bl = tenant_db.fetch_one(
+                    "SELECT id FROM budget_lines WHERE LOWER(facility_name) = LOWER(:fn) ORDER BY id LIMIT 1",
+                    {"fn": bl["facility_name"]},
+                )
+                if existing_bl:
+                    wb_svc.update_v9_budget_line(tenant_db, actor, int(existing_bl["id"]), payload_bl, autocommit=False)
+                    b_upd += 1
+                else:
+                    wb_svc.create_v9_budget_line(tenant_db, actor, payload_bl, autocommit=False)
+                    b_imp += 1
+            per_sheet.append({
+                "sheet_name": extracted["budget_sheet_name"],
+                "target_module": "health_facilities + budget_lines",
+                "imported": b_imp,
+                "updated": b_upd,
+                "skipped_readonly": 0,
+                "quarantined": 0,
+                "status": "Applied",
+            })
+
+        # Refresh facility map after Budget Breakdown upserts
+        facilities = tenant_db.fetch_all("SELECT id, name, facility_code, client_id, contract_id FROM health_facilities")
+        id_to_name = {int(f["id"]): str(f["name"]).strip().lower() for f in facilities}
+        name_to_id = {str(f["name"]).strip().lower(): int(f["id"]) for f in facilities}
+        code_to_id = {str(f["facility_code"]).strip().lower(): int(f["id"]) for f in facilities if f.get("facility_code")}
+        fac_meta = {int(f["id"]): f for f in facilities}
+
+        # 3. Subcontractor Rate Card -> subcontractor_contracts + subcontractor_rate_lines
+        if extracted["sub_sheet_name"] and extracted["sub_sheet_name"].strip().lower() in selected_lower:
+            if role != "vendor_admin":
+                per_sheet.append({
+                    "sheet_name": extracted["sub_sheet_name"],
+                    "target_module": "subcontractor_rate_lines",
+                    "imported": 0,
+                    "updated": 0,
+                    "skipped_readonly": len(extracted["sub_rows"]),
+                    "quarantined": 0,
+                    "status": "Skipped (Read-Only Role)",
+                })
+            else:
+                contract_id = None
+                if extracted["sub_rows"]:
+                    cname = extracted["sub_contract_name"] or f"Imported Contract ({filename[:40]})"
+                    existing_c = tenant_db.fetch_one(
+                        "SELECT id FROM subcontractor_contracts WHERE LOWER(subcontractor_name) = LOWER(:sn) LIMIT 1",
+                        {"sn": cname},
+                    )
+                    if existing_c:
+                        contract_id = str(existing_c["id"])
+                    else:
+                        cid_new = str(uuid.uuid4())
+                        tenant_db.execute(
+                            """
+                            INSERT INTO subcontractor_contracts (id, subcontractor_id, subcontractor_name, contract_ref, status)
+                            VALUES (:id, :sid, :sn, :ref, 'active')
+                            """,
+                            {"id": cid_new, "sid": subcontractor_id, "sn": cname, "ref": f"SUB-{cid_new[:8].upper()}"},
+                        )
+                        contract_id = cid_new
+
+                s_imp = 0
+                s_upd = 0
+                for sr in extracted["sub_rows"]:
+                    for fld in ("water_rate_usd_m3", "asphalt_rate_usd_km", "non_asphalt_rate_usd_km", "pumpy_rate_usd_km", "km_asphalt", "km_non_asphalt", "km_pumpy"):
+                        if sr[fld] < 0:
+                            raise ServiceError(400, f"Subcontractor Rate Card row {sr['row']}: negative value for {fld}.")
+                    fid = name_to_id.get(sr["facility_name"].strip().lower())
+                    existing_sr = tenant_db.fetch_one(
+                        "SELECT id FROM subcontractor_rate_lines WHERE LOWER(facility_name) = LOWER(:fn) ORDER BY id LIMIT 1",
+                        {"fn": sr["facility_name"]},
+                    )
+                    payload_sr = {
+                        "subcontractor_contract_id": contract_id,
+                        "subcontractor_id": subcontractor_id,
+                        "facility_id": fid,
+                        "facility_name": sr["facility_name"],
+                        "governorate_area": sr["governorate_area"],
+                        "assigned_monthly_liters": sr["assigned_monthly_liters"],
+                        "duration_months": sr["duration_months"],
+                        "water_rate_usd_m3": sr["water_rate_usd_m3"],
+                        "asphalt_rate_usd_km": sr["asphalt_rate_usd_km"],
+                        "non_asphalt_rate_usd_km": sr["non_asphalt_rate_usd_km"],
+                        "pumpy_rate_usd_km": sr["pumpy_rate_usd_km"],
+                        "km_asphalt": sr["km_asphalt"],
+                        "km_non_asphalt": sr["km_non_asphalt"],
+                        "km_pumpy": sr["km_pumpy"],
+                    }
+                    if existing_sr:
+                        wb_svc.upsert_v1_rate_line(tenant_db, actor, payload_sr, line_id=int(existing_sr["id"]), autocommit=False)
+                        s_upd += 1
+                    else:
+                        wb_svc.upsert_v1_rate_line(tenant_db, actor, payload_sr, autocommit=False)
+                        s_imp += 1
+                per_sheet.append({
+                    "sheet_name": extracted["sub_sheet_name"],
+                    "target_module": "subcontractor_contracts + subcontractor_rate_lines",
+                    "imported": s_imp,
+                    "updated": s_upd,
+                    "skipped_readonly": 0,
+                    "quarantined": 0,
+                    "status": "Applied",
+                })
+
+        # 4. Waybill & Trip Log -> waybill_trip_logs -> daily_deliveries + earned_usd rollups
+        if extracted["waybill_sheet_name"] and extracted["waybill_sheet_name"].strip().lower() in selected_lower:
+            w_imp = 0
+            w_q = len(extracted["waybill_quarantined"])
+            for wb_row in extracted["waybill_rows"]:
+                fid = _resolve_facility_id(wb_row.get("facility_id"), wb_row.get("facility_name"), id_to_name, name_to_id)
+                if fid is None and wb_row.get("facility_code"):
+                    cn = wb_row["facility_code"].strip().lower()
+                    fid = code_to_id.get(cn)
+                    if fid is None:
+                        ms = re.fullmatch(r"site-(\d+)", cn)
+                        if ms and int(ms.group(1)) in id_to_name:
+                            fid = int(ms.group(1))
+                if fid is None:
+                    w_q += 1
+                    continue
+                wb_svc.create_waybill_trip_log(
+                    tenant_db,
+                    actor,
+                    {
+                        "delivery_date": wb_row["delivery_date"],
+                        "waybill_dn_no": wb_row["waybill_dn_no"],
+                        "facility_id": fid,
+                        "facility_name": wb_row["facility_name"] or id_to_name.get(fid, f"Facility #{fid}"),
+                        "subcontractor_id": subcontractor_id,
+                        "truck_plate": wb_row["truck_plate"],
+                        "driver_name_phone": wb_row["driver_name_phone"],
+                        "qty_delivered_liters": wb_row["qty_delivered_liters"],
+                        "frc_chlorine_mg_l": wb_row["frc_chlorine_mg_l"],
+                        "tanker_clean": wb_row["tanker_clean"],
+                        "receiver_sign_status": wb_row["receiver_sign_status"] if role == "vendor_admin" else "Pending",
+                        "remarks": wb_row["remarks"],
+                    },
+                    autocommit=False,
+                )
+                w_imp += 1
+            per_sheet.append({
+                "sheet_name": extracted["waybill_sheet_name"],
+                "target_module": "waybill_trip_logs -> daily_deliveries + earned_usd",
+                "imported": w_imp,
+                "updated": 0,
+                "skipped_readonly": 0,
+                "quarantined": w_q,
+                "status": "Applied",
+            })
+
+        # 5. Daily Delivery Log -> 365-day daily_deliveries
+        if extracted["matrix_sheet_name"] and extracted["matrix_sheet_name"].strip().lower() in selected_lower:
+            if any(q["error_code"] == "NEGATIVE_QUANTITY" for q in extracted["matrix_quarantined"]):
+                first_bad = next(q for q in extracted["matrix_quarantined"] if q["error_code"] == "NEGATIVE_QUANTITY")
+                raise ServiceError(400, f"Daily Delivery Log row {first_bad['row']}: {first_bad['reason']}")
+            m_imp = 0
+            m_upd = 0
+            m_q = len(extracted["matrix_quarantined"])
+            for cell in extracted["matrix_cells"]:
+                fid = _resolve_facility_id(cell["raw_id"], cell["raw_name"], id_to_name, name_to_id)
+                if fid is None:
+                    m_q += 1
+                    continue
+                existing_d = tenant_db.fetch_one(
+                    "SELECT id FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt LIMIT 1",
+                    {"fid": fid, "dt": cell["delivery_date"]},
+                )
+                if existing_d:
+                    tenant_db.execute(
+                        "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3 WHERE id = :id",
+                        {"q": cell["qty_liters"], "m3": round(cell["qty_liters"] / 1000.0, 3), "id": existing_d["id"]},
+                    )
+                    m_upd += 1
+                else:
+                    tenant_db.execute(
+                        """
+                        INSERT INTO daily_deliveries (
+                            client_id, contract_id, facility_id, subcontractor_id, delivery_date,
+                            planned_m3, delivered_m3, qty_liters, trip_count, waybill_no,
+                            tanker_clean, pod_signed, status, remarks
+                        ) VALUES (
+                            :cid, :ctid, :fid, :sid, :dt,
+                            :m3, :m3, :q, 1, :wb,
+                            :clean, :pod, 'Pending', :rem
+                        )
+                        """,
+                        {
+                            "cid": client_id or fac_meta[fid].get("client_id"),
+                            "ctid": fac_meta[fid].get("contract_id"),
+                            "fid": fid,
+                            "sid": subcontractor_id,
+                            "dt": cell["delivery_date"],
+                            "m3": round(cell["qty_liters"] / 1000.0, 3),
+                            "q": cell["qty_liters"],
+                            "wb": f"XLSX-{cell['delivery_date'].replace('-', '')}-{fid}",
+                            "clean": True if tenant_db.is_sqlalchemy else 1,
+                            "pod": False if tenant_db.is_sqlalchemy else 0,
+                            "rem": f"Imported from {extracted['matrix_sheet_name']}",
+                        },
+                    )
+                    m_imp += 1
+            per_sheet.append({
+                "sheet_name": extracted["matrix_sheet_name"],
+                "target_module": "daily_deliveries (365-Day Matrix)",
+                "imported": m_imp,
+                "updated": m_upd,
+                "skipped_readonly": 0,
+                "quarantined": m_q,
+                "status": "Applied",
+            })
+
+        # 6. Year Calendar & Periodic Reports reconciliation snapshot
+        for ro_name in ("Year Calendar", "Periodic Reports", "Executive Dashboard"):
+            if any(k.strip().lower() == ro_name.lower() for k in sheets.keys()):
+                actual = next(k for k in sheets.keys() if k.strip().lower() == ro_name.lower())
+                per_sheet.append({
+                    "sheet_name": actual,
+                    "target_module": "workbook_reconciliation_snapshots",
+                    "imported": 0,
+                    "updated": 0,
+                    "skipped_readonly": max(0, len(sheets[actual]) - 1),
+                    "quarantined": 0,
+                    "status": "Snapshot Logged",
+                })
+
+        sum_del = tenant_db.fetch_one("SELECT COALESCE(SUM(qty_liters), 0) AS total_l FROM daily_deliveries WHERE delivery_date LIKE :yr", {"yr": f"{extracted['workbook_year']}-%"})
+        server_yr_liters = int((sum_del or {}).get("total_l") or 0)
+        if extracted["derived_periodic_liters"] is not None and abs(extracted["derived_periodic_liters"] - server_yr_liters) > 0:
+            derived_warnings.append(
+                f"Periodic Reports total ({extracted['derived_periodic_liters']:,} L) differs from server-calculated {extracted['workbook_year']} total ({server_yr_liters:,} L)"
+            )
+
+        snap_id = str(uuid.uuid4())
+        tenant_db.execute(
+            """
+            INSERT INTO workbook_reconciliation_snapshots (
+                id, filename, workbook_year, sheet_summary_json, discrepancies_json, imported_by
+            ) VALUES (:id, :fn, :yr, :summary, :disc, :by)
+            """,
+            {
+                "id": snap_id,
+                "fn": filename[:255],
+                "yr": extracted["workbook_year"],
+                "summary": _json.dumps(per_sheet),
+                "disc": _json.dumps([*lta_warnings, *derived_warnings]),
+                "by": actor_email,
+            },
+        )
+
+        tenant_db.commit()
+    except Exception:
+        tenant_db.rollback()
+        raise
+
+    if lta_warnings:
+        _record_adapter_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="excel.lta_tamper_detected",
+            profile="multisheet_import",
+            outcome="denied",
+            reason="; ".join(lta_warnings[:3]),
+            metadata={"filename": filename, "warnings": lta_warnings},
+        )
+    _record_adapter_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="excel.multisheet_import",
+        profile="multisheet_import",
+        outcome="allowed",
+        reason=f"Atomically routed {len(per_sheet)} sheet(s) from {filename}",
+        metadata={"per_sheet": per_sheet, "workbook_year": extracted["workbook_year"]},
+    )
+
+    return {
+        "filename": filename,
+        "workbook_year": extracted["workbook_year"],
+        "atomic": True,
+        "snapshot_id": snap_id,
+        "per_sheet": per_sheet,
+        "totals": {
+            "imported": sum(s["imported"] for s in per_sheet),
+            "updated": sum(s["updated"] for s in per_sheet),
+            "skipped_readonly": sum(s["skipped_readonly"] for s in per_sheet),
+            "quarantined": sum(s["quarantined"] for s in per_sheet),
+        },
+        "lta_tamper_warnings": lta_warnings,
+        "reconciliation_warnings": derived_warnings,
+    }
+
+
