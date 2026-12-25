@@ -893,15 +893,34 @@ export function ExcelRoundTripModal({
                     <span>{cleanBidiBannerText(activeAdapterMeta.redactionSummary)}</span>
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleAdapterExport(adapterProfile)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
-                  style={{ backgroundColor: 'var(--brand-primary)' }}
-                >
-                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                  Export {activeAdapterMeta.shortLabel} .xlsx
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleAdapterExport(adapterProfile)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    Export {activeAdapterMeta.shortLabel} .xlsx
+                  </button>
+                  {(adapterProfile === 'client_budget_v9_2' ||
+                    adapterProfile === 'subcontractor_template_v1_2') && (
+                    <a
+                      href={`/api/excel/export-adapter?profile=${
+                        adapterProfile === 'client_budget_v9_2'
+                          ? 'client_budget_v9_3'
+                          : 'subcontractor_v1_2_exact'
+                      }&year=2026`}
+                      download
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-sky-200 border border-sky-700/70 bg-sky-950/50 hover:bg-sky-900/50 rounded-md whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      {adapterProfile === 'client_budget_v9_2'
+                        ? t('wb.exportExactV9')
+                        : t('wb.exportExactV1')}
+                    </a>
+                  )}
+                </div>
               </div>
               <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800/80">
                 {activeAdapterMeta.sheets.map((sheet) => (

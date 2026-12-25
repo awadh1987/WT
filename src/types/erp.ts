@@ -726,6 +726,16 @@ export interface PortalInviteLink {
   invitePath: string;
   previewPath: string;
   inviteEmail?: string;
+  emailDomain?: string;
+  requireMfa?: boolean;
+  resendCount?: number;
+  lastSentAt?: string;
+  partyScope?: {
+    clientId?: string;
+    subcontractorId?: string;
+    sourceId?: string;
+    beneficiaryId?: number;
+  };
   clientId?: string;
   subcontractorId?: string;
   sourceId?: string;

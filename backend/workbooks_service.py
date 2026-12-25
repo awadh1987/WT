@@ -1702,6 +1702,7 @@ def create_waybill_trip_log(
         date.fromisoformat(delivery_date)
     except ValueError:
         raise ServiceError(400, "delivery_date must be a valid YYYY-MM-DD date.")
+    dc_svc.assert_period_open(tenant_db, delivery_date[:7])
 
     waybill_dn_no = str(payload.get("waybill_dn_no") or "").strip()
     if not waybill_dn_no:
@@ -2125,6 +2126,40 @@ def _record_entity_amendment(
     }
 
 
+def _enforce_amendment_period_lock(
+    tenant_db: DBAdapter,
+    *,
+    period_yyyy_mm: str,
+    role: str,
+    reason: str,
+    authorized_period_override: bool,
+) -> bool:
+    """
+    Returns True if a closed billing period was overridden via an authorized Vendor Admin Amendment.
+    Raises 409 when period is closed without override, 403 for non-admin override attempts,
+    and 400 when closed-period amendment reason is too short (<10 chars).
+    """
+    try:
+        dc_svc.assert_period_open(tenant_db, period_yyyy_mm)
+        return False
+    except ServiceError as exc:
+        if exc.status_code != 409:
+            raise
+        if not authorized_period_override:
+            raise
+        if role != "vendor_admin":
+            raise ServiceError(
+                403,
+                f"Role '{role}' is not authorized to submit closed-period amendments for {period_yyyy_mm}.",
+            )
+        if len(reason.strip()) < 10:
+            raise ServiceError(
+                400,
+                "Closed-period authorized amendments require a formal audit reason of at least 10 characters.",
+            )
+        return True
+
+
 def amend_workbook_entity(
     tenant_db: DBAdapter,
     actor: Mapping[str, Any],
@@ -2134,6 +2169,7 @@ def amend_workbook_entity(
     patch: Mapping[str, Any],
     reason: str,
     expected_version: Optional[int] = None,
+    authorized_period_override: bool = False,
 ) -> dict[str, Any]:
     """
     Formal audited amendment for Facilities, Budget Lines, Subcontractor Rate Lines, and Waybills.
@@ -2271,6 +2307,15 @@ def amend_workbook_entity(
         existing = tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(entity_id)})
         if not existing:
             raise ServiceError(404, f"Waybill #{entity_id} not found.")
+        period_overridden = False
+        if existing.get("delivery_date"):
+            period_overridden = _enforce_amendment_period_lock(
+                tenant_db,
+                period_yyyy_mm=str(existing["delivery_date"])[:7],
+                role=role,
+                reason=clean_reason,
+                authorized_period_override=authorized_period_override,
+            )
         if str(existing.get("receiver_sign_status")) == "Signed" and role != "vendor_admin":
             raise ServiceError(409, f"Waybill #{entity_id} is already Signed and locked; only Vendor Admin can submit a formal amendment.")
         cur_ver = _to_int(existing.get("version"), 1)
@@ -2309,19 +2354,22 @@ def amend_workbook_entity(
                 tenant_db, facility_id=int(existing["facility_id"]), subcontractor_id=existing.get("subcontractor_id")
             )
         after = dict(tenant_db.fetch_one("SELECT * FROM waybill_trip_logs WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend_reason = (
+            f"[CLOSED-PERIOD AMENDMENT] {clean_reason}" if period_overridden else clean_reason
+        )
         amend = _record_entity_amendment(
             tenant_db,
             entity_type="waybill",
             entity_id=str(entity_id),
             version_before=cur_ver,
             version_after=next_ver,
-            reason=clean_reason,
+            reason=amend_reason,
             before_obj=dict(existing),
             after_obj=after,
             actor=actor,
         )
         tenant_db.commit()
-        return {"entity": after, "amendment": amend}
+        return {"entity": after, "amendment": amend, "closed_period_override": period_overridden}
 
     if entity_type == "daily_delivery":
         if role not in ("vendor_admin", "client_portal", "subcontractor_portal"):
@@ -2329,8 +2377,15 @@ def amend_workbook_entity(
         existing = tenant_db.fetch_one("SELECT * FROM daily_deliveries WHERE id = :id", {"id": int(entity_id)})
         if not existing:
             raise ServiceError(404, f"Daily delivery #{entity_id} not found.")
+        period_overridden = False
         if existing.get("delivery_date"):
-            dc_svc.assert_period_open(tenant_db, str(existing["delivery_date"])[:7])
+            period_overridden = _enforce_amendment_period_lock(
+                tenant_db,
+                period_yyyy_mm=str(existing["delivery_date"])[:7],
+                role=role,
+                reason=clean_reason,
+                authorized_period_override=authorized_period_override,
+            )
 
         cur_ver = _to_int(existing.get("version"), 1)
         if expected_version is not None and int(expected_version) != cur_ver:
@@ -2441,19 +2496,22 @@ def amend_workbook_entity(
                 subcontractor_id=existing.get("subcontractor_id"),
             )
         after = dict(tenant_db.fetch_one("SELECT * FROM daily_deliveries WHERE id = :id", {"id": int(entity_id)}) or {})
+        amend_reason = (
+            f"[CLOSED-PERIOD AMENDMENT] {clean_reason}" if period_overridden else clean_reason
+        )
         amend = _record_entity_amendment(
             tenant_db,
             entity_type="daily_delivery",
             entity_id=str(entity_id),
             version_before=cur_ver,
             version_after=next_ver,
-            reason=clean_reason,
+            reason=amend_reason,
             before_obj=dict(existing),
             after_obj=after,
             actor=actor,
         )
         tenant_db.commit()
-        return {"entity": after, "amendment": amend}
+        return {"entity": after, "amendment": amend, "closed_period_override": period_overridden}
 
     raise ServiceError(400, f"Unsupported entity_type '{entity_type}'.")
 
@@ -2739,4 +2797,210 @@ def get_workbook_entity_history(
         "locked": entity_type == "lta_rate",
         "contract_ref": "LRPS-9176019" if entity_type == "lta_rate" else None,
         "history": history,
+    }
+
+
+def get_cross_sheet_reconciliation(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    year: Optional[int] = None,
+    period_yyyy_mm: Optional[str] = None,
+    tolerance_liters: int = 0,
+) -> dict[str, Any]:
+    """
+    Phase 4 Cross-Sheet Reconciliation Engine:
+    Compares per-facility & overall volumes across:
+      1) `Daily Delivery Log` (`daily_deliveries`)
+      2) `Waybill & Trip Log` (`waybill_trip_logs`)
+      3) `Beneficiary` signed PODs (confirmed `dispatch_trips` / signed PODs)
+    Enforces strict 5-portal RBAC scoping and reports closed billing-period lock status.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role == "water_source_portal":
+        raise ServiceError(403, "Water source portal cannot view cross-sheet delivery reconciliation.")
+
+    tol = max(0, int(tolerance_liters))
+    clean_period = str(period_yyyy_mm or "").strip()[:7] if period_yyyy_mm else None
+    year_prefix = f"{int(year)}-" if year else None
+
+    fac_sql = "SELECT id, name, client_id, destination FROM health_facilities WHERE deleted_at IS NULL"
+    fac_params: dict[str, Any] = {}
+    if role == "client_portal":
+        cid = str(actor.get("client_id") or "").strip()
+        if not cid:
+            return {"period": clean_period or str(year or "all"), "tolerance_liters": tol, "total_facilities": 0, "discrepancy_count": 0, "period_locked": False, "totals": {"daily_log_liters": 0, "waybill_log_liters": 0, "beneficiary_signed_pod_liters": 0}, "rows": []}
+        fac_sql += " AND client_id = :cid"
+        fac_params["cid"] = cid
+    elif role == "beneficiary_portal":
+        bid = actor.get("beneficiary_id")
+        if bid is None:
+            return {"period": clean_period or str(year or "all"), "tolerance_liters": tol, "total_facilities": 0, "discrepancy_count": 0, "period_locked": False, "totals": {"daily_log_liters": 0, "waybill_log_liters": 0, "beneficiary_signed_pod_liters": 0}, "rows": []}
+        fac_sql += " AND id = :bid"
+        fac_params["bid"] = int(bid)
+    elif role == "subcontractor_portal":
+        sid = str(actor.get("subcontractor_id") or actor.get("sub") or "").strip()
+        assigned = _subcontractor_assigned_facility_ids(tenant_db, sid)
+        if not assigned:
+            return {"period": clean_period or str(year or "all"), "tolerance_liters": tol, "total_facilities": 0, "discrepancy_count": 0, "period_locked": False, "totals": {"daily_log_liters": 0, "waybill_log_liters": 0, "beneficiary_signed_pod_liters": 0}, "rows": []}
+        fac_sql += f" AND id IN ({','.join(str(int(x)) for x in sorted(assigned))})"
+
+    fac_sql += " ORDER BY id ASC"
+    facilities = tenant_db.fetch_all(fac_sql, fac_params)
+    fac_ids = [int(f["id"]) for f in facilities]
+
+    def _matches_date(raw_dt: Any) -> bool:
+        s = str(raw_dt or "")[:10]
+        if clean_period:
+            return s.startswith(clean_period)
+        if year_prefix:
+            return s.startswith(year_prefix)
+        return True
+
+    daily_by_fac: dict[int, int] = {fid: 0 for fid in fac_ids}
+    daily_signed_by_fac: dict[int, int] = {fid: 0 for fid in fac_ids}
+    daily_unsigned_count: dict[int, int] = {fid: 0 for fid in fac_ids}
+    waybill_by_fac: dict[int, int] = {fid: 0 for fid in fac_ids}
+    waybill_signed_by_fac: dict[int, int] = {fid: 0 for fid in fac_ids}
+    trip_pod_by_fac: dict[int, int] = {fid: 0 for fid in fac_ids}
+    has_dispatch_trips_for_fac: set[int] = set()
+
+    sub_scope = (
+        str(actor.get("subcontractor_id") or actor.get("sub") or "").strip()
+        if role == "subcontractor_portal"
+        else None
+    )
+
+    for d in tenant_db.fetch_all("SELECT facility_id, delivery_date, qty_liters, pod_signed, subcontractor_id FROM daily_deliveries WHERE deleted_at IS NULL"):
+        fid = int(d["facility_id"])
+        if fid not in daily_by_fac or not _matches_date(d.get("delivery_date")):
+            continue
+        if sub_scope and d.get("subcontractor_id") and str(d["subcontractor_id"]) != sub_scope:
+            continue
+        qty = _to_int(d.get("qty_liters"), 0)
+        daily_by_fac[fid] += qty
+        if bool(d.get("pod_signed")):
+            daily_signed_by_fac[fid] += qty
+        elif qty > 0:
+            daily_unsigned_count[fid] += 1
+
+    try:
+        for w in tenant_db.fetch_all("SELECT facility_id, delivery_date, qty_delivered_liters, receiver_sign_status, subcontractor_id FROM waybill_trip_logs WHERE deleted_at IS NULL"):
+            fid = int(w["facility_id"])
+            if fid not in waybill_by_fac or not _matches_date(w.get("delivery_date")):
+                continue
+            if sub_scope and w.get("subcontractor_id") and str(w["subcontractor_id"]) != sub_scope:
+                continue
+            qty = _to_int(w.get("qty_delivered_liters"), 0)
+            waybill_by_fac[fid] += qty
+            if str(w.get("receiver_sign_status") or "") == "Signed":
+                waybill_signed_by_fac[fid] += qty
+    except Exception:
+        pass
+
+    try:
+        for tr in tenant_db.fetch_all("SELECT beneficiary_id, beneficiary_status, volume_received_l, volume_loaded_l, beneficiary_confirmed_at, arrived_at, created_at, subcontractor_id FROM dispatch_trips"):
+            if tr.get("beneficiary_id") is None:
+                continue
+            fid = int(tr["beneficiary_id"])
+            if fid not in trip_pod_by_fac:
+                continue
+            dt_candidate = tr.get("beneficiary_confirmed_at") or tr.get("arrived_at") or tr.get("created_at")
+            if not _matches_date(dt_candidate):
+                continue
+            if sub_scope and tr.get("subcontractor_id") and str(tr["subcontractor_id"]) != sub_scope:
+                continue
+            has_dispatch_trips_for_fac.add(fid)
+            if str(tr.get("beneficiary_status") or "").lower() == "confirmed":
+                trip_pod_by_fac[fid] += _to_int(tr.get("volume_received_l") or tr.get("volume_loaded_l"), 0)
+    except Exception:
+        pass
+
+    period_locked = False
+    if clean_period:
+        try:
+            lock_row = tenant_db.fetch_one(
+                "SELECT status FROM accounting_period_locks WHERE period_yyyy_mm = :p",
+                {"p": clean_period},
+            )
+            period_locked = bool(lock_row and str(lock_row.get("status") or "").lower() == "closed")
+        except Exception:
+            period_locked = False
+
+    rows: list[dict[str, Any]] = []
+    discrepancy_count = 0
+    for f in facilities:
+        fid = int(f["id"])
+        dl_l = daily_by_fac[fid]
+        wb_l = waybill_by_fac[fid]
+        if fid in has_dispatch_trips_for_fac:
+            pod_l = trip_pod_by_fac[fid]
+        else:
+            pod_l = max(daily_signed_by_fac[fid], waybill_signed_by_fac[fid])
+
+        d_vs_w = dl_l - wb_l
+        d_vs_p = dl_l - pod_l
+        w_vs_p = wb_l - pod_l
+
+        flags: list[dict[str, Any]] = []
+        if abs(d_vs_w) > tol:
+            flags.append({
+                "code": "DAILY_VS_WAYBILL_MISMATCH",
+                "severity": "critical" if abs(d_vs_w) >= 5000 else "warning",
+                "delta_liters": d_vs_w,
+                "message": f"Daily Delivery Log ({dl_l:,} L) differs from Waybill & Trip Log ({wb_l:,} L) by {d_vs_w:+,} L",
+            })
+        if abs(d_vs_p) > tol:
+            flags.append({
+                "code": "DAILY_VS_POD_MISMATCH",
+                "severity": "critical" if (dl_l > 0 and pod_l == 0) or abs(d_vs_p) >= 5000 else "warning",
+                "delta_liters": d_vs_p,
+                "message": f"Daily Delivery Log ({dl_l:,} L) differs from Beneficiary Signed PODs ({pod_l:,} L) by {d_vs_p:+,} L",
+            })
+        if abs(w_vs_p) > tol:
+            flags.append({
+                "code": "WAYBILL_VS_POD_MISMATCH",
+                "severity": "warning",
+                "delta_liters": w_vs_p,
+                "message": f"Waybill & Trip Log ({wb_l:,} L) differs from Beneficiary Signed PODs ({pod_l:,} L) by {w_vs_p:+,} L",
+            })
+        if daily_unsigned_count[fid] > 0:
+            flags.append({
+                "code": "UNSIGNED_POD_PENDING",
+                "severity": "warning",
+                "delta_liters": max(0, dl_l - daily_signed_by_fac[fid]),
+                "message": f"{daily_unsigned_count[fid]} daily delivery record(s) still awaiting Beneficiary POD signature",
+            })
+
+        status = "discrepancy" if flags else "reconciled"
+        if status == "discrepancy":
+            discrepancy_count += 1
+
+        rows.append({
+            "facility_id": fid,
+            "facility_name": str(f["name"]),
+            "destination": str(f.get("destination") or ""),
+            "daily_log_liters": dl_l,
+            "waybill_log_liters": wb_l,
+            "beneficiary_signed_pod_liters": pod_l,
+            "daily_vs_waybill_delta_liters": d_vs_w,
+            "daily_vs_pod_delta_liters": d_vs_p,
+            "waybill_vs_pod_delta_liters": w_vs_p,
+            "flags": flags,
+            "status": status,
+        })
+
+    return {
+        "period": clean_period or (str(year) if year else "all"),
+        "period_locked": period_locked,
+        "tolerance_liters": tol,
+        "total_facilities": len(rows),
+        "discrepancy_count": discrepancy_count,
+        "totals": {
+            "daily_log_liters": sum(r["daily_log_liters"] for r in rows),
+            "waybill_log_liters": sum(r["waybill_log_liters"] for r in rows),
+            "beneficiary_signed_pod_liters": sum(r["beneficiary_signed_pod_liters"] for r in rows),
+        },
+        "rows": rows,
     }

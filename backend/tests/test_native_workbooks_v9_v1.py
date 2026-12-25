@@ -547,6 +547,151 @@ class TestNativeWorkbooksV9AndV1(unittest.TestCase):
         self.assertEqual(len(persisted["items"]), 2)
         self.assertEqual(persisted["items"][0]["total_period_cost_usd"], 2820.0)
 
+    def test_attached_v9_and_v1_workbooks_formula_import_and_exact_export_parity(self) -> None:
+        from test_phase1_provisioning import TENANT_SQL_PATH, _pg_to_sqlite_ddl
+
+        repo_root = Path(__file__).resolve().parents[2]
+        v9_path = repo_root / "WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx"
+        v1_path = repo_root / "WAC_Subcontractor_Water_Trucking_Template-v1.xlsx"
+        self.assertTrue(v9_path.exists(), f"Missing {v9_path}")
+        self.assertTrue(v1_path.exists(), f"Missing {v1_path}")
+
+        # 1) Verify every single one of the 28 UNICEF LTA (LRPS-9176019) rows in attached v9 workbook matches canonical lookup
+        wb_v9_ref = openpyxl.load_workbook(v9_path, data_only=True)
+        ws_lta_ref = wb_v9_ref["UNICEF LTA Rates (Ref)"]
+        self.assertTrue(ws_lta_ref.protection.sheet)
+        ref_count = 0
+        for r in range(5, 33):
+            hub = str(ws_lta_ref.cell(r, 1).value or "").strip()
+            dest = str(ws_lta_ref.cell(r, 3).value or "").strip()
+            lk = f"{hub} | {dest}"
+            self.assertIn(lk, wb_svc.V9_CANONICAL_LTA_LOOKUP)
+            c_hub, c_dest, c_w, c_a, c_na, c_p = wb_svc.V9_CANONICAL_LTA_LOOKUP[lk]
+            self.assertEqual(c_hub, hub)
+            self.assertEqual(c_dest, dest)
+            self.assertAlmostEqual(float(ws_lta_ref.cell(r, 4).value), c_w, places=4)
+            self.assertAlmostEqual(float(ws_lta_ref.cell(r, 5).value), c_a, places=4)
+            self.assertAlmostEqual(float(ws_lta_ref.cell(r, 6).value), c_na, places=4)
+            self.assertAlmostEqual(float(ws_lta_ref.cell(r, 7).value), c_p, places=4)
+            ref_count += 1
+        self.assertEqual(ref_count, 28)
+
+        # 2) Full tenant DB dry-run + atomic multisheet import of attached WHO v9 workbook
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_pg_to_sqlite_ddl(TENANT_SQL_PATH.read_text(encoding="utf-8")))
+        full_db = DBAdapter(conn)
+        wb_svc.ensure_workbooks_schema(full_db)
+        full_db.execute("INSERT INTO clients (client_id, tenant_id, client_code, client_name) VALUES ('cli-who', 't-wac', 'WHO', 'WHO Yemen')")
+        full_db.execute("INSERT INTO subcontractors (subcontractor_id, tenant_id, vendor_code, vendor_name) VALUES ('sub-001', 't-wac', 'SUB-1', 'Carrier One')")
+        full_db.commit()
+
+        tenant = {"id": "t-wac", "slug": "wac", "org_name": "Alwehda Alarabia (WAC)", "primary_color": "#1B54B2"}
+        v9_bytes = v9_path.read_bytes()
+        v9_preview = excel_svc.preview_multisheet_workbook(
+            full_db, tenant, actor=self.admin, content=v9_bytes, filename=v9_path.name
+        )
+        self.assertEqual(v9_preview["sheet_count"], 6)
+        self.assertEqual(v9_preview["workbook_year"], 2026)
+        by_sheet = {s["sheet_name"]: s for s in v9_preview["sheets"]}
+        self.assertEqual(by_sheet["Budget Breakdown"]["detected_rows"], 4)
+        self.assertEqual(by_sheet["Daily Delivery Log"]["detected_rows"], 4)
+
+        v9_imp = excel_svc.import_multisheet_workbook(
+            full_db,
+            tenant,
+            actor=self.admin,
+            content=v9_bytes,
+            filename=v9_path.name,
+            client_id="cli-who",
+        )
+        self.assertTrue(v9_imp["atomic"])
+        v9_lines = wb_svc.list_v9_budget_lines(full_db, self.admin)
+        self.assertEqual(len(v9_lines["items"]), 4)
+        # Verify exact WHO v9 budget totals: $2,820 + $2,850 + $2,820 + $3,105 = $11,595.00; 1,200,000 L
+        self.assertAlmostEqual(
+            sum(float(i["total_period_cost_usd"]) for i in v9_lines["items"]), 11595.0, places=2
+        )
+        self.assertEqual(sum(int(i["total_liters"]) for i in v9_lines["items"]), 1200000)
+
+        # Verify all 4 daily deliveries (10,000 L each = 40,000 L total -> $386.50 billable)
+        dels = full_db.fetch_all("SELECT facility_id, delivery_date, qty_liters FROM daily_deliveries")
+        self.assertEqual(len(dels), 4)
+        self.assertEqual(sum(int(d["qty_liters"]) for d in dels), 40000)
+        self.assertTrue(all(str(d["delivery_date"]) == "2026-12-20" for d in dels))
+
+        # 3) Atomic multisheet import of attached WAC Subcontractor v1 workbook
+        v1_bytes = v1_path.read_bytes()
+        v1_preview = excel_svc.preview_multisheet_workbook(
+            full_db, tenant, actor=self.admin, content=v1_bytes, filename=v1_path.name
+        )
+        self.assertEqual(v1_preview["sheet_count"], 6)
+        v1_imp = excel_svc.import_multisheet_workbook(
+            full_db,
+            tenant,
+            actor=self.admin,
+            content=v1_bytes,
+            filename=v1_path.name,
+            subcontractor_id="sub-001",
+        )
+        self.assertTrue(v1_imp["atomic"])
+        v1_lines = wb_svc.list_v1_rate_lines(full_db, self.admin, subcontractor_id="sub-001")
+        self.assertEqual(len(v1_lines["items"]), 4)
+        self.assertEqual(sum(int(i["total_assigned_liters"]) for i in v1_lines["items"]), 1200000)
+
+        # 4) Formula-exact .xlsx export parity for WHO v9_3 and Subcontractor v1_2_exact
+        _, exp_v9_bytes = excel_svc.export_adapter_workbook(
+            full_db, tenant, actor=self.admin, profile="client_budget_v9_3", year=2026
+        )
+        wb_exp_v9 = openpyxl.load_workbook(io.BytesIO(exp_v9_bytes), data_only=False)
+        self.assertEqual(
+            wb_exp_v9.sheetnames,
+            [
+                "Executive Dashboard",
+                "Budget Breakdown",
+                "Daily Delivery Log",
+                "Year Calendar",
+                "Periodic Reports",
+                "UNICEF LTA Rates (Ref)",
+            ],
+        )
+        self.assertEqual(wb_exp_v9["Executive Dashboard"]["A5"].value, "=SUM('Budget Breakdown'!V7:V25)")
+        self.assertEqual(wb_exp_v9["Executive Dashboard"]["D5"].value, "=SUM('Daily Delivery Log'!G8:G26)")
+        self.assertEqual(wb_exp_v9["Executive Dashboard"]["G5"].value, "=A5-D5")
+        self.assertEqual(wb_exp_v9["Executive Dashboard"]["J5"].value, "=IF(A5=0,0,D5/A5)")
+        self.assertIn("INDEX('UNICEF LTA Rates (Ref)'!$E$5:$E$32", str(wb_exp_v9["Budget Breakdown"]["J7"].value))
+        self.assertEqual(wb_exp_v9["Budget Breakdown"]["S7"].value, '=IF(C7="","",R7+K7+N7+Q7)')
+        self.assertEqual(wb_exp_v9["Daily Delivery Log"]["E8"].value, "=SUM(I8:NI8)")
+        self.assertEqual(wb_exp_v9["Daily Delivery Log"]["H8"].value, '=COUNTIF(I8:NI8,">0")')
+        self.assertTrue(wb_exp_v9["UNICEF LTA Rates (Ref)"].protection.sheet)
+        self.assertEqual(wb_exp_v9["UNICEF LTA Rates (Ref)"]["H5"].value, '=A5&" | "&C5')
+
+        _, exp_v1_bytes = excel_svc.export_adapter_workbook(
+            full_db, tenant, actor=self.sub, profile="subcontractor_v1_2_exact", year=2026
+        )
+        wb_exp_v1 = openpyxl.load_workbook(io.BytesIO(exp_v1_bytes), data_only=False)
+        self.assertEqual(
+            wb_exp_v1.sheetnames,
+            [
+                "Executive Dashboard",
+                "Subcontractor Rate Card",
+                "Daily Delivery Log",
+                "Periodic Reports",
+                "Waybill & Trip Log",
+                "Year Calendar",
+            ],
+        )
+        self.assertEqual(wb_exp_v1["Executive Dashboard"]["A5"].value, "=SUM('Subcontractor Rate Card'!Q7:Q25)")
+        self.assertEqual(wb_exp_v1["Subcontractor Rate Card"]["N7"].value, '=IF(B7="","",H7+(L7*I7)+(M7*J7))')
+        # Subcontractor export must NEVER expose UNICEF LTA Rates or Client margins
+        self.assertNotIn("UNICEF LTA Rates (Ref)", wb_exp_v1.sheetnames)
+        with self.assertRaises(ServiceError) as sub_denied:
+            excel_svc.export_adapter_workbook(
+                full_db, tenant, actor=self.sub, profile="client_budget_v9_3", year=2026
+            )
+        self.assertEqual(sub_denied.exception.status_code, 403)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

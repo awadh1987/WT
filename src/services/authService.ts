@@ -150,6 +150,8 @@ export async function fetchCurrentSession(expectedSlug?: string): Promise<Sessio
 export async function loginWithCredentials(params: {
   email: string;
   password: string;
+  mfaCode?: string;
+  selectedPortal?: WtsPortalRole;
   expectedSlug?: string;
 }): Promise<LoginResult> {
   const email = params.email.trim().toLowerCase();
@@ -168,7 +170,12 @@ export async function loginWithCredentials(params: {
         Accept: 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
       },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        mfa_code: params.mfaCode?.trim() || undefined,
+        selected_portal: params.selectedPortal || undefined,
+      }),
       signal: AbortSignal.timeout(8000),
     });
 
@@ -260,6 +267,120 @@ export async function redeemInviteOnBackend(params: {
     return { ok: true, session };
   } catch {
     return { ok: false, error: 'Unable to verify invite link with server.', status: 0 };
+  }
+}
+
+export interface InviteInspectResult {
+  ok: boolean;
+  error?: string;
+  invite?: {
+    id: string;
+    portal_role: string;
+    label?: string;
+    target_host: string;
+    invite_email?: string;
+    email_domain?: string;
+    require_mfa?: boolean;
+    expires_at: string;
+    party_scope?: Record<string, unknown>;
+  };
+  suggestedMfaSecret?: string;
+  suggestedOtpauthUri?: string;
+}
+
+export async function inspectInviteOnBackend(params: {
+  portalRole: string;
+  token: string;
+}): Promise<InviteInspectResult> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/invites/inspect`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({
+        portal_role: params.portalRole,
+        token: params.token,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      invite?: InviteInspectResult['invite'];
+      suggested_mfa_secret?: string;
+      suggested_otpauth_uri?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, error: data.detail || 'Portal invite link is invalid or expired.' };
+    }
+    return {
+      ok: true,
+      invite: data.invite,
+      suggestedMfaSecret: data.suggested_mfa_secret,
+      suggestedOtpauthUri: data.suggested_otpauth_uri,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach invitation verification service.' };
+  }
+}
+
+export async function acceptInviteOnBackend(params: {
+  portalRole: string;
+  token: string;
+  fullName: string;
+  email: string;
+  password: string;
+  enableMfa?: boolean;
+  mfaSecret?: string;
+  mfaCode?: string;
+  expectedSlug?: string;
+}): Promise<LoginResult> {
+  try {
+    const res = await fetch(`${getApiBase()}/api/invites/accept`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({
+        portal_role: params.portalRole,
+        token: params.token,
+        full_name: params.fullName,
+        email: params.email,
+        password: params.password,
+        enable_mfa: Boolean(params.enableMfa),
+        mfa_secret: params.mfaSecret || undefined,
+        mfa_code: params.mfaCode || undefined,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      user?: Record<string, unknown>;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.detail || 'Could not accept portal invitation.',
+        status: res.status,
+      };
+    }
+    const checked = await fetchCurrentSession(params.expectedSlug);
+    if (checked.authenticated && checked.session) {
+      return { ok: true, session: checked.session };
+    }
+    const session = parseUserPayload(data.user);
+    if (!session) {
+      return { ok: false, error: 'Invitation accepted but session could not be verified.', status: 401 };
+    }
+    return { ok: true, session };
+  } catch {
+    return { ok: false, error: 'Unable to reach invitation acceptance server.', status: 0 };
   }
 }
 

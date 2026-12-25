@@ -400,6 +400,8 @@ export function createPortalInvite(params: {
   portalRole: InvitePortalRole;
   label: string;
   inviteEmail?: string;
+  emailDomain?: string;
+  requireMfa?: boolean;
   clientId?: string;
   subcontractorId?: string;
   sourceId?: string;
@@ -454,6 +456,15 @@ export function createPortalInvite(params: {
     return deny('Both client and beneficiary facility are required for beneficiary_portal invites.');
   }
 
+  const cleanEmail = params.inviteEmail?.trim().toLowerCase() || undefined;
+  const cleanDomain = params.emailDomain?.trim().toLowerCase().replace(/^@/, '') || undefined;
+  if (cleanDomain && !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(cleanDomain)) {
+    return deny(`Invalid email domain binding '${cleanDomain}'.`);
+  }
+  if (cleanEmail && cleanDomain && !cleanEmail.endsWith(`@${cleanDomain}`)) {
+    return deny(`Recipient email '${cleanEmail}' does not match domain '@${cleanDomain}'.`);
+  }
+
   const ttlHours = Math.max(1, Math.min(params.ttlHours ?? 72, 24 * 30));
   const singleUse = params.singleUse ?? true;
   const maxUses = singleUse ? 1 : Math.max(1, Math.min(params.maxUses ?? 5, 50));
@@ -464,6 +475,7 @@ export function createPortalInvite(params: {
   const previewPath = `/?invite=${encodeURIComponent(params.portalRole)}&token=${encodeURIComponent(rawToken)}`;
   const inviteId = `inv-${nowMs}-${rawToken.slice(0, 6)}`;
   const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
 
   const invite: PortalInviteLink = {
     id: inviteId,
@@ -476,7 +488,17 @@ export function createPortalInvite(params: {
     inviteUrl: `https://${targetHost}${invitePath}`,
     invitePath,
     previewPath,
-    inviteEmail: params.inviteEmail?.trim() || undefined,
+    inviteEmail: cleanEmail,
+    emailDomain: cleanDomain,
+    requireMfa: Boolean(params.requireMfa),
+    resendCount: 0,
+    lastSentAt: nowIso,
+    partyScope: {
+      clientId: params.clientId,
+      subcontractorId: params.subcontractorId,
+      sourceId: params.sourceId,
+      beneficiaryId: params.beneficiaryId,
+    },
     clientId: params.clientId,
     subcontractorId: params.subcontractorId,
     sourceId: params.sourceId,
@@ -487,7 +509,7 @@ export function createPortalInvite(params: {
     status: 'active',
     expiresAt,
     createdByRole: params.actorRole,
-    createdAt: new Date(nowMs).toISOString(),
+    createdAt: nowIso,
   };
 
   return {
@@ -703,4 +725,259 @@ export function parseInviteRouteFromLocation(
     return { portalRole: queryRole, token: queryToken };
   }
   return null;
+}
+
+export function resendPortalInvite(params: {
+  invites: PortalInviteLink[];
+  inviteId: string;
+  tenantId: string;
+  actorRole: WtsPortalRole;
+  actorClientId?: string;
+  ttlHours?: number;
+  nowMs?: number;
+}):
+  | { ok: true; invite: PortalInviteLink; invites: PortalInviteLink[]; audit: AccessAuditLog }
+  | { ok: false; error: string; audit: AccessAuditLog } {
+  const nowMs = params.nowMs ?? Date.now();
+  const target = params.invites.find((i) => i.id === params.inviteId && i.tenantId === params.tenantId);
+  const deny = (error: string) => ({
+    ok: false as const,
+    error,
+    audit: createAuditEntry({
+      tenantId: params.tenantId,
+      actorRole: params.actorRole,
+      action: 'invite.rejected',
+      resourceType: 'portal_invite_links',
+      resourceId: params.inviteId,
+      outcome: 'denied',
+      reason: error,
+    }),
+  });
+
+  if (!target) {
+    return deny('Invite link not found for this tenant.');
+  }
+  if (params.actorRole === 'client_portal') {
+    if (target.portalRole !== 'beneficiary_portal' || target.clientId !== params.actorClientId) {
+      return deny('Client portal may only resend beneficiary invites within its own client scope.');
+    }
+  } else if (params.actorRole !== 'vendor_admin') {
+    return deny(`Role '${params.actorRole}' cannot resend invite links.`);
+  }
+  if (target.status === 'revoked' || target.status === 'redeemed') {
+    return deny(`Cannot resend an invite in '${target.status}' state.`);
+  }
+
+  const ttlHours = Math.max(1, Math.min(params.ttlHours ?? 72, 24 * 30));
+  const rawToken = generateOpaqueToken();
+  const invitePath = `/invite/${target.portalRole}/${rawToken}`;
+  const previewPath = `/?invite=${encodeURIComponent(target.portalRole)}&token=${encodeURIComponent(rawToken)}`;
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
+  const rotated: PortalInviteLink = {
+    ...target,
+    tokenHash: computeTokenFingerprint(rawToken),
+    rawToken,
+    invitePath,
+    previewPath,
+    inviteUrl: `https://${target.targetHost}${invitePath}`,
+    status: 'active',
+    expiresAt,
+    resendCount: (target.resendCount ?? 0) + 1,
+    lastSentAt: nowIso,
+  };
+  const next = params.invites.map((item) => (item.id === target.id ? rotated : item));
+  return {
+    ok: true,
+    invite: rotated,
+    invites: next,
+    audit: createAuditEntry({
+      tenantId: params.tenantId,
+      actorRole: params.actorRole,
+      action: 'invite.resent',
+      resourceType: 'portal_invite_links',
+      resourceId: target.id,
+      targetRole: target.portalRole,
+      outcome: 'allowed',
+      reason: `Resent and rotated hidden invite link (${target.label}).`,
+    }),
+  };
+}
+
+export function acceptPortalInvite(params: {
+  invites: PortalInviteLink[];
+  tenantId: string;
+  incomingHost: string;
+  portalRole: string;
+  rawToken: string;
+  fullName: string;
+  email: string;
+  password: string;
+  enableMfa?: boolean;
+  mfaCode?: string;
+  rootDomain?: string;
+  hostOptions?: HostParseOptions;
+  nowMs?: number;
+}):
+  | {
+      ok: true;
+      invites: PortalInviteLink[];
+      matched: PortalInviteLink;
+      registeredUser: {
+        email: string;
+        fullName: string;
+        role: InvitePortalRole;
+        mfaEnabled: boolean;
+      };
+      audit: AccessAuditLog;
+    }
+  | {
+      ok: false;
+      error: string;
+      invites: PortalInviteLink[];
+      audit: AccessAuditLog;
+    } {
+  const cleanName = params.fullName.trim();
+  const cleanEmail = params.email.trim().toLowerCase();
+  const pw = params.password;
+
+  const fail = (error: string, invites = params.invites) => ({
+    ok: false as const,
+    error,
+    invites,
+    audit: createAuditEntry({
+      tenantId: params.tenantId,
+      actorRole: (params.portalRole as WtsPortalRole) || 'beneficiary_portal',
+      action: 'invite.rejected',
+      resourceType: 'portal_invite_links',
+      targetRole: params.portalRole,
+      outcome: 'denied',
+      reason: error,
+    }),
+  });
+
+  if (cleanName.length < 2) {
+    return fail('Full name is required to accept an invitation.');
+  }
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return fail('A valid work email address is required.');
+  }
+  if (
+    pw.length < 12 ||
+    !/[A-Z]/.test(pw) ||
+    !/[a-z]/.test(pw) ||
+    !/[0-9]/.test(pw) ||
+    !/[^A-Za-z0-9]/.test(pw)
+  ) {
+    return fail('Password must be 12+ characters with upper, lower, digit, and symbol.');
+  }
+
+  const fingerprint = computeTokenFingerprint(params.rawToken);
+  const candidate = params.invites.find(
+    (i) => i.tenantId === params.tenantId && i.tokenHash === fingerprint,
+  );
+  if (candidate?.inviteEmail && candidate.inviteEmail.toLowerCase() !== cleanEmail) {
+    return fail(`Invite is strictly bound to '${candidate.inviteEmail}'.`);
+  }
+  if (candidate?.emailDomain && !cleanEmail.endsWith(`@${candidate.emailDomain.toLowerCase()}`)) {
+    return fail(`Invite requires an email under '@${candidate.emailDomain}'.`);
+  }
+  const wantsMfa = Boolean(params.enableMfa || candidate?.requireMfa);
+  if (wantsMfa && !/^\d{6}$/.test((params.mfaCode ?? '').trim())) {
+    return fail('A valid 6-digit MFA verification code is required.');
+  }
+
+  const redeemed = redeemPortalInvite({
+    invites: params.invites,
+    tenantId: params.tenantId,
+    incomingHost: params.incomingHost,
+    portalRole: params.portalRole,
+    rawToken: params.rawToken,
+    rootDomain: params.rootDomain,
+    hostOptions: params.hostOptions,
+    nowMs: params.nowMs,
+  });
+  if (!redeemed.ok || !('matched' in redeemed)) {
+    return {
+      ok: false,
+      error: 'error' in redeemed ? redeemed.error : 'Invite redemption failed.',
+      invites: redeemed.invites,
+      audit: redeemed.audit,
+    };
+  }
+  return {
+    ok: true,
+    invites: redeemed.invites,
+    matched: redeemed.matched,
+    registeredUser: {
+      email: cleanEmail,
+      fullName: cleanName,
+      role: redeemed.matched.portalRole,
+      mfaEnabled: wantsMfa,
+    },
+    audit: createAuditEntry({
+      tenantId: params.tenantId,
+      actorRole: redeemed.matched.portalRole,
+      action: 'invite.accepted',
+      resourceType: 'portal_invite_links',
+      resourceId: redeemed.matched.id,
+      targetRole: redeemed.matched.portalRole,
+      outcome: 'allowed',
+      reason: `Registered ${cleanEmail} via invite (${wantsMfa ? 'MFA enabled' : 'password only'}).`,
+    }),
+  };
+}
+
+export interface PortalRouteDecision {
+  allowed: boolean;
+  mode: 'standard_login' | 'invite_or_login' | 'blocked_host_mismatch';
+  selectedPortal: WtsPortalRole;
+  expectedHost: string;
+  reason?: string;
+}
+
+export function resolvePortalSelectionRoute(params: {
+  selectedPortal: WtsPortalRole;
+  tenantSlug: string;
+  incomingHost: string;
+  rootDomain?: string;
+  hostOptions?: HostParseOptions;
+}): PortalRouteDecision {
+  const rootDomain = params.rootDomain ?? DEFAULT_ROOT_DOMAIN;
+  const parsed = parseWtsHost(params.incomingHost, rootDomain, params.hostOptions);
+  const expectedHost = buildPortalSubdomain(params.tenantSlug, params.selectedPortal, rootDomain);
+
+  if (!parsed.valid) {
+    return {
+      allowed: false,
+      mode: 'blocked_host_mismatch',
+      selectedPortal: params.selectedPortal,
+      expectedHost,
+      reason: parsed.reason ?? 'Unapproved host.',
+    };
+  }
+  if (parsed.tenantSlug && parsed.tenantSlug.toLowerCase() !== params.tenantSlug.toLowerCase()) {
+    return {
+      allowed: false,
+      mode: 'blocked_host_mismatch',
+      selectedPortal: params.selectedPortal,
+      expectedHost,
+      reason: `Cross-tenant host '${parsed.canonicalHost}' cannot enter '${params.tenantSlug}'.`,
+    };
+  }
+  if (parsed.requiredRole && parsed.requiredRole !== params.selectedPortal) {
+    return {
+      allowed: false,
+      mode: 'blocked_host_mismatch',
+      selectedPortal: params.selectedPortal,
+      expectedHost,
+      reason: `Host '${parsed.canonicalHost}' is locked to '${parsed.requiredRole}'.`,
+    };
+  }
+  return {
+    allowed: true,
+    mode: params.selectedPortal === 'vendor_admin' ? 'standard_login' : 'invite_or_login',
+    selectedPortal: params.selectedPortal,
+    expectedHost,
+  };
 }

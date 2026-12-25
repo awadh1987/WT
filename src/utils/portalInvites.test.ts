@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
+  acceptPortalInvite,
   buildPortalSubdomain,
   createPortalInvite,
   isPreviewModeAllowed,
@@ -10,6 +11,8 @@ import {
   parseInviteRouteFromLocation,
   parseWtsHost,
   redeemPortalInvite,
+  resendPortalInvite,
+  resolvePortalSelectionRoute,
   revokePortalInvite,
 } from './portalInvites';
 
@@ -218,12 +221,153 @@ describe('Phase 7: Domain Hierarchy, Home Lock & Hidden Portal Invites', () => {
     assert.equal(parseInviteRouteFromLocation('/invite/vendor_admin/nope', ''), null);
   });
 
-  it('removes public external portal buttons from LandingPage.tsx', () => {
+  it('restores the 5-card portal selector in LandingPage.tsx without unauthenticated bypass', () => {
     const src = readFileSync('src/components/LandingPage.tsx', 'utf8');
+    // All 5 portal cards present with host-bound session indicator and invite acceptance tab
+    assert.equal(src.includes("role: 'vendor_admin'"), true);
+    assert.equal(src.includes("role: 'water_source_portal'"), true);
+    assert.equal(src.includes("role: 'subcontractor_portal'"), true);
+    assert.equal(src.includes("role: 'client_portal'"), true);
+    assert.equal(src.includes("role: 'beneficiary_portal'"), true);
+    assert.equal(src.includes('data-portal-card='), true);
+    assert.equal(src.includes('onAcceptInvite'), true);
+    assert.equal(src.includes('portalSelector.hostBoundBadge'), true);
+    // Auth gate preserved: never directly calls unauthenticated external portal entry
     assert.equal(src.includes("onEnterPortal('client_portal')"), false);
     assert.equal(src.includes("onEnterPortal('subcontractor_portal')"), false);
     assert.equal(src.includes("onEnterPortal('water_source_portal')"), false);
     assert.equal(src.includes("onEnterPortal('beneficiary_portal')"), false);
-    assert.equal(src.includes("onEnterPortal('vendor_admin')"), true);
+    assert.equal(src.includes('allowDemoBypass && !strictAuth'), true);
+  });
+
+  it('routes 5-portal selection with host-bound and cross-tenant guards', () => {
+    const vendorOk = resolvePortalSelectionRoute({
+      selectedPortal: 'vendor_admin',
+      tenantSlug: 'wac',
+      incomingHost: 'wac.wts-ye.online',
+    });
+    assert.equal(vendorOk.allowed, true);
+    assert.equal(vendorOk.mode, 'standard_login');
+    assert.equal(vendorOk.expectedHost, 'wac.vendor.wts-ye.online');
+
+    const clientOk = resolvePortalSelectionRoute({
+      selectedPortal: 'client_portal',
+      tenantSlug: 'wac',
+      incomingHost: 'wac.wts-ye.online',
+    });
+    assert.equal(clientOk.allowed, true);
+    assert.equal(clientOk.mode, 'invite_or_login');
+    assert.equal(clientOk.expectedHost, 'c-wac.wts-ye.online');
+
+    const hostMismatch = resolvePortalSelectionRoute({
+      selectedPortal: 'subcontractor_portal',
+      tenantSlug: 'wac',
+      incomingHost: 'c-wac.wts-ye.online',
+    });
+    assert.equal(hostMismatch.allowed, false);
+    assert.equal(hostMismatch.mode, 'blocked_host_mismatch');
+
+    const crossTenant = resolvePortalSelectionRoute({
+      selectedPortal: 'vendor_admin',
+      tenantSlug: 'wac',
+      incomingHost: 'other.wts-ye.online',
+    });
+    assert.equal(crossTenant.allowed, false);
+    assert.equal(crossTenant.mode, 'blocked_host_mismatch');
+  });
+
+  it('handles resend token rotation, domain binding, and first-login password + MFA acceptance', () => {
+    const baseMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const created = createPortalInvite({
+      tenantId: 't-1',
+      tenantSlug: 'wac',
+      actorRole: 'vendor_admin',
+      portalRole: 'client_portal',
+      clientId: 'cl-1',
+      label: 'WHO Focal Point',
+      emailDomain: 'who.int',
+      requireMfa: true,
+      ttlHours: 12,
+      singleUse: true,
+      nowMs: baseMs,
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const originalToken = created.invite.rawToken!;
+
+    // Resend rotates token & invalidates old token
+    const resent = resendPortalInvite({
+      invites: [created.invite],
+      inviteId: created.invite.id,
+      tenantId: 't-1',
+      actorRole: 'vendor_admin',
+      ttlHours: 48,
+      nowMs: baseMs + 60_000,
+    });
+    assert.equal(resent.ok, true);
+    if (!resent.ok) return;
+    assert.equal(resent.invite.resendCount, 1);
+    assert.notEqual(resent.invite.rawToken, originalToken);
+
+    // Wrong domain rejected
+    const wrongDomain = acceptPortalInvite({
+      invites: resent.invites,
+      tenantId: 't-1',
+      incomingHost: 'c-wac.wts-ye.online',
+      portalRole: 'client_portal',
+      rawToken: resent.invite.rawToken!,
+      fullName: 'External User',
+      email: 'user@gmail.com',
+      password: 'StrongPassword!2026',
+      enableMfa: true,
+      mfaCode: '123456',
+      nowMs: baseMs + 120_000,
+    });
+    assert.equal(wrongDomain.ok, false);
+
+    // Missing MFA when requireMfa=true rejected
+    const missingMfa = acceptPortalInvite({
+      invites: resent.invites,
+      tenantId: 't-1',
+      incomingHost: 'c-wac.wts-ye.online',
+      portalRole: 'client_portal',
+      rawToken: resent.invite.rawToken!,
+      fullName: 'WHO Focal',
+      email: 'wash@who.int',
+      password: 'StrongPassword!2026',
+      enableMfa: false,
+      nowMs: baseMs + 120_000,
+    });
+    assert.equal(missingMfa.ok, false);
+
+    // Valid accept succeeds and transitions invite to redeemed
+    const accepted = acceptPortalInvite({
+      invites: resent.invites,
+      tenantId: 't-1',
+      incomingHost: 'c-wac.wts-ye.online',
+      portalRole: 'client_portal',
+      rawToken: resent.invite.rawToken!,
+      fullName: 'WHO Focal',
+      email: 'wash@who.int',
+      password: 'StrongPassword!2026',
+      enableMfa: true,
+      mfaCode: '654321',
+      nowMs: baseMs + 120_000,
+    });
+    assert.equal(accepted.ok, true);
+    if (!accepted.ok) return;
+    assert.equal(accepted.matched.status, 'redeemed');
+    assert.equal(accepted.registeredUser.mfaEnabled, true);
+    assert.equal(accepted.audit.action, 'invite.accepted');
+
+    // Resend on already-redeemed invite fails
+    const resendRedeemed = resendPortalInvite({
+      invites: accepted.invites,
+      inviteId: created.invite.id,
+      tenantId: 't-1',
+      actorRole: 'vendor_admin',
+      nowMs: baseMs + 180_000,
+    });
+    assert.equal(resendRedeemed.ok, false);
   });
 });

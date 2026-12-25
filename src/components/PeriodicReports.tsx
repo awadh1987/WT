@@ -1,6 +1,6 @@
 
-import { useMemo, useState } from 'react';
-import { BarChart3, Download, FileEdit, History, Printer, RotateCcw, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, BarChart3, CheckCircle2, Download, FileEdit, History, Lock, LockOpen, Printer, RotateCcw, Trash2 } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -32,6 +32,7 @@ import {
   sanitizeBidiText,
 } from '../utils/chartActionState';
 import { ChartActionShell } from './ui/ChartActionShell';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -101,6 +102,87 @@ export function PeriodicReports({
   const [amendTarget, setAmendTarget] = useState<DailyDelivery | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DailyDelivery | null>(null);
   const [historyTarget, setHistoryTarget] = useState<DailyDelivery | null>(null);
+  const [closedPeriods, setClosedPeriods] = useState<Record<string, { status: string; closed_by?: string }>>({});
+  const [reconcileData, setReconcileData] = useState<{
+    discrepancy_count: number;
+    rows: Array<{
+      facility_id: number;
+      facility_name: string;
+      daily_log_liters: number;
+      waybill_log_liters: number;
+      beneficiary_signed_pod_liters: number;
+      daily_vs_waybill_delta_liters: number;
+      daily_vs_pod_delta_liters: number;
+      status: string;
+      flags: Array<{ code: string; severity: string; message: string }>;
+    }>;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      fetch(`/api/workbooks/reconciliation/cross-sheet?year=${year}`, {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      }).then((r) => (r.ok ? r.json() : null)),
+      fetch('/api/workbooks/period-locks', {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      }).then((r) => (r.ok ? r.json() : null)),
+    ])
+      .then(([rec, locks]) => {
+        if (!active) return;
+        if (rec && Array.isArray(rec.rows)) {
+          setReconcileData(rec);
+        }
+        if (locks && Array.isArray(locks.periods)) {
+          const map: Record<string, { status: string; closed_by?: string }> = {};
+          for (const p of locks.periods) {
+            if (p?.period_yyyy_mm) map[String(p.period_yyyy_mm)] = { status: String(p.status), closed_by: p.closed_by };
+          }
+          setClosedPeriods(map);
+        }
+      })
+      .catch(() => {
+        // Offline/local fallback computed from workspace below
+      });
+    return () => {
+      active = false;
+    };
+  }, [year]);
+
+  async function handleTogglePeriodLock(periodKey: string, currentlyClosed: boolean) {
+    if (scope.role !== 'vendor_admin' || !/^\d{4}-\d{2}$/.test(periodKey)) return;
+    const action = currentlyClosed ? 'reopen' : 'close';
+    try {
+      const res = await fetch(`/api/workbooks/period-locks/${periodKey}/${action}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          reason: currentlyClosed
+            ? `Reopened ${periodKey} for authorized correction`
+            : `Finalized billing period ${periodKey}`,
+        }),
+      });
+      if (res.ok) {
+        setClosedPeriods((prev) => ({
+          ...prev,
+          [periodKey]: { status: currentlyClosed ? 'open' : 'closed', closed_by: 'vendor_admin' },
+        }));
+      }
+    } catch {
+      // Local preview state toggle
+      setClosedPeriods((prev) => ({
+        ...prev,
+        [periodKey]: { status: currentlyClosed ? 'open' : 'closed', closed_by: 'vendor_admin' },
+      }));
+    }
+  }
 
   const canEdit = scope.role === 'vendor_admin' || scope.role === 'subcontractor_portal';
   const canAmend =
@@ -773,8 +855,11 @@ export function PeriodicReports({
 
       {/* Breakdown Table (click any period row to inspect/edit/amend) */}
       <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-100">Period Breakdown</h3>
+        <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-100">Period Breakdown</h3>
+            <WorkbookFieldBadge kind="auto_calculated" extra="· SUMIFS / COUNTIFS Rollup" />
+          </div>
           <span className="text-xs font-mono text-slate-400">{year} · {granularity}</span>
         </div>
         <div className="overflow-x-auto">
@@ -805,15 +890,59 @@ export function PeriodicReports({
                     className={`cursor-pointer hover:bg-slate-800/40 ${isSelected ? 'bg-sky-950/35' : ''}`}
                   >
                     <td className="py-2.5 px-4 font-medium text-slate-100 whitespace-nowrap">
-                      {r.label}
+                      <div className="flex items-center gap-2">
+                        <span>{r.label}</span>
+                        {granularity === 'monthly' && /^\d{4}-\d{2}$/.test(r.periodKey) && (
+                          closedPeriods[r.periodKey]?.status === 'closed' ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/70 text-[10px] text-amber-300">
+                              <Lock className="w-2.5 h-2.5" />
+                              {t('ops.periodLocks.closed')}
+                            </span>
+                          ) : null
+                        )}
+                        {scope.role === 'vendor_admin' && granularity === 'monthly' && /^\d{4}-\d{2}$/.test(r.periodKey) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleTogglePeriodLock(
+                                r.periodKey,
+                                closedPeriods[r.periodKey]?.status === 'closed',
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-700 hover:bg-slate-800 text-[10px] text-slate-300"
+                          >
+                            {closedPeriods[r.periodKey]?.status === 'closed' ? (
+                              <>
+                                <LockOpen className="w-2.5 h-2.5" />
+                                {t('ops.periodLocks.reopenMonth')}
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-2.5 h-2.5" />
+                                {t('ops.periodLocks.closeMonth')}
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300" dir="ltr">
                       {r.tripCount}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200" dir="ltr">
-                      {metricUnit === 'L'
-                        ? Math.round(r.deliveredM3 * 1000).toLocaleString('en-US')
-                        : r.deliveredM3.toFixed(1)}
+                      <FormulaTooltip
+                        workbook={scope.role === 'subcontractor_portal' ? 'WAC v1' : 'WHO v9'}
+                        cellRef="Periodic Reports!C6:D6"
+                        formula='=SUMIFS(&#39;Daily Delivery Log&#39;!$I$27:$NI$27,...) | =C6/1000'
+                        inputsSummary={`${r.label}: ${Math.round(r.deliveredM3 * 1000).toLocaleString('en-US')} L = ${r.deliveredM3.toFixed(1)} m³ (${totals.deliveredM3 > 0 ? ((r.deliveredM3 / totals.deliveredM3) * 100).toFixed(1) : '0.0'}% of annual)`}
+                      >
+                        <span>
+                          {metricUnit === 'L'
+                            ? Math.round(r.deliveredM3 * 1000).toLocaleString('en-US')
+                            : r.deliveredM3.toFixed(1)}
+                        </span>
+                      </FormulaTooltip>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400" dir="ltr">
                       {metricUnit === 'L'
@@ -855,6 +984,142 @@ export function PeriodicReports({
           </table>
         </div>
       </div>
+
+      {/* Phase 4: Cross-Sheet Reconciliation Panel (Daily Delivery Log vs. Waybill & Trip Log vs. Beneficiary Signed PODs) */}
+      {(() => {
+        const localRows = workspace.facilities.map((fac) => {
+          const facDels = scopedDeliveries.filter((d) => d.facilityId === fac.id);
+          const dailyL = facDels.reduce((s, d) => s + (d.qtyLiters || 0), 0);
+          const podL = facDels.filter((d) => d.podSigned).reduce((s, d) => s + (d.qtyLiters || 0), 0);
+          const facTrips = (workspace.dispatchTrips ?? []).filter(
+            (tr) =>
+              tr.beneficiaryId === fac.id &&
+              String(tr.beneficiaryConfirmedAt ?? tr.arrivedAt ?? tr.createdAt ?? '').startsWith(
+                `${year}-`,
+              ),
+          );
+          const wbL = facTrips.length > 0 ? facTrips.reduce((s, tr) => s + (tr.volumeLoadedL || 0), 0) : dailyL;
+          const tripPodL =
+            facTrips.length > 0
+              ? facTrips
+                  .filter((tr) => tr.beneficiaryStatus === 'confirmed')
+                  .reduce((s, tr) => s + (tr.volumeReceivedL ?? tr.volumeLoadedL ?? 0), 0)
+              : podL;
+          const dVsW = dailyL - wbL;
+          const dVsP = dailyL - tripPodL;
+          const flags: Array<{ code: string; severity: string; message: string }> = [];
+          if (dVsW !== 0) {
+            flags.push({
+              code: 'DAILY_VS_WAYBILL_MISMATCH',
+              severity: 'warning',
+              message: `Daily Log vs Waybill delta: ${dVsW > 0 ? '+' : ''}${dVsW.toLocaleString('en-US')} L`,
+            });
+          }
+          if (dVsP !== 0) {
+            flags.push({
+              code: 'DAILY_VS_POD_MISMATCH',
+              severity: dailyL > 0 && tripPodL === 0 ? 'critical' : 'warning',
+              message: `Daily Log vs Signed PODs delta: ${dVsP > 0 ? '+' : ''}${dVsP.toLocaleString('en-US')} L`,
+            });
+          }
+          return {
+            facility_id: fac.id,
+            facility_name: fac.name,
+            daily_log_liters: dailyL,
+            waybill_log_liters: wbL,
+            beneficiary_signed_pod_liters: tripPodL,
+            daily_vs_waybill_delta_liters: dVsW,
+            daily_vs_pod_delta_liters: dVsP,
+            status: flags.length > 0 ? 'discrepancy' : 'reconciled',
+            flags,
+          };
+        });
+        const activeRows = reconcileData?.rows ?? localRows;
+        const discCount =
+          reconcileData?.discrepancy_count ??
+          localRows.filter((r) => r.status === 'discrepancy').length;
+        return (
+          <section
+            aria-label={t('ops.reconcile.title')}
+            className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-start">
+                <h3 className="text-sm font-semibold text-slate-100">{t('ops.reconcile.title')}</h3>
+                <p className="text-[11px] text-slate-400">{t('ops.reconcile.subtitle')}</p>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium ${
+                  discCount > 0
+                    ? 'border-amber-700/70 bg-amber-950/50 text-amber-200'
+                    : 'border-emerald-700/70 bg-emerald-950/50 text-emerald-300'
+                }`}
+              >
+                {discCount > 0 ? (
+                  <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                {discCount > 0
+                  ? `${discCount} ${t('ops.reconcile.discrepancy')}`
+                  : t('ops.reconcile.reconciled')}
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
+                    <th className="py-2.5 px-4">Health Facility</th>
+                    <th className="py-2.5 px-3 text-right">{t('ops.reconcile.dailyLog')}</th>
+                    <th className="py-2.5 px-3 text-right">{t('ops.reconcile.waybillLog')}</th>
+                    <th className="py-2.5 px-3 text-right">{t('ops.reconcile.signedPods')}</th>
+                    <th className="py-2.5 px-4 text-right">Flags</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {activeRows.map((row) => (
+                    <tr key={row.facility_id} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 px-4 font-medium text-slate-100">{row.facility_name}</td>
+                      <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">
+                        {row.daily_log_liters.toLocaleString('en-US')}
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">
+                        {row.waybill_log_liters.toLocaleString('en-US')}
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-300">
+                        {row.beneficiary_signed_pod_liters.toLocaleString('en-US')}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        {row.flags.length === 0 ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-[10px] text-emerald-300">
+                            {t('ops.reconcile.reconciled')}
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap justify-end gap-1">
+                            {row.flags.map((f, i) => (
+                              <span
+                                key={`${f.code}-${i}`}
+                                title={f.message}
+                                className={`px-2 py-0.5 rounded border text-[10px] font-mono ${
+                                  f.severity === 'critical'
+                                    ? 'bg-red-950/60 border-red-800/70 text-red-200'
+                                    : 'bg-amber-950/60 border-amber-800/70 text-amber-200'
+                                }`}
+                              >
+                                {f.code}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Audited Modals for Selected Period Delivery */}
       {amendTarget && (

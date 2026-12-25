@@ -258,6 +258,8 @@ def require_roles(*allowed_roles: str):
 class LoginRequest(BaseModel):
     email: str
     password: str
+    mfa_code: Optional[str] = Field(default=None, max_length=16)
+    selected_portal: Optional[str] = Field(default=None, max_length=48)
 
 
 class BrandingUpdateRequest(BaseModel):
@@ -586,11 +588,14 @@ def login(
             incoming_host=request.state.host,
             email=payload.email,
             password=payload.password,
+            mfa_code=payload.mfa_code,
+            selected_portal=payload.selected_portal,
         )
     except ServiceError as exc:
         if exc.status_code == 401:
             platform_svc.record_login_failure("tenant", client_ip, clean_email)
-            raise HTTPException(status_code=401, detail="Invalid email or password.")
+            detail = exc.detail if "MFA" in exc.detail else "Invalid email or password."
+            raise HTTPException(status_code=401, detail=detail)
         raise
     platform_svc.clear_login_failures("tenant", client_ip, clean_email)
     response.set_cookie(
@@ -2283,6 +2288,9 @@ class PortalInviteCreatePayload(BaseModel):
     portal_role: str
     label: Optional[str] = Field(default=None, max_length=200)
     invite_email: Optional[str] = Field(default=None, max_length=255)
+    email_domain: Optional[str] = Field(default=None, max_length=120)
+    require_mfa: bool = False
+    party_scope: Optional[dict[str, Any]] = None
     client_id: Optional[str] = None
     subcontractor_id: Optional[str] = None
     source_id: Optional[str] = None
@@ -2292,9 +2300,24 @@ class PortalInviteCreatePayload(BaseModel):
     max_uses: int = Field(default=1, ge=1, le=50)
 
 
+class PortalInviteResendPayload(BaseModel):
+    ttl_hours: Optional[int] = Field(default=72, ge=1, le=720)
+
+
 class PortalInviteRedeemPayload(BaseModel):
     portal_role: str
     token: str
+
+
+class PortalInviteAcceptPayload(BaseModel):
+    portal_role: str
+    token: str
+    full_name: str = Field(min_length=2, max_length=150)
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=12, max_length=128)
+    enable_mfa: bool = False
+    mfa_secret: Optional[str] = Field(default=None, max_length=128)
+    mfa_code: Optional[str] = Field(default=None, max_length=16)
 
 
 @app.post("/api/invites")
@@ -2353,6 +2376,86 @@ def portal_revoke_invite(
         actor=actor,
         invite_id=invite_id,
     )
+
+
+@app.post("/api/invites/{invite_id}/resend")
+def portal_resend_invite(
+    invite_id: str,
+    request: Request,
+    payload: Optional[PortalInviteResendPayload] = None,
+    actor: dict[str, Any] = Depends(require_roles(*(ADMIN_ROLES + CLIENT_ROLES))),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.resend_portal_invite_link(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        tenant_slug=str(tenant["slug"]),
+        actor=actor,
+        invite_id=invite_id,
+        ttl_hours=payload.ttl_hours if payload else None,
+    )
+
+
+@app.post("/api/invites/inspect")
+def portal_inspect_invite(
+    payload: PortalInviteRedeemPayload,
+    request: Request,
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wts.inspect_portal_invite_link(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        incoming_host=request.state.host,
+        portal_role=payload.portal_role,
+        raw_token=payload.token,
+    )
+
+
+@app.post("/api/invites/accept")
+def portal_accept_invite(
+    payload: PortalInviteAcceptPayload,
+    request: Request,
+    response: Response,
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    result = _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/invites/accept",
+        payload={
+            "portal_role": payload.portal_role,
+            "email": payload.email.strip().lower(),
+            "token_hash": idem.canonical_payload_hash(payload.token),
+        },
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wts.accept_portal_invite_and_register(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            tenant_slug=str(tenant["slug"]),
+            incoming_host=request.state.host,
+            portal_role=payload.portal_role,
+            raw_token=payload.token,
+            full_name=payload.full_name,
+            email=payload.email,
+            password=payload.password,
+            enable_mfa=payload.enable_mfa,
+            mfa_secret=payload.mfa_secret,
+            mfa_code=payload.mfa_code,
+        ),
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=result["access_token"],
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+        max_age=28800,
+    )
+    return result
 
 
 @app.post("/api/invites/redeem")
@@ -5456,7 +5559,12 @@ class WorkbookEntityAmendPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
     reason: str
     expected_version: Optional[int] = None
+    authorized_period_override: bool = False
     patch: dict[str, Any] = Field(default_factory=dict)
+
+
+class PeriodLockReasonPayload(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class WorkbookEntitySoftDeletePayload(BaseModel):
@@ -5491,6 +5599,7 @@ def workbook_entity_amend(
             patch=payload.patch,
             reason=payload.reason,
             expected_version=payload.expected_version,
+            authorized_period_override=payload.authorized_period_override,
         ),
     )
 
@@ -5542,6 +5651,67 @@ def workbook_entity_history(
         actor,
         entity_type=entity_type,
         entity_id=entity_id,
+    )
+
+
+@app.get("/api/workbooks/reconciliation/cross-sheet")
+def workbook_cross_sheet_reconciliation(
+    request: Request,
+    year: Optional[int] = Query(None, ge=2020, le=2040),
+    period: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"),
+    tolerance_liters: int = Query(0, ge=0),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return wb_svc.get_cross_sheet_reconciliation(
+        tenant_db,
+        actor,
+        year=year,
+        period_yyyy_mm=period,
+        tolerance_liters=tolerance_liters,
+    )
+
+
+@app.get("/api/workbooks/period-locks")
+def workbook_list_period_locks(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return {"periods": dc_svc.list_accounting_periods(tenant_db)}
+
+
+@app.post("/api/workbooks/period-locks/{period_yyyy_mm}/close")
+def workbook_close_period_lock(
+    period_yyyy_mm: str,
+    request: Request,
+    payload: Optional[PeriodLockReasonPayload] = None,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return dc_svc.close_accounting_period(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        period_yyyy_mm=period_yyyy_mm,
+        reason=payload.reason if payload else None,
+    )
+
+
+@app.post("/api/workbooks/period-locks/{period_yyyy_mm}/reopen")
+def workbook_reopen_period_lock(
+    period_yyyy_mm: str,
+    request: Request,
+    payload: Optional[PeriodLockReasonPayload] = None,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return dc_svc.reopen_accounting_period(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+        period_yyyy_mm=period_yyyy_mm,
+        reason=(payload.reason if payload and payload.reason else "Reopened by authorized Vendor Admin"),
     )
 
 
@@ -5659,6 +5829,20 @@ def documents_bundle(
             "Content-Disposition": f'attachment; filename="{bundle_name}"',
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@app.get("/api/documents/{doc_id}/history")
+def documents_audit_history(
+    doc_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return doc_svc.get_document_audit_history(
+        tenant_db,
+        actor,
+        doc_id=doc_id,
     )
 
 

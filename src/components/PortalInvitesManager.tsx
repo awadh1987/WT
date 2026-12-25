@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Check, Copy, ExternalLink, Link2, ShieldOff, ShieldCheck } from 'lucide-react';
+import { Check, Copy, ExternalLink, Link2, RefreshCw, ShieldOff, ShieldCheck } from 'lucide-react';
 import { InvitePortalRole, PortalInviteLink, TenantWorkspaceData } from '../types/erp';
 import { buildPortalSubdomain, listVisibleInvites } from '../utils/portalInvites';
 import { useI18n } from '../i18n/I18nContext';
@@ -36,6 +36,8 @@ export interface CreateInviteFormPayload {
   portalRole: InvitePortalRole;
   label: string;
   inviteEmail?: string;
+  emailDomain?: string;
+  requireMfa?: boolean;
   clientId?: string;
   subcontractorId?: string;
   sourceId?: string;
@@ -65,6 +67,9 @@ interface PortalInvitesManagerProps {
   onRevokeInvite: (inviteId: string) =>
     | { ok: boolean; error?: string }
     | Promise<{ ok: boolean; error?: string }>;
+  onResendInvite?: (inviteId: string, ttlHours?: number) =>
+    | { ok: boolean; invite?: PortalInviteLink; error?: string }
+    | Promise<{ ok: boolean; invite?: PortalInviteLink; error?: string }>;
   onOpenPreviewInvite?: (invite: PortalInviteLink) => void;
 }
 
@@ -76,6 +81,7 @@ export function PortalInvitesManager({
   isWriteBlocked,
   onCreateInvite,
   onRevokeInvite,
+  onResendInvite,
   onOpenPreviewInvite,
 }: PortalInvitesManagerProps) {
   const { t } = useI18n();
@@ -87,6 +93,8 @@ export function PortalInvitesManager({
   const [portalRole, setPortalRole] = useState<InvitePortalRole>(defaultRole);
   const [label, setLabel] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
+  const [emailDomain, setEmailDomain] = useState('');
+  const [requireMfa, setRequireMfa] = useState(false);
   const [clientId, setClientId] = useState<string>(
     boundClientId ?? workspace.clients[0]?.clientId ?? '',
   );
@@ -166,6 +174,8 @@ export function PortalInvitesManager({
               portalRole: effectiveRole,
               label: label.trim() || `${INVITE_ROLE_META[effectiveRole].label} Invite`,
               inviteEmail: inviteEmail.trim() || undefined,
+              emailDomain: emailDomain.trim() || undefined,
+              requireMfa,
               clientId:
                 effectiveRole === 'client_portal' || effectiveRole === 'beneficiary_portal'
                   ? effectiveClientId
@@ -193,6 +203,8 @@ export function PortalInvitesManager({
       setLatestIssued(res.invite);
       setLabel('');
       setInviteEmail('');
+      setEmailDomain('');
+      setRequireMfa(false);
       setFeedback({
         kind: 'ok',
         text: `Hidden ${INVITE_ROLE_META[res.invite.portalRole].label} invite issued for ${res.invite.targetHost}.`,
@@ -367,6 +379,33 @@ export function PortalInvitesManager({
             />
           </div>
 
+          <div className="md:col-span-3 space-y-1">
+            <label htmlFor="inv-domain" className="text-slate-300 font-medium">
+              {t('invites.emailDomainLabel')}
+            </label>
+            <input
+              id="inv-domain"
+              type="text"
+              dir="ltr"
+              value={emailDomain}
+              onChange={(e) => setEmailDomain(e.target.value)}
+              placeholder="who.int"
+              className="w-full px-3 py-2 rounded-md bg-[#0B1120] border border-slate-700 text-slate-100 placeholder:text-slate-500 font-mono"
+            />
+          </div>
+
+          <div className="md:col-span-2 flex items-end pb-1">
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={requireMfa}
+                onChange={(e) => setRequireMfa(e.target.checked)}
+                className="rounded border-slate-600 bg-[#0B1120]"
+              />
+              <span>{t('invites.requireMfaLabel')}</span>
+            </label>
+          </div>
+
           <div className="md:col-span-2 space-y-1">
             <label htmlFor="inv-ttl" className="text-slate-300 font-medium">
               Expiry (Hours)
@@ -535,8 +574,25 @@ export function PortalInvitesManager({
                     <td className="py-2.5 px-4">
                       <div className="font-medium text-slate-100">{inv.label}</div>
                       {inv.inviteEmail && (
-                        <div className="text-[11px] text-slate-400">{inv.inviteEmail}</div>
+                        <div className="text-[11px] text-slate-400 dir-ltr">{inv.inviteEmail}</div>
                       )}
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        {inv.emailDomain && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-sky-300 dir-ltr">
+                            @{inv.emailDomain}
+                          </span>
+                        )}
+                        {inv.requireMfa && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-[10px] text-amber-300">
+                            MFA
+                          </span>
+                        )}
+                        {(inv.resendCount ?? 0) > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300">
+                            {t('invites.resentBadge', { count: String(inv.resendCount) })}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <div className="text-slate-200">{INVITE_ROLE_META[inv.portalRole].label}</div>
@@ -572,6 +628,35 @@ export function PortalInvitesManager({
                           >
                             <ExternalLink className="w-3 h-3" aria-hidden="true" />
                             Open
+                          </button>
+                        )}
+                        {(inv.status === 'active' || inv.status === 'expired') && onResendInvite && (
+                          <button
+                            type="button"
+                            disabled={isWriteBlocked}
+                            onClick={() => {
+                              void runLocked(`resend-invite:${inv.id}`, async () => {
+                                const res = await Promise.resolve(
+                                  onResendInvite(inv.id, Number(ttlHours) || 72),
+                                );
+                                if (res.ok && res.invite) {
+                                  setLatestIssued(res.invite);
+                                  setFeedback({
+                                    kind: 'ok',
+                                    text: `Rotated & resent invite link "${inv.label}". Previous token invalidated.`,
+                                  });
+                                } else {
+                                  setFeedback({
+                                    kind: 'err',
+                                    text: res.error ?? 'Could not resend invite.',
+                                  });
+                                }
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-700/80 text-amber-200 hover:bg-amber-950/50 text-[10px]"
+                          >
+                            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                            {t('invites.resend')}
                           </button>
                         )}
                         {inv.status === 'active' && (

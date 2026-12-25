@@ -1184,3 +1184,135 @@ def build_documents_bundle_zip(
     )
     tenant_db.commit()
     return buf.getvalue(), manifest
+
+
+def get_document_audit_history(
+    tenant_db: DBAdapter,
+    actor: Mapping[str, Any],
+    *,
+    doc_id: str,
+) -> dict[str, Any]:
+    """
+    Returns an immutable before/after audit diff timeline for a vault document,
+    walking its full version replacement chain (`v1 -> v2 -> ...`) and access/verification audit trail.
+    """
+    ensure_document_vault_schema(tenant_db)
+    role, _ = _actor_meta(actor)
+    current = tenant_db.fetch_one(
+        "SELECT * FROM document_attachments WHERE id = :id",
+        {"id": str(doc_id)},
+    )
+    if not current:
+        raise ServiceError(404, f"Document '{doc_id}' not found.")
+    try:
+        _assert_party_can_access_doc(
+            actor,
+            entity_type=str(current.get("entity_type") or ""),
+            doc_type=str(current.get("doc_type") or ""),
+            owner_client_id=current.get("owner_client_id"),
+            owner_subcontractor_id=current.get("owner_subcontractor_id"),
+            owner_source_id=current.get("owner_source_id"),
+            owner_beneficiary_id=current.get("owner_beneficiary_id"),
+        )
+    except ServiceError:
+        _audit(
+            tenant_db,
+            document_id=str(doc_id),
+            action="history",
+            actor=actor,
+            outcome="denied",
+            detail=f"Cross-party audit history access denied for {role}",
+        )
+        tenant_db.commit()
+        raise
+
+    # Walk backward along supersedes_doc_id to assemble the version chain oldest -> newest
+    chain: list[dict[str, Any]] = [dict(current)]
+    seen = {str(current["id"])}
+    cursor = current
+    while cursor.get("supersedes_doc_id"):
+        prev_id = str(cursor["supersedes_doc_id"])
+        if prev_id in seen:
+            break
+        prev_row = tenant_db.fetch_one(
+            "SELECT * FROM document_attachments WHERE id = :id",
+            {"id": prev_id},
+        )
+        if not prev_row:
+            break
+        chain.append(dict(prev_row))
+        seen.add(prev_id)
+        cursor = prev_row
+    chain.reverse()
+
+    history: list[dict[str, Any]] = []
+    # Version replacement diffs
+    for idx, ver_doc in enumerate(chain):
+        prev_doc = chain[idx - 1] if idx > 0 else None
+        diff: dict[str, dict[str, Any]] = {}
+        if prev_doc:
+            for field in ("file_name", "title", "sha256_hash", "file_size_bytes", "verification_status"):
+                if prev_doc.get(field) != ver_doc.get(field):
+                    diff[field] = {"before": prev_doc.get(field), "after": ver_doc.get(field)}
+        else:
+            diff["file_name"] = {"before": None, "after": ver_doc.get("file_name")}
+            diff["sha256_hash"] = {"before": None, "after": str(ver_doc.get("sha256_hash") or "")[:16]}
+            diff["verification_status"] = {"before": None, "after": ver_doc.get("verification_status")}
+        history.append({
+            "id": f"ver-{ver_doc['id']}",
+            "version_before": int(prev_doc["version"]) if prev_doc else 0,
+            "version_after": int(ver_doc["version"]),
+            "reason": f"Uploaded version v{ver_doc['version']} ({ver_doc['file_name']})"
+            if not prev_doc
+            else f"Replaced v{prev_doc['version']} with v{ver_doc['version']} ({ver_doc['file_name']})",
+            "diff": diff,
+            "actor_email": str(ver_doc.get("uploaded_by") or "system"),
+            "actor_role": str(ver_doc.get("uploaded_by_role") or "unknown"),
+            "created_at": str(ver_doc.get("created_at") or ""),
+        })
+
+    # Audit log events across all versions in chain
+    for ver_doc in chain:
+        audits = tenant_db.fetch_all(
+            """
+            SELECT id, action, actor_role, actor_email, outcome, detail, created_at
+            FROM document_access_audit
+            WHERE document_id = :did
+            ORDER BY created_at DESC
+            """,
+            {"did": str(ver_doc["id"])},
+        )
+        for a in audits:
+            act = str(a.get("action") or "")
+            if act in ("upload", "replace", "download", "history"):
+                continue
+            ev_diff: dict[str, dict[str, Any]] = {}
+            if act == "verify":
+                ev_diff["verification_status"] = {"before": "pending", "after": "verified"}
+            elif act == "reject":
+                ev_diff["verification_status"] = {"before": "pending", "after": "rejected"}
+                if a.get("detail"):
+                    ev_diff["rejection_reason"] = {"before": None, "after": a["detail"]}
+            elif act == "delete":
+                ev_diff["deleted_at"] = {"before": None, "after": str(a.get("created_at") or "")}
+            elif act == "restore":
+                ev_diff["deleted_at"] = {"before": "deleted", "after": None}
+            history.append({
+                "id": str(a["id"]),
+                "version_before": int(ver_doc["version"]),
+                "version_after": int(ver_doc["version"]),
+                "reason": str(a.get("detail") or act.upper()),
+                "diff": ev_diff,
+                "actor_email": str(a.get("actor_email") or ""),
+                "actor_role": str(a.get("actor_role") or ""),
+                "created_at": str(a.get("created_at") or ""),
+            })
+
+    history.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return {
+        "entity_type": "document",
+        "entity_id": str(doc_id),
+        "locked": False,
+        "contract_ref": None,
+        "history": history,
+    }

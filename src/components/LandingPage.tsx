@@ -1,13 +1,38 @@
-import { FormEvent, useState } from 'react';
-import { ArrowRight, Building2, Database, Globe, Lock, Search, Shield, ShieldCheck, Users } from 'lucide-react';
+import { FormEvent, useEffect, useState } from 'react';
+import {
+  ArrowRight,
+  Building2,
+  Database,
+  Droplets,
+  Globe,
+  KeyRound,
+  Lock,
+  Search,
+  Shield,
+  ShieldCheck,
+  Truck,
+  Users,
+} from 'lucide-react';
 import { ROOT_DOMAIN } from '../data/phase1Schema';
 import { useI18n } from '../i18n/I18nContext';
-import { TenantWorkspaceData, WtsPortalRole } from '../types/erp';
+import { InvitePortalRole, TenantWorkspaceData, WtsPortalRole } from '../types/erp';
 import { APEX_SEED_MEDIA, MediaAsset, createVendorSeedMedia } from '../utils/mediaAndSlides';
+import { buildPortalSubdomain } from '../utils/portalInvites';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { MotionSlideDeck } from './MotionSlideDeck';
 
 export type HostPreviewKey = string;
+
+export interface AcceptInviteFormSubmission {
+  portalRole: InvitePortalRole;
+  token: string;
+  fullName: string;
+  email: string;
+  password: string;
+  enableMfa: boolean;
+  mfaSecret?: string;
+  mfaCode?: string;
+}
 
 interface LandingPageProps {
   hostKey: HostPreviewKey;
@@ -18,7 +43,25 @@ interface LandingPageProps {
   onVendorLogin?: (
     email: string,
     password: string,
+    options?: { mfaCode?: string; selectedPortal?: WtsPortalRole },
   ) => Promise<{ ok: boolean; error?: string }>;
+  onAcceptInvite?: (
+    payload: AcceptInviteFormSubmission,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onInspectInvite?: (params: {
+    portalRole: InvitePortalRole;
+    token: string;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    inviteEmail?: string;
+    emailDomain?: string;
+    requireMfa?: boolean;
+    label?: string;
+    suggestedMfaSecret?: string;
+    suggestedOtpauthUri?: string;
+  }>;
+  pendingInvite?: { portalRole: InvitePortalRole; token: string } | null;
   allowDemoBypass?: boolean;
   strictAuth?: boolean;
   onOpenVendorRegistration?: (initialTab?: 'login' | 'register') => void;
@@ -35,6 +78,9 @@ export function LandingPage({
   activeTenant,
   onEnterPortal,
   onVendorLogin,
+  onAcceptInvite,
+  onInspectInvite,
+  pendingInvite,
   allowDemoBypass = false,
   strictAuth = true,
   onOpenVendorRegistration,
@@ -47,13 +93,69 @@ export function LandingPage({
   const [logoError, setLogoError] = useState(false);
   const [lookupInput, setLookupInput] = useState('');
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [selectedPortal, setSelectedPortal] = useState<WtsPortalRole>(
+    pendingInvite?.portalRole ?? 'vendor_admin',
+  );
+  const [authTab, setAuthTab] = useState<'login' | 'invite'>(pendingInvite ? 'invite' : 'login');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginMfaCode, setLoginMfaCode] = useState('');
   const [loginSubmitting, setLoginSubmitting] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  function focusVendorLoginForm() {
-    const el = document.getElementById('vendor-login-email') as HTMLInputElement | null;
+  // Vendor-Issued Invite Acceptance + First-Login Password / MFA Setup State
+  const [inviteToken, setInviteToken] = useState(pendingInvite?.token ?? '');
+  const [inviteFullName, setInviteFullName] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [invitePassword, setInvitePassword] = useState('');
+  const [inviteEnableMfa, setInviteEnableMfa] = useState(false);
+  const [inviteRequireMfa, setInviteRequireMfa] = useState(false);
+  const [inviteMfaSecret, setInviteMfaSecret] = useState('');
+  const [inviteMfaCode, setInviteMfaCode] = useState('');
+  const [inviteBoundDomain, setInviteBoundDomain] = useState<string | undefined>(undefined);
+  const [inviteBoundEmail, setInviteBoundEmail] = useState<string | undefined>(undefined);
+  const [inviteSubmitting, setInviteSubmitting] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pendingInvite) return;
+    setSelectedPortal(pendingInvite.portalRole);
+    setAuthTab('invite');
+    setInviteToken(pendingInvite.token);
+    if (onInspectInvite) {
+      void onInspectInvite(pendingInvite).then((res) => {
+        if (res.ok) {
+          if (res.inviteEmail) {
+            setInviteEmail(res.inviteEmail);
+            setInviteBoundEmail(res.inviteEmail);
+          }
+          if (res.emailDomain) setInviteBoundDomain(res.emailDomain);
+          if (res.requireMfa) {
+            setInviteRequireMfa(true);
+            setInviteEnableMfa(true);
+          }
+          if (res.suggestedMfaSecret) setInviteMfaSecret(res.suggestedMfaSecret);
+        } else if (res.error) {
+          setInviteError(res.error);
+        }
+      });
+    }
+  }, [pendingInvite, onInspectInvite]);
+
+  function focusVendorLoginForm(portal?: WtsPortalRole) {
+    if (portal) {
+      setSelectedPortal(portal);
+      if (portal === 'vendor_admin') {
+        setAuthTab('login');
+      }
+      setLoginError(null);
+      setInviteError(null);
+    }
+    const targetId =
+      portal && portal !== 'vendor_admin' && authTab === 'invite'
+        ? 'invite-accept-token'
+        : 'vendor-login-email';
+    const el = document.getElementById(targetId) as HTMLInputElement | null;
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       el.focus();
@@ -74,14 +176,56 @@ export function LandingPage({
     }
     setLoginSubmitting(true);
     try {
-      const res = await onVendorLogin(trimmedEmail, loginPassword);
+      const res = await onVendorLogin(trimmedEmail, loginPassword, {
+        mfaCode: loginMfaCode.trim() || undefined,
+        selectedPortal,
+      });
       if (!res.ok) {
         setLoginError(res.error ?? 'Sign-in failed.');
       } else {
         setLoginPassword('');
+        setLoginMfaCode('');
       }
     } finally {
       setLoginSubmitting(false);
+    }
+  }
+
+  async function handleAcceptInviteSubmit(e: FormEvent) {
+    e.preventDefault();
+    setInviteError(null);
+    if (selectedPortal === 'vendor_admin') {
+      setInviteError('Select an external partner portal to accept a vendor-issued invite.');
+      return;
+    }
+    if (!inviteToken.trim() || !inviteFullName.trim() || !inviteEmail.trim() || !invitePassword) {
+      setInviteError('Complete your invite token, full name, email, and strong password.');
+      return;
+    }
+    if (!onAcceptInvite) {
+      setInviteError('Invitation acceptance service is unavailable.');
+      return;
+    }
+    setInviteSubmitting(true);
+    try {
+      const res = await onAcceptInvite({
+        portalRole: selectedPortal,
+        token: inviteToken.trim(),
+        fullName: inviteFullName.trim(),
+        email: inviteEmail.trim(),
+        password: invitePassword,
+        enableMfa: inviteEnableMfa || inviteRequireMfa,
+        mfaSecret: inviteMfaSecret.trim() || undefined,
+        mfaCode: inviteMfaCode.trim() || undefined,
+      });
+      if (!res.ok) {
+        setInviteError(res.error ?? 'Could not accept invitation.');
+      } else {
+        setInvitePassword('');
+        setInviteMfaCode('');
+      }
+    } finally {
+      setInviteSubmitting(false);
     }
   }
 
@@ -365,7 +509,7 @@ export function LandingPage({
             <LanguageSwitcher compact />
             <button
               type="button"
-              onClick={focusVendorLoginForm}
+              onClick={() => focusVendorLoginForm()}
               className="px-4 py-2 text-xs font-medium text-white rounded-md transition-colors whitespace-nowrap"
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
@@ -391,9 +535,13 @@ export function LandingPage({
           }}
         />
 
-        <div className="space-y-4 max-w-2xl">
+        <div className="space-y-3 max-w-3xl">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span className="dir-ltr">{tenantSubdomain}</span>
+            <span className="inline-flex items-center gap-1.5 rounded border border-emerald-900/70 bg-emerald-950/40 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              {t('portalSelector.hostBoundBadge')}
+            </span>
+            <span className="font-mono dir-ltr text-slate-300">{tenantSubdomain}</span>
             <span aria-hidden="true">·</span>
             <span className="font-sans">{t('vendorHome.dedicatedWorkspace')}</span>
             {!strictAuth && branding.taxId && (
@@ -404,120 +552,428 @@ export function LandingPage({
             )}
           </div>
           <h1 className="text-2xl sm:text-3xl lg:text-4xl font-semibold tracking-tight text-slate-50 leading-tight [text-wrap:balance]">
-            {t('vendorHome.title', { name: branding.displayName })}
+            {branding.displayName}
+            <span className="block text-slate-200 mt-1">{t('portalSelector.subtitle')}</span>
           </h1>
           <p className="text-sm text-slate-400 leading-relaxed">
-            {t('vendorHome.subtitle', { host: tenantSubdomain })}
+            {t('portalSelector.lead')}{' '}
+            <code className="font-mono text-slate-200 dir-ltr inline-block">{tenantSubdomain}</code>
           </p>
         </div>
 
-        {/* Locked Home Entry: Authenticated Prime Vendor Sign-In Form */}
+        {/* 5-Card Isolated Portal Selector (Host- & Auth-Bound) */}
+        <section
+          aria-label={t('portalSelector.subtitle')}
+          className="grid grid-cols-1 md:grid-cols-3 gap-4"
+        >
+          {(
+            [
+              {
+                role: 'vendor_admin' as WtsPortalRole,
+                title: t('portalSelector.vendor.title'),
+                desc: t('portalSelector.vendor.desc'),
+                cta: t('portalSelector.vendor.cta'),
+                icon: Shield,
+                iconBg: 'bg-blue-600/90 text-white',
+                span: '',
+              },
+              {
+                role: 'water_source_portal' as WtsPortalRole,
+                title: t('portalSelector.source.title'),
+                desc: t('portalSelector.source.desc'),
+                cta: t('portalSelector.source.cta'),
+                icon: Droplets,
+                iconBg: 'bg-sky-600/90 text-white',
+                span: '',
+              },
+              {
+                role: 'subcontractor_portal' as WtsPortalRole,
+                title: t('portalSelector.subcontractor.title'),
+                desc: t('portalSelector.subcontractor.desc'),
+                cta: t('portalSelector.subcontractor.cta'),
+                icon: Truck,
+                iconBg: 'bg-amber-600/90 text-white',
+                span: '',
+              },
+              {
+                role: 'client_portal' as WtsPortalRole,
+                title: t('portalSelector.client.title'),
+                desc: t('portalSelector.client.desc'),
+                cta: t('portalSelector.client.cta'),
+                icon: Building2,
+                iconBg: 'bg-cyan-600/90 text-white',
+                span: '',
+              },
+              {
+                role: 'beneficiary_portal' as WtsPortalRole,
+                title: t('portalSelector.beneficiary.title'),
+                desc: t('portalSelector.beneficiary.desc'),
+                cta: t('portalSelector.beneficiary.cta'),
+                icon: ShieldCheck,
+                iconBg: 'bg-emerald-600/90 text-white',
+                span: 'md:col-span-2',
+              },
+            ] as const
+          ).map((card) => {
+            const Icon = card.icon;
+            const isSelected = selectedPortal === card.role;
+            const expectedPortalHost = buildPortalSubdomain(tenantSlug, card.role, rootDomain);
+            return (
+              <button
+                key={card.role}
+                type="button"
+                data-portal-card={card.role}
+                aria-pressed={isSelected}
+                onClick={() => focusVendorLoginForm(card.role)}
+                className={`group text-start rounded-xl border p-5 flex flex-col justify-between gap-5 transition-all ${card.span} ${
+                  isSelected
+                    ? 'border-sky-400/90 bg-[#111D35] ring-1 ring-sky-400/40'
+                    : 'border-slate-800 bg-[#0F172A] hover:border-slate-600 hover:bg-[#131E36]'
+                }`}
+              >
+                <div className="space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div
+                      className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${card.iconBg}`}
+                    >
+                      <Icon className="w-5 h-5" aria-hidden="true" />
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-400 dir-ltr truncate max-w-[190px]">
+                      {expectedPortalHost}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-slate-50">{card.title}</h2>
+                    <p className="text-xs text-slate-400 leading-relaxed">{card.desc}</p>
+                  </div>
+                </div>
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 group-hover:text-sky-300">
+                  <span>{card.cta}</span>
+                  <ArrowRight className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />
+                </div>
+              </button>
+            );
+          })}
+        </section>
+
+        {/* Authenticated Portal Entry: Standard Sign-In + Vendor-Issued Invitation Acceptance */}
         <section
           aria-label={t('vendorHome.signInBtn')}
           className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch"
         >
-          <div className="lg:col-span-7 text-start border border-slate-700 rounded-lg bg-[#0F172A] p-6 sm:p-7 flex flex-col justify-between gap-6">
+          <div className="lg:col-span-7 text-start border border-slate-700 rounded-lg bg-[#0F172A] p-6 sm:p-7 flex flex-col justify-between gap-5">
             <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div
-                  className="w-11 h-11 rounded-md flex items-center justify-center text-white shrink-0"
-                  style={{ backgroundColor: 'var(--brand-primary)' }}
-                >
-                  <Shield className="w-5 h-5" aria-hidden="true" />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className="w-10 h-10 rounded-md flex items-center justify-center text-white shrink-0"
+                    style={{ backgroundColor: 'var(--brand-primary)' }}
+                  >
+                    {authTab === 'invite' ? (
+                      <KeyRound className="w-5 h-5" aria-hidden="true" />
+                    ) : (
+                      <Shield className="w-5 h-5" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[11px] uppercase tracking-wider text-sky-400 font-medium">
+                      {t('portalSelector.selectedPortalHint')}: {t(`role.${selectedPortal}`)}
+                    </div>
+                    <h2 className="text-lg font-semibold text-slate-50 truncate">
+                      {authTab === 'invite'
+                        ? t('portalSelector.tabAcceptInvite')
+                        : t('vendorHome.cardTitle')}
+                    </h2>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <h2 className="text-xl font-semibold text-slate-50">
-                    {t('vendorHome.cardTitle')}
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    {t('vendorLogin.securityNotice', { host: tenantSubdomain })}
-                  </p>
-                </div>
+
+                {selectedPortal !== 'vendor_admin' && (
+                  <div
+                    className="inline-flex rounded-md border border-slate-700 bg-[#0B1120] p-0.5 text-xs"
+                    role="tablist"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={authTab === 'login'}
+                      onClick={() => setAuthTab('login')}
+                      className={`px-2.5 py-1 rounded transition-colors ${
+                        authTab === 'login' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('portalSelector.tabSignIn')}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={authTab === 'invite'}
+                      onClick={() => setAuthTab('invite')}
+                      className={`px-2.5 py-1 rounded transition-colors ${
+                        authTab === 'invite' ? 'bg-slate-800 text-white font-medium' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('portalSelector.tabAcceptInvite')}
+                    </button>
+                  </div>
+                )}
               </div>
 
-              <form onSubmit={handleVendorSignInSubmit} noValidate className="space-y-4 pt-1">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="vendor-login-email"
-                    className="block text-xs font-medium text-slate-300"
-                  >
-                    {t('vendorLogin.emailLabel')}
-                  </label>
-                  <input
-                    id="vendor-login-email"
-                    name="email"
-                    type="email"
-                    dir="ltr"
-                    required
-                    autoComplete="username"
-                    value={loginEmail}
-                    onChange={(e) => {
-                      setLoginEmail(e.target.value);
-                      if (loginError) setLoginError(null);
-                    }}
-                    placeholder={t('vendorLogin.emailPlaceholder', { host: tenantSubdomain })}
-                    className="w-full px-3 py-2.5 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
-                  />
-                </div>
+              <p className="text-xs text-slate-400">
+                {t('vendorLogin.securityNotice', { host: tenantSubdomain })}
+              </p>
 
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="vendor-login-password"
-                    className="block text-xs font-medium text-slate-300"
-                  >
-                    {t('vendorLogin.passwordLabel')}
-                  </label>
-                  <input
-                    id="vendor-login-password"
-                    name="password"
-                    type="password"
-                    dir="ltr"
-                    required
-                    autoComplete="current-password"
-                    value={loginPassword}
-                    onChange={(e) => {
-                      setLoginPassword(e.target.value);
-                      if (loginError) setLoginError(null);
-                    }}
-                    placeholder={t('vendorLogin.passwordPlaceholder')}
-                    className="w-full px-3 py-2.5 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
-                  />
-                </div>
+              {authTab === 'login' || selectedPortal === 'vendor_admin' ? (
+                <form onSubmit={handleVendorSignInSubmit} noValidate className="space-y-4 pt-1">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="vendor-login-email"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      {t('vendorLogin.emailLabel')}
+                    </label>
+                    <input
+                      id="vendor-login-email"
+                      name="email"
+                      type="email"
+                      dir="ltr"
+                      required
+                      autoComplete="username"
+                      value={loginEmail}
+                      onChange={(e) => {
+                        setLoginEmail(e.target.value);
+                        if (loginError) setLoginError(null);
+                      }}
+                      placeholder={t('vendorLogin.emailPlaceholder', { host: tenantSubdomain })}
+                      className="w-full px-3 py-2.5 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                    />
+                  </div>
 
-                {loginError && (
-                  <p
-                    role="alert"
-                    className="text-xs text-red-300 bg-red-950/50 border border-red-900/70 rounded-md px-3 py-2 text-start"
-                  >
-                    {loginError}
-                  </p>
-                )}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-7 space-y-1.5">
+                      <label
+                        htmlFor="vendor-login-password"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        {t('vendorLogin.passwordLabel')}
+                      </label>
+                      <input
+                        id="vendor-login-password"
+                        name="password"
+                        type="password"
+                        dir="ltr"
+                        required
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => {
+                          setLoginPassword(e.target.value);
+                          if (loginError) setLoginError(null);
+                        }}
+                        placeholder={t('vendorLogin.passwordPlaceholder')}
+                        className="w-full px-3 py-2.5 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                      />
+                    </div>
+                    <div className="sm:col-span-5 space-y-1.5">
+                      <label
+                        htmlFor="vendor-login-mfa"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        {t('portalSelector.mfaCodeLabel')}
+                      </label>
+                      <input
+                        id="vendor-login-mfa"
+                        name="mfa_code"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        dir="ltr"
+                        value={loginMfaCode}
+                        onChange={(e) => setLoginMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder={t('portalSelector.mfaCodePlaceholder')}
+                        className="w-full px-3 py-2.5 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start tabular-nums"
+                      />
+                    </div>
+                  </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  {loginError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-300 bg-red-950/50 border border-red-900/70 rounded-md px-3 py-2 text-start"
+                    >
+                      {loginError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <button
+                      type="submit"
+                      disabled={loginSubmitting}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-md transition-opacity disabled:opacity-60"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      <Lock className="w-4 h-4" aria-hidden="true" />
+                      <span>
+                        {loginSubmitting ? t('vendorLogin.signingIn') : t('vendorLogin.submitBtn')}
+                      </span>
+                      <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
+                    </button>
+
+                    {allowDemoBypass && !strictAuth && (
+                      <button
+                        type="button"
+                        onClick={() => onEnterPortal(selectedPortal)}
+                        className="text-xs text-slate-400 hover:text-slate-200 underline underline-offset-4"
+                      >
+                        {t('vendorLogin.devPreviewBypass')}
+                      </button>
+                    )}
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleAcceptInviteSubmit} noValidate className="space-y-3.5 pt-1">
+                  <div className="space-y-1">
+                    <label htmlFor="invite-accept-token" className="block text-xs font-medium text-slate-300">
+                      {t('portalSelector.inviteTokenLabel')}
+                    </label>
+                    <input
+                      id="invite-accept-token"
+                      type="text"
+                      dir="ltr"
+                      required
+                      value={inviteToken}
+                      onChange={(e) => setInviteToken(e.target.value)}
+                      placeholder={t('portalSelector.inviteTokenPlaceholder')}
+                      className="w-full px-3 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="invite-accept-name" className="block text-xs font-medium text-slate-300">
+                        {t('portalSelector.fullNameLabel')}
+                      </label>
+                      <input
+                        id="invite-accept-name"
+                        type="text"
+                        required
+                        value={inviteFullName}
+                        onChange={(e) => setInviteFullName(e.target.value)}
+                        placeholder={t('portalSelector.fullNamePlaceholder')}
+                        className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="invite-accept-email" className="block text-xs font-medium text-slate-300">
+                        {t('vendorLogin.emailLabel')}
+                        {inviteBoundDomain && (
+                          <span className="ms-1 text-[10px] font-mono text-sky-400 dir-ltr">
+                            (@{inviteBoundDomain})
+                          </span>
+                        )}
+                      </label>
+                      <input
+                        id="invite-accept-email"
+                        type="email"
+                        dir="ltr"
+                        required
+                        readOnly={Boolean(inviteBoundEmail)}
+                        value={inviteEmail}
+                        onChange={(e) => setInviteEmail(e.target.value)}
+                        placeholder={inviteBoundDomain ? `name@${inviteBoundDomain}` : 'partner@org.org'}
+                        className="w-full px-3 py-2 text-sm font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label htmlFor="invite-accept-password" className="block text-xs font-medium text-slate-300">
+                      {t('portalSelector.newPasswordLabel')}
+                    </label>
+                    <input
+                      id="invite-accept-password"
+                      type="password"
+                      dir="ltr"
+                      required
+                      autoComplete="new-password"
+                      value={invitePassword}
+                      onChange={(e) => setInvitePassword(e.target.value)}
+                      placeholder={t('portalSelector.newPasswordPlaceholder')}
+                      className="w-full px-3 py-2 text-sm bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400 text-start"
+                    />
+                  </div>
+
+                  <div className="rounded-md border border-slate-800 bg-[#0B1120] p-3 space-y-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={inviteEnableMfa || inviteRequireMfa}
+                        disabled={inviteRequireMfa}
+                        onChange={(e) => setInviteEnableMfa(e.target.checked)}
+                        className="rounded border-slate-600 bg-slate-900"
+                      />
+                      <span>{t('portalSelector.enableMfaLabel')}</span>
+                    </label>
+
+                    {(inviteEnableMfa || inviteRequireMfa) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                        <div className="space-y-1">
+                          <label htmlFor="invite-mfa-secret" className="block text-[11px] text-slate-400">
+                            {t('portalSelector.mfaSecretLabel')}
+                          </label>
+                          <input
+                            id="invite-mfa-secret"
+                            type="text"
+                            dir="ltr"
+                            value={inviteMfaSecret}
+                            onChange={(e) => setInviteMfaSecret(e.target.value.toUpperCase())}
+                            placeholder="BASE32SECRET..."
+                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-sky-300"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="invite-mfa-code" className="block text-[11px] text-slate-400">
+                            {t('portalSelector.mfaCodeLabel')}
+                          </label>
+                          <input
+                            id="invite-mfa-code"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            dir="ltr"
+                            value={inviteMfaCode}
+                            onChange={(e) => setInviteMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                            placeholder={t('portalSelector.mfaCodePlaceholder')}
+                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded text-slate-100 tabular-nums"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {inviteError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-300 bg-red-950/50 border border-red-900/70 rounded-md px-3 py-2 text-start"
+                    >
+                      {inviteError}
+                    </p>
+                  )}
+
                   <button
                     type="submit"
-                    disabled={loginSubmitting}
+                    disabled={inviteSubmitting}
                     className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-md transition-opacity disabled:opacity-60"
                     style={{ backgroundColor: 'var(--brand-primary)' }}
                   >
-                    <Lock className="w-4 h-4" aria-hidden="true" />
+                    <KeyRound className="w-4 h-4" aria-hidden="true" />
                     <span>
-                      {loginSubmitting ? t('vendorLogin.signingIn') : t('vendorLogin.submitBtn')}
+                      {inviteSubmitting
+                        ? t('portalSelector.acceptingInvite')
+                        : t('portalSelector.acceptInviteBtn')}
                     </span>
                     <ArrowRight className="w-4 h-4 rtl:rotate-180" aria-hidden="true" />
                   </button>
-
-                  {allowDemoBypass && !strictAuth && (
-                    <button
-                      type="button"
-                      onClick={() => onEnterPortal('vendor_admin')}
-                      className="text-xs text-slate-400 hover:text-slate-200 underline underline-offset-4"
-                    >
-                      {t('vendorLogin.devPreviewBypass')}
-                    </button>
-                  )}
-                </div>
-              </form>
+                </form>
+              )}
             </div>
           </div>
 

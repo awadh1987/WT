@@ -36,6 +36,7 @@ import {
   sanitizeBidiText,
 } from '../utils/chartActionState';
 import { ChartActionShell } from './ui/ChartActionShell';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -928,6 +929,193 @@ export function ExecutiveDashboard({
             </div>
           </div>
         )}
+
+      {/* Workbook-Exact WHO v9 Dual KPI Ribbons (Financial + Volume Fulfillment with Formula Tooltips) */}
+      <section aria-label="WHO v9 workbook KPI ribbons" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <WorkbookFieldBadge kind="auto_calculated" extra="WHO v9 / LRPS-9176019" />
+            <WorkbookFieldBadge kind="lta_locked" extra="28 Destinations" />
+          </div>
+          <span className="text-slate-400">
+            {scopedFacilities.length} active facilities · {kpis.verifiedM3.toLocaleString('en-US')} m³ verified
+          </span>
+        </div>
+
+        {/* Row 1: Financial Ribbon */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-lg border border-blue-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#1B54B2] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.contractedBudget')}
+            </div>
+            <div className="p-4">
+              <FormulaTooltip
+                workbook="WHO v9"
+                cellRef="Executive Dashboard!A5"
+                formula="=SUM('Budget Breakdown'!V7:V25)"
+                inputsSummary={`Sum of ${scopedFacilities.length} facility period budgets = ${formatUsd(kpis.contractedBudgetUsd)}`}
+              >
+                <span className="text-2xl font-semibold font-mono text-slate-50 tabular-nums" dir="ltr">
+                  {formatUsd(kpis.contractedBudgetUsd)}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-cyan-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#1E8FBC] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.deliveredUsd')}
+            </div>
+            <div className="p-4">
+              <FormulaTooltip
+                workbook="WHO v9"
+                cellRef="Executive Dashboard!D5"
+                formula="=SUM('Daily Delivery Log'!G8:G26)"
+                inputsSummary={`${kpis.verifiedM3.toLocaleString('en-US')} m³ verified × locked LTA unit rates = ${formatUsd(kpis.deliveredUsd)}`}
+              >
+                <span className="text-2xl font-semibold font-mono text-slate-50 tabular-nums" dir="ltr">
+                  {formatUsd(kpis.deliveredUsd)}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-700/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#B88B00] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.remainingBudget')}
+            </div>
+            <div className="p-4">
+              <FormulaTooltip
+                workbook="WHO v9"
+                cellRef="Executive Dashboard!G5"
+                formula="=A5-D5"
+                inputsSummary={`${formatUsd(kpis.contractedBudgetUsd)} − ${formatUsd(kpis.deliveredUsd)} = ${formatUsd(Math.max(0, kpis.contractedBudgetUsd - kpis.deliveredUsd))}`}
+              >
+                <span className="text-2xl font-semibold font-mono text-amber-200 tabular-nums" dir="ltr">
+                  {formatUsd(Math.max(0, kpis.contractedBudgetUsd - kpis.deliveredUsd))}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-sky-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#17698F] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.budgetUtilization')}
+            </div>
+            <div className="p-4">
+              {(() => {
+                const utilPct =
+                  kpis.budgetUtilizationPct ??
+                  (kpis.contractedBudgetUsd > 0
+                    ? (kpis.deliveredUsd / kpis.contractedBudgetUsd) * 100
+                    : 0);
+                return (
+                  <FormulaTooltip
+                    workbook="WHO v9"
+                    cellRef="Executive Dashboard!J5"
+                    formula="=IF(A5=0,0,D5/A5)"
+                    inputsSummary={`${formatUsd(kpis.deliveredUsd)} ÷ ${formatUsd(kpis.contractedBudgetUsd)} = ${utilPct.toFixed(1)}%`}
+                  >
+                    <span className="text-2xl font-semibold font-mono text-sky-300 tabular-nums" dir="ltr">
+                      {utilPct.toFixed(1)}%
+                    </span>
+                  </FormulaTooltip>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+
+        {/* Row 2: Volume Ribbon */}
+        {(() => {
+          const contractedLiters = scopedFacilities.reduce(
+            (sum, f) => sum + (f.monthlyLiters || 0) * (f.durationMonths || 1),
+            0,
+          );
+          const deliveredLiters = Math.round(
+            scopedDeliveries.reduce((s, d) => s + (d.qtyLiters || 0), 0),
+          );
+          const deliveredM3 = deliveredLiters / 1000;
+          const remainingLiters = Math.max(0, contractedLiters - deliveredLiters);
+          const volumeFulfillmentPct =
+            contractedLiters > 0 ? (deliveredLiters / contractedLiters) * 100 : 0;
+          return (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+                <div className="bg-[#1E6C9E] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+                  {t('wb.kpi.contractedVolume')}
+                </div>
+                <div className="p-3.5">
+                  <FormulaTooltip
+                    workbook="WHO v9"
+                    cellRef="Executive Dashboard!A9"
+                    formula="=SUM('Budget Breakdown'!G7:G25)"
+                    inputsSummary={`Sum of Monthly Liters × Duration across ${scopedFacilities.length} facilities = ${contractedLiters.toLocaleString('en-US')} L`}
+                  >
+                    <span className="text-xl font-semibold font-mono text-slate-50 tabular-nums" dir="ltr">
+                      {contractedLiters.toLocaleString('en-US')}
+                    </span>
+                  </FormulaTooltip>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+                <div className="bg-[#1E8FBC] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+                  {t('wb.kpi.deliveredVolume')}
+                </div>
+                <div className="p-3.5">
+                  <FormulaTooltip
+                    workbook="WHO v9"
+                    cellRef="Executive Dashboard!D9"
+                    formula="=SUM('Daily Delivery Log'!E8:E26)"
+                    inputsSummary={`Logged 365-day deliveries = ${deliveredLiters.toLocaleString('en-US')} L (${deliveredM3.toFixed(1)} m³)`}
+                  >
+                    <span className="text-xl font-semibold font-mono text-emerald-300 tabular-nums" dir="ltr">
+                      {deliveredLiters.toLocaleString('en-US')}
+                    </span>
+                  </FormulaTooltip>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+                <div className="bg-[#B88B00] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+                  {t('wb.kpi.remainingVolume')}
+                </div>
+                <div className="p-3.5">
+                  <FormulaTooltip
+                    workbook="WHO v9"
+                    cellRef="Executive Dashboard!G9"
+                    formula="=A9-D9"
+                    inputsSummary={`${contractedLiters.toLocaleString('en-US')} L − ${deliveredLiters.toLocaleString('en-US')} L = ${remainingLiters.toLocaleString('en-US')} L`}
+                  >
+                    <span className="text-xl font-semibold font-mono text-amber-200 tabular-nums" dir="ltr">
+                      {remainingLiters.toLocaleString('en-US')}
+                    </span>
+                  </FormulaTooltip>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-800 bg-[#0F172A] overflow-hidden">
+                <div className="bg-[#1B54B2] px-3.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+                  {t('wb.kpi.volumeFulfillment')}
+                </div>
+                <div className="p-3.5">
+                  <FormulaTooltip
+                    workbook="WHO v9"
+                    cellRef="Executive Dashboard!J9"
+                    formula="=IF(A9=0,0,D9/A9)"
+                    inputsSummary={`${deliveredLiters.toLocaleString('en-US')} L ÷ ${contractedLiters.toLocaleString('en-US')} L = ${volumeFulfillmentPct.toFixed(1)}%`}
+                  >
+                    <span className="text-xl font-semibold font-mono text-sky-300 tabular-nums" dir="ltr">
+                      {volumeFulfillmentPct.toFixed(1)}%
+                    </span>
+                  </FormulaTooltip>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      </section>
 
       {/* KPI Strip */}
       <section

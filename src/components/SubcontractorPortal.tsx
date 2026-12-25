@@ -33,6 +33,7 @@ import {
 import { WorkbookAdapterProfile } from '../utils/excelAdapters';
 import { useI18n } from '../i18n/I18nContext';
 import { AttachmentChipBar } from './AttachmentChipBar';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 
 interface SubcontractorPortalProps {
   subcontractor: Subcontractor | undefined;
@@ -283,6 +284,29 @@ export function SubcontractorPortal({
   }
 
   const totalEarnedUsd = myPayouts.reduce((sum, p) => sum + (p.subcontractorAmountUsd ?? 0), 0);
+  const v1Summary = useMemo(() => {
+    const contractedPayable = myV1RateLines.reduce((s, r) => s + (r.contracted_payable_usd || 0), 0);
+    const earnedV1 = myV1RateLines.reduce((s, r) => s + (r.earned_usd || 0), 0) || totalEarnedUsd;
+    const remainingBalance = Math.max(0, contractedPayable - earnedV1);
+    const utilPct = contractedPayable > 0 ? (earnedV1 / contractedPayable) * 100 : 0;
+    const assignedLiters = myV1RateLines.reduce(
+      (s, r) => s + (r.assigned_monthly_liters || 0) * (r.duration_months || 1),
+      0,
+    );
+    const deliveredLiters = myJobs.reduce((s, j) => s + (j.volumeLoadedL || 0), 0);
+    const remainingLiters = Math.max(0, assignedLiters - deliveredLiters);
+    const completionPct = assignedLiters > 0 ? (deliveredLiters / assignedLiters) * 100 : 0;
+    return {
+      contractedPayable,
+      earnedV1,
+      remainingBalance,
+      utilPct,
+      assignedLiters,
+      deliveredLiters,
+      remainingLiters,
+      completionPct,
+    };
+  }, [myV1RateLines, myJobs, totalEarnedUsd]);
 
   return (
     <div className="space-y-6">
@@ -296,6 +320,10 @@ export function SubcontractorPortal({
           <p className="text-xs text-slate-400">
             Zero-knowledge haulage portal — client identities, LTA contracts, and margins are stripped
           </p>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <WorkbookFieldBadge kind="wac_input" extra="· Agreed Subcontractor Rates" />
+            <WorkbookFieldBadge kind="auto_calculated" extra="· WAC v1 External Copy" />
+          </div>
           <div className="mt-2">
             <AttachmentChipBar
               entityType="subcontractor_invoice"
@@ -348,6 +376,117 @@ export function SubcontractorPortal({
           <span>{feedback.text}</span>
         </div>
       )}
+
+      {/* Workbook-Exact WAC Subcontractor v1 Dual KPI Ribbons (Client Rates Excluded) */}
+      <section aria-label="Subcontractor workbook KPI ribbons" className="space-y-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-lg border border-blue-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#1B54B2] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.contractedPayable')}
+            </div>
+            <div className="p-3.5">
+              <FormulaTooltip
+                workbook="WAC v1"
+                cellRef="Executive Dashboard!A5"
+                formula="=SUM('Subcontractor Rate Card'!Q7:Q25)"
+                inputsSummary={`Sum of ${myV1RateLines.length} assigned rate card lines = $${v1Summary.contractedPayable.toFixed(2)}`}
+              >
+                <span className="text-xl font-semibold font-mono text-slate-50 tabular-nums" dir="ltr">
+                  ${v1Summary.contractedPayable.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-cyan-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#1E8FBC] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.earnedToDate')}
+            </div>
+            <div className="p-3.5">
+              <FormulaTooltip
+                workbook="WAC v1"
+                cellRef="Executive Dashboard!D5"
+                formula="=SUM('Daily Delivery Log'!G8:G26)"
+                inputsSummary={`Logged deliveries × agreed subcontractor rate = $${v1Summary.earnedV1.toFixed(2)}`}
+              >
+                <span className="text-xl font-semibold font-mono text-emerald-300 tabular-nums" dir="ltr">
+                  ${v1Summary.earnedV1.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-700/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#B88B00] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.remainingBalance')}
+            </div>
+            <div className="p-3.5">
+              <FormulaTooltip
+                workbook="WAC v1"
+                cellRef="Executive Dashboard!G5"
+                formula="=A5-D5"
+                inputsSummary={`$${v1Summary.contractedPayable.toFixed(2)} − $${v1Summary.earnedV1.toFixed(2)} = $${v1Summary.remainingBalance.toFixed(2)}`}
+              >
+                <span className="text-xl font-semibold font-mono text-amber-200 tabular-nums" dir="ltr">
+                  ${v1Summary.remainingBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-sky-800/60 bg-[#0F172A] overflow-hidden">
+            <div className="bg-[#17698F] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-white">
+              {t('wb.kpi.budgetUtilization')}
+            </div>
+            <div className="p-3.5">
+              <FormulaTooltip
+                workbook="WAC v1"
+                cellRef="Executive Dashboard!J5"
+                formula="=IF(A5=0,0,D5/A5)"
+                inputsSummary={`$${v1Summary.earnedV1.toFixed(2)} ÷ $${v1Summary.contractedPayable.toFixed(2)} = ${v1Summary.utilPct.toFixed(1)}%`}
+              >
+                <span className="text-xl font-semibold font-mono text-sky-300 tabular-nums" dir="ltr">
+                  {v1Summary.utilPct.toFixed(1)}%
+                </span>
+              </FormulaTooltip>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-3">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">{t('wb.kpi.assignedVolume')}</div>
+            <div className="mt-1 text-lg font-semibold font-mono text-slate-100 tabular-nums" dir="ltr">
+              {v1Summary.assignedLiters.toLocaleString('en-US')} L
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-3">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">{t('wb.kpi.deliveredVolume')}</div>
+            <div className="mt-1 text-lg font-semibold font-mono text-emerald-300 tabular-nums" dir="ltr">
+              {v1Summary.deliveredLiters.toLocaleString('en-US')} L
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-3">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">{t('wb.kpi.remainingVolume')}</div>
+            <div className="mt-1 text-lg font-semibold font-mono text-amber-200 tabular-nums" dir="ltr">
+              {v1Summary.remainingLiters.toLocaleString('en-US')} L
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-[#0F172A] p-3">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">{t('wb.kpi.deliveryCompletion')}</div>
+            <div className="mt-1 text-lg font-semibold font-mono text-sky-300 tabular-nums" dir="ltr">
+              <FormulaTooltip
+                workbook="WAC v1"
+                cellRef="Executive Dashboard!J9"
+                formula="=IF(A9=0,0,D9/A9)"
+                inputsSummary={`${v1Summary.deliveredLiters.toLocaleString('en-US')} L ÷ ${v1Summary.assignedLiters.toLocaleString('en-US')} L = ${v1Summary.completionPct.toFixed(1)}%`}
+              >
+                <span>{v1Summary.completionPct.toFixed(1)}%</span>
+              </FormulaTooltip>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   FileEdit,
+  History,
   Paperclip,
   RotateCcw,
   ShieldCheck,
@@ -27,6 +28,7 @@ import {
   evaluateEvidenceCompleteness,
   formatFileSize,
 } from '../utils/evidenceVaultState';
+import { AuditDiffDrawer } from './ui/RowAuditActionModals';
 
 export interface AttachmentChipBarProps {
   entityType: DocumentEntityType;
@@ -76,6 +78,7 @@ export const AttachmentChipBar: React.FC<AttachmentChipBarProps> = ({
   const [replaceTarget, setReplaceTarget] = useState<VaultDocument | null>(null);
   const [rejectTarget, setRejectTarget] = useState<VaultDocument | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VaultDocument | null>(null);
+  const [historyDoc, setHistoryDoc] = useState<VaultDocument | null>(null);
 
   const allowedDocTypes = ROLE_UPLOADABLE_DOC_TYPES[role] ?? ['other'];
   const initialDocType: DocumentDocType =
@@ -668,6 +671,14 @@ export const AttachmentChipBar: React.FC<AttachmentChipBarProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800">
               <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setHistoryDoc(selectedDoc)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  {t('rowActions.history')}
+                </button>
                 <a
                   href={`/api/documents/${selectedDoc.id}/download`}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200"
@@ -901,6 +912,15 @@ export const AttachmentChipBar: React.FC<AttachmentChipBarProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {historyDoc && (
+        <AuditDiffDrawer
+          open={Boolean(historyDoc)}
+          entityType="document"
+          entityId={historyDoc.id}
+          entityTitle={`${historyDoc.title} (v${historyDoc.version})`}
+          onClose={() => setHistoryDoc(null)}
+        />
       )}
     </div>
   );

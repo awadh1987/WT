@@ -20,6 +20,7 @@ import { ExcelRoundTripModal } from './ExcelRoundTripModal';
 import { AttachmentChipBar } from './AttachmentChipBar';
 import { StickySaveBar } from './ui/StickySaveBar';
 import { ChartActionShell } from './ui/ChartActionShell';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -792,6 +793,14 @@ export function DeliveryMatrix365({
                     requirePod
                     requireFrc
                     missingPodRecordCount={selectedCellEntry.podSigned === false ? 1 : 0}
+                    frcOutOfSpecCount={
+                      !isFrcWithinClientSpec(
+                        selectedCellEntry,
+                        clientMap.get(selectedCellEntry.clientId ?? ''),
+                      ).compliant
+                        ? 1
+                        : 0
+                    }
                     ownerClientId={selectedCellEntry.clientId}
                     ownerSubcontractorId={selectedCellEntry.subcontractorId}
                     compact
@@ -802,6 +811,15 @@ export function DeliveryMatrix365({
           )
         }
       >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <WorkbookFieldBadge kind="wac_input" extra="· Daily Qty (Liters)" />
+            <WorkbookFieldBadge kind="auto_calculated" extra="· 365-Day Totals & Value" />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-700/60 bg-amber-950/45 text-amber-300 text-[10px] font-medium">
+              Fri–Sat · Yemen Weekend
+            </span>
+          </div>
+        </div>
         <div className="border border-slate-800 rounded-lg bg-[#0F172A] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="border-collapse text-xs w-max min-w-full">
@@ -816,7 +834,7 @@ export function DeliveryMatrix365({
                   </th>
                   <th
                     rowSpan={4}
-                    className="px-3 py-2 text-right font-semibold border-r border-slate-800 min-w-[90px]"
+                    className="sticky left-[220px] z-10 bg-slate-900 px-3 py-2 text-right font-semibold border-r border-slate-800 min-w-[115px]"
                   >
                     {matrixUnit === 'L' ? 'Visible L' : 'Visible m³'}
                   </th>
@@ -940,6 +958,11 @@ export function DeliveryMatrix365({
                     return acc + (del ? del.qtyLiters : 0);
                   }, 0);
 
+                  const activeDayCount = visibleDays.reduce((acc, day) => {
+                    const del = deliveryLookup.get(`${fac.id}|${day.isoDate}`);
+                    return acc + (del && del.qtyLiters > 0 ? 1 : 0);
+                  }, 0);
+
                   return (
                     <tr key={fac.id} className="hover:bg-slate-800/25">
                       <td className="sticky left-0 z-10 bg-[#0F172A] px-4 py-2.5 border-r border-slate-800 font-medium text-slate-100">
@@ -954,10 +977,25 @@ export function DeliveryMatrix365({
                         </div>
                       </td>
 
-                      <td className="px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
-                        {matrixUnit === 'L'
-                          ? visibleSumLiters.toLocaleString('en-US')
-                          : (visibleSumLiters / 1000).toFixed(1)}
+                      <td className="sticky left-[220px] z-10 bg-[#0F172A] px-3 py-2.5 text-right border-r border-slate-800 font-mono tabular-nums text-slate-200 font-semibold" dir="ltr">
+                        <FormulaTooltip
+                          workbook={role === 'subcontractor' ? 'WAC v1' : 'WHO v9'}
+                          badgeKind="auto_calculated"
+                          cellRef="Daily Delivery Log!E8:H8"
+                          formula='=SUM(I8:NI8) | =E8/1000 | =COUNTIF(I8:NI8,">0")'
+                          inputsSummary={`${visibleSumLiters.toLocaleString('en-US')} L = ${(visibleSumLiters / 1000).toFixed(1)} m³ across ${activeDayCount} active day(s)`}
+                        >
+                          <div className="text-right">
+                            <div>
+                              {matrixUnit === 'L'
+                                ? visibleSumLiters.toLocaleString('en-US')
+                                : (visibleSumLiters / 1000).toFixed(1)}
+                            </div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              {activeDayCount}d active
+                            </div>
+                          </div>
+                        </FormulaTooltip>
                       </td>
 
                       {visibleDays.map((day) => {

@@ -22,9 +22,10 @@ import json
 import os
 import re
 import secrets
+import struct
 import time
 from typing import Any, Mapping, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from db_adapter import ServiceError
 
@@ -282,6 +283,68 @@ def hash_invite_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# RFC 6238 TOTP MFA Helpers (Zero External Dependencies)
+# ---------------------------------------------------------------------------
+
+def generate_totp_secret(n_bytes: int = 20) -> str:
+    """Return a clean Base32-encoded TOTP secret (no padding)."""
+    return base64.b32encode(secrets.token_bytes(n_bytes)).decode("ascii").rstrip("=")
+
+
+def _decode_base32_secret(secret: str) -> bytes:
+    cleaned = re.sub(r"[\s-]+", "", (secret or "").strip().upper())
+    if not cleaned:
+        raise ServiceError(400, "MFA secret is required.")
+    padding = "=" * (-len(cleaned) % 8)
+    try:
+        return base64.b32decode((cleaned + padding).encode("ascii"), casefold=True)
+    except Exception:
+        raise ServiceError(400, "Invalid Base32 MFA secret.")
+
+
+def compute_totp_code(
+    secret: str,
+    *,
+    timestamp: Optional[int] = None,
+    step_seconds: int = 30,
+    digits: int = 6,
+) -> str:
+    key = _decode_base32_secret(secret)
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    counter = max(0, ts // step_seconds)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**digits)).zfill(digits)
+
+
+def verify_totp_code(
+    secret: str,
+    code: Optional[str],
+    *,
+    timestamp: Optional[int] = None,
+    step_seconds: int = 30,
+    window: int = 1,
+) -> bool:
+    cleaned = re.sub(r"\s+", "", str(code or ""))
+    if not cleaned.isdigit() or len(cleaned) != 6:
+        return False
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    for drift in range(-window, window + 1):
+        expected = compute_totp_code(secret, timestamp=ts + drift * step_seconds, step_seconds=step_seconds)
+        if hmac.compare_digest(expected, cleaned):
+            return True
+    return False
+
+
+def build_totp_uri(*, secret: str, email: str, issuer: str = "WTS ERP") -> str:
+    label = quote(f"{issuer}:{email}", safe="")
+    issuer_q = quote(issuer, safe="")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={issuer_q}&algorithm=SHA1&digits=6&period=30"
+
+
 def create_portal_invite_token(
     *,
     invite_id: str,
@@ -294,6 +357,9 @@ def create_portal_invite_token(
     subcontractor_id: Optional[str] = None,
     source_id: Optional[str] = None,
     beneficiary_id: Optional[str | int] = None,
+    invite_email: Optional[str] = None,
+    email_domain: Optional[str] = None,
+    require_mfa: bool = False,
 ) -> str:
     canonical = normalize_role(portal_role)
     if canonical not in INVITE_PORTAL_ROLES:
@@ -307,6 +373,7 @@ def create_portal_invite_token(
         "tenant_slug": tenant_slug.strip().lower(),
         "portal_role": canonical,
         "target_host": normalize_host(target_host),
+        "require_mfa": bool(require_mfa),
         "iat": now,
         "exp": int(expires_at_epoch),
     }
@@ -315,6 +382,8 @@ def create_portal_invite_token(
         ("subcontractor_id", subcontractor_id),
         ("source_id", source_id),
         ("beneficiary_id", beneficiary_id),
+        ("invite_email", invite_email.strip().lower() if invite_email else None),
+        ("email_domain", email_domain.strip().lower().lstrip("@") if email_domain else None),
     ):
         if val is not None and str(val).strip() != "":
             payload[key] = str(val)

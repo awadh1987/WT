@@ -96,6 +96,9 @@ interface VendorControlPlaneProps {
   onRevokeInvite?: (inviteId: string) =>
     | { ok: boolean; error?: string }
     | Promise<{ ok: boolean; error?: string }>;
+  onResendInvite?: (inviteId: string, ttlHours?: number) =>
+    | { ok: boolean; invite?: PortalInviteLink; error?: string }
+    | Promise<{ ok: boolean; invite?: PortalInviteLink; error?: string }>;
   onOpenPreviewInvite?: (invite: PortalInviteLink) => void;
   mediaAssets?: MediaAsset[];
   onChangeMediaAssets?: (next: MediaAsset[]) => void;
@@ -114,6 +117,7 @@ export function VendorControlPlane({
   onSettleEntry,
   onCreateInvite,
   onRevokeInvite,
+  onResendInvite,
   onOpenPreviewInvite,
   mediaAssets = [],
   onChangeMediaAssets,
@@ -891,6 +895,7 @@ export function VendorControlPlane({
           isWriteBlocked={isWriteBlocked}
           onCreateInvite={onCreateInvite}
           onRevokeInvite={onRevokeInvite}
+          onResendInvite={onResendInvite}
           onOpenPreviewInvite={onOpenPreviewInvite}
         />
       )}

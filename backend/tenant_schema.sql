@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS users (
     source_id UUID,
     beneficiary_id INT,
     created_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    mfa_secret VARCHAR(128),
+    password_set_at TIMESTAMPTZ,
+    invited_by_link_id UUID,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -624,6 +628,10 @@ CREATE TABLE IF NOT EXISTS portal_invite_links (
     label VARCHAR(200),
     target_host VARCHAR(255) NOT NULL,
     invite_email VARCHAR(255),
+    email_domain VARCHAR(120),
+    require_mfa BOOLEAN NOT NULL DEFAULT FALSE,
+    resend_count INT NOT NULL DEFAULT 0 CHECK (resend_count >= 0),
+    last_sent_at TIMESTAMPTZ,
     client_id UUID REFERENCES clients(client_id) ON DELETE CASCADE,
     subcontractor_id UUID REFERENCES subcontractors(subcontractor_id) ON DELETE CASCADE,
     source_id UUID REFERENCES water_sources(id) ON DELETE CASCADE,

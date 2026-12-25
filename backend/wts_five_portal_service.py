@@ -7,6 +7,7 @@ All SQL queries are strictly parameterized through DBAdapter.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -2546,11 +2547,69 @@ def update_capa_incident(
 # Phase 7: Vendor-Issued Hidden / Isolated Portal Invite Links
 # ---------------------------------------------------------------------------
 
+def _ensure_invite_and_user_auth_columns(tenant_db: DBAdapter) -> None:
+    """Idempotently add Phase 1 invite/user MFA columns on existing live DBs."""
+    statements = [
+        "ALTER TABLE portal_invite_links ADD COLUMN email_domain VARCHAR(120)",
+        "ALTER TABLE portal_invite_links ADD COLUMN require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE portal_invite_links ADD COLUMN resend_count INT NOT NULL DEFAULT 0",
+        "ALTER TABLE portal_invite_links ADD COLUMN last_sent_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN mfa_secret VARCHAR(128)",
+        "ALTER TABLE users ADD COLUMN password_set_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN invited_by_link_id UUID",
+    ]
+    for stmt in statements:
+        try:
+            tenant_db.execute(stmt)
+            tenant_db.commit()
+        except Exception:
+            try:
+                tenant_db.rollback()
+            except Exception:
+                pass
+
+
+def _normalize_email_domain(raw: Optional[str]) -> Optional[str]:
+    cleaned = str(raw or "").strip().lower().lstrip("@")
+    if not cleaned:
+        return None
+    if not re.match(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", cleaned):
+        raise ServiceError(400, f"Invalid email domain binding '{cleaned}'.")
+    return cleaned[:120]
+
+
+def _validate_strong_password(password: str) -> None:
+    pw = str(password or "")
+    if len(pw) < 12:
+        raise ServiceError(400, "Password must be at least 12 characters long.")
+    if not re.search(r"[A-Z]", pw):
+        raise ServiceError(400, "Password must include at least one uppercase letter.")
+    if not re.search(r"[a-z]", pw):
+        raise ServiceError(400, "Password must include at least one lowercase letter.")
+    if not re.search(r"[0-9]", pw):
+        raise ServiceError(400, "Password must include at least one digit.")
+    if not re.search(r"[^A-Za-z0-9]", pw):
+        raise ServiceError(400, "Password must include at least one special character.")
+
+
+def _extract_party_scope(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "client_id": row.get("client_id"),
+        "subcontractor_id": row.get("subcontractor_id"),
+        "source_id": row.get("source_id"),
+        "beneficiary_id": row.get("beneficiary_id"),
+    }
+
+
 def _project_invite_safe(row: Mapping[str, Any]) -> dict[str, Any]:
     """Never expose raw token hashes or internal DB credentials in invite projections."""
     out = dict(row)
     out.pop("token_hash", None)
     out["single_use"] = _as_bool(out.get("single_use"))
+    out["require_mfa"] = _as_bool(out.get("require_mfa"))
+    out["resend_count"] = int(out.get("resend_count") or 0)
+    out["party_scope"] = _extract_party_scope(out)
     return out
 
 
@@ -2569,8 +2628,9 @@ def create_portal_invite_link(
         hash_invite_token,
     )
 
+    _ensure_invite_and_user_auth_columns(tenant_db)
     actor_role = _actor_role(actor)
-    portal_role = normalize_role(str(payload.get("portal_role") or ""))
+    portal_role = normalize_role(str(payload.get("portal_role") or payload.get("role") or ""))
     if portal_role not in INVITE_PORTAL_ROLES:
         _deny(
             tenant_db,
@@ -2580,13 +2640,20 @@ def create_portal_invite_link(
             resource_type="portal_invite_links",
             reason=f"Unsupported invite portal_role '{portal_role}'.",
             status_code=400,
-            public_message=f"Invites may only target client, subcontractor, water source, or beneficiary portals.",
+            public_message="Invites may only target client, subcontractor, water source, or beneficiary portals.",
         )
 
-    client_id = str(payload.get("client_id") or "").strip() or None
-    subcontractor_id = str(payload.get("subcontractor_id") or "").strip() or None
-    source_id = str(payload.get("source_id") or "").strip() or None
-    beneficiary_raw = payload.get("beneficiary_id")
+    party_scope = payload.get("party_scope") if isinstance(payload.get("party_scope"), Mapping) else {}
+    client_id = str(payload.get("client_id") or party_scope.get("client_id") or "").strip() or None
+    subcontractor_id = (
+        str(payload.get("subcontractor_id") or party_scope.get("subcontractor_id") or "").strip() or None
+    )
+    source_id = str(payload.get("source_id") or party_scope.get("source_id") or "").strip() or None
+    beneficiary_raw = (
+        payload.get("beneficiary_id")
+        if payload.get("beneficiary_id") not in (None, "")
+        else party_scope.get("beneficiary_id")
+    )
     beneficiary_id = int(beneficiary_raw) if beneficiary_raw not in (None, "") else None
 
     if actor_role == "vendor_admin":
@@ -2622,6 +2689,14 @@ def create_portal_invite_link(
     if portal_role == "beneficiary_portal" and (not client_id or beneficiary_id is None):
         raise ServiceError(400, "client_id and beneficiary_id are required for beneficiary_portal invites.")
 
+    invite_email = str(payload.get("invite_email") or "").strip().lower()[:255] or None
+    if invite_email and "@" not in invite_email:
+        raise ServiceError(400, "invite_email must be a valid email address.")
+    email_domain = _normalize_email_domain(payload.get("email_domain"))
+    if invite_email and email_domain and not invite_email.endswith(f"@{email_domain}"):
+        raise ServiceError(400, f"invite_email '{invite_email}' does not match email_domain '{email_domain}'.")
+
+    require_mfa = bool(payload.get("require_mfa", False))
     ttl_hours = int(payload.get("ttl_hours") or 72)
     ttl_hours = max(1, min(ttl_hours, 24 * 30))
     single_use = bool(payload.get("single_use", True))
@@ -2642,21 +2717,26 @@ def create_portal_invite_link(
         subcontractor_id=subcontractor_id,
         source_id=source_id,
         beneficiary_id=beneficiary_id,
+        invite_email=invite_email,
+        email_domain=email_domain,
+        require_mfa=require_mfa,
     )
     token_hash = hash_invite_token(raw_token)
     label = str(payload.get("label") or "").strip()[:200] or None
-    invite_email = str(payload.get("invite_email") or "").strip().lower()[:255] or None
+    now_iso = _now_iso()
 
     tenant_db.execute(
         """
         INSERT INTO portal_invite_links (
-            id, tenant_id, portal_role, token_hash, label, target_host, invite_email,
+            id, tenant_id, portal_role, token_hash, label, target_host,
+            invite_email, email_domain, require_mfa, resend_count, last_sent_at,
             client_id, subcontractor_id, source_id, beneficiary_id,
             single_use, max_uses, use_count, status, expires_at,
             created_by_user_id, created_by_role, created_at
         )
         VALUES (
-            :id, :tenant_id, :portal_role, :token_hash, :label, :target_host, :invite_email,
+            :id, :tenant_id, :portal_role, :token_hash, :label, :target_host,
+            :invite_email, :email_domain, :require_mfa, 0, :last_sent_at,
             :client_id, :subcontractor_id, :source_id, :beneficiary_id,
             :single_use, :max_uses, 0, 'active', :expires_at,
             :created_by_user_id, :created_by_role, :created_at
@@ -2670,6 +2750,9 @@ def create_portal_invite_link(
             "label": label,
             "target_host": target_host,
             "invite_email": invite_email,
+            "email_domain": email_domain,
+            "require_mfa": 1 if require_mfa else 0,
+            "last_sent_at": now_iso,
             "client_id": client_id,
             "subcontractor_id": subcontractor_id,
             "source_id": source_id,
@@ -2679,7 +2762,7 @@ def create_portal_invite_link(
             "expires_at": expires_iso,
             "created_by_user_id": str(actor["sub"]) if actor.get("sub") else None,
             "created_by_role": actor_role,
-            "created_at": _now_iso(),
+            "created_at": now_iso,
         },
     )
     tenant_db.commit()
@@ -2694,7 +2777,13 @@ def create_portal_invite_link(
         target_role=portal_role,
         outcome="allowed",
         reason=f"Issued hidden invite link for {portal_role} on {target_host}",
-        metadata={"target_host": target_host, "single_use": single_use, "expires_at": expires_iso},
+        metadata={
+            "target_host": target_host,
+            "single_use": single_use,
+            "expires_at": expires_iso,
+            "email_domain": email_domain,
+            "require_mfa": require_mfa,
+        },
     )
 
     row = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": invite_id}) or {}
@@ -3039,11 +3128,530 @@ def redeem_portal_invite_link(
         "portal_role": requested_role,
         "target_host": str(row["target_host"]),
         "bound_host": clean_host,
-        "scope": {
+        "scope": _extract_party_scope(row),
+        "invite_id": str(row["id"]),
+    }
+
+
+def resend_portal_invite_link(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    actor: Mapping[str, Any],
+    invite_id: str,
+    ttl_hours: Optional[int] = None,
+) -> dict[str, Any]:
+    from auth import create_portal_invite_token, hash_invite_token
+
+    _ensure_invite_and_user_auth_columns(tenant_db)
+    actor_role = _actor_role(actor)
+    row = tenant_db.fetch_one(
+        "SELECT * FROM portal_invite_links WHERE id = :id AND tenant_id = :tid",
+        {"id": invite_id, "tid": str(tenant_id)},
+    )
+    if not row:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=invite_id,
+            reason="Invite not found or belongs to another tenant.",
+            status_code=404,
+        )
+    if actor_role == "client_portal":
+        actor_client = str(actor.get("client_id") or "").strip()
+        if row.get("portal_role") != "beneficiary_portal" or str(row.get("client_id") or "") != actor_client:
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=invite_id,
+                reason="client_portal may only resend beneficiary invites scoped to its own client_id.",
+            )
+    elif actor_role != "vendor_admin":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=invite_id,
+            reason=f"Role '{actor_role}' cannot resend portal invites.",
+        )
+
+    current_status = str(row.get("status") or "")
+    if current_status in ("revoked", "redeemed"):
+        raise ServiceError(409, f"Cannot resend invite in '{current_status}' state.")
+
+    hours = max(1, min(int(ttl_hours or 72), 24 * 30))
+    expires_dt = datetime.now(timezone.utc) + timedelta(hours=hours)
+    expires_iso = expires_dt.isoformat()
+    portal_role = str(row["portal_role"])
+    target_host = str(row["target_host"])
+
+    raw_token = create_portal_invite_token(
+        invite_id=str(row["id"]),
+        tenant_id=str(tenant_id),
+        tenant_slug=tenant_slug,
+        portal_role=portal_role,
+        target_host=target_host,
+        expires_at_epoch=int(expires_dt.timestamp()),
+        client_id=str(row["client_id"]) if row.get("client_id") else None,
+        subcontractor_id=str(row["subcontractor_id"]) if row.get("subcontractor_id") else None,
+        source_id=str(row["source_id"]) if row.get("source_id") else None,
+        beneficiary_id=row.get("beneficiary_id"),
+        invite_email=str(row["invite_email"]) if row.get("invite_email") else None,
+        email_domain=str(row["email_domain"]) if row.get("email_domain") else None,
+        require_mfa=_as_bool(row.get("require_mfa")),
+    )
+    new_hash = hash_invite_token(raw_token)
+    now_iso = _now_iso()
+    next_resend_count = int(row.get("resend_count") or 0) + 1
+
+    tenant_db.execute(
+        """
+        UPDATE portal_invite_links
+        SET token_hash = :th, status = 'active', expires_at = :exp,
+            resend_count = :rc, last_sent_at = :now
+        WHERE id = :id AND tenant_id = :tid
+        """,
+        {
+            "th": new_hash,
+            "exp": expires_iso,
+            "rc": next_resend_count,
+            "now": now_iso,
+            "id": str(row["id"]),
+            "tid": str(tenant_id),
+        },
+    )
+    tenant_db.commit()
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor=actor,
+        action="invite.resent",
+        resource_type="portal_invite_links",
+        resource_id=str(row["id"]),
+        target_role=portal_role,
+        outcome="allowed",
+        reason=f"Rotated & resent portal invite link (resend #{next_resend_count}).",
+        metadata={"expires_at": expires_iso, "resend_count": next_resend_count},
+    )
+
+    updated = tenant_db.fetch_one("SELECT * FROM portal_invite_links WHERE id = :id", {"id": str(row["id"])}) or {}
+    projected = _project_invite_safe(updated)
+    projected["invite_token"] = raw_token
+    projected["invite_path"] = f"/invite/{portal_role}/{raw_token}"
+    projected["invite_url"] = f"https://{target_host}/invite/{portal_role}/{raw_token}"
+    return projected
+
+
+def _validate_invite_row_for_use(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    incoming_host: str,
+    portal_role: str,
+    raw_token: str,
+) -> tuple[dict[str, Any], str, str]:
+    from auth import (
+        classify_host,
+        decode_portal_invite_token,
+        hash_invite_token,
+        infer_portal_role_from_host,
+        normalize_host,
+    )
+
+    anon_actor = {"sub": None, "role": "anonymous", "canonical_role": "anonymous"}
+    requested_role = normalize_role(portal_role)
+    clean_host = normalize_host(incoming_host)
+
+    if classify_host(clean_host) == "rejected":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason=f"Unapproved host '{clean_host}' blocked during invite validation.",
+            status_code=403,
+        )
+
+    try:
+        claims = decode_portal_invite_token(raw_token)
+    except ServiceError as exc:
+        log_access_audit(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            target_role=requested_role or None,
+            outcome="denied",
+            reason=exc.detail,
+        )
+        raise
+
+    if str(claims.get("tenant_id")) != str(tenant_id):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason="Cross-tenant invite token replay blocked.",
+            status_code=403,
+        )
+
+    if str(claims.get("portal_role")) != requested_role:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason=f"Invite portal mismatch: expected '{claims.get('portal_role')}', got '{requested_role}'.",
+            status_code=403,
+        )
+
+    host_role = infer_portal_role_from_host(clean_host)
+    if host_role is not None and host_role != requested_role:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(claims.get("jti")),
+            reason=f"Host '{clean_host}' is restricted to '{host_role}', rejecting '{requested_role}' invite.",
+            status_code=403,
+        )
+
+    token_hash = hash_invite_token(raw_token)
+    row = tenant_db.fetch_one(
+        "SELECT * FROM portal_invite_links WHERE token_hash = :th AND tenant_id = :tid",
+        {"th": token_hash, "tid": str(tenant_id)},
+    )
+    if not row:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            reason="Invite token is invalid, rotated, or not found for tenant.",
+            status_code=403,
+        )
+
+    if str(row.get("status")) == "revoked":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link has been revoked.",
+            status_code=403,
+        )
+
+    exp_str = str(row.get("expires_at") or "")
+    try:
+        exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if exp_dt < datetime.now(timezone.utc):
+            tenant_db.execute(
+                "UPDATE portal_invite_links SET status = 'expired' WHERE id = :id",
+                {"id": str(row["id"])},
+            )
+            tenant_db.commit()
+            _deny(
+                tenant_db,
+                tenant_id=tenant_id,
+                actor=anon_actor,
+                action="invite.rejected",
+                resource_type="portal_invite_links",
+                resource_id=str(row["id"]),
+                reason="Portal invite link has expired.",
+                status_code=401,
+            )
+    except ValueError:
+        pass
+
+    use_count = int(row.get("use_count") or 0)
+    max_uses = int(row.get("max_uses") or 1)
+    single_use = _as_bool(row.get("single_use"))
+    if (single_use and use_count >= 1) or use_count >= max_uses or str(row.get("status")) == "redeemed":
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link has already been redeemed.",
+            status_code=403,
+        )
+
+    return dict(row), requested_role, clean_host
+
+
+def inspect_portal_invite_link(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    incoming_host: str,
+    portal_role: str,
+    raw_token: str,
+) -> dict[str, Any]:
+    """Read-only invite check for rendering the first-login registration + MFA setup UI."""
+    from auth import build_totp_uri, generate_totp_secret
+
+    _ensure_invite_and_user_auth_columns(tenant_db)
+    row, requested_role, clean_host = _validate_invite_row_for_use(
+        tenant_db,
+        tenant_id=tenant_id,
+        incoming_host=incoming_host,
+        portal_role=portal_role,
+        raw_token=raw_token,
+    )
+    suggested_secret = generate_totp_secret()
+    email_hint = str(row.get("invite_email") or f"user@{row.get('email_domain') or clean_host}")
+    return {
+        "valid": True,
+        "invite": _project_invite_safe(row),
+        "portal_role": requested_role,
+        "bound_host": clean_host,
+        "suggested_mfa_secret": suggested_secret,
+        "suggested_otpauth_uri": build_totp_uri(
+            secret=suggested_secret,
+            email=email_hint,
+            issuer=f"WTS ERP ({clean_host})",
+        ),
+    }
+
+
+def accept_portal_invite_and_register(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    incoming_host: str,
+    portal_role: str,
+    raw_token: str,
+    full_name: str,
+    email: str,
+    password: str,
+    enable_mfa: bool = False,
+    mfa_secret: Optional[str] = None,
+    mfa_code: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Accept a vendor-issued portal invite, bind email/domain, enroll strong password + optional/required MFA,
+    persist a scoped tenant `users` account, consume the invite atomically, and return a host-bound session.
+    """
+    from auth import create_host_bound_token, verify_totp_code
+    from tenant_provisioner import hash_password_scrypt
+
+    _ensure_invite_and_user_auth_columns(tenant_db)
+    row, requested_role, clean_host = _validate_invite_row_for_use(
+        tenant_db,
+        tenant_id=tenant_id,
+        incoming_host=incoming_host,
+        portal_role=portal_role,
+        raw_token=raw_token,
+    )
+    anon_actor = {"sub": None, "role": "anonymous", "canonical_role": "anonymous"}
+
+    clean_name = str(full_name or "").strip()[:150]
+    clean_email = str(email or "").strip().lower()[:255]
+    if not clean_name:
+        raise ServiceError(400, "Full name is required to accept an invitation.")
+    if not clean_email or "@" not in clean_email:
+        raise ServiceError(400, "A valid work email address is required.")
+
+    bound_email = str(row.get("invite_email") or "").strip().lower()
+    if bound_email and clean_email != bound_email:
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason=f"Invite is strictly bound to email '{bound_email}'.",
+            status_code=403,
+        )
+
+    bound_domain = str(row.get("email_domain") or "").strip().lower().lstrip("@")
+    if bound_domain and not clean_email.endswith(f"@{bound_domain}"):
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason=f"Invite requires an email address under domain '@{bound_domain}'.",
+            status_code=403,
+        )
+
+    _validate_strong_password(password)
+
+    require_mfa = _as_bool(row.get("require_mfa"))
+    wants_mfa = bool(enable_mfa) or require_mfa
+    final_mfa_secret: Optional[str] = None
+    if wants_mfa:
+        if not (mfa_secret or "").strip():
+            raise ServiceError(400, "MFA secret is required to complete first-login MFA enrollment.")
+        if not verify_totp_code(str(mfa_secret), mfa_code):
+            raise ServiceError(400, "Invalid 6-digit MFA verification code.")
+        final_mfa_secret = re.sub(r"[\s-]+", "", str(mfa_secret).strip().upper())
+
+    existing_user = tenant_db.fetch_one(
+        "SELECT id, role, client_id, subcontractor_id, source_id, beneficiary_id FROM users WHERE lower(email) = :em",
+        {"em": clean_email},
+    )
+    if existing_user:
+        raise ServiceError(
+            409,
+            "An account with this email already exists in this workspace. Use standard Sign In instead.",
+        )
+
+    use_count = int(row.get("use_count") or 0)
+    max_uses = int(row.get("max_uses") or 1)
+    single_use = _as_bool(row.get("single_use"))
+    new_count = use_count + 1
+    new_status = "redeemed" if (single_use or new_count >= max_uses) else "active"
+    now_iso = _now_iso()
+
+    res_upd = tenant_db.execute(
+        """
+        UPDATE portal_invite_links
+        SET use_count = :use_count, status = :status, redeemed_at = :redeemed_at
+        WHERE id = :id AND tenant_id = :tid AND status = 'active' AND use_count = :prev_count
+        """,
+        {
+            "use_count": new_count,
+            "status": new_status,
+            "redeemed_at": now_iso,
+            "id": str(row["id"]),
+            "tid": str(tenant_id),
+            "prev_count": use_count,
+        },
+    )
+    if getattr(res_upd, "rowcount", 1) == 0:
+        tenant_db.rollback()
+        _deny(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=anon_actor,
+            action="invite.rejected",
+            resource_type="portal_invite_links",
+            resource_id=str(row["id"]),
+            reason="Portal invite link was already accepted concurrently.",
+            status_code=409,
+        )
+
+    user_id = str(uuid.uuid4())
+    pw_hash = hash_password_scrypt(password)
+    org_name = str(row.get("label") or f"{requested_role} ({tenant_slug})")[:255]
+
+    tenant_db.execute(
+        """
+        INSERT INTO users (
+            id, email, password_hash, full_name, role, org_name,
+            client_id, subcontractor_id, source_id, beneficiary_id,
+            created_by_user_id, mfa_enabled, mfa_secret, password_set_at,
+            invited_by_link_id, is_active, created_at
+        )
+        VALUES (
+            :id, :email, :pw_hash, :full_name, :role, :org_name,
+            :client_id, :subcontractor_id, :source_id, :beneficiary_id,
+            :created_by, :mfa_enabled, :mfa_secret, :pw_set_at,
+            :invite_id, TRUE, :created_at
+        )
+        """,
+        {
+            "id": user_id,
+            "email": clean_email,
+            "pw_hash": pw_hash,
+            "full_name": clean_name,
+            "role": requested_role,
+            "org_name": org_name,
             "client_id": row.get("client_id"),
             "subcontractor_id": row.get("subcontractor_id"),
             "source_id": row.get("source_id"),
             "beneficiary_id": row.get("beneficiary_id"),
+            "created_by": row.get("created_by_user_id"),
+            "mfa_enabled": 1 if wants_mfa else 0,
+            "mfa_secret": final_mfa_secret,
+            "pw_set_at": now_iso,
+            "invite_id": str(row["id"]),
+            "created_at": now_iso,
         },
+    )
+    tenant_db.commit()
+
+    access_token = create_host_bound_token(
+        user_id=user_id,
+        email=clean_email,
+        full_name=clean_name,
+        role=requested_role,
+        tenant_id=str(tenant_id),
+        tenant_slug=tenant_slug,
+        host=clean_host,
+        client_id=str(row["client_id"]) if row.get("client_id") else None,
+        subcontractor_id=str(row["subcontractor_id"]) if row.get("subcontractor_id") else None,
+        source_id=str(row["source_id"]) if row.get("source_id") else None,
+        beneficiary_id=str(row["beneficiary_id"]) if row.get("beneficiary_id") is not None else None,
+    )
+
+    log_access_audit(
+        tenant_db,
+        tenant_id=tenant_id,
+        actor={"sub": user_id, "role": requested_role, "canonical_role": requested_role},
+        action="invite.accepted",
+        resource_type="portal_invite_links",
+        resource_id=str(row["id"]),
+        target_role=requested_role,
+        outcome="allowed",
+        reason=f"Registered invited user '{clean_email}' on {clean_host} (mfa={wants_mfa}).",
+        metadata={"host": clean_host, "user_id": user_id, "mfa_enabled": wants_mfa},
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "portal_role": requested_role,
+        "target_host": str(row["target_host"]),
+        "bound_host": clean_host,
+        "mfa_enabled": wants_mfa,
+        "scope": _extract_party_scope(row),
         "invite_id": str(row["id"]),
+        "user": {
+            "id": user_id,
+            "email": clean_email,
+            "full_name": clean_name,
+            "role": requested_role,
+            "canonical_role": requested_role,
+            "org_name": org_name,
+            "tenant_id": str(tenant_id),
+            "tenant_slug": tenant_slug,
+            "host": clean_host,
+            "mfa_enabled": wants_mfa,
+            "client_id": str(row["client_id"]) if row.get("client_id") else None,
+            "subcontractor_id": str(row["subcontractor_id"]) if row.get("subcontractor_id") else None,
+            "source_id": str(row["source_id"]) if row.get("source_id") else None,
+            "beneficiary_id": row.get("beneficiary_id"),
+        },
     }

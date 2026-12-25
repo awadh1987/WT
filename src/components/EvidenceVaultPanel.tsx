@@ -6,6 +6,7 @@ import {
   Eye,
   FileEdit,
   FolderLock,
+  History,
   RefreshCw,
   RotateCcw,
   Search,
@@ -29,6 +30,7 @@ import {
   formatFileSize,
   reduceVaultUiState,
 } from '../utils/evidenceVaultState';
+import { AuditDiffDrawer } from './ui/RowAuditActionModals';
 
 interface EvidenceVaultPanelProps {
   role: WtsPortalRole;
@@ -66,6 +68,7 @@ export const EvidenceVaultPanel: React.FC<EvidenceVaultPanelProps> = ({
   );
   const [docs, setDocs] = useState<VaultDocument[]>([]);
   const [loading, setLoading] = useState(false);
+  const [historyDoc, setHistoryDoc] = useState<VaultDocument | null>(null);
 
   const allowedDocTypes = ROLE_UPLOADABLE_DOC_TYPES[role] ?? ['other'];
   const isAdmin = role === 'vendor_admin';
@@ -703,6 +706,15 @@ export const EvidenceVaultPanel: React.FC<EvidenceVaultPanelProps> = ({
                             <Eye className="w-3 h-3" />
                             {t('vault.preview')}
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setHistoryDoc(doc)}
+                            title={t('ops.auditDrawer.title')}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 text-[11px]"
+                          >
+                            <History className="w-3 h-3" />
+                            {t('rowActions.history')}
+                          </button>
                           <a
                             href={`/api/documents/${doc.id}/download`}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 text-[11px]"
@@ -1028,6 +1040,15 @@ export const EvidenceVaultPanel: React.FC<EvidenceVaultPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {historyDoc && (
+        <AuditDiffDrawer
+          open={Boolean(historyDoc)}
+          entityType="document"
+          entityId={historyDoc.id}
+          entityTitle={`${historyDoc.title} (v${historyDoc.version})`}
+          onClose={() => setHistoryDoc(null)}
+        />
       )}
     </div>
   );

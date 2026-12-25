@@ -529,20 +529,36 @@ def authenticate_tenant_user(
     incoming_host: str,
     email: str,
     password: str,
+    mfa_code: Optional[str] = None,
+    selected_portal: Optional[str] = None,
 ) -> dict[str, Any]:
+    from auth import verify_totp_code
+
     clean_email = (email or "").strip().lower()
     if not clean_email or not password or not str(password).strip():
         raise ServiceError(401, "Invalid email or password.")
 
-    user = tenant_db.fetch_one(
-        """
-        SELECT id, email, password_hash, full_name, role, org_name, is_active,
-               vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
-        FROM users
-        WHERE lower(email) = :email
-        """,
-        {"email": clean_email},
-    )
+    try:
+        user = tenant_db.fetch_one(
+            """
+            SELECT id, email, password_hash, full_name, role, org_name, is_active,
+                   vendor_id, client_id, subcontractor_id, source_id, beneficiary_id,
+                   mfa_enabled, mfa_secret
+            FROM users
+            WHERE lower(email) = :email
+            """,
+            {"email": clean_email},
+        )
+    except Exception:
+        user = tenant_db.fetch_one(
+            """
+            SELECT id, email, password_hash, full_name, role, org_name, is_active,
+                   vendor_id, client_id, subcontractor_id, source_id, beneficiary_id
+            FROM users
+            WHERE lower(email) = :email
+            """,
+            {"email": clean_email},
+        )
     if not user or not user.get("is_active"):
         raise ServiceError(401, "Invalid email or password.")
 
@@ -557,6 +573,21 @@ def authenticate_tenant_user(
             403,
             f"Portal subdomain mismatch: host '{incoming_host}' permits only '{expected_host_role}'.",
         )
+
+    if selected_portal:
+        wanted_role = normalize_role(str(selected_portal))
+        if wanted_role and canonical_role != wanted_role:
+            raise ServiceError(
+                403,
+                f"Portal access denied: account role '{canonical_role}' cannot enter '{wanted_role}'.",
+            )
+
+    mfa_enabled = bool(user.get("mfa_enabled")) and bool(user.get("mfa_secret"))
+    if mfa_enabled:
+        if not (mfa_code or "").strip():
+            raise ServiceError(401, "MFA verification code required.")
+        if not verify_totp_code(str(user["mfa_secret"]), mfa_code):
+            raise ServiceError(401, "Invalid MFA verification code.")
 
     session_version: Optional[int] = None
     try:

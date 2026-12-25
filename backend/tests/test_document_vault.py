@@ -172,7 +172,27 @@ class TestDocumentVault(unittest.TestCase):
         self.assertEqual(doc_v2["supersedes_doc_id"], doc_v1["id"])
         self.assertEqual(doc_v2["verification_status"], "pending")
 
-        # Client verifies v2
+        # Client verifies v2, and rejecting without a reason fails with 400
+        with self.assertRaises(ServiceError) as bad_rej:
+            doc_svc.verify_document(
+                self.db,
+                self.client,
+                doc_id=doc_v2["id"],
+                status="rejected",
+                rejection_reason="",
+            )
+        self.assertEqual(bad_rej.exception.status_code, 400)
+
+        rej = doc_svc.verify_document(
+            self.db,
+            self.client,
+            doc_id=doc_v2["id"],
+            status="rejected",
+            rejection_reason="Stamp unreadable on bottom corner",
+        )
+        self.assertEqual(rej["document"]["verification_status"], "rejected")
+        self.assertEqual(rej["document"]["rejection_reason"], "Stamp unreadable on bottom corner")
+
         ver = doc_svc.verify_document(
             self.db,
             self.client,

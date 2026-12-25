@@ -363,6 +363,249 @@ class Phase7InvitesAndDomainTest(unittest.TestCase):
         )
         self.assertTrue(any("evil.example.com" in str(r["reason"]) for r in rejected))
 
+    def test_phase1_invite_resend_domain_binding_accept_mfa_and_standard_login(self):
+        import erp_service as erp
+
+        # 1. Create invite with party_scope, domain binding, and mandatory MFA
+        inv = wts.create_portal_invite_link(
+            self.db,
+            tenant_id=self.tenant_id,
+            tenant_slug=self.slug,
+            actor=self.vendor_actor,
+            payload={
+                "role": "client_portal",
+                "party_scope": {"client_id": "cl-1"},
+                "label": "WHO Yemen WASH Focal Point",
+                "email_domain": "who.int",
+                "require_mfa": True,
+                "ttl_hours": 24,
+                "single_use": True,
+            },
+        )
+        self.assertEqual(inv["email_domain"], "who.int")
+        self.assertTrue(inv["require_mfa"])
+        self.assertEqual(inv["party_scope"]["client_id"], "cl-1")
+        old_token = inv["invite_token"]
+
+        # 2. Resend rotates token and invalidates old token
+        resent = wts.resend_portal_invite_link(
+            self.db,
+            tenant_id=self.tenant_id,
+            tenant_slug=self.slug,
+            actor=self.vendor_actor,
+            invite_id=inv["id"],
+            ttl_hours=48,
+        )
+        self.assertEqual(resent["resend_count"], 1)
+        new_token = resent["invite_token"]
+        self.assertNotEqual(old_token, new_token)
+
+        with self.assertRaises(ServiceError) as old_ctx:
+            wts.inspect_portal_invite_link(
+                self.db,
+                tenant_id=self.tenant_id,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=old_token,
+            )
+        self.assertEqual(old_ctx.exception.status_code, 403)
+
+        # 3. Inspect new token (read-only) returns MFA enrollment secret
+        preview = wts.inspect_portal_invite_link(
+            self.db,
+            tenant_id=self.tenant_id,
+            incoming_host="c-wac.wts-ye.online",
+            portal_role="client_portal",
+            raw_token=new_token,
+        )
+        self.assertTrue(preview["valid"])
+        self.assertTrue(preview["invite"]["require_mfa"])
+        mfa_secret = preview["suggested_mfa_secret"]
+        self.assertIn("otpauth://totp/", preview["suggested_otpauth_uri"])
+
+        # 4. Cross-tenant accept rejected with 403
+        with self.assertRaises(ServiceError) as ct_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id="other-tenant-999",
+                tenant_slug="other",
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=new_token,
+                full_name="Cross Tenant",
+                email="wash@who.int",
+                password="StrongPassword!2026",
+                enable_mfa=True,
+                mfa_secret=mfa_secret,
+                mfa_code=auth.compute_totp_code(mfa_secret),
+            )
+        self.assertEqual(ct_ctx.exception.status_code, 403)
+
+        # 5. Domain mismatch rejected with 403
+        with self.assertRaises(ServiceError) as dom_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=new_token,
+                full_name="Outsider",
+                email="outsider@gmail.com",
+                password="StrongPassword!2026",
+                enable_mfa=True,
+                mfa_secret=mfa_secret,
+                mfa_code=auth.compute_totp_code(mfa_secret),
+            )
+        self.assertEqual(dom_ctx.exception.status_code, 403)
+
+        # 6. Weak password & bad MFA code rejected with 400
+        with self.assertRaises(ServiceError) as weak_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=new_token,
+                full_name="WHO Coordinator",
+                email="wash@who.int",
+                password="weak",
+                enable_mfa=True,
+                mfa_secret=mfa_secret,
+                mfa_code=auth.compute_totp_code(mfa_secret),
+            )
+        self.assertEqual(weak_ctx.exception.status_code, 400)
+
+        with self.assertRaises(ServiceError) as bad_mfa_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=new_token,
+                full_name="WHO Coordinator",
+                email="wash@who.int",
+                password="StrongPassword!2026",
+                enable_mfa=True,
+                mfa_secret=mfa_secret,
+                mfa_code="000000",
+            )
+        self.assertEqual(bad_mfa_ctx.exception.status_code, 400)
+
+        # 7. Valid accept registers user, enrolls MFA, and issues host-bound JWT
+        valid_totp = auth.compute_totp_code(mfa_secret)
+        accepted = wts.accept_portal_invite_and_register(
+            self.db,
+            tenant_id=self.tenant_id,
+            tenant_slug=self.slug,
+            incoming_host="c-wac.wts-ye.online",
+            portal_role="client_portal",
+            raw_token=new_token,
+            full_name="WHO Coordinator",
+            email="wash@who.int",
+            password="StrongPassword!2026",
+            enable_mfa=True,
+            mfa_secret=mfa_secret,
+            mfa_code=valid_totp,
+        )
+        self.assertTrue(accepted["mfa_enabled"])
+        self.assertEqual(accepted["user"]["email"], "wash@who.int")
+        self.assertEqual(accepted["user"]["canonical_role"], "client_portal")
+        self.assertEqual(accepted["user"]["client_id"], "cl-1")
+
+        # 8. Replay accept fails with 403, and resend on redeemed invite fails with 409
+        with self.assertRaises(ServiceError) as replay_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=new_token,
+                full_name="WHO Replay",
+                email="wash2@who.int",
+                password="StrongPassword!2026",
+                enable_mfa=True,
+                mfa_secret=mfa_secret,
+                mfa_code=valid_totp,
+            )
+        self.assertEqual(replay_ctx.exception.status_code, 403)
+
+        with self.assertRaises(ServiceError) as resend_redeemed_ctx:
+            wts.resend_portal_invite_link(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                actor=self.vendor_actor,
+                invite_id=inv["id"],
+            )
+        self.assertEqual(resend_redeemed_ctx.exception.status_code, 409)
+
+        # 9. Duplicate email via a second invite fails with 409
+        inv2 = wts.create_portal_invite_link(
+            self.db,
+            tenant_id=self.tenant_id,
+            tenant_slug=self.slug,
+            actor=self.vendor_actor,
+            payload={
+                "portal_role": "client_portal",
+                "client_id": "cl-1",
+                "invite_email": "wash@who.int",
+            },
+        )
+        with self.assertRaises(ServiceError) as dup_ctx:
+            wts.accept_portal_invite_and_register(
+                self.db,
+                tenant_id=self.tenant_id,
+                tenant_slug=self.slug,
+                incoming_host="c-wac.wts-ye.online",
+                portal_role="client_portal",
+                raw_token=inv2["invite_token"],
+                full_name="Duplicate WHO",
+                email="wash@who.int",
+                password="StrongPassword!2026",
+            )
+        self.assertEqual(dup_ctx.exception.status_code, 409)
+
+        # 10. Standard login for invited user enforces MFA & selected_portal RBAC
+        tenant_row = {"id": self.tenant_id, "slug": self.slug}
+        with self.assertRaises(ServiceError) as no_mfa_ctx:
+            erp.authenticate_tenant_user(
+                tenant_db=self.db,
+                tenant=tenant_row,
+                incoming_host="c-wac.wts-ye.online",
+                email="wash@who.int",
+                password="StrongPassword!2026",
+            )
+        self.assertEqual(no_mfa_ctx.exception.status_code, 401)
+        self.assertIn("MFA", no_mfa_ctx.exception.detail)
+
+        with self.assertRaises(ServiceError) as wrong_portal_ctx:
+            erp.authenticate_tenant_user(
+                tenant_db=self.db,
+                tenant=tenant_row,
+                incoming_host="wac.wts-ye.online",
+                email="wash@who.int",
+                password="StrongPassword!2026",
+                mfa_code=auth.compute_totp_code(mfa_secret),
+                selected_portal="vendor_admin",
+            )
+        self.assertEqual(wrong_portal_ctx.exception.status_code, 403)
+
+        login_ok = erp.authenticate_tenant_user(
+            tenant_db=self.db,
+            tenant=tenant_row,
+            incoming_host="wac.wts-ye.online",
+            email="wash@who.int",
+            password="StrongPassword!2026",
+            mfa_code=auth.compute_totp_code(mfa_secret),
+            selected_portal="client_portal",
+        )
+        self.assertEqual(login_ok["user"]["canonical_role"], "client_portal")
+        self.assertEqual(login_ok["user"]["client_id"], "cl-1")
+
 
 if __name__ == "__main__":
     unittest.main()

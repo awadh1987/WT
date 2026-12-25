@@ -18,6 +18,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { createIdempotencyKey, useAsyncLock } from '../hooks/useAsyncLock';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { StickySaveBar } from './ui/StickySaveBar';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import { AttachmentChipBar } from './AttachmentChipBar';
 import {
   AmendFieldSpec,
@@ -384,15 +385,10 @@ export function FacilitiesAndRates({
           {/* v9 Party Field Legend Banner + Show Deleted Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] rounded-lg border border-slate-800 bg-[#0F172A]/80 px-3.5 py-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-sky-200 font-medium">
-                {t('rbac.whoInput')}: Facility, Hub/Destination, Monthly L, Months
-              </span>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-200 font-medium">
-                {t('rbac.wacInput')}: KM Asphalt / Non-Asphalt / Pumpy
-              </span>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200 font-medium">
-                <Lock className="w-3 h-3" /> {t('rbac.ltaLocked')}: LRPS-9176019 &amp; {t('rbac.autoCalc')}
-              </span>
+              <WorkbookFieldBadge kind="who_input" extra="· Facility, Hub/Dest, Liters/Mo, Months" />
+              <WorkbookFieldBadge kind="wac_input" extra="· KM Asphalt / Non-Asphalt / Pumpy" />
+              <WorkbookFieldBadge kind="lta_locked" extra="· LRPS-9176019" />
+              <WorkbookFieldBadge kind="auto_calculated" extra="· Unit Rates & Totals" />
             </div>
             {role === 'wac_admin' && (
               <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer select-none">
@@ -913,9 +909,19 @@ export function FacilitiesAndRates({
                             )}
                           </td>
                           {role !== 'subcontractor' && (
-                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-amber-200/90" title={`Water $${v9Calc.ltaWaterRate.toFixed(2)} + Road $${v9Calc.roadRateUsdM3.toFixed(2)}`}>
-                              <div>${clientRate.toFixed(2)}/m³</div>
-                              <div className="text-[10px] text-slate-400">${v9Calc.unitRateUsdLiter.toFixed(5)}/L</div>
+                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-amber-200/90">
+                              <FormulaTooltip
+                                workbook="WHO v9"
+                                badgeKind="lta_locked"
+                                cellRef="Budget Breakdown!S7"
+                                formula='=IF(C7="","",R7+K7+N7+Q7)'
+                                inputsSummary={`Water $${v9Calc.ltaWaterRate.toFixed(2)} + Road $${v9Calc.roadRateUsdM3.toFixed(2)} (${fac.kmAsphalt}A/${fac.kmNonAsphalt}NA/${fac.kmPumpy}P km) = $${clientRate.toFixed(2)}/m³ ($${v9Calc.unitRateUsdLiter.toFixed(5)}/L)`}
+                              >
+                                <div className="text-right">
+                                  <div>${clientRate.toFixed(2)}/m³</div>
+                                  <div className="text-[10px] text-slate-400">${v9Calc.unitRateUsdLiter.toFixed(5)}/L</div>
+                                </div>
+                              </FormulaTooltip>
                             </td>
                           )}
                           {role !== 'client_who' && (
@@ -958,10 +964,20 @@ export function FacilitiesAndRates({
                           )}
                           {role !== 'subcontractor' && (
                             <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
-                              <div>{formatUsd(v9Calc.totalPeriodCostUsd || calculateFacilityContractBudgetUsd(fac))}</div>
-                              <div className="text-[10px] text-slate-400">
-                                {formatUsd(v9Calc.monthlyCostUsd)}/mo · {v9Calc.totalM3.toLocaleString('en-US')} m³
-                              </div>
+                              <FormulaTooltip
+                                workbook="WHO v9"
+                                badgeKind="auto_calculated"
+                                cellRef="Budget Breakdown!V7"
+                                formula='=IF(OR(U7="",F7=""),"",U7*F7)'
+                                inputsSummary={`${v9Calc.monthlyM3.toFixed(1)} m³/mo × $${clientRate.toFixed(2)}/m³ = ${formatUsd(v9Calc.monthlyCostUsd)}/mo × ${fac.durationMonths} mo = ${formatUsd(v9Calc.totalPeriodCostUsd || calculateFacilityContractBudgetUsd(fac))}`}
+                              >
+                                <div className="text-right">
+                                  <div>{formatUsd(v9Calc.totalPeriodCostUsd || calculateFacilityContractBudgetUsd(fac))}</div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {formatUsd(v9Calc.monthlyCostUsd)}/mo · {v9Calc.totalM3.toLocaleString('en-US')} m³
+                                  </div>
+                                </div>
+                              </FormulaTooltip>
                             </td>
                           )}
                           <td className="py-3 px-4 text-right whitespace-nowrap">

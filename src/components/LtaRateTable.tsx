@@ -9,6 +9,7 @@ import {
 } from '../utils/erpLogic';
 import { useI18n } from '../i18n/I18nContext';
 import { RowHistoryModal } from './ui/RowAuditActionModals';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 
 const HUBS = ['All Hubs', 'Aden FO', 'Mukalla FO', "Sana'a FO", 'Ibb FO', 'Hodeidah FO', "Sa'ada FO"];
 
@@ -64,14 +65,14 @@ export function LtaRateTable({
           <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
             {titleLabel}
           </h2>
-          <div className="flex items-center gap-3 text-xs font-mono text-slate-400 tabular-nums">
-            <span>Ref: {contractRef ?? 'LRPS-9176019'}</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-400 tabular-nums">
+            <WorkbookFieldBadge kind="lta_locked" extra={`· ${contractRef ?? 'LRPS-9176019'}`} />
             <span aria-hidden="true">·</span>
             <span>Valid until {validUntil ?? '2028-06-20'}</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-[#D9A726]">
               <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-              Locked ({LTA_RATES_28.length} destinations)
+              Protected / Read-Only ({LTA_RATES_28.length} destinations)
             </span>
           </div>
         </div>
@@ -224,7 +225,15 @@ export function LtaRateTable({
                         {row.destination}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-400 whitespace-nowrap">
-                        {row.lookupKey}
+                        <FormulaTooltip
+                          workbook="WHO v9"
+                          badgeKind="lta_locked"
+                          cellRef={`UNICEF LTA Rates (Ref)!H${row.id + 4}`}
+                          formula={`=A${row.id + 4}&" | "&C${row.id + 4}`}
+                          inputsSummary={`Lookup Key '${row.lookupKey}' → Water $${row.waterCostM3.toFixed(2)}/m³, Asphalt $${row.asphaltKmRate.toFixed(2)}/km, Non-Asp $${row.nonAsphaltKmRate.toFixed(2)}/km, Pumpy $${row.pumpyKmRate.toFixed(2)}/km`}
+                        >
+                          <span>{row.lookupKey}</span>
+                        </FormulaTooltip>
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-100 tabular-nums">
                         ${row.waterCostM3.toFixed(2)}

@@ -49,7 +49,7 @@ import { ExcelRoundTripModal } from './components/ExcelRoundTripModal';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { FacilitiesAndRates } from './components/FacilitiesAndRates';
 import { InvoicingModule } from './components/InvoicingModule';
-import { HostPreviewKey, LandingPage } from './components/LandingPage';
+import { AcceptInviteFormSubmission, HostPreviewKey, LandingPage } from './components/LandingPage';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { OperationalFormsHub } from './components/OperationalFormsHub';
 import { PeriodicReports } from './components/PeriodicReports';
@@ -107,7 +107,9 @@ import {
 import { applyBrandingObject, applyWhiteLabelTheme, fetchPublicTenantInfo } from './services/tenantTheme';
 import {
   AuthenticatedSession,
+  acceptInviteOnBackend,
   fetchCurrentSession,
+  inspectInviteOnBackend,
   isStrictAuthRequired,
   loginWithCredentials,
   logoutSession,
@@ -158,10 +160,12 @@ import {
 } from './utils/wtsFivePortal';
 import { CreateInviteFormPayload } from './components/PortalInvitesManager';
 import {
+  InvitePortalRole,
   PortalInviteLink,
 } from './types/erp';
 import {
   HostParseOptions,
+  acceptPortalInvite,
   createPortalInvite,
   getConfiguredRootDomain,
   isPreviewModeAllowed,
@@ -170,6 +174,7 @@ import {
   parsePreviewHostList,
   parseWtsHost,
   redeemPortalInvite,
+  resendPortalInvite,
   revokePortalInvite,
 } from './utils/portalInvites';
 import { projectWorkspaceForScopedTools } from './utils/operationalTools';
@@ -552,6 +557,10 @@ export default function App() {
   });
   const [gateAlert, setGateAlert] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [pendingInviteRoute, setPendingInviteRoute] = useState<{
+    portalRole: InvitePortalRole;
+    token: string;
+  } | null>(null);
   const [activeInviteLabel, setActiveInviteLabel] = useState<string | null>(null);
   const [logoError, setLogoError] = useState(false);
   const [provisionedTenants] = useState<ProvisionedTenant[]>(
@@ -1464,59 +1473,43 @@ export default function App() {
       return;
     }
 
-    // Scrub invite token from the browser URL bar before/after redemption
+    // Scrub invite token from the browser URL bar before/after inspection
     try {
       window.history.replaceState({}, document.title, '/');
     } catch {
       // ignore restricted history API errors
     }
 
-    if (INITIAL_STRICT_AUTH) {
-      let cancelled = false;
-      setAuthChecking(true);
-      redeemInviteOnBackend({
+    // Hold invite token in memory for first-login password/MFA acceptance flow on LandingPage
+    setPendingInviteRoute(route);
+    if (!INITIAL_STRICT_AUTH) {
+      const result = redeemPortalInvite({
+        invites: activeTenant.portalInvites ?? [],
+        tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
+        incomingHost: window.location.hostname,
         portalRole: route.portalRole,
-        token: route.token,
-        expectedSlug: activeSlug,
-      }).then((res) => {
-        if (cancelled) return;
-        if (res.ok && 'session' in res) {
-          applyAuthenticatedSession(res.session);
-        } else {
-          setAuthSession(null);
-          setActiveRole(null);
-          setActiveInviteLabel(null);
-          setInviteError('error' in res ? res.error : 'Portal invite link is invalid or expired.');
-        }
-        setAuthChecking(false);
+        rawToken: route.token,
+        rootDomain: CONFIGURED_ROOT_DOMAIN,
+        hostOptions: getHostParseOptions(window.location.hostname),
       });
-      return () => {
-        cancelled = true;
-      };
-    }
 
-    const result = redeemPortalInvite({
-      invites: activeTenant.portalInvites ?? [],
-      tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
-      incomingHost: window.location.hostname,
-      portalRole: route.portalRole,
-      rawToken: route.token,
-      rootDomain: CONFIGURED_ROOT_DOMAIN,
-      hostOptions: getHostParseOptions(window.location.hostname),
-    });
+      updateActiveTenant((cur) => ({
+        ...cur,
+        portalInvites: result.invites,
+        accessAuditLogs: [result.audit, ...(cur.accessAuditLogs ?? [])],
+      }));
 
-    updateActiveTenant((cur) => ({
-      ...cur,
-      portalInvites: result.invites,
-      accessAuditLogs: [result.audit, ...(cur.accessAuditLogs ?? [])],
-    }));
-
-    if (result.ok && 'matched' in result) {
-      applyRedeemedInviteInMemory(result.matched);
+      if (result.ok && 'matched' in result) {
+        setPendingInviteRoute(null);
+        applyRedeemedInviteInMemory(result.matched);
+      } else {
+        setActiveRole(null);
+        setActiveInviteLabel(null);
+        setInviteError('error' in result ? result.error : 'Invite redemption failed.');
+      }
     } else {
-      setActiveRole(null);
-      setActiveInviteLabel(null);
-      setInviteError('error' in result ? result.error : 'Invite redemption failed.');
+      // Keep strict auth active while presenting the first-login Accept Invitation form
+      void redeemInviteOnBackend;
     }
     // Run once on initial URL load
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1635,6 +1628,7 @@ export default function App() {
   async function handleVendorLogin(
     email: string,
     password: string,
+    options?: { mfaCode?: string; selectedPortal?: WtsPortalRole },
   ): Promise<{ ok: boolean; error?: string }> {
     if (hostKey === 'root') {
       return { ok: false, error: 'Please sign in from your assigned vendor subdomain.' };
@@ -1654,6 +1648,8 @@ export default function App() {
         loginWithCredentials({
           email,
           password,
+          mfaCode: options?.mfaCode,
+          selectedPortal: options?.selectedPortal,
           expectedSlug: hostKey,
         }),
       {
@@ -1679,6 +1675,100 @@ export default function App() {
     }
 
     applyAuthenticatedSession(res.session);
+    return { ok: true };
+  }
+
+  async function handleInspectInvite(params: {
+    portalRole: InvitePortalRole;
+    token: string;
+  }) {
+    if (!INITIAL_STRICT_AUTH) {
+      const candidate = (activeTenant?.portalInvites ?? []).find((i) => i.rawToken === params.token);
+      if (!candidate) return { ok: false, error: 'Invite link not found.' };
+      return {
+        ok: true,
+        inviteEmail: candidate.inviteEmail,
+        emailDomain: candidate.emailDomain,
+        requireMfa: candidate.requireMfa,
+        label: candidate.label,
+      };
+    }
+    const res = await inspectInviteOnBackend(params);
+    if (!res.ok || !res.invite) {
+      return { ok: false, error: res.error ?? 'Invite link is invalid or expired.' };
+    }
+    return {
+      ok: true,
+      inviteEmail: res.invite.invite_email,
+      emailDomain: res.invite.email_domain,
+      requireMfa: res.invite.require_mfa,
+      label: res.invite.label,
+      suggestedMfaSecret: res.suggestedMfaSecret,
+      suggestedOtpauthUri: res.suggestedOtpauthUri,
+    };
+  }
+
+  async function handleAcceptInvite(
+    payload: AcceptInviteFormSubmission,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!activeTenant || hostKey === 'root') {
+      return { ok: false, error: 'Accept invitations from your assigned tenant subdomain.' };
+    }
+    if (INITIAL_STRICT_AUTH) {
+      const res = await runWithFeedback(
+        () =>
+          acceptInviteOnBackend({
+            portalRole: payload.portalRole,
+            token: payload.token,
+            fullName: payload.fullName,
+            email: payload.email,
+            password: payload.password,
+            enableMfa: payload.enableMfa,
+            mfaSecret: payload.mfaSecret,
+            mfaCode: payload.mfaCode,
+            expectedSlug: hostKey,
+          }),
+        {
+          label: t('portalSelector.acceptingInvite'),
+          mode: 'blocking',
+          delayShowMs: 0,
+        },
+      );
+      if (!res.ok || !('session' in res)) {
+        return { ok: false, error: 'error' in res ? res.error : 'Could not accept invitation.' };
+      }
+      setPendingInviteRoute(null);
+      applyAuthenticatedSession(res.session);
+      return { ok: true };
+    }
+
+    const res = acceptPortalInvite({
+      invites: activeTenant.portalInvites ?? [],
+      tenantId: activeTenant.info.tenantId ?? activeTenant.info.slug ?? hostKey,
+      incomingHost: typeof window === 'undefined' ? 'localhost' : window.location.hostname,
+      portalRole: payload.portalRole,
+      rawToken: payload.token,
+      fullName: payload.fullName,
+      email: payload.email,
+      password: payload.password,
+      enableMfa: payload.enableMfa,
+      mfaCode: payload.mfaCode,
+      rootDomain: CONFIGURED_ROOT_DOMAIN,
+      hostOptions:
+        typeof window === 'undefined'
+          ? { allowPreviewHosts: true }
+          : getHostParseOptions(window.location.hostname),
+    });
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: res.invites,
+      accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+    if (!res.ok || !('matched' in res)) {
+      return { ok: false, error: 'error' in res ? res.error : 'Could not accept invitation.' };
+    }
+    setPendingInviteRoute(null);
+    applyRedeemedInviteInMemory(res.matched);
     return { ok: true };
   }
 
@@ -1908,6 +1998,9 @@ export default function App() {
           activeTenant={activeTenant}
           onEnterPortal={handleEnterPortal}
           onVendorLogin={handleVendorLogin}
+          onAcceptInvite={handleAcceptInvite}
+          onInspectInvite={handleInspectInvite}
+          pendingInvite={pendingInviteRoute}
           strictAuth={INITIAL_STRICT_AUTH}
           allowDemoBypass={!INITIAL_STRICT_AUTH && isPreviewHostMode}
           onOpenVendorRegistration={
@@ -3379,6 +3472,8 @@ export default function App() {
       portalRole: payload.portalRole,
       label: payload.label,
       inviteEmail: payload.inviteEmail,
+      emailDomain: payload.emailDomain,
+      requireMfa: payload.requireMfa,
       clientId: payload.clientId,
       subcontractorId: payload.subcontractorId,
       sourceId: payload.sourceId,
@@ -3401,10 +3496,17 @@ export default function App() {
       accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
     }));
     if (INITIAL_STRICT_AUTH && authSession) {
-      void persistTenantMutation<{ id?: string; raw_token?: string; invite_url?: string }>('/api/invites', 'POST', {
+      void persistTenantMutation<{
+        id?: string;
+        invite_token?: string;
+        raw_token?: string;
+        invite_url?: string;
+      }>('/api/invites', 'POST', {
         portal_role: payload.portalRole,
         label: payload.label,
         invite_email: payload.inviteEmail,
+        email_domain: payload.emailDomain,
+        require_mfa: Boolean(payload.requireMfa),
         client_id: payload.clientId,
         subcontractor_id: payload.subcontractorId,
         source_id: payload.sourceId,
@@ -3422,8 +3524,73 @@ export default function App() {
                   ? {
                       ...inv,
                       id: String(saved.id),
-                      rawToken: saved.raw_token ?? inv.rawToken,
+                      rawToken: saved.invite_token ?? saved.raw_token ?? inv.rawToken,
                       inviteUrl: saved.invite_url ?? inv.inviteUrl,
+                    }
+                  : inv,
+              ),
+            }));
+          }
+        })
+        .catch(() => {});
+    }
+    return { ok: true, invite: res.invite };
+  }
+
+  function handleResendInvite(
+    inviteId: string,
+    ttlHours?: number,
+  ): { ok: boolean; invite?: PortalInviteLink; error?: string } {
+    try {
+      setGateAlert(null);
+      enforceBillingGate();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Write blocked while suspended.';
+      setGateAlert(msg);
+      return { ok: false, error: msg };
+    }
+    const actorClientId = activeRole === 'client_portal' ? boundClientId : undefined;
+    const res = resendPortalInvite({
+      invites: activeTenant!.portalInvites ?? [],
+      inviteId,
+      tenantId: activeTenant!.info.tenantId ?? activeTenant!.info.slug ?? hostKey,
+      actorRole: activeRole!,
+      actorClientId,
+      ttlHours,
+    });
+    if (!res.ok || !('invite' in res)) {
+      updateActiveTenant((cur) => ({
+        ...cur,
+        accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+      }));
+      return { ok: false, error: 'error' in res ? res.error : 'Failed to resend portal invite.' };
+    }
+    updateActiveTenant((cur) => ({
+      ...cur,
+      portalInvites: res.invites,
+      accessAuditLogs: [res.audit, ...(cur.accessAuditLogs ?? [])],
+    }));
+    if (INITIAL_STRICT_AUTH && authSession) {
+      void persistTenantMutation<{
+        invite_token?: string;
+        invite_url?: string;
+        expires_at?: string;
+        resend_count?: number;
+      }>(`/api/invites/${encodeURIComponent(inviteId)}/resend`, 'POST', {
+        ttl_hours: ttlHours ?? 72,
+      })
+        .then((saved) => {
+          if (saved?.invite_token) {
+            updateActiveTenant((cur) => ({
+              ...cur,
+              portalInvites: (cur.portalInvites ?? []).map((inv) =>
+                inv.id === inviteId
+                  ? {
+                      ...inv,
+                      rawToken: saved.invite_token ?? inv.rawToken,
+                      inviteUrl: saved.invite_url ?? inv.inviteUrl,
+                      expiresAt: saved.expires_at ?? inv.expiresAt,
+                      resendCount: saved.resend_count ?? inv.resendCount,
                     }
                   : inv,
               ),
@@ -4030,6 +4197,7 @@ export default function App() {
               onSettleEntry={handleSettleEntry}
               onCreateInvite={handleCreateInvite}
               onRevokeInvite={handleRevokeInvite}
+              onResendInvite={handleResendInvite}
               onOpenPreviewInvite={handleOpenPreviewInvite}
               mediaAssets={activeVendorMedia}
               onChangeMediaAssets={(nextAssets) => {
@@ -4111,6 +4279,7 @@ export default function App() {
               onToggleGreenLight={handleToggleGreenLight}
               onCreateInvite={handleCreateInvite}
               onRevokeInvite={handleRevokeInvite}
+              onResendInvite={handleResendInvite}
               onOpenPreviewInvite={handleOpenPreviewInvite}
             />
           )}

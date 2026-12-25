@@ -2254,11 +2254,13 @@ def import_five_portal_dataset_workbook(
 ALLOWED_WORKBOOK_ADAPTERS: dict[str, set[str]] = {
     "vendor_admin": {
         "client_budget_v9_2",
+        "client_budget_v9_3",
         "subcontractor_template_v1_2",
+        "subcontractor_v1_2_exact",
         "beneficiary_portal",
     },
-    "client_portal": {"client_budget_v9_2"},
-    "subcontractor_portal": {"subcontractor_template_v1_2"},
+    "client_portal": {"client_budget_v9_2", "client_budget_v9_3"},
+    "subcontractor_portal": {"subcontractor_template_v1_2", "subcontractor_v1_2_exact"},
     "beneficiary_portal": {"beneficiary_portal"},
     "water_source_portal": set(),
 }
@@ -2368,6 +2370,24 @@ def export_adapter_workbook(
             reason=f"Role '{role}' cannot export adapter profile '{profile}'.",
         )
         raise ServiceError(403, f"Role '{role}' cannot export workbook profile '{profile}'.")
+
+    if profile == "client_budget_v9_3":
+        return export_who_v9_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            client_id=client_id,
+        )
+
+    if profile == "subcontractor_v1_2_exact":
+        return export_subcontractor_v1_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            subcontractor_id=subcontractor_id,
+        )
 
     sheets: list[_SheetSpec] = []
     if profile == "client_budget_v9_2":
@@ -3356,14 +3376,35 @@ def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[
         if not date_cols:
             date_cols = [(8 + i, d["iso_date"]) for i, d in enumerate(build_365_day_headers(wb_year))]
             start_row = min(len(mat_raw), 7)
-        for r_idx, row in enumerate(mat_raw[start_row:], start=start_row + 1):
+        for r_offset, row in enumerate(mat_raw[start_row:]):
+            r_idx = start_row + 1 + r_offset
             if not row or all(v is None or str(v).strip() == "" for v in row):
                 continue
             col0 = str(row[0] if len(row) > 0 and row[0] is not None else "").strip()
             col1 = str(row[1] if len(row) > 1 and row[1] is not None else "").strip()
+            # Formula-only v9/v1 workbooks saved without cached values have None in A8/B8
+            # because they link via ='Budget Breakdown'!B7 or ='Subcontractor Rate Card'!B7.
+            resolved_raw_id = row[0] if len(row) > 0 else None
+            resolved_raw_name = row[1] if len(row) > 1 else None
             if not col1 and not col0.isdigit():
-                continue
-            if col0.lower().startswith("total") or col1.lower().startswith("total"):
+                has_numeric_delivery = any(
+                    col_idx < len(row)
+                    and row[col_idx] is not None
+                    and isinstance(row[col_idx], (int, float))
+                    and not isinstance(row[col_idx], bool)
+                    and float(row[col_idx]) > 0
+                    for col_idx, _ in date_cols
+                )
+                if not has_numeric_delivery:
+                    continue
+                linked_source = budget_parsed if budget_parsed else sub_parsed
+                if r_offset < len(linked_source):
+                    resolved_raw_name = linked_source[r_offset].get("facility_name")
+                    resolved_raw_id = r_offset + 1
+                    col1 = str(resolved_raw_name or "").strip()
+                if not col1:
+                    continue
+            if col0.lower().startswith("total") or col1.lower().startswith("total") or col0.lower().startswith("daily total"):
                 continue
             for col_idx, iso_dt in date_cols:
                 if col_idx >= len(row) or row[col_idx] is None or str(row[col_idx]).strip() == "":
@@ -3379,8 +3420,8 @@ def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[
                 if qty > 0:
                     matrix_cells.append({
                         "row": r_idx,
-                        "raw_id": row[0] if len(row) > 0 else None,
-                        "raw_name": row[1] if len(row) > 1 else None,
+                        "raw_id": resolved_raw_id,
+                        "raw_name": resolved_raw_name,
                         "delivery_date": iso_dt,
                         "qty_liters": qty,
                     })
@@ -4047,5 +4088,689 @@ def import_multisheet_workbook(
         "lta_tamper_warnings": lta_warnings,
         "reconciliation_warnings": derived_warnings,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Formula-Exact .xlsx Exports (WHO v9/v9_3 & WAC Subcontractor v1/v1_2)
+# Preserves exact sheet hierarchy, color semantics, Yemen Fri-Sat shading,
+# protected UNICEF LTA Rates (Ref) sheet, and live Excel formulas.
+# ---------------------------------------------------------------------------
+
+def _apply_v9_banner(ws: Any, title: str, subtitle: str, end_col: int, brand_hex: str = "1B54B2") -> None:
+    ws.merge_cells(start_row=1, start_column=3, end_row=1, end_column=end_col)
+    ws.merge_cells(start_row=2, start_column=3, end_row=2, end_column=end_col)
+    c1 = ws.cell(1, 3, title)
+    c1.fill = PatternFill("solid", fgColor=brand_hex)
+    c1.font = Font(bold=True, color="FFFFFF", size=12)
+    c1.alignment = Alignment(horizontal="center", vertical="center")
+    c2 = ws.cell(2, 3, subtitle)
+    c2.fill = PatternFill("solid", fgColor="1E8FBC")
+    c2.font = Font(italic=True, color="FFFFFF", size=9)
+    c2.alignment = Alignment(horizontal="center", vertical="center")
+
+
+def _write_yemen_year_calendar_sheet(wb: openpyxl.Workbook, year: int, daily_log_year_ref: str) -> None:
+    ws = wb.create_sheet("Year Calendar")
+    _apply_v9_banner(
+        ws,
+        "INTERACTIVE YEAR DELIVERY CALENDAR",
+        "Days with Logged Deliveries in 'Daily Delivery Log' Highlight Automatically | Fri-Sat Shaded (Yemen Weekend)",
+        23,
+    )
+    ws["A4"] = "YEAR:"
+    ws["B4"] = f"={daily_log_year_ref}"
+    ws["D4"] = "Delivery Logged (Auto)"
+    ws["I4"] = "Weekend (Fri-Sat)"
+    ws["Q4"] = f'=COUNTIF(\'Daily Delivery Log\'!I27:NI27,">0")&" Trip(s) Logged in "&$B$4'
+
+    weekend_hdr_fill = PatternFill("solid", fgColor="B88B00")
+    weekday_hdr_fill = PatternFill("solid", fgColor="1E8FBC")
+    month_hdr_fill = PatternFill("solid", fgColor="1B54B2")
+    wknd_cell_fill = PatternFill("solid", fgColor="FFF7DB")
+
+    day_names = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    for m in range(1, 13):
+        block_row = 6 + ((m - 1) // 3) * 9
+        block_col = 1 + ((m - 1) % 3) * 8
+        ws.merge_cells(start_row=block_row, start_column=block_col, end_row=block_row, end_column=block_col + 6)
+        mh = ws.cell(block_row, block_col, f'=TEXT(DATE($B$4,{m},1),"mmmm yyyy")')
+        mh.fill = month_hdr_fill
+        mh.font = Font(bold=True, color="FFFFFF", size=10)
+        mh.alignment = Alignment(horizontal="center")
+
+        for di, dname in enumerate(day_names):
+            hc = ws.cell(block_row + 1, block_col + di, dname)
+            hc.fill = weekend_hdr_fill if di in (5, 6) else weekday_hdr_fill
+            hc.font = Font(bold=True, color="FFFFFF", size=9)
+            hc.alignment = Alignment(horizontal="center")
+
+        for week_idx in range(6):
+            for di in range(7):
+                slot = week_idx * 7 + di + 1
+                dc = ws.cell(
+                    block_row + 2 + week_idx,
+                    block_col + di,
+                    f'=IF(MONTH(DATE($B$4,{m},1)-WEEKDAY(DATE($B$4,{m},1),1)+{slot})={m},'
+                    f'DATE($B$4,{m},1)-WEEKDAY(DATE($B$4,{m},1),1)+{slot},"")',
+                )
+                dc.number_format = "d"
+                dc.alignment = Alignment(horizontal="center")
+                if di in (5, 6):
+                    dc.fill = wknd_cell_fill
+
+
+def export_who_v9_exact_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    year: int = 2026,
+    client_id: Optional[str] = None,
+) -> tuple[str, bytes]:
+    """
+    Exports an exact WHO v9/v9_3 6-sheet .xlsx workbook preserving exact sheet names,
+    formula chains, Yemen Fri-Sat shading, and locked UNICEF LTA Rates (Ref) protection.
+    """
+    from auth import normalize_role
+    import workbooks_service as wb_svc
+
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot export WHO v9 workbook.")
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    bound_cid = str(actor.get("client_id")) if role == "client_portal" else client_id
+    if bound_cid:
+        blines = tenant_db.fetch_all(
+            "SELECT * FROM budget_lines WHERE client_id = :cid AND deleted_at IS NULL ORDER BY id",
+            {"cid": bound_cid},
+        )
+        facs = tenant_db.fetch_all(
+            "SELECT * FROM health_facilities WHERE client_id = :cid AND deleted_at IS NULL ORDER BY id",
+            {"cid": bound_cid},
+        )
+    else:
+        blines = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE deleted_at IS NULL ORDER BY id")
+        facs = tenant_db.fetch_all("SELECT * FROM health_facilities WHERE deleted_at IS NULL ORDER BY id")
+
+    lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
+    if len(lta_rows) < 28:
+        lta_rows = [
+            {
+                "hub_fo": hub,
+                "destination": dest,
+                "water_cost_m3": w,
+                "asphalt_km_rate": a,
+                "non_asphalt_km_rate": na,
+                "pumpy_km_rate": p,
+                "lookup_key": lk,
+            }
+            for lk, (hub, dest, w, a, na, p) in wb_svc.V9_CANONICAL_LTA_LOOKUP.items()
+        ]
+    lta_by_id = {int(r["id"]): r for r in lta_rows if r.get("id") is not None}
+
+    # Build canonical row list (prefer budget_lines, fallback to health_facilities)
+    rows_src: list[dict[str, Any]] = []
+    if blines:
+        for b in blines:
+            rows_src.append({
+                "facility_id": b.get("facility_id"),
+                "name": b.get("facility_name") or "",
+                "hub_dest": b.get("hub_destination") or "",
+                "monthly_liters": int(b.get("monthly_liters") or 0),
+                "duration_months": int(b.get("duration_months") or 3),
+                "km_asphalt": float(b.get("km_asphalt") or 0),
+                "km_non_asphalt": float(b.get("km_non_asphalt") or 0),
+                "km_pumpy": float(b.get("km_pumpy") or 0),
+            })
+    else:
+        for f in facs:
+            lta = lta_by_id.get(int(f["lta_rate_id"])) if f.get("lta_rate_id") else None
+            hub_dest = (lta["lookup_key"] if lta else f"{f.get('hub_fo', '')} | {f.get('destination', '')}").strip()
+            rows_src.append({
+                "facility_id": f.get("id"),
+                "name": f.get("name") or "",
+                "hub_dest": hub_dest,
+                "monthly_liters": int(f.get("monthly_liters") or 0),
+                "duration_months": int(f.get("duration_months") or 3),
+                "km_asphalt": float(f.get("km_asphalt") or 0),
+                "km_non_asphalt": float(f.get("km_non_asphalt") or 0),
+                "km_pumpy": float(f.get("km_pumpy") or 0),
+            })
+
+    dels = tenant_db.fetch_all(
+        "SELECT facility_id, delivery_date, qty_liters FROM daily_deliveries WHERE deleted_at IS NULL"
+    )
+    del_by_fac_date: dict[tuple[int, str], int] = {}
+    for d in dels:
+        fid = int(d["facility_id"])
+        dt_str = str(d["delivery_date"])[:10]
+        del_by_fac_date[(fid, dt_str)] = del_by_fac_date.get((fid, dt_str), 0) + int(d["qty_liters"] or 0)
+
+    org_title = str(tenant.get("org_name") or tenant.get("slug") or "WTS").upper()
+    brand_hex = str(tenant.get("primary_color") or "1B54B2").lstrip("#")
+    wb = openpyxl.Workbook()
+
+    # 1. Executive Dashboard
+    ws_exec = wb.active
+    ws_exec.title = "Executive Dashboard"
+    _apply_v9_banner(
+        ws_exec,
+        f"{org_title} — WATER TRUCKING EXECUTIVE DASHBOARD",
+        "End-to-End Contract, Delivery & Billing Tracker | UNICEF LTA Piggybacking (LRPS-9176019, Valid until 20 June 2028)",
+        12,
+        brand_hex,
+    )
+    kpi_r4 = [
+        ("A4", "CONTRACTED BUDGET (3-MONTH)", "A5", "=SUM('Budget Breakdown'!V7:V25)", "A6", "Total approved value across active HFs", "1B54B2", "$#,##0.00"),
+        ("D4", "DELIVERED TO DATE (USD)", "D5", "=SUM('Daily Delivery Log'!G8:G26)", "D6", "Actual billable amount from Daily Log", "1E8FBC", "$#,##0.00"),
+        ("G4", "REMAINING BUDGET (USD)", "G5", "=A5-D5", "G6", "Contract balance remaining", "B88B00", "$#,##0.00"),
+        ("J4", "BUDGET UTILIZATION (%)", "J5", "=IF(A5=0,0,D5/A5)", "J6", "Delivered USD / Contracted USD", "17698F", "0.0%"),
+    ]
+    kpi_r8 = [
+        ("A8", "CONTRACTED VOLUME (LITERS)", "A9", "=SUM('Budget Breakdown'!G7:G25)", "A10", "Total contracted liters", "1E6C9E", "#,##0"),
+        ("D8", "DELIVERED VOLUME (LITERS)", "D9", "=SUM('Daily Delivery Log'!E8:E26)", "D10", "Actual delivered liters (Daily Log)", "1E8FBC", "#,##0"),
+        ("G8", "REMAINING VOLUME (LITERS)", "G9", "=A9-D9", "G10", "Liters pending delivery", "B88B00", "#,##0"),
+        ("J8", "VOLUME FULFILLMENT (%)", "J9", "=IF(A9=0,0,D9/A9)", "J10", "Delivered L / Contracted L", "1B54B2", "0.0%"),
+    ]
+    for hdr_ref, hdr_txt, val_ref, formula, sub_ref, sub_txt, color, num_fmt in kpi_r4 + kpi_r8:
+        hc = ws_exec[hdr_ref]
+        hc.value = hdr_txt
+        hc.fill = PatternFill("solid", fgColor=color)
+        hc.font = Font(bold=True, color="FFFFFF", size=9)
+        vc = ws_exec[val_ref]
+        vc.value = formula
+        vc.font = Font(bold=True, size=14)
+        vc.number_format = num_fmt
+        ws_exec[sub_ref] = sub_txt
+
+    ws_exec["A12"] = "HEALTH FACILITY PERFORMANCE & UTILIZATION SUMMARY (AUTO-LINKED)"
+    exec_headers = [
+        "#", "Health Facility", "Hub / Dest", "Contracted\nLiters", "Delivered\nLiters",
+        "Remaining\nLiters", "Delivery\n%", "Contracted\nUSD", "Delivered\nUSD",
+        "Remaining\nUSD", "Invoiced\nUSD", "Status",
+    ]
+    for ci, h in enumerate(exec_headers, start=1):
+        c = ws_exec.cell(13, ci, h)
+        c.fill = PatternFill("solid", fgColor="1E6C9E")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+
+    active_count = max(1, min(len(rows_src), 19))
+    for i in range(active_count):
+        er = 14 + i
+        br = 7 + i
+        dr = 8 + i
+        ws_exec.cell(er, 1, f"='Budget Breakdown'!A{br}")
+        ws_exec.cell(er, 2, f"='Budget Breakdown'!B{br}")
+        ws_exec.cell(er, 3, f"='Budget Breakdown'!C{br}")
+        ws_exec.cell(er, 4, f"='Budget Breakdown'!G{br}")
+        ws_exec.cell(er, 5, f"='Daily Delivery Log'!E{dr}")
+        ws_exec.cell(er, 6, f"=D{er}-E{er}")
+        ws_exec.cell(er, 7, f"=IF(D{er}=0,0,E{er}/D{er})")
+        ws_exec.cell(er, 8, f"='Budget Breakdown'!V{br}")
+        ws_exec.cell(er, 9, f"='Daily Delivery Log'!G{dr}")
+        ws_exec.cell(er, 10, f"=H{er}-I{er}")
+        ws_exec.cell(er, 11, f"='Daily Delivery Log'!G{dr}")
+        ws_exec.cell(er, 12, f'=IF(G{er}>=1,"Completed",IF(G{er}>0,"In Progress","Pending"))')
+
+    tot_r = 14 + active_count
+    ws_exec.cell(tot_r, 1, "TOTAL (Active Health Facilities)")
+    for ci, col_l in ((4, "D"), (5, "E"), (6, "F"), (8, "H"), (9, "I"), (10, "J"), (11, "K")):
+        ws_exec.cell(tot_r, ci, f"=SUM({col_l}14:{col_l}{tot_r - 1})")
+    ws_exec.cell(tot_r, 7, f"=IF(D{tot_r}=0,0,E{tot_r}/D{tot_r})")
+    ws_exec.cell(tot_r, 12, f'=IF(G{tot_r}>=1,"Completed",IF(G{tot_r}>0,"In Progress","Pending"))')
+
+    # 2. Budget Breakdown
+    ws_b = wb.create_sheet("Budget Breakdown")
+    _apply_v9_banner(
+        ws_b,
+        f"{org_title} — INTERACTIVE WATER TRUCKING BUDGET TEMPLATE",
+        "UNICEF LTA Piggybacking (LRPS-9176019, Valid until 20 June 2028) | Both Parties Editable — LTA Ref Sheet is Locked",
+        22,
+        brand_hex,
+    )
+    ws_b["C3"] = "WHO INPUT: Facility, Hub/Dest, Liters/Mo, Months"
+    ws_b["I3"] = "WAC INPUT: Road Distance in KM (Asphalt / Non Asphalt / Pumpy)"
+    ws_b["P3"] = "AUTO-CALCULATED: LTA Rates, Unit Costs & Totals"
+    b_r5 = {
+        1: "#", 2: "Items Description /\nHealth Facility (WHO)", 3: "Hub / Destination\nDropdown (WHO)",
+        4: "Monthly Quantity", 6: "Duration\n(Months) (WHO)", 7: "Total Period Volume (Auto)",
+        9: "Asphalt Road (per m3)", 12: "Non Asphalt Road (per m3)", 15: "Pumpy Road (per m3)",
+        18: "Total Unit Rate (Auto)", 21: "Monthly Cost\n(USD)", 22: "Total Period\nCost (USD)",
+    }
+    b_r6 = {
+        4: "Liter / Mo\n(WHO)", 5: "m3 / Mo\n(Auto)", 7: "Total Liter", 8: "Total m3",
+        9: "KM Asphalt\n(WAC)", 10: "LTA Rate\n(Ref)", 11: "Cost\n(USD/m3)",
+        12: "KM Non Asp.\n(WAC)", 13: "LTA Rate\n(Ref)", 14: "Cost\n(USD/m3)",
+        15: "KM Pumpy\n(WAC)", 16: "LTA Rate\n(Ref)", 17: "Cost\n(USD/m3)",
+        18: "Water LTA\n(USD/m3)", 19: "Total Rate\n(USD/m3)", 20: "Unit Rate\n(USD/Liter)",
+    }
+    for ci, txt in b_r5.items():
+        c = ws_b.cell(5, ci, txt)
+        c.fill = PatternFill("solid", fgColor="1E6C9E")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+    for ci, txt in b_r6.items():
+        c = ws_b.cell(6, ci, txt)
+        c.fill = PatternFill("solid", fgColor="B88B00" if ci in (9, 12, 15) else "1E8FBC")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+
+    who_fill = PatternFill("solid", fgColor="EBF5FB")
+    wac_fill = PatternFill("solid", fgColor="FFF9E6")
+    for idx in range(19):
+        r = 7 + idx
+        item = rows_src[idx] if idx < len(rows_src) else None
+        if item:
+            ws_b.cell(r, 1, idx + 1)
+            ws_b.cell(r, 2, item["name"]).fill = who_fill
+            ws_b.cell(r, 3, item["hub_dest"]).fill = who_fill
+            ws_b.cell(r, 4, item["monthly_liters"]).fill = who_fill
+            ws_b.cell(r, 6, item["duration_months"]).fill = who_fill
+            ws_b.cell(r, 9, item["km_asphalt"]).fill = wac_fill
+            ws_b.cell(r, 12, item["km_non_asphalt"]).fill = wac_fill
+            ws_b.cell(r, 15, item["km_pumpy"]).fill = wac_fill
+        else:
+            ws_b.cell(r, 9, 0).fill = wac_fill
+            ws_b.cell(r, 12, 0).fill = wac_fill
+            ws_b.cell(r, 15, 0).fill = wac_fill
+        ws_b.cell(r, 5, f'=IF(D{r}="","",D{r}/1000)')
+        ws_b.cell(r, 7, f'=IF(OR(D{r}="",F{r}=""),"",D{r}*F{r})')
+        ws_b.cell(r, 8, f'=IF(OR(E{r}="",F{r}=""),"",E{r}*F{r})')
+        ws_b.cell(r, 10, f'=IF(C{r}="","",IFERROR(INDEX(\'UNICEF LTA Rates (Ref)\'!$E$5:$E$32,MATCH(C{r},\'UNICEF LTA Rates (Ref)\'!$H$5:$H$32,0)),0))')
+        ws_b.cell(r, 11, f'=IF(C{r}="","",IF(I{r}="",0,I{r})*J{r})')
+        ws_b.cell(r, 13, f'=IF(C{r}="","",IFERROR(INDEX(\'UNICEF LTA Rates (Ref)\'!$F$5:$F$32,MATCH(C{r},\'UNICEF LTA Rates (Ref)\'!$H$5:$H$32,0)),0))')
+        ws_b.cell(r, 14, f'=IF(C{r}="","",IF(L{r}="",0,L{r})*M{r})')
+        ws_b.cell(r, 16, f'=IF(C{r}="","",IFERROR(INDEX(\'UNICEF LTA Rates (Ref)\'!$G$5:$G$32,MATCH(C{r},\'UNICEF LTA Rates (Ref)\'!$H$5:$H$32,0)),0))')
+        ws_b.cell(r, 17, f'=IF(C{r}="","",IF(O{r}="",0,O{r})*P{r})')
+        ws_b.cell(r, 18, f'=IF(C{r}="","",IFERROR(INDEX(\'UNICEF LTA Rates (Ref)\'!$D$5:$D$32,MATCH(C{r},\'UNICEF LTA Rates (Ref)\'!$H$5:$H$32,0)),0))')
+        ws_b.cell(r, 19, f'=IF(C{r}="","",R{r}+K{r}+N{r}+Q{r})')
+        ws_b.cell(r, 20, f'=IF(S{r}="","",S{r}/1000)')
+        ws_b.cell(r, 21, f'=IF(OR(E{r}="",S{r}=""),"",E{r}*S{r})')
+        ws_b.cell(r, 22, f'=IF(OR(U{r}="",F{r}=""),"",U{r}*F{r})')
+
+    ws_b.cell(26, 2, "TOTAL (All Active Health Facilities)")
+    for ci, col_l in ((4, "D"), (5, "E"), (7, "G"), (8, "H"), (9, "I"), (11, "K"), (12, "L"), (14, "N"), (15, "O"), (17, "Q"), (19, "S"), (20, "T"), (21, "U"), (22, "V")):
+        ws_b.cell(26, ci, f"=SUM({col_l}7:{col_l}25)")
+    ws_b.freeze_panes = "D7"
+
+    # 3. Daily Delivery Log (365-Day Matrix)
+    ws_d = wb.create_sheet("Daily Delivery Log")
+    _apply_v9_banner(
+        ws_d,
+        "DAILY WATER TRUCKING DELIVERY LOG — FULL 365-DAY MATRIX (QTY DELIVERED IN LITERS)",
+        "Enter daily Qty Delivered (Liters) under Day 1-365 | Fri-Sat shaded (Yemen Weekend)",
+        20,
+        brand_hex,
+    )
+    ws_d["A3"] = "YEAR:"
+    ws_d["B3"] = int(year)
+    d_headers = ["#", "Health Facility\n(from Budget)", "Hub / Dest\n(from Budget)", "Unit Rate\n(USD/m3)", "Total Qty\n(Liters)", "Total Qty\n(m3)", "Total Value\n(USD)", "Active\nDays"]
+    for ci, h in enumerate(d_headers, start=1):
+        c = ws_d.cell(5, ci, h)
+        c.fill = PatternFill("solid", fgColor="1B54B2")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+
+    day_headers = build_365_day_headers(year)
+    wknd_hdr_fill = PatternFill("solid", fgColor="B88B00")
+    wkdy_hdr_fill = PatternFill("solid", fgColor="1E8FBC")
+    wknd_col_fill = PatternFill("solid", fgColor="FFF9E6")
+    for di, dh in enumerate(day_headers):
+        col = 9 + di
+        col_l = get_column_letter(col)
+        ws_d.cell(5, col, f'="W"&WEEKNUM({col_l}6,21)')
+        dc = ws_d.cell(6, col, f"=DATE($B$3,1,1)+{di}" if di > 0 else "=DATE($B$3,1,1)")
+        dc.number_format = "d-mmm"
+        dc.fill = wknd_hdr_fill if dh["is_yemen_weekend"] else wkdy_hdr_fill
+        dc.font = Font(bold=True, color="FFFFFF", size=8)
+        ws_d.cell(7, col, f'=TEXT({col_l}6,"ddd")')
+
+    last_day_col = get_column_letter(9 + len(day_headers) - 1)
+    for idx in range(19):
+        r = 8 + idx
+        br = 7 + idx
+        ws_d.cell(r, 1, f"='Budget Breakdown'!A{br}")
+        ws_d.cell(r, 2, f'=IF(\'Budget Breakdown\'!B{br}="","",\'Budget Breakdown\'!B{br})')
+        ws_d.cell(r, 3, f'=IF(\'Budget Breakdown\'!C{br}="","",\'Budget Breakdown\'!C{br})')
+        ws_d.cell(r, 4, f'=IF(\'Budget Breakdown\'!S{br}="",0,\'Budget Breakdown\'!S{br})')
+        ws_d.cell(r, 5, f"=SUM(I{r}:{last_day_col}{r})")
+        ws_d.cell(r, 6, f"=E{r}/1000")
+        ws_d.cell(r, 7, f"=F{r}*D{r}")
+        ws_d.cell(r, 8, f'=COUNTIF(I{r}:{last_day_col}{r},">0")')
+        fac_id = rows_src[idx]["facility_id"] if idx < len(rows_src) else None
+        for di, dh in enumerate(day_headers):
+            col = 9 + di
+            cell = ws_d.cell(r, col)
+            if dh["is_yemen_weekend"]:
+                cell.fill = wknd_col_fill
+            if fac_id is not None:
+                qty = del_by_fac_date.get((int(fac_id), dh["iso_date"]), 0)
+                if qty > 0:
+                    cell.value = qty
+
+    ws_d.cell(27, 1, "DAILY TOTAL (All Active Health Facilities — Liters)")
+    for ci, col_l in ((5, "E"), (6, "F"), (7, "G"), (8, "H")):
+        ws_d.cell(27, ci, f"=SUM({col_l}8:{col_l}26)")
+    for di in range(len(day_headers)):
+        col = 9 + di
+        col_l = get_column_letter(col)
+        ws_d.cell(27, col, f"=SUM({col_l}8:{col_l}26)")
+    ws_d.freeze_panes = "I8"
+
+    # 4. Year Calendar
+    _write_yemen_year_calendar_sheet(wb, year, "'Daily Delivery Log'!$B$3")
+
+    # 5. Periodic Reports
+    ws_pr = wb.create_sheet("Periodic Reports")
+    _apply_v9_banner(
+        ws_pr,
+        "PERIODIC DELIVERY REPORTS — MONTHLY, QUARTERLY & ANNUAL (AUTO-LINKED)",
+        "Automated Rollup from 365-Day 'Daily Delivery Log' Matrix | Year follows cell B3 in Daily Delivery Log",
+        7,
+        brand_hex,
+    )
+    ws_pr["A4"] = "1. MONTHLY DELIVERY SUMMARY (ALL 12 MONTHS)"
+    pr_headers = ["Month", "Active\nDays", "Delivered\nLiters", "Delivered\nm3", "Est. Value\n(USD)*", "Share of\nAnnual %", "Target\nLiters/Mo"]
+    for ci, h in enumerate(pr_headers, start=1):
+        c = ws_pr.cell(5, ci, h)
+        c.fill = PatternFill("solid", fgColor="1E8FBC")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+    for m in range(1, 13):
+        r = 5 + m
+        ws_pr.cell(r, 1, f'=TEXT(DATE(\'Daily Delivery Log\'!$B$3,{m},1),"mmmm yyyy")')
+        ws_pr.cell(r, 2, f'=COUNTIFS(\'Daily Delivery Log\'!$I$6:${last_day_col}$6,">="&DATE(\'Daily Delivery Log\'!$B$3,{m},1),\'Daily Delivery Log\'!$I$6:${last_day_col}$6,"<="&EOMONTH(DATE(\'Daily Delivery Log\'!$B$3,{m},1),0),\'Daily Delivery Log\'!$I$27:${last_day_col}$27,">0")')
+        ws_pr.cell(r, 3, f'=SUMIFS(\'Daily Delivery Log\'!$I$27:${last_day_col}$27,\'Daily Delivery Log\'!$I$6:${last_day_col}$6,">="&DATE(\'Daily Delivery Log\'!$B$3,{m},1),\'Daily Delivery Log\'!$I$6:${last_day_col}$6,"<="&EOMONTH(DATE(\'Daily Delivery Log\'!$B$3,{m},1),0))')
+        ws_pr.cell(r, 4, f"=C{r}/1000")
+        ws_pr.cell(r, 5, f"=IF('Daily Delivery Log'!$F$27=0,0,D{r}*('Daily Delivery Log'!$G$27/'Daily Delivery Log'!$F$27))")
+        ws_pr.cell(r, 6, f"=IF($C$18=0,0,C{r}/$C$18)")
+        ws_pr.cell(r, 7, "=SUM('Budget Breakdown'!$D$7:$D$25)")
+    ws_pr.cell(18, 1, "ANNUAL TOTAL")
+    for ci, col_l in ((2, "B"), (3, "C"), (4, "D"), (5, "E"), (6, "F"), (7, "G")):
+        ws_pr.cell(18, ci, f"=SUM({col_l}6:{col_l}17)")
+
+    # 6. UNICEF LTA Rates (Ref) — Protected / Read-Only
+    ws_lta = wb.create_sheet("UNICEF LTA Rates (Ref)")
+    _apply_v9_banner(
+        ws_lta,
+        f"{org_title} — LOCKED UNICEF LTA RATE TABLE (LRPS-9176019)",
+        "Source: Annex D - BAFO WAC (Pages 1 & 2) | PROTECTED / READ-ONLY — All 6 Hubs / Field Offices (28 Destinations)",
+        8,
+        brand_hex,
+    )
+    lta_headers = ["Hub / FO", "#", "Destination", "Cost of water\n(USD / m3)", "1 KM Asphalt\n(USD)", "1 KM Non Asphalt\n(USD)", "1 KM Pumpy\n(USD)", "Lookup Key\n(Dropdown Label)"]
+    for ci, h in enumerate(lta_headers, start=1):
+        c = ws_lta.cell(4, ci, h)
+        c.fill = PatternFill("solid", fgColor="B88B00" if ci == 8 else "1B54B2")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+    hub_counter: dict[str, int] = {}
+    for idx, lr in enumerate(lta_rows[:28]):
+        r = 5 + idx
+        hub = str(lr["hub_fo"])
+        hub_counter[hub] = hub_counter.get(hub, 0) + 1
+        ws_lta.cell(r, 1, hub)
+        ws_lta.cell(r, 2, hub_counter[hub])
+        ws_lta.cell(r, 3, str(lr["destination"]))
+        ws_lta.cell(r, 4, float(lr["water_cost_m3"]))
+        ws_lta.cell(r, 5, float(lr["asphalt_km_rate"]))
+        ws_lta.cell(r, 6, float(lr["non_asphalt_km_rate"]))
+        ws_lta.cell(r, 7, float(lr["pumpy_km_rate"]))
+        ws_lta.cell(r, 8, f'=A{r}&" | "&C{r}')
+    ws_lta.protection.sheet = True
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    return f"{slug}_WHO_Water_Trucking_Budget_Breakdown_v9_3_{year}.xlsx", buf.getvalue()
+
+
+def export_subcontractor_v1_exact_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    year: int = 2026,
+    subcontractor_id: Optional[str] = None,
+) -> tuple[str, bytes]:
+    """
+    Exports an exact WAC Subcontractor v1/v1_2 6-sheet .xlsx workbook preserving exact
+    sheet hierarchy and live Excel formulas with ZERO client LTA rates or gross margins.
+    """
+    from auth import normalize_role
+    import workbooks_service as wb_svc
+
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role not in ("vendor_admin", "subcontractor_portal"):
+        raise ServiceError(403, f"Role '{role}' cannot export Subcontractor v1 workbook.")
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    bound_sid = str(actor.get("subcontractor_id")) if role == "subcontractor_portal" else subcontractor_id
+    if bound_sid:
+        rate_lines = tenant_db.fetch_all(
+            "SELECT * FROM subcontractor_rate_lines WHERE subcontractor_id = :sid AND deleted_at IS NULL ORDER BY id",
+            {"sid": bound_sid},
+        )
+        waybills = tenant_db.fetch_all(
+            "SELECT * FROM waybill_trip_logs WHERE subcontractor_id = :sid AND deleted_at IS NULL ORDER BY delivery_date DESC",
+            {"sid": bound_sid},
+        )
+    else:
+        rate_lines = tenant_db.fetch_all("SELECT * FROM subcontractor_rate_lines WHERE deleted_at IS NULL ORDER BY id")
+        waybills = tenant_db.fetch_all("SELECT * FROM waybill_trip_logs WHERE deleted_at IS NULL ORDER BY delivery_date DESC")
+
+    dels = tenant_db.fetch_all(
+        "SELECT facility_id, delivery_date, qty_liters, subcontractor_id FROM daily_deliveries WHERE deleted_at IS NULL"
+    )
+    del_by_fac_date: dict[tuple[int, str], int] = {}
+    for d in dels:
+        if bound_sid and str(d.get("subcontractor_id") or "") != bound_sid:
+            continue
+        fid = int(d["facility_id"])
+        dt_str = str(d["delivery_date"])[:10]
+        del_by_fac_date[(fid, dt_str)] = del_by_fac_date.get((fid, dt_str), 0) + int(d["qty_liters"] or 0)
+
+    org_title = str(tenant.get("org_name") or tenant.get("slug") or "WTS").upper()
+    brand_hex = str(tenant.get("primary_color") or "1B54B2").lstrip("#")
+    wb = openpyxl.Workbook()
+
+    # 1. Executive Dashboard (External Subcontractor Copy — Client Rates Excluded)
+    ws_exec = wb.active
+    ws_exec.title = "Executive Dashboard"
+    _apply_v9_banner(
+        ws_exec,
+        f"{org_title} × SUBCONTRACTOR — WATER TRUCKING OPERATIONS DASHBOARD",
+        "Subcontractor Execution & Payable Tracker | External Subcontractor Copy — Client Rates Excluded",
+        12,
+        brand_hex,
+    )
+    sub_kpis = [
+        ("A4", "CONTRACTED PAYABLE (USD)", "A5", "=SUM('Subcontractor Rate Card'!Q7:Q25)", "A6", "Total approved subcontractor budget"),
+        ("D4", "EARNED TO DATE (USD)", "D5", "=SUM('Daily Delivery Log'!G8:G26)", "D6", "Based on logged deliveries × agreed rate"),
+        ("G4", "REMAINING BALANCE (USD)", "G5", "=A5-D5", "G6", "Unfulfilled contract value"),
+        ("J4", "BUDGET UTILIZATION (%)", "J5", "=IF(A5=0,0,D5/A5)", "J6", "Earned USD / Contracted Payable"),
+        ("A8", "ASSIGNED VOLUME (LITERS)", "A9", "=SUM('Subcontractor Rate Card'!F7:F25)", "A10", "Total contracted liters (all HFs)"),
+        ("D8", "DELIVERED VOLUME (LITERS)", "D9", "=SUM('Daily Delivery Log'!E8:E26)", "D10", "Total delivered from 365-day log"),
+        ("G8", "REMAINING VOLUME (LITERS)", "G9", "=A9-D9", "G10", "Liters pending delivery"),
+        ("J8", "DELIVERY COMPLETION (%)", "J9", "=IF(A9=0,0,D9/A9)", "J10", "Delivered L / Assigned L"),
+    ]
+    for h_ref, h_txt, v_ref, formula, s_ref, s_txt in sub_kpis:
+        ws_exec[h_ref] = h_txt
+        ws_exec[v_ref] = formula
+        ws_exec[s_ref] = s_txt
+
+    ws_exec["A12"] = "SUBCONTRACTOR DELIVERY & PAYABLE SUMMARY BY HEALTH FACILITY"
+    for ci, h in enumerate(["#", "Health Facility", "Governorate / Area", "Assigned\nLiters", "Delivered\nLiters", "Remaining\nLiters", "Delivery\n%", "Agreed Rate\n(USD/m3)", "Contracted\nUSD", "Earned\nUSD", "Balance\nUSD", "Status"], start=1):
+        ws_exec.cell(13, ci, h)
+    active_count = max(1, min(len(rate_lines), 19))
+    for i in range(active_count):
+        er = 14 + i
+        sr = 7 + i
+        dr = 8 + i
+        ws_exec.cell(er, 1, f"='Subcontractor Rate Card'!A{sr}")
+        ws_exec.cell(er, 2, f"='Subcontractor Rate Card'!B{sr}")
+        ws_exec.cell(er, 3, f"='Subcontractor Rate Card'!C{sr}")
+        ws_exec.cell(er, 4, f"='Subcontractor Rate Card'!F{sr}")
+        ws_exec.cell(er, 5, f"='Daily Delivery Log'!E{dr}")
+        ws_exec.cell(er, 6, f"=D{er}-E{er}")
+        ws_exec.cell(er, 7, f"=IF(D{er}=0,0,E{er}/D{er})")
+        ws_exec.cell(er, 8, f"='Subcontractor Rate Card'!N{sr}")
+        ws_exec.cell(er, 9, f"='Subcontractor Rate Card'!Q{sr}")
+        ws_exec.cell(er, 10, f"='Daily Delivery Log'!G{dr}")
+        ws_exec.cell(er, 11, f"=I{er}-J{er}")
+        ws_exec.cell(er, 12, f'=IF(G{er}>=1,"Completed",IF(G{er}>0,"In Progress","Pending"))')
+
+    # 2. Subcontractor Rate Card
+    ws_rc = wb.create_sheet("Subcontractor Rate Card")
+    _apply_v9_banner(
+        ws_rc,
+        "SUBCONTRACTOR RATE CARD & CONTRACTED ASSIGNMENT SCHEDULE",
+        "Subcontracting Agreement | Enter Agreed Subcontractor Rates in Gold Cells (Client LTA Rates Not Included)",
+        17,
+        brand_hex,
+    )
+    ws_rc["A3"] = "SUB:"
+    ws_rc["B3"] = "Subcontractor Name:"
+    ws_rc["G3"] = "WAC INPUT (Sky Blue): Locations, Liters, Months, Water & Road Rates"
+    ws_rc["M3"] = "AUTO-CALCULATED: Total Rate (USD/m3), USD/Liter & Payable Totals"
+    rc_headers = [
+        "#", "Health Facility /\nDelivery Location (WAC Input)", "Governorate /\nArea (WAC Input)",
+        "Liters / Mo", "m3 / Mo", "Total Liters", "Duration\n(Months)",
+        "Water Cost\n(USD/m3)", "Asphalt\n(USD/KM)", "Non Asp.\n(USD/KM)", "Pumpy\n(USD/KM)",
+        "KM\nAsphalt", "KM Non /\nPumpy", "Total Rate\n(USD/m3)", "Unit Rate\n(USD/Liter)",
+        "Monthly\nPayable (USD)", "Total Contract\nPayable (USD)",
+    ]
+    for ci, h in enumerate(rc_headers, start=1):
+        c = ws_rc.cell(6, ci, h)
+        c.fill = PatternFill("solid", fgColor="B88B00" if 8 <= ci <= 13 else "1E6C9E")
+        c.font = Font(bold=True, color="FFFFFF", size=9)
+
+    for idx in range(19):
+        r = 7 + idx
+        rl = rate_lines[idx] if idx < len(rate_lines) else None
+        if rl:
+            ws_rc.cell(r, 1, idx + 1)
+            ws_rc.cell(r, 2, rl.get("facility_name") or "")
+            ws_rc.cell(r, 3, rl.get("governorate_area") or "")
+            ws_rc.cell(r, 4, int(rl.get("assigned_monthly_liters") or 0))
+            ws_rc.cell(r, 7, int(rl.get("duration_months") or 3))
+            ws_rc.cell(r, 8, float(rl.get("water_rate_usd_m3") or 0))
+            ws_rc.cell(r, 9, float(rl.get("asphalt_rate_usd_km") or 0))
+            ws_rc.cell(r, 10, float(rl.get("non_asphalt_rate_usd_km") or 0))
+            ws_rc.cell(r, 11, float(rl.get("pumpy_rate_usd_km") or 0))
+            ws_rc.cell(r, 12, float(rl.get("km_asphalt") or 0))
+            ws_rc.cell(r, 13, float(rl.get("km_non_asphalt") or 0) + float(rl.get("km_pumpy") or 0))
+        else:
+            ws_rc.cell(r, 12, 0)
+            ws_rc.cell(r, 13, 0)
+        ws_rc.cell(r, 5, f'=IF(D{r}="","",D{r}/1000)')
+        ws_rc.cell(r, 6, f'=IF(OR(D{r}="",G{r}=""),"",D{r}*G{r})')
+        ws_rc.cell(r, 14, f'=IF(B{r}="","",H{r}+(L{r}*I{r})+(M{r}*J{r}))')
+        ws_rc.cell(r, 15, f'=IF(N{r}="","",N{r}/1000)')
+        ws_rc.cell(r, 16, f'=IF(OR(E{r}="",N{r}=""),"",E{r}*N{r})')
+        ws_rc.cell(r, 17, f'=IF(OR(P{r}="",G{r}=""),"",P{r}*G{r})')
+    ws_rc.cell(26, 2, "TOTAL (All Assigned Health Facilities)")
+    for ci, col_l in ((4, "D"), (5, "E"), (6, "F"), (16, "P"), (17, "Q")):
+        ws_rc.cell(26, ci, f"=SUM({col_l}7:{col_l}25)")
+    ws_rc.freeze_panes = "D7"
+
+    # 3. Daily Delivery Log (365-Day Matrix linked to Subcontractor Rate Card)
+    ws_d = wb.create_sheet("Daily Delivery Log")
+    _apply_v9_banner(
+        ws_d,
+        "SUBCONTRACTOR DAILY DELIVERY LOG — FULL 365-DAY MATRIX (QTY DELIVERED IN LITERS)",
+        "Enter daily Qty Delivered (Liters) under Day 1-365 | Feeds Dashboard & Periodic Reports",
+        20,
+        brand_hex,
+    )
+    ws_d["A3"] = "YEAR:"
+    ws_d["B3"] = int(year)
+    day_headers = build_365_day_headers(year)
+    for di, dh in enumerate(day_headers):
+        col = 9 + di
+        col_l = get_column_letter(col)
+        ws_d.cell(5, col, f'="W"&WEEKNUM({col_l}6,21)')
+        dc = ws_d.cell(6, col, f"=DATE($B$3,1,1)+{di}" if di > 0 else "=DATE($B$3,1,1)")
+        dc.number_format = "d-mmm"
+        ws_d.cell(7, col, f'=TEXT({col_l}6,"ddd")')
+    last_day_col = get_column_letter(9 + len(day_headers) - 1)
+    for idx in range(19):
+        r = 8 + idx
+        sr = 7 + idx
+        ws_d.cell(r, 1, f"='Subcontractor Rate Card'!A{sr}")
+        ws_d.cell(r, 2, f'=IF(\'Subcontractor Rate Card\'!B{sr}="","",\'Subcontractor Rate Card\'!B{sr})')
+        ws_d.cell(r, 3, f'=IF(\'Subcontractor Rate Card\'!C{sr}="","",\'Subcontractor Rate Card\'!C{sr})')
+        ws_d.cell(r, 4, f'=IF(\'Subcontractor Rate Card\'!N{sr}="",0,\'Subcontractor Rate Card\'!N{sr})')
+        ws_d.cell(r, 5, f"=SUM(I{r}:{last_day_col}{r})")
+        ws_d.cell(r, 6, f"=E{r}/1000")
+        ws_d.cell(r, 7, f"=F{r}*D{r}")
+        ws_d.cell(r, 8, f'=COUNTIF(I{r}:{last_day_col}{r},">0")')
+        fac_id = rate_lines[idx].get("facility_id") if idx < len(rate_lines) else None
+        if fac_id is not None:
+            for di, dh in enumerate(day_headers):
+                qty = del_by_fac_date.get((int(fac_id), dh["iso_date"]), 0)
+                if qty > 0:
+                    ws_d.cell(r, 9 + di, qty)
+    ws_d.cell(27, 1, "DAILY TOTAL (All Active Health Facilities — Liters)")
+    for ci, col_l in ((5, "E"), (6, "F"), (7, "G"), (8, "H")):
+        ws_d.cell(27, ci, f"=SUM({col_l}8:{col_l}26)")
+    for di in range(len(day_headers)):
+        col = 9 + di
+        col_l = get_column_letter(col)
+        ws_d.cell(27, col, f"=SUM({col_l}8:{col_l}26)")
+    ws_d.freeze_panes = "I8"
+
+    # 4. Periodic Reports
+    ws_pr = wb.create_sheet("Periodic Reports")
+    _apply_v9_banner(
+        ws_pr,
+        "SUBCONTRACTOR MONTHLY DELIVERY & PAYABLE REPORT",
+        "Automated Rollup from 365-Day 'Daily Delivery Log' | Use for Monthly Subcontractor Payment Certificates",
+        7,
+        brand_hex,
+    )
+    ws_pr["A4"] = "1. MONTHLY DELIVERY & PAYABLE SUMMARY (ALL 12 MONTHS)"
+    for ci, h in enumerate(["Month", "Active\nDays", "Delivered\nLiters", "Delivered\nm3", "Est. Payable\n(USD)", "Share of\nAnnual %", "Target\nLiters/Mo"], start=1):
+        ws_pr.cell(5, ci, h)
+    for m in range(1, 13):
+        r = 5 + m
+        ws_pr.cell(r, 1, f'=TEXT(DATE(\'Daily Delivery Log\'!$B$3,{m},1),"mmmm yyyy")')
+        ws_pr.cell(r, 2, f'=COUNTIFS(\'Daily Delivery Log\'!$I$6:${last_day_col}$6,">="&DATE(\'Daily Delivery Log\'!$B$3,{m},1),\'Daily Delivery Log\'!$I$6:${last_day_col}$6,"<="&EOMONTH(DATE(\'Daily Delivery Log\'!$B$3,{m},1),0),\'Daily Delivery Log\'!$I$27:${last_day_col}$27,">0")')
+        ws_pr.cell(r, 3, f'=SUMIFS(\'Daily Delivery Log\'!$I$27:${last_day_col}$27,\'Daily Delivery Log\'!$I$6:${last_day_col}$6,">="&DATE(\'Daily Delivery Log\'!$B$3,{m},1),\'Daily Delivery Log\'!$I$6:${last_day_col}$6,"<="&EOMONTH(DATE(\'Daily Delivery Log\'!$B$3,{m},1),0))')
+        ws_pr.cell(r, 4, f"=C{r}/1000")
+        ws_pr.cell(r, 5, f"=IF('Daily Delivery Log'!$F$27=0,0,D{r}*('Daily Delivery Log'!$G$27/'Daily Delivery Log'!$F$27))")
+        ws_pr.cell(r, 6, f"=IF($C$18=0,0,C{r}/$C$18)")
+        ws_pr.cell(r, 7, "=SUM('Subcontractor Rate Card'!$D$7:$D$25)")
+    ws_pr.cell(18, 1, "ANNUAL TOTAL")
+    for ci, col_l in ((2, "B"), (3, "C"), (4, "D"), (5, "E"), (6, "F"), (7, "G")):
+        ws_pr.cell(18, ci, f"=SUM({col_l}6:{col_l}17)")
+
+    # 5. Waybill & Trip Log
+    ws_wb = wb.create_sheet("Waybill & Trip Log")
+    _apply_v9_banner(
+        ws_wb,
+        "SUBCONTRACTOR WAYBILL & TRIP COMPLIANCE LOG",
+        "Delivery Note, Tanker Plate, Chlorine FRC (0.2-0.5 mg/L), Cleanliness & Receiver Sign-Off",
+        10,
+        brand_hex,
+    )
+    for ci, h in enumerate(["Delivery Date", "Waybill / DN No", "Health Facility", "Truck Plate", "Driver", "Qty (Liters)", "FRC (mg/L)", "Tanker Clean", "Receiver Sign", "Remarks"], start=1):
+        ws_wb.cell(4, ci, h)
+    for idx, w in enumerate(waybills, start=5):
+        ws_wb.cell(idx, 1, str(w.get("delivery_date") or ""))
+        ws_wb.cell(idx, 2, str(w.get("waybill_dn_no") or ""))
+        ws_wb.cell(idx, 3, str(w.get("facility_name") or ""))
+        ws_wb.cell(idx, 4, str(w.get("truck_plate") or ""))
+        ws_wb.cell(idx, 5, str(w.get("driver_name_phone") or ""))
+        ws_wb.cell(idx, 6, int(w.get("qty_delivered_liters") or 0))
+        ws_wb.cell(idx, 7, w.get("frc_chlorine_mg_l"))
+        ws_wb.cell(idx, 8, "Yes" if w.get("tanker_clean") else "No")
+        ws_wb.cell(idx, 9, str(w.get("receiver_sign_status") or "Pending"))
+        ws_wb.cell(idx, 10, str(w.get("remarks") or ""))
+
+    # 6. Year Calendar
+    _write_yemen_year_calendar_sheet(wb, year, "'Daily Delivery Log'!$B$3")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    return f"{slug}_Subcontractor_Water_Trucking_Template_v1_2_{year}.xlsx", buf.getvalue()
+
 
 

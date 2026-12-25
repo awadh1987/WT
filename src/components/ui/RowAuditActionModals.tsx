@@ -18,7 +18,8 @@ export type WorkbookEntityType =
   | 'subcontractor_rate_line'
   | 'lta_rate'
   | 'waybill'
-  | 'daily_delivery';
+  | 'daily_delivery'
+  | 'document';
 
 export interface AmendFieldSpec {
   key: string;
@@ -55,6 +56,7 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
   const { runWithFeedback } = useProcessingFeedback();
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [reason, setReason] = useState('');
+  const [authorizedPeriodOverride, setAuthorizedPeriodOverride] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -66,6 +68,7 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
     }
     setDraft(init);
     setReason('');
+    setAuthorizedPeriodOverride(false);
     setError(null);
   }, [open, fields]);
 
@@ -75,6 +78,12 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
       if (e.key === 'Escape' && !submitting) {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !submitting) {
+        e.preventDefault();
+        const form = document.querySelector<HTMLFormElement>('form[data-row-amend-form="true"]');
+        form?.requestSubmit();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -120,6 +129,7 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
             body: JSON.stringify({
               reason: reason.trim(),
               expected_version: version,
+              authorized_period_override: authorizedPeriodOverride,
               patch,
             }),
           });
@@ -157,6 +167,7 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
       className="fixed inset-0 z-[75] bg-black/75 flex items-center justify-center p-4"
     >
       <form
+        data-row-amend-form="true"
         onSubmit={handleSubmit}
         className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
       >
@@ -234,6 +245,19 @@ export const RowAmendModal: React.FC<RowAmendModalProps> = ({
           />
         </label>
 
+        {(entityType === 'daily_delivery' || entityType === 'waybill') && (
+          <label className="flex items-center gap-2 text-xs text-amber-200 rounded border border-amber-800/50 bg-amber-950/25 px-3 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={submitting}
+              checked={authorizedPeriodOverride}
+              onChange={(e) => setAuthorizedPeriodOverride(e.target.checked)}
+              className="rounded border-amber-700 bg-[#0B1120]"
+            />
+            <span>{t('ops.periodLocks.overrideLabel')}</span>
+          </label>
+        )}
+
         {error && (
           <div role="alert" className="rounded border border-red-800/70 bg-red-950/40 px-3 py-2 text-xs text-red-200">
             {error}
@@ -298,6 +322,12 @@ export const RowSoftDeleteModal: React.FC<RowSoftDeleteModalProps> = ({
       if (e.key === 'Escape' && !submitting) {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !submitting) {
+        e.preventDefault();
+        const form = document.querySelector<HTMLFormElement>('form[data-row-amend-form="true"]');
+        form?.requestSubmit();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -434,11 +464,15 @@ interface HistoryRecord {
 export interface RowHistoryModalProps {
   open: boolean;
   entityType: WorkbookEntityType;
-  entityId: number;
+  entityId: number | string;
   entityTitle: string;
   onClose: () => void;
 }
 
+/**
+ * Slide-over Immutable Before/After Audit Diff Drawer covering amended rows,
+ * chart points/matrix cells, and Evidence Vault documents.
+ */
 export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
   open,
   entityType,
@@ -458,7 +492,11 @@ export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
     let active = true;
     setLoading(true);
     setError(null);
-    fetch(`/api/workbooks/entities/${entityType}/${entityId}/history`, {
+    const endpoint =
+      entityType === 'document'
+        ? `/api/documents/${encodeURIComponent(String(entityId))}/history`
+        : `/api/workbooks/entities/${entityType}/${entityId}/history`;
+    fetch(endpoint, {
       credentials: 'include',
       headers: { Accept: 'application/json' },
     })
@@ -506,18 +544,23 @@ export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="row-history-title"
-      className="fixed inset-0 z-[75] bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[75] bg-black/70 flex justify-end"
     >
-      <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0F172A] p-5 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto">
+      <div className="w-full max-w-xl h-full border-s border-slate-700 bg-[#0F172A] p-5 flex flex-col gap-4 shadow-2xl overflow-y-auto">
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
-          <div className="flex items-center gap-2">
-            <History className="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
-            <div>
-              <h3 id="row-history-title" className="text-sm font-semibold text-slate-100">
-                {t('rowActions.history')} — {entityTitle}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-md bg-sky-950/80 border border-sky-800/70 flex items-center justify-center text-sky-300 shrink-0">
+              <History className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 text-start">
+              <div className="text-[10px] uppercase tracking-wider text-sky-400 font-semibold">
+                {t('ops.auditDrawer.title')}
+              </div>
+              <h3 id="row-history-title" className="text-sm font-semibold text-slate-100 truncate">
+                {entityTitle}
               </h3>
-              <p className="text-[11px] text-slate-400">
-                {entityType} #{entityId} {contractRef ? `· ${contractRef}` : ''}
+              <p className="text-[11px] text-slate-400 font-mono dir-ltr text-start truncate">
+                {entityType} #{String(entityId)} {contractRef ? `· ${contractRef}` : ''}
               </p>
             </div>
           </div>
@@ -531,6 +574,10 @@ export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
           </button>
         </div>
 
+        <p className="text-[11px] text-slate-400 text-start">
+          {t('ops.auditDrawer.subtitle')}
+        </p>
+
         {locked && (
           <div className="rounded border border-amber-700/60 bg-amber-950/35 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 shrink-0" />
@@ -538,47 +585,57 @@ export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
           </div>
         )}
 
-        {loading ? (
-          <div className="py-8 text-center text-xs text-slate-400">Loading audit history...</div>
-        ) : error ? (
-          <div role="alert" className="rounded border border-red-800/70 bg-red-950/40 px-3 py-2 text-xs text-red-200">
-            {error}
-          </div>
-        ) : history.length === 0 ? (
-          <div className="py-6 text-center text-xs text-slate-400">{t('rowActions.noHistory')}</div>
-        ) : (
-          <div className="space-y-2.5">
-            {history.map((h) => (
-              <div key={h.id} className="rounded-lg border border-slate-800 bg-[#0B1120] p-3 space-y-1.5 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span dir="ltr" className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-sky-950/70 text-sky-300">
-                    v{h.version_before} → v{h.version_after}
-                  </span>
-                  <span dir="ltr" className="text-[10px] font-mono text-slate-400">
-                    {h.actor_email} ({h.actor_role}) · {h.created_at.slice(0, 19).replace('T', ' ')}
-                  </span>
-                </div>
-                <div className="text-slate-200">{h.reason}</div>
-                {Object.keys(h.diff).length > 0 && (
-                  <div className="pt-1 border-t border-slate-800/70 space-y-0.5 font-mono text-[10px]">
-                    {Object.entries(h.diff).map(([k, v]) => (
-                      <div key={k} dir="ltr" className="flex justify-between gap-2">
-                        <span className="text-slate-400">{k}</span>
-                        <span>
-                          <span className="text-red-300">{String(v.before)}</span>
-                          <span className="text-slate-500 mx-1">→</span>
-                          <span className="text-emerald-300">{String(v.after)}</span>
+        <div className="flex-1 space-y-3 overflow-y-auto">
+          {loading ? (
+            <div className="py-10 text-center text-xs text-slate-400">Loading immutable audit trail...</div>
+          ) : error ? (
+            <div role="alert" className="rounded border border-red-800/70 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+              {error}
+            </div>
+          ) : history.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400">{t('rowActions.noHistory')}</div>
+          ) : (
+            history.map((h) => {
+              const isClosedPeriodOverride = h.reason.includes('[CLOSED-PERIOD AMENDMENT]');
+              return (
+                <div key={h.id} className="rounded-lg border border-slate-800 bg-[#0B1120] p-3.5 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span dir="ltr" className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-sky-950/70 border border-sky-800/60 text-sky-300">
+                        v{h.version_before} → v{h.version_after}
+                      </span>
+                      {isClosedPeriodOverride && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/70 text-[10px] font-medium text-amber-300">
+                          {t('ops.auditDrawer.closedPeriodTag')}
                         </span>
-                      </div>
-                    ))}
+                      )}
+                    </div>
+                    <span dir="ltr" className="text-[10px] font-mono text-slate-400">
+                      {h.actor_email} ({h.actor_role}) · {h.created_at.slice(0, 19).replace('T', ' ')}
+                    </span>
                   </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+                  <div className="text-slate-200 text-start">{h.reason}</div>
+                  {Object.keys(h.diff).length > 0 && (
+                    <div className="pt-2 border-t border-slate-800/70 space-y-1 font-mono text-[11px]">
+                      {Object.entries(h.diff).map(([k, v]) => (
+                        <div key={k} dir="ltr" className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-900/70 px-2 py-1">
+                          <span className="text-slate-400">{k}</span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="text-red-300 line-through">{String(v.before ?? '—')}</span>
+                            <span className="text-slate-500">→</span>
+                            <span className="text-emerald-300 font-semibold">{String(v.after ?? '—')}</span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
 
-        <div className="flex justify-end pt-2 border-t border-slate-800">
+        <div className="flex justify-end pt-3 border-t border-slate-800">
           <button
             type="button"
             onClick={onClose}
@@ -591,6 +648,8 @@ export const RowHistoryModal: React.FC<RowHistoryModalProps> = ({
     </div>
   );
 };
+
+export const AuditDiffDrawer = RowHistoryModal;
 
 export async function restoreWorkbookEntityRequest(
   entityType: WorkbookEntityType,

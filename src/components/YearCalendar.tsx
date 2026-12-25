@@ -12,6 +12,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { ChartMetricUnit, sanitizeBidiText } from '../utils/chartActionState';
 import { ChartActionShell } from './ui/ChartActionShell';
+import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import {
   AmendFieldSpec,
   RowAmendModal,
@@ -239,6 +240,15 @@ export function YearCalendar({
           <p className="text-xs text-slate-400 max-w-3xl">
             {sanitizeBidiText(t('tool.calendar.subtitle'))}
           </p>
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <WorkbookFieldBadge kind="auto_calculated" extra={`· ${cal.totalTrips} Trip(s) Logged in ${year}`} />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-700/60 bg-emerald-950/45 text-emerald-300 text-[10px] font-medium">
+              Delivery Logged (Auto)
+            </span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-700/60 bg-amber-950/45 text-amber-300 text-[10px] font-medium">
+              Weekend (Fri–Sat)
+            </span>
+          </div>
         </div>
 
         <div
@@ -301,9 +311,18 @@ export function YearCalendar({
         <div className="p-4">
           <div className="text-xs text-slate-400">Logged Volume ({year})</div>
           <div className="mt-1 text-2xl font-semibold font-mono text-emerald-400 tabular-nums" dir="ltr">
-            {metricUnit === 'L'
-              ? `${Math.round(cal.totalM3 * 1000).toLocaleString('en-US')} L`
-              : `${cal.totalM3.toFixed(1)} m³`}
+            <FormulaTooltip
+              workbook="WHO v9"
+              cellRef="Year Calendar!Q4"
+              formula='=COUNTIF(&#39;Daily Delivery Log&#39;!I27:NI27,">0")&" Trip(s) Logged in "&$B$4'
+              inputsSummary={`${cal.totalTrips} active log(s) · ${Math.round(cal.totalM3 * 1000).toLocaleString('en-US')} L (${cal.totalM3.toFixed(1)} m³) in ${year}`}
+            >
+              <span>
+                {metricUnit === 'L'
+                  ? `${Math.round(cal.totalM3 * 1000).toLocaleString('en-US')} L`
+                  : `${cal.totalM3.toFixed(1)} m³`}
+              </span>
+            </FormulaTooltip>
           </div>
           <div className="mt-1 text-[11px] text-slate-500">{cal.totalTrips} trip/delivery log(s)</div>
         </div>

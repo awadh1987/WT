@@ -70,6 +70,9 @@ interface ClientPortalProps {
     error?: string;
   };
   onRevokeInvite?: (inviteId: string) => { ok: boolean; error?: string };
+  onResendInvite?: (inviteId: string, ttlHours?: number) =>
+    | { ok: boolean; invite?: PortalInviteLink; error?: string }
+    | Promise<{ ok: boolean; invite?: PortalInviteLink; error?: string }>;
   onOpenPreviewInvite?: (invite: PortalInviteLink) => void;
 }
 
@@ -93,6 +96,7 @@ export function ClientPortal({
   onToggleGreenLight,
   onCreateInvite,
   onRevokeInvite,
+  onResendInvite,
   onOpenPreviewInvite,
 }: ClientPortalProps) {
   const { t } = useI18n();
@@ -607,6 +611,7 @@ export function ClientPortal({
           isWriteBlocked={isWriteBlocked}
           onCreateInvite={onCreateInvite}
           onRevokeInvite={onRevokeInvite}
+          onResendInvite={onResendInvite}
           onOpenPreviewInvite={onOpenPreviewInvite}
         />
       )}
