@@ -284,7 +284,9 @@ export function ExcelRoundTripModal({
   const [columnOverrides, setColumnOverrides] = useState<Record<string, Record<string, string>>>({});
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, string>>({});
   const [expandedSampleSheets, setExpandedSampleSheets] = useState<Record<string, boolean>>({});
-  const [unlockReferenceRates, setUnlockReferenceRates] = useState<boolean>(false);
+  const [unlockReferenceRates, setUnlockReferenceRates] = useState<boolean>(
+    effectiveRole === 'vendor_admin',
+  );
   const [defaultSubcontractorName, setDefaultSubcontractorName] = useState<string>('');
   const [importMode, setImportMode] = useState<'merge_update' | 'append_only' | 'clean_replace'>('merge_update');
   const [commitReport, setCommitReport] = useState<CommitSheetReport[]>([]);

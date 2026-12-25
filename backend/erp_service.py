@@ -1125,8 +1125,9 @@ def list_lta_rates(
     *,
     client_id: Optional[str] = None,
     contract_id: Optional[str] = None,
+    include_deleted: bool = False,
 ) -> list[dict[str, Any]]:
-    clauses = ["1=1"]
+    clauses = ["1=1"] if include_deleted else ["deleted_at IS NULL"]
     params: dict[str, Any] = {}
     if client_id:
         clauses.append("client_id = :client_id")
@@ -1140,7 +1141,7 @@ def list_lta_rates(
         SELECT id, client_id, contract_id, rate_code, hub_fo, governorate, district,
                destination, distance_band_km, truck_capacity_m3, lookup_key,
                client_unit_rate_usd, water_cost_m3, asphalt_km_rate,
-               non_asphalt_km_rate, pumpy_km_rate, lta_ref, effective_date, valid_until, is_locked
+               non_asphalt_km_rate, pumpy_km_rate, lta_ref, effective_date, valid_until, is_locked, deleted_at
         FROM lta_rates
         WHERE {where_sql}
         ORDER BY id ASC
@@ -1148,11 +1149,91 @@ def list_lta_rates(
         params,
     )
     for row in rows:
-        row["is_locked"] = bool(row["is_locked"])
-        row["valid_until"] = _iso_date(row["valid_until"])
+        row["is_locked"] = bool(row.get("is_locked", False))
+        row["valid_until"] = _iso_date(row["valid_until"]) if row.get("valid_until") else None
         if row.get("effective_date"):
             row["effective_date"] = _iso_date(row["effective_date"])
+        if row.get("deleted_at"):
+            row["deleted_at"] = str(row["deleted_at"])
     return rows
+
+
+def create_lta_rate(
+    tenant_db: DBAdapter,
+    *,
+    actor: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    import workbooks_service as wb_svc
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    active_locks = wb_svc.list_workbook_locks(tenant_db)
+    wb_svc.assert_workbook_target_unlocked(
+        active_locks,
+        sheet_key="unicef_lta_rates",
+        row_ids=[],
+        col_keys=list(payload.keys()),
+    )
+    saved = wb_svc.upsert_lta_reference_rate(tenant_db, actor, payload, autocommit=False)
+    if saved.get("id") is not None:
+        wb_svc.recalculate_budget_lines_for_lta(tenant_db, [int(saved["id"])])
+    tenant_db.commit()
+    return saved
+
+
+def update_lta_rate(
+    tenant_db: DBAdapter,
+    *,
+    actor: Mapping[str, Any],
+    rate_id: int,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    import workbooks_service as wb_svc
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    existing = tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(rate_id)})
+    if not existing:
+        raise ServiceError(404, f"Contract rate row #{rate_id} not found.")
+    active_locks = wb_svc.list_workbook_locks(tenant_db)
+    wb_svc.assert_workbook_target_unlocked(
+        active_locks,
+        sheet_key="unicef_lta_rates",
+        row_ids=[str(rate_id)],
+        col_keys=[k for k in payload.keys() if k != "id"],
+    )
+    merged = {**dict(payload), "id": int(rate_id)}
+    saved = wb_svc.upsert_lta_reference_rate(tenant_db, actor, merged, autocommit=False)
+    wb_svc.recalculate_budget_lines_for_lta(tenant_db, [int(rate_id)])
+    tenant_db.commit()
+    return saved
+
+
+def delete_lta_rate(
+    tenant_db: DBAdapter,
+    *,
+    actor: Mapping[str, Any],
+    rate_id: int,
+    reason: str = "",
+) -> dict[str, Any]:
+    import workbooks_service as wb_svc
+
+    wb_svc.ensure_workbooks_schema(tenant_db)
+    active_locks = wb_svc.list_workbook_locks(tenant_db)
+    wb_svc.assert_workbook_target_unlocked(
+        active_locks,
+        sheet_key="unicef_lta_rates",
+        row_ids=[str(rate_id)],
+        col_keys=[],
+    )
+    return wb_svc.soft_delete_workbook_entity(
+        tenant_db,
+        actor,
+        entity_type="lta_rate",
+        entity_id=int(rate_id),
+        reason=reason or "Deleted from Client Contract Rate Card",
+        autocommit=True,
+        unlock_reference_rates=True,
+    )
 
 
 def list_facilities(
@@ -1377,16 +1458,18 @@ def create_facility(
     lta_rate_id = payload.get("lta_rate_id")
     if lta_rate_id is None:
         matched = tenant_db.fetch_one(
-            "SELECT id FROM lta_rates WHERE hub_fo = :hub_fo AND destination = :destination",
+            "SELECT id FROM lta_rates WHERE hub_fo = :hub_fo AND destination = :destination AND deleted_at IS NULL",
             {"hub_fo": hub_fo, "destination": destination},
         )
         if matched:
             lta_rate_id = matched["id"]
     if is_client_actor and lta_rate_id is None:
-        raise ServiceError(
-            400,
-            f"Destination '{hub_fo} | {destination}' is not in the 28 locked UNICEF LTA destinations.",
-        )
+        has_any_rates = tenant_db.fetch_one("SELECT id FROM lta_rates WHERE deleted_at IS NULL LIMIT 1")
+        if has_any_rates:
+            raise ServiceError(
+                400,
+                f"Destination '{hub_fo} | {destination}' is not in the configured Client Contract Rate Card.",
+            )
 
     tenant_db.execute(
         """
@@ -2762,12 +2845,15 @@ def generate_client_invoice(
             hf.name AS facility_name,
             hf.km_asphalt, hf.km_non_asphalt, hf.km_pumpy,
             lr.rate_code,
-            lr.client_unit_rate_usd,
-            lr.water_cost_m3, lr.asphalt_km_rate, lr.non_asphalt_km_rate, lr.pumpy_km_rate,
+            COALESCE(lr.client_unit_rate_usd, 0) AS client_unit_rate_usd,
+            COALESCE(lr.water_cost_m3, 0) AS water_cost_m3,
+            COALESCE(lr.asphalt_km_rate, 0) AS asphalt_km_rate,
+            COALESCE(lr.non_asphalt_km_rate, 0) AS non_asphalt_km_rate,
+            COALESCE(lr.pumpy_km_rate, 0) AS pumpy_km_rate,
             SUM(d.qty_liters) AS total_liters
         FROM daily_deliveries d
         JOIN health_facilities hf ON hf.id = d.facility_id
-        JOIN lta_rates lr ON lr.id = hf.lta_rate_id
+        LEFT JOIN lta_rates lr ON lr.id = hf.lta_rate_id
         WHERE d.status = 'Verified'
           AND d.deleted_at IS NULL
           AND d.delivery_date >= :start

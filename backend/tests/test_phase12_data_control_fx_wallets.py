@@ -555,12 +555,60 @@ class TestPhase12DataControlFxWallets(unittest.TestCase):
         )
         self.assertEqual(r_va_lta_field.status_code, 403)
 
-        r_va_lta_route = self.client.put(
-            "/api/admin/lta-rates/1",
+        # Full unlocked CRUD on /api/admin/lta-rates for vendor_admin + workbook_cell_locks HTTP 423 enforcement
+        r_lta_create = self.client.post(
+            "/api/admin/lta-rates",
             headers=admin_h,
-            json={"water_cost_m3": 5.5},
+            json={
+                "hub_fo": "Custom Hub",
+                "destination": "Custom Dest",
+                "water_cost_m3": 1.25,
+                "asphalt_km_rate": 0.80,
+                "non_asphalt_km_rate": 0.90,
+                "pumpy_km_rate": 1.10,
+                "lta_ref": "CUSTOM-REF-01",
+                "valid_until": "2027-12-31",
+            },
         )
-        self.assertEqual(r_va_lta_route.status_code, 403)
+        self.assertEqual(r_lta_create.status_code, 201, r_lta_create.text)
+        created_rate_id = r_lta_create.json()["id"]
+
+        r_lta_edit = self.client.put(
+            f"/api/admin/lta-rates/{created_rate_id}",
+            headers=admin_h,
+            json={"water_cost_m3": 1.50},
+        )
+        self.assertEqual(r_lta_edit.status_code, 200, r_lta_edit.text)
+        self.assertAlmostEqual(float(r_lta_edit.json()["water_cost_m3"]), 1.50)
+
+        # User-applied workbook_cell_lock blocks edit/delete with HTTP 423
+        r_lock = self.client.post(
+            "/api/workbook/locks",
+            headers={**admin_h, "Idempotency-Key": "idem-lock-lta-row"},
+            json={"locks": [{"sheet_key": "unicef_lta_rates", "lock_scope": "row", "row_id": str(created_rate_id)}]},
+        )
+        self.assertIn(r_lock.status_code, (200, 201), r_lock.text)
+        locks_list = r_lock.json().get("locks") or []
+        row_lock = next((l for l in locks_list if l.get("sheet_key") == "unicef_lta_rates" and str(l.get("row_id")) == str(created_rate_id)), None)
+        self.assertIsNotNone(row_lock)
+
+        r_lta_423 = self.client.put(
+            f"/api/admin/lta-rates/{created_rate_id}",
+            headers=admin_h,
+            json={"water_cost_m3": 2.00},
+        )
+        self.assertEqual(r_lta_423.status_code, 423, r_lta_423.text)
+
+        r_unlock = self.client.request(
+            "DELETE",
+            "/api/workbook/locks",
+            headers={**admin_h, "Idempotency-Key": "idem-unlock-lta-row"},
+            json={"lock_ids": [row_lock["id"]]},
+        )
+        self.assertEqual(r_unlock.status_code, 200, r_unlock.text)
+
+        r_lta_del = self.client.delete(f"/api/admin/lta-rates/{created_rate_id}", headers=admin_h)
+        self.assertEqual(r_lta_del.status_code, 200, r_lta_del.text)
 
         # 5. Permissions matrix & expanded Workspace Settings endpoints
         r_matrix = self.client.get("/api/permissions/matrix", headers=client_h)

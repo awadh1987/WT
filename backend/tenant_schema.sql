@@ -154,10 +154,10 @@ CREATE TABLE IF NOT EXISTS lta_rates (
     asphalt_km_rate NUMERIC(10,4) NOT NULL CHECK (asphalt_km_rate >= 0),
     non_asphalt_km_rate NUMERIC(10,4) NOT NULL CHECK (non_asphalt_km_rate >= 0),
     pumpy_km_rate NUMERIC(10,4) NOT NULL CHECK (pumpy_km_rate >= 0),
-    lta_ref VARCHAR(64) NOT NULL,
+    lta_ref VARCHAR(64) NOT NULL DEFAULT '',
     effective_date DATE,
-    valid_until DATE NOT NULL,
-    is_locked BOOLEAN NOT NULL DEFAULT TRUE,
+    valid_until DATE,
+    is_locked BOOLEAN NOT NULL DEFAULT FALSE,
     deleted_at TIMESTAMPTZ
 );
 
@@ -989,55 +989,8 @@ CREATE INDEX IF NOT EXISTS idx_waybill_logs_sub ON waybill_trip_logs(subcontract
 
 INSERT INTO tenant_erp_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
--- ============================================================================
--- Reference Seed Data: 28 Locked Regional LTA Rate Rows (LRPS-9176019)
--- Client and contract IDs are assigned at provision/seed time per tenant.
--- ============================================================================
-INSERT INTO lta_rates (
-    rate_code, hub_fo, governorate, destination, distance_band_km, truck_capacity_m3, lookup_key,
-    client_unit_rate_usd, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate,
-    lta_ref, effective_date, valid_until, is_locked
-) VALUES
-    -- Aden Field Office (6 destinations)
-    ('ADN-01', 'Aden FO',     'Aden',               'Aden',               '0-25 km',  20.00, 'Aden FO | Aden',               1.0000, 1.0000, 0.7000, 0.7500, 0.8500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('ADN-02', 'Aden FO',     'Abyan',              'Abyan',              '10-40 km', 20.00, 'Aden FO | Abyan',              1.0000, 1.0000, 0.8500, 0.9500, 1.2000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('ADN-03', 'Aden FO',     'Lahj',               'Lahj',               '10-35 km', 20.00, 'Aden FO | Lahj',               1.0000, 1.0000, 0.7000, 0.7500, 0.9500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('ADN-04', 'Aden FO',     'Al Dhale''e',        'Al Dhale''e',        '20-60 km', 20.00, 'Aden FO | Al Dhale''e',        1.1000, 1.1000, 0.8500, 0.9500, 1.2500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('ADN-05', 'Aden FO',     'Shabwah',            'Shabwah',            '25-80 km', 20.00, 'Aden FO | Shabwah',            1.1500, 1.1500, 0.9000, 1.0500, 1.3000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('ADN-06', 'Aden FO',     'Taizz (South)',      'Taizz (South)',      '20-60 km', 20.00, 'Aden FO | Taizz (South)',      1.1000, 1.1000, 0.8500, 1.0000, 1.2500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-
-    -- Mukalla Field Office (4 destinations)
-    ('MKL-01', 'Mukalla FO',  'Hadramaut (Coast)',  'Hadramaut (Coast)',  '0-30 km',  20.00, 'Mukalla FO | Hadramaut (Coast)',  1.0500, 1.0500, 0.7500, 0.8500, 1.1000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('MKL-02', 'Mukalla FO',  'Hadramaut (Valley)', 'Hadramaut (Valley)', '20-70 km', 20.00, 'Mukalla FO | Hadramaut (Valley)', 1.1500, 1.1500, 0.8500, 0.9500, 1.2000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('MKL-03', 'Mukalla FO',  'Al Maharah',         'Al Maharah',         '25-90 km', 20.00, 'Mukalla FO | Al Maharah',         1.2500, 1.2500, 0.9500, 1.1000, 1.3500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('MKL-04', 'Mukalla FO',  'Socotra',            'Socotra',            '10-50 km', 15.00, 'Mukalla FO | Socotra',            1.4500, 1.4500, 1.1500, 1.3000, 1.5500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-
-    -- Sana'a Field Office (9 destinations)
-    ('SAN-01', 'Sana''a FO',  'Amanat Al Asimah',   'Amanat Al Asimah',   '0-20 km',  20.00, 'Sana''a FO | Amanat Al Asimah',   0.9500, 0.9500, 0.6500, 0.7500, 0.9000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-02', 'Sana''a FO',  'Sana''a',            'Sana''a',            '10-40 km', 20.00, 'Sana''a FO | Sana''a',            1.0000, 1.0000, 0.7500, 0.8500, 1.0500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-03', 'Sana''a FO',  'Amran',              'Amran',              '15-50 km', 20.00, 'Sana''a FO | Amran',              1.0500, 1.0500, 0.8000, 0.9000, 1.1500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-04', 'Sana''a FO',  'Dhamar',             'Dhamar',             '15-45 km', 20.00, 'Sana''a FO | Dhamar',             1.0000, 1.0000, 0.7500, 0.8500, 1.0500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-05', 'Sana''a FO',  'Al Bayda',           'Al Bayda',           '20-65 km', 20.00, 'Sana''a FO | Al Bayda',           1.1500, 1.1500, 0.8500, 1.0000, 1.2500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-06', 'Sana''a FO',  'Marib',              'Marib',              '20-75 km', 20.00, 'Sana''a FO | Marib',              1.2000, 1.2000, 0.9000, 1.0500, 1.3000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-07', 'Sana''a FO',  'Al Jawf',            'Al Jawf',            '25-80 km', 20.00, 'Sana''a FO | Al Jawf',            1.2500, 1.2500, 0.9500, 1.1000, 1.3500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-08', 'Sana''a FO',  'Al Mahwit',          'Al Mahwit',          '15-55 km', 15.00, 'Sana''a FO | Al Mahwit',          1.1000, 1.1000, 0.8500, 0.9500, 1.2000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAN-09', 'Sana''a FO',  'Raymah',             'Raymah',             '20-60 km', 15.00, 'Sana''a FO | Raymah',             1.2000, 1.2000, 0.9500, 1.1000, 1.3500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-
-    -- Ibb Field Office (3 destinations)
-    ('IBB-01', 'Ibb FO',      'Ibb',                'Ibb',                '0-30 km',  20.00, 'Ibb FO | Ibb',                1.0000, 1.0000, 0.7500, 0.8500, 1.1000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('IBB-02', 'Ibb FO',      'Taizz (North)',      'Taizz (North)',      '15-55 km', 20.00, 'Ibb FO | Taizz (North)',      1.1000, 1.1000, 0.8500, 0.9500, 1.2000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('IBB-03', 'Ibb FO',      'Al Dhale''e (North)','Al Dhale''e (North)','20-60 km', 20.00, 'Ibb FO | Al Dhale''e (North)',1.1500, 1.1500, 0.8500, 1.0000, 1.2500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-
-    -- Hodeidah Field Office (4 destinations)
-    ('HOD-01', 'Hodeidah FO', 'Al Hudaydah',        'Al Hudaydah',        '0-25 km',  20.00, 'Hodeidah FO | Al Hudaydah',        0.9500, 0.9500, 0.7000, 0.8000, 1.0000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('HOD-02', 'Hodeidah FO', 'Hajjah',             'Hajjah',             '20-65 km', 20.00, 'Hodeidah FO | Hajjah',             1.1500, 1.1500, 0.8500, 1.0000, 1.2500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('HOD-03', 'Hodeidah FO', 'Al Mahwit (West)',   'Al Mahwit (West)',   '15-50 km', 15.00, 'Hodeidah FO | Al Mahwit (West)',   1.1000, 1.1000, 0.8500, 0.9500, 1.1500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('HOD-04', 'Hodeidah FO', 'Raymah (West)',      'Raymah (West)',      '20-55 km', 15.00, 'Hodeidah FO | Raymah (West)',      1.1500, 1.1500, 0.9000, 1.0500, 1.3000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-
-    -- Sa'ada Field Office (2 destinations)
-    ('SAD-01', 'Sa''ada FO',  'Sa''adah',           'Sa''adah',           '10-45 km', 20.00, 'Sa''ada FO | Sa''adah',           1.2000, 1.2000, 0.9000, 1.0500, 1.3000, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE),
-    ('SAD-02', 'Sa''ada FO',  'Hajjah (North)',     'Hajjah (North)',     '20-70 km', 20.00, 'Sa''ada FO | Hajjah (North)',     1.2000, 1.2000, 0.9500, 1.1000, 1.3500, 'LRPS-9176019', '2025-06-20', '2028-06-20', TRUE)
-ON CONFLICT (lookup_key) DO NOTHING;
+-- lta_rates intentionally starts empty (0 rows) for every newly provisioned tenant.
+-- Users enter or import their own contract rate card rows via the UI or Universal Data Hub.
 
 -- Seed default branding row (overridden per tenant by tenant_provisioner.py)
 INSERT INTO tenant_branding (

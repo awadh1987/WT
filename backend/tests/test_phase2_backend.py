@@ -109,6 +109,32 @@ class IsolatedERPTestHarness:
         )
         self.tenant_dbs["tenant_demo"].commit()
 
+        # Seed explicit test fixture contract rate rows into test harness DBs
+        # (production tenant_schema.sql starts with 0 rows; tests explicitly create their own rates)
+        fixture_rates = [
+            ("ADN-01", "Aden FO", "Aden", "Aden", "Aden FO | Aden", 1.0, 1.0, 0.70, 0.75, 0.85, "TEST-LTA-01", "2028-06-20"),
+            ("ADN-02", "Aden FO", "Abyan", "Abyan", "Aden FO | Abyan", 1.0, 1.0, 0.85, 0.95, 1.20, "TEST-LTA-01", "2028-06-20"),
+            ("ADN-03", "Aden FO", "Lahj", "Lahj", "Aden FO | Lahj", 1.0, 1.0, 0.70, 0.75, 0.95, "TEST-LTA-01", "2028-06-20"),
+            ("MKL-01", "Mukalla FO", "Hadramaut (Coast)", "Hadramaut (Coast)", "Mukalla FO | Hadramaut (Coast)", 1.05, 1.05, 0.75, 0.85, 1.10, "TEST-LTA-01", "2028-06-20"),
+            ("SAN-01", "Sana'a FO", "Amanat Al Asimah", "Amanat Al Asimah", "Sana'a FO | Amanat Al Asimah", 0.95, 0.95, 0.65, 0.75, 0.90, "TEST-LTA-01", "2028-06-20"),
+            ("IBB-01", "Ibb FO", "Ibb", "Ibb", "Ibb FO | Ibb", 1.0, 1.0, 0.75, 0.85, 1.10, "TEST-LTA-01", "2028-06-20"),
+        ]
+        for db_name in ("tenant_wac", "tenant_demo"):
+            for rc, hub, gov, dest, lk, cu, wc, ak, nak, pk, ref, vu in fixture_rates:
+                self.tenant_dbs[db_name].execute(
+                    """
+                    INSERT INTO lta_rates (
+                        rate_code, hub_fo, governorate, destination, lookup_key,
+                        client_unit_rate_usd, water_cost_m3, asphalt_km_rate,
+                        non_asphalt_km_rate, pumpy_km_rate, lta_ref, valid_until, is_locked
+                    ) VALUES (
+                        :rc, :hub, :gov, :dest, :lk, :cu, :wc, :ak, :nak, :pk, :ref, :vu, 0
+                    )
+                    """,
+                    {"rc": rc, "hub": hub, "gov": gov, "dest": dest, "lk": lk, "cu": cu, "wc": wc, "ak": ak, "nak": nak, "pk": pk, "ref": ref, "vu": vu},
+                )
+            self.tenant_dbs[db_name].commit()
+
         # Seed users in tenant_wac (Admin, WHO Client, Subcontractor)
         pw_hash = tp.hash_password_scrypt("StrongPass#2026")
         wac_users = [

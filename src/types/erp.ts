@@ -275,6 +275,29 @@ export interface PublicTenantInfo {
   planCode: 'starter' | 'pro' | 'enterprise';
 }
 
+export interface LtaRateRow {
+  id: number;
+  clientId?: string;
+  contractId?: string;
+  rateCode?: string;
+  hubFo: string;
+  governorate?: string;
+  district?: string;
+  destination: string;
+  distanceBandKm?: string;
+  truckCapacityM3?: number;
+  lookupKey: string;
+  clientUnitRateUsd?: number;
+  waterCostM3: number;
+  asphaltKmRate: number;
+  nonAsphaltKmRate: number;
+  pumpyKmRate: number;
+  ltaRef: string;
+  effectiveDate?: string;
+  validUntil: string;
+  isLocked: boolean;
+}
+
 export interface HealthFacility {
   id: number;
   clientId?: string;

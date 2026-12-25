@@ -161,8 +161,9 @@ class Phase4ExcelAndFinalAuditTests(unittest.TestCase):
                 "Client Invoices",
             ],
         )
-        # 28 locked LTA rates + 1 header row = 29 rows
-        self.assertEqual(len(sheets["LTA Rates (LRPS-9176019)"]), 29)
+        # Dynamic rate card rows + 1 header row
+        expected_lta_count = len(svc.list_lta_rates(self.wac_db))
+        self.assertEqual(len(sheets["LTA Rates (LRPS-9176019)"]), expected_lta_count + 1)
         # 365-day matrix has 3 leading columns + 365 date columns = 368 columns
         self.assertEqual(len(sheets["365-Day Delivery Matrix"][0]), 368)
         # Admin summary contains Gross Margin

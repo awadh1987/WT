@@ -561,4 +561,67 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Verify Client Contract Rate Card is 100% user-driven (zero hardcoded LRPS-9176019, 2028-06-20, LTA_RATES_28, or Yemen hubs)
+  for (const [name, src] of [
+    ['LtaRateTable.tsx', ltaSrc],
+    ['FacilitiesAndRates.tsx', facSrc],
+    ['WorkbookWorkspace.tsx', wbWsSrc],
+  ] as const) {
+    assert.ok(!src.includes('LTA_RATES_28'), `${name} must not import or fall back to hardcoded LTA_RATES_28`);
+    assert.ok(!src.includes('LRPS-9176019'), `${name} must not hardcode LRPS-9176019`);
+    assert.ok(!src.includes('2028-06-20'), `${name} must not hardcode validity date 2028-06-20`);
+  }
+  for (const hub of ["'Aden FO'", "'Mukalla FO'", '"Sana\'a FO"', "'Ibb FO'", "'Hodeidah FO'", '"Sa\'ada FO"']) {
+    assert.ok(!ltaSrc.includes(hub), `LtaRateTable.tsx must not hardcode hub pill ${hub}`);
+  }
+  assert.ok(ltaSrc.includes('GuidedEmptyState'), 'LtaRateTable.tsx must render GuidedEmptyState when 0 rate rows exist');
+  assert.ok(ltaSrc.includes('/api/admin/lta-rates'), 'LtaRateTable.tsx must wire full CRUD against /api/admin/lta-rates');
+  assert.ok(ltaSrc.includes("t('lta.addRateRow')") && ltaSrc.includes("t('lta.importExcelCsv')"), 'LtaRateTable.tsx must render Add Rate Row and Import Excel / CSV CTAs');
+
+  for (const key of [
+    'lta.titleAll',
+    'lta.titleClient',
+    'lta.subtitleAdmin',
+    'lta.subtitleClient',
+    'lta.destinationCount',
+    'lta.validUntil',
+    'lta.allHubs',
+    'lta.searchPlaceholder',
+    'lta.showingCount',
+    'lta.currencyUsd',
+    'lta.addRateRow',
+    'lta.importExcelCsv',
+    'lta.emptyTitle',
+    'lta.emptyDesc',
+    'lta.noFilterMatch',
+    'lta.resetFilters',
+    'lta.col.hub',
+    'lta.col.destination',
+    'lta.col.lookupKey',
+    'lta.col.water',
+    'lta.col.asphalt',
+    'lta.col.nonAsphalt',
+    'lta.col.pumpy',
+    'lta.col.clientUnitRate',
+    'lta.col.subCostRate',
+    'lta.col.marginPct',
+    'lta.col.contractRef',
+    'lta.col.validUntil',
+    'lta.action.edit',
+    'lta.action.delete',
+    'lta.action.lock',
+    'lta.action.unlock',
+    'lta.modal.addTitle',
+    'lta.modal.editTitle',
+    'lta.modal.save',
+    'lta.deleteConfirm',
+    'lta.errorRequired',
+    'lta.savedMsg',
+    'lta.deletedMsg',
+    'lta.noRatesDropdown',
+  ] as const) {
+    assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
+    assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
+  }
 });

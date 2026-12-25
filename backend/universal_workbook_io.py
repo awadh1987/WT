@@ -56,7 +56,9 @@ SHEET_TARGET_SYNONYMS: dict[str, list[str]] = {
         "مصادر المياه", "الآبار", "مصادر",
     ],
     "unicef_lta_rates": [
+        "client contract rate card", "contract rate card",
         "unicef lta rates (ref)", "unicef lta rates", "reference lta rates", "lta rates", "lrps-9176019",
+        "بطاقة أسعار العقد", "أسعار العقد", "أسعار العقود",
         "أسعار lta المرجعية", "الأسعار المرجعية",
     ],
 }
@@ -214,6 +216,8 @@ COLUMN_SYNONYMS: dict[str, dict[str, list[str]]] = {
             "pumpy_usd", "pumpy_usd_km", "سعر كم وعر",
         ],
         "lookup_key": ["lookup_key_dropdown_label", "lookup_key", "dropdown_label", "مفتاح البحث"],
+        "lta_ref": ["lta_ref", "contract_ref", "contract_number", "reference", "مرجع العقد", "رقم العقد"],
+        "valid_until": ["valid_until", "expiry_date", "valid_to", "صالح حتى", "تاريخ الانتهاء"],
     },
 }
 
@@ -833,7 +837,7 @@ def _detect_sheet_target_and_header(
     sheet_name: str,
     rows: list[list[Any]],
     forced_target: Optional[str] = None,
-    unlock_reference_rates: bool = False,
+    unlock_reference_rates: bool = True,
 ) -> dict[str, Any]:
     """
     Deeply scans up to the first 20 rows of a sheet (supporting title banners, 2-row grouped headers,
@@ -989,7 +993,7 @@ def universal_preview_file(
     filename: str,
     column_overrides: Optional[dict[str, dict[str, str]]] = None,
     sheet_overrides: Optional[dict[str, str]] = None,
-    unlock_reference_rates: bool = False,
+    unlock_reference_rates: bool = True,
 ) -> dict[str, Any]:
     """
     Universal dry-run preview for ANY .xlsx or .csv file:
@@ -1281,7 +1285,7 @@ def universal_import_file(
     client_id: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
     import_mode: str = "merge_update",
-    unlock_reference_rates: bool = False,
+    unlock_reference_rates: bool = True,
     default_subcontractor_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """
@@ -1304,7 +1308,8 @@ def universal_import_file(
         raise ServiceError(400, f"Unsupported import_mode '{mode}'. Use merge_update, append_only, or clean_replace.")
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if unlock_reference_rates and role != "vendor_admin":
-        raise ServiceError(403, "Only vendor_admin may unlock and import UNICEF LTA Rates (Ref).")
+        # Non-admin users can still import their allowed operational sheets; rate card sheet stays read-only/excluded unless explicitly targeted
+        unlock_reference_rates = False
     tenant_id = str(tenant.get("tenant_id") or tenant.get("id") or "tenant")
     fmt, encoding, delimiter, sheets = _parse_universal_file(content, filename)
 
@@ -1484,8 +1489,8 @@ def universal_import_file(
                         _push_warning(ws_item["code"], ws_item["sheet_key"], ws_item["reason_key"], str(smp))
 
             if target == "unicef_lta_rates":
-                if not unlock_reference_rates or role != "vendor_admin":
-                    raise ServiceError(403, "Only vendor_admin with unlock_reference_rates=true may import UNICEF LTA Rates (Ref).")
+                if role != "vendor_admin":
+                    raise ServiceError(403, "Only vendor_admin may import Client Contract Rate Card rows.")
                 touched_lta_ids: list[int] = []
                 for r in data_rows:
                     hub_fo = _val(r, "hub_fo")
@@ -1493,12 +1498,14 @@ def universal_import_file(
                     lk = _val(r, "lookup_key") or (f"{hub_fo} | {dest}" if hub_fo and dest else "")
                     if not hub_fo or not dest:
                         continue
-                    w_cost = _num(r, "water_cost_m3", 1.0)
+                    w_cost = _num(r, "water_cost_m3", 0.0)
                     a_rate = _num(r, "asphalt_km_rate", 0.0)
                     na_rate = _num(r, "non_asphalt_km_rate", 0.0)
                     p_rate = _num(r, "pumpy_km_rate", 0.0)
+                    lta_ref_val = _val(r, "lta_ref")
+                    valid_until_val = _val(r, "valid_until")
                     if any(x < 0 for x in (w_cost, a_rate, na_rate, p_rate)):
-                        raise ServiceError(400, f"Sheet '{sname}': negative rate in UNICEF LTA Rates (Ref).")
+                        raise ServiceError(400, f"Sheet '{sname}': negative rate in Client Contract Rate Card.")
                     existing_lta = tenant_db.fetch_one(
                         "SELECT id FROM lta_rates WHERE lower(lookup_key) = lower(:lk) LIMIT 1",
                         {"lk": lk},
@@ -1525,6 +1532,8 @@ def universal_import_file(
                                 "asphalt_km_rate": a_rate,
                                 "non_asphalt_km_rate": na_rate,
                                 "pumpy_km_rate": p_rate,
+                                **({"lta_ref": lta_ref_val} if lta_ref_val else {}),
+                                **({"valid_until": valid_until_val} if valid_until_val else {}),
                             },
                             autocommit=False,
                         )
@@ -1543,6 +1552,8 @@ def universal_import_file(
                                 "asphalt_km_rate": a_rate,
                                 "non_asphalt_km_rate": na_rate,
                                 "pumpy_km_rate": p_rate,
+                                **({"lta_ref": lta_ref_val} if lta_ref_val else {}),
+                                **({"valid_until": valid_until_val} if valid_until_val else {}),
                             },
                             autocommit=False,
                         )

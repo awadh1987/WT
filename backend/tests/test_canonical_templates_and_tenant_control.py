@@ -1725,7 +1725,7 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         wb.save(buf)
         xlsx_bytes = buf.getvalue()
 
-        # 1. Dry-run preview must detect ALL 6 editable sheets and classify all 10 tabs cleanly!
+        # 1. Dry-run preview must detect ALL 7 importable sheets (including unlocked Contract Rate Card for vendor_admin) and classify all 10 tabs cleanly!
         r_prev = self.client.post(
             "/api/workbook/universal-preview",
             headers=self.admin_headers,
@@ -1734,19 +1734,19 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(r_prev.status_code, 200, r_prev.text)
         prev = r_prev.json()
         self.assertEqual(prev["sheet_count"], 10)
-        self.assertEqual(len(prev["matched_sheets"]), 6, [m["sheet_name"] for m in prev["matched_sheets"]])
+        self.assertEqual(len(prev["matched_sheets"]), 7, [m["sheet_name"] for m in prev["matched_sheets"]])
         by_name = {s["sheet_name"]: s["status"] for s in prev["sheets"]}
         self.assertEqual(by_name["Executive Dashboard"], "derived_auto")
         self.assertEqual(by_name["Periodic Reports"], "derived_auto")
         self.assertEqual(by_name["Year Calendar"], "derived_auto")
-        self.assertEqual(by_name["UNICEF LTA Rates (Ref)"], "locked_reference")
         for editable_name in (
+            "UNICEF LTA Rates (Ref)",
             "Water Sources", "Beneficiaries & HFs", "Budget Breakdown",
             "Subcontractor Rate Card", "Daily Delivery Log", "Waybill & Trip Log",
         ):
             self.assertEqual(by_name[editable_name], "matched", f"Expected {editable_name} matched")
 
-        # 2. Atomic 6-sheet import in strict dependency order (water_sources -> beneficiaries -> budget -> rate_card -> daily -> waybill)
+        # 2. Atomic 7-sheet import in strict dependency order (unicef_lta_rates -> water_sources -> beneficiaries -> budget -> rate_card -> daily -> waybill)
         r_imp = self.client.post(
             f"/api/workbook/universal-import?import_mode=merge_update&client_id={c1_id}&subcontractor_id={sub_id}",
             headers={**self.admin_headers, "Idempotency-Key": "idem-10sheet-imp"},
@@ -1754,11 +1754,11 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         )
         self.assertEqual(r_imp.status_code, 200, r_imp.text)
         imp = r_imp.json()
-        self.assertEqual(imp["sheets_imported"], 6)
+        self.assertEqual(imp["sheets_imported"], 7)
         imported_order = [p["target_entity"] for p in imp["per_sheet"]]
         self.assertEqual(
             imported_order,
-            ["water_sources", "beneficiaries_hf", "budget_breakdown", "subcontractor_rate_card", "daily_delivery_log", "waybill_trip_log"],
+            ["unicef_lta_rates", "water_sources", "beneficiaries_hf", "budget_breakdown", "subcontractor_rate_card", "daily_delivery_log", "waybill_trip_log"],
         )
         # Verify wide 365-day deliveries (20,000 L on 2026-08-01 + 15,000 L on 2026-08-03) and waybill landed cleanly
         dl_aug = self.tdb.fetch_all(
@@ -1932,7 +1932,7 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(r_prev.status_code, 200, r_prev.text)
         prev = r_prev.json()
         self.assertEqual(prev["sheet_count"], 10)
-        self.assertEqual(len(prev["matched_sheets"]), 6, [m["sheet_name"] for m in prev["matched_sheets"]])
+        self.assertEqual(len(prev["matched_sheets"]), 7, [m["sheet_name"] for m in prev["matched_sheets"]])
 
         by_target = {m["target_entity"]: m for m in prev["matched_sheets"]}
         for expected_target in (
@@ -1974,7 +1974,7 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         )
         self.assertEqual(r_imp.status_code, 200, r_imp.text)
         imp = r_imp.json()
-        self.assertEqual(imp["sheets_imported"], 6)
+        self.assertEqual(imp["sheets_imported"], 7)
 
         rl_after = self.tdb.fetch_one(
             "SELECT facility_name, water_rate_usd_m3, asphalt_rate_usd_km FROM subcontractor_rate_lines WHERE lower(facility_name) = lower('Al-Sadaqa Central Hospital') AND deleted_at IS NULL"
@@ -2041,9 +2041,9 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(pl["sheet_accounting"]["locked_reference_sheets"], 1)
         self.assertTrue(pl["sheet_accounting"]["has_reference_lta_sheet"])
 
-        # 2. Client canonical template with unlock_reference_rates=true: previews & imports ALL 3 data sheets (including 28 LTA rows!)
+        # 2. Client canonical template imports ALL 3 data sheets directly for vendor_admin (no unlock bypass required!)
         r_prev_unlocked = self.client.post(
-            "/api/workbook/universal-preview?unlock_reference_rates=true",
+            "/api/workbook/universal-preview",
             headers=self.admin_headers,
             files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
@@ -2056,17 +2056,18 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertEqual(len(lta_matched), 1)
         self.assertEqual(lta_matched[0]["row_count"], 28)
 
-        # Non-admin denied unlock_reference_rates=true on universal-import (HTTP 403)
-        r_cli_unlock_403 = self.client.post(
-            "/api/workbook/universal-import?unlock_reference_rates=true",
-            headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-cli-lta-403"},
+        # Non-admin cannot import or modify Contract Rate Card rows (excluded on preview, 403 on batch-save)
+        r_cli_prev = self.client.post(
+            "/api/workbook/universal-preview",
+            headers=self._auth_headers(cli_tok),
             files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
-        self.assertEqual(r_cli_unlock_403.status_code, 403, r_cli_unlock_403.text)
+        self.assertEqual(r_cli_prev.status_code, 200, r_cli_prev.text)
+        self.assertEqual(r_cli_prev.json()["sheet_accounting"]["locked_reference_sheets"], 1)
 
-        # Vendor Admin atomic 3-sheet import with unlock_reference_rates=true succeeds!
+        # Vendor Admin atomic 3-sheet import directly without unlock query flag succeeds!
         r_imp_unlocked = self.client.post(
-            f"/api/workbook/universal-import?unlock_reference_rates=true&client_id={c1_id}",
+            f"/api/workbook/universal-import?client_id={c1_id}",
             headers={**self.admin_headers, "Idempotency-Key": "idem-adm-lta-imp"},
             files={"file": (cli_path.name, cli_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
@@ -2124,29 +2125,18 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
             self.tdb.fetch_one("SELECT subcontractor_id FROM subcontractors WHERE lower(vendor_name) = lower('Override Fleet Co')")
         )
 
-        # 4. Inline edit of a UNICEF LTA Rates (Ref) row via batch-save:
-        #    - Locked by default (403 without unlock_reference_rates=true)
-        #    - Non-admin blocked (403 even with unlock_reference_rates=true)
-        #    - Vendor Admin with unlock_reference_rates=true succeeds & recalculates dependent Budget Breakdown lines!
+        # 4. Inline edit of a Client Contract Rate Card row via batch-save:
+        #    - Non-admin blocked (403)
+        #    - Vendor Admin succeeds directly (unlocked by default) & recalculates dependent Budget Breakdown lines!
+        #    - Explicitly locked row via workbook_cell_locks -> HTTP 423
         aden_lta = self.tdb.fetch_one("SELECT id, asphalt_km_rate FROM lta_rates WHERE lower(lookup_key) = lower('Aden FO | Aden')")
         self.assertIsNotNone(aden_lta)
         aden_id = int(aden_lta["id"])
-
-        r_lta_locked_403 = self.client.post(
-            "/api/workbook/batch-save",
-            headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-locked"},
-            json={
-                "unlock_reference_rates": False,
-                "lta_rate_updates": [{"id": aden_id, "asphalt_km_rate": 0.90}],
-            },
-        )
-        self.assertEqual(r_lta_locked_403.status_code, 403, r_lta_locked_403.text)
 
         r_lta_cli_403 = self.client.post(
             "/api/workbook/batch-save",
             headers={**self._auth_headers(cli_tok), "Idempotency-Key": "idem-lta-bs-cli-403"},
             json={
-                "unlock_reference_rates": True,
                 "lta_rate_updates": [{"id": aden_id, "asphalt_km_rate": 0.90}],
             },
         )
@@ -2156,7 +2146,6 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
             "/api/workbook/batch-save",
             headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-ok"},
             json={
-                "unlock_reference_rates": True,
                 "lta_rate_updates": [
                     {"id": aden_id, "asphalt_km_rate": 0.90},
                     {
@@ -2181,14 +2170,13 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
         self.assertIsNotNone(bl_recalc)
         self.assertAlmostEqual(float(bl_recalc["total_unit_rate_usd_m3"]), 11.80, places=2)
 
-        # Soft-delete the newly added custom LTA destination when unlocked
+        # Soft-delete the newly added custom LTA destination directly (unlocked by default)
         new_lta = self.tdb.fetch_one("SELECT id FROM lta_rates WHERE lower(destination) = lower('Custom New District')")
         self.assertIsNotNone(new_lta)
         r_lta_del = self.client.post(
             "/api/workbook/batch-save",
             headers={**self.admin_headers, "Idempotency-Key": "idem-lta-bs-del"},
             json={
-                "unlock_reference_rates": True,
                 "soft_deletes": [{"entity_type": "lta_rate", "entity_id": str(new_lta["id"])}],
             },
         )

@@ -157,11 +157,14 @@ class TestPhase1FivePortalSchemaAndRBAC(unittest.TestCase):
 
         # Ensure schema DDL contains zero hardcoded client/vendor names in CREATE TABLE definitions
         raw_sql = TENANT_SQL_PATH.read_text(encoding="utf-8")
-        new_section = raw_sql.split("5-Portal Operational & Compliance Tables")[1].split("Reference Seed Data")[0]
+        new_section = raw_sql.split("5-Portal Operational & Compliance Tables")[1].split("-- Seed default branding row")[0]
         for forbidden in ("WHO", "UNICEF", "WFP", "WAC"):
             self.assertNotIn(forbidden, new_section.upper())
 
         # Seed minimal generic entities
+        self.db_a.execute(
+            "INSERT INTO lta_rates (id, rate_code, hub_fo, destination, lookup_key, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate, lta_ref, is_locked) VALUES (1, 'RC-01', 'Hub A', 'Dist A', 'Hub A | Dist A', 1.0, 0.7, 0.75, 0.85, 'LTA-100', 0)"
+        )
         self.db_a.execute(
             "INSERT INTO clients (client_id, tenant_id, client_code, client_name) VALUES ('c-1', 't-1', 'CL-A', 'Client Alpha')"
         )

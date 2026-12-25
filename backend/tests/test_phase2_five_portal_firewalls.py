@@ -117,6 +117,9 @@ class TestPhase2FivePortalFirewallsAndGates(unittest.TestCase):
             {"t": self.tenant_id},
         )
         self.db.execute(
+            "INSERT INTO lta_rates (id, rate_code, hub_fo, destination, lookup_key, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate, lta_ref, is_locked) VALUES (1, 'RC-01', 'Hub A', 'Dist A', 'Hub A | Dist A', 1.0, 0.7, 0.75, 0.85, 'LTA-A1', 0)"
+        )
+        self.db.execute(
             "INSERT INTO health_facilities (id, client_id, contract_id, name, hub_fo, governorate, district, destination, lta_rate_id, monthly_liters, duration_months) VALUES (1, 'c-1', 'ct-1', 'Site One', 'Hub A', 'Gov A', 'Dist A', 'Dist A', 1, 200000, 12)"
         )
         self.db.execute(

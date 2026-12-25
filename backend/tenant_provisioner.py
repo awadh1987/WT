@@ -396,7 +396,7 @@ def provision_tenant_db(config: TenantProvisionConfig, *, dry_run: bool = False)
                 (config.admin_email, password_hash, config.admin_full_name, config.org_name),
             )
 
-            tcur.execute("SELECT COUNT(*) FROM lta_rates WHERE lta_ref = 'LRPS-9176019'")
+            tcur.execute("SELECT COUNT(*) FROM lta_rates WHERE deleted_at IS NULL")
             lta_count = tcur.fetchone()[0]
     finally:
         tenant_conn.close()

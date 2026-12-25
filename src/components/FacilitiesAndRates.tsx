@@ -1,7 +1,6 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { Building2, FileEdit, FileSpreadsheet, History, Lock, Plus, Receipt, RotateCcw, Trash2 } from 'lucide-react';
-import { LTA_RATES_28 } from '../data/phase1Schema';
-import { HealthFacility, PortalRole, TenantWorkspaceData } from '../types/erp';
+import { HealthFacility, LtaRateRow, PortalRole, TenantWorkspaceData } from '../types/erp';
 import {
   HUB_OPTIONS,
   ROAD_TYPE_OPTIONS,
@@ -22,7 +21,7 @@ import { FormulaTooltip, WorkbookFieldBadge } from './ui/FormulaTooltip';
 import { EntityActionBar } from './ui/EntityActionBar';
 import { GuidedEmptyState } from './ui/GuidedEmptyState';
 import { AttachmentChipBar } from './AttachmentChipBar';
-import { notifyWorkspaceMutated } from '../utils/workspaceSync';
+import { notifyWorkspaceMutated, subscribeWorkspaceSync } from '../utils/workspaceSync';
 import {
   AmendFieldSpec,
   RestoreRowButton,
@@ -115,6 +114,7 @@ export function FacilitiesAndRates({
 
   // Native WAC Subcontractor v1 Rate Card state
   const [v1RateLines, setV1RateLines] = useState<NativeV1RateLine[]>([]);
+  const [liveLtaRates, setLiveLtaRates] = useState<LtaRateRow[]>([]);
   const [showAddV1Form, setShowAddV1Form] = useState(false);
   const [v1Error, setV1Error] = useState<string | null>(null);
   const [v1SubId, setV1SubId] = useState<string>(workspace.subcontractors[0]?.subcontractorId ?? '');
@@ -148,9 +148,50 @@ export function FacilitiesAndRates({
     }
   }, [role]);
 
+  const loadLiveLtaRates = useCallback(async () => {
+    if (role === 'subcontractor') return;
+    try {
+      const endpoint = role === 'wac_admin' ? '/api/admin/lta-rates' : '/api/client/lta-rates';
+      const res = await fetch(endpoint, {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const rows = (await res.json()) as Array<Record<string, unknown>>;
+      if (Array.isArray(rows)) {
+        setLiveLtaRates(
+          rows.map((r) => ({
+            id: Number(r.id),
+            rateCode: r.rate_code ? String(r.rate_code) : undefined,
+            hubFo: String(r.hub_fo ?? ''),
+            governorate: r.governorate ? String(r.governorate) : undefined,
+            destination: String(r.destination ?? ''),
+            lookupKey: String(r.lookup_key ?? `${r.hub_fo ?? ''} | ${r.destination ?? ''}`),
+            clientUnitRateUsd: r.client_unit_rate_usd != null ? Number(r.client_unit_rate_usd) : Number(r.water_cost_m3 ?? 0),
+            waterCostM3: Number(r.water_cost_m3 ?? 0),
+            asphaltKmRate: Number(r.asphalt_km_rate ?? 0),
+            nonAsphaltKmRate: Number(r.non_asphalt_km_rate ?? 0),
+            pumpyKmRate: Number(r.pumpy_km_rate ?? 0),
+            ltaRef: String(r.lta_ref ?? ''),
+            validUntil: r.valid_until ? String(r.valid_until).slice(0, 10) : '',
+            isLocked: Boolean(r.is_locked ?? false),
+          })),
+        );
+      }
+    } catch {
+      // Offline fallback keeps empty user-driven list
+    }
+  }, [role]);
+
   useEffect(() => {
     void loadV1RateLines();
-  }, [loadV1RateLines]);
+    void loadLiveLtaRates();
+    const unsub = subscribeWorkspaceSync(() => {
+      void loadV1RateLines();
+      void loadLiveLtaRates();
+    });
+    return unsub;
+  }, [loadV1RateLines, loadLiveLtaRates]);
 
   const v1LivePreview = useMemo(
     () =>
@@ -341,7 +382,7 @@ export function FacilitiesAndRates({
       return;
     }
 
-    const selectedLta = LTA_RATES_28.find((r) => r.id === ltaRateId) ?? LTA_RATES_28[0];
+    const selectedLta = liveLtaRates.find((r) => r.id === ltaRateId) ?? liveLtaRates[0];
     const targetClientId = formClientId || workspace.clients[0]?.clientId;
     const matchedContract = workspace.contracts.find((c) => c.clientId === targetClientId);
     try {
@@ -349,10 +390,10 @@ export function FacilitiesAndRates({
         name: name.trim(),
         clientId: targetClientId,
         contractId: matchedContract?.contractId,
-        hubFo: hubFo === 'Other' ? 'Other' : selectedLta.hubFo,
+        hubFo: hubFo === 'Other' ? 'Other' : selectedLta?.hubFo || hubFo,
         hubFoOther: hubFo === 'Other' ? hubFoOther.trim() : undefined,
-        destination: selectedLta.destination,
-        ltaRateId: selectedLta.id,
+        destination: selectedLta?.destination || (hubFo === 'Other' ? hubFoOther.trim() : hubFo),
+        ltaRateId: selectedLta?.id ?? 0,
         monthlyLiters: Math.max(1000, Number(monthlyLiters) || 100000),
         durationMonths: Math.max(1, Number(durationMonths) || 12),
         kmAsphalt: Math.max(0, Number(kmAsphalt) || 0),
@@ -426,7 +467,7 @@ export function FacilitiesAndRates({
             <div className="flex flex-wrap items-center gap-2">
               <WorkbookFieldBadge kind="who_input" extra="· Facility, Hub/Dest, Liters/Mo, Months" />
               <WorkbookFieldBadge kind="wac_input" extra="· KM Asphalt / Non-Asphalt / Pumpy" />
-              <WorkbookFieldBadge kind="lta_locked" extra="· LRPS-9176019" />
+              <WorkbookFieldBadge kind="lta_locked" />
               <WorkbookFieldBadge kind="auto_calculated" extra="· Unit Rates & Totals" />
             </div>
             {role === 'wac_admin' && (
@@ -513,11 +554,15 @@ export function FacilitiesAndRates({
                     onChange={(e) => setLtaRateId(Number(e.target.value))}
                     className="w-full px-3 py-2 text-xs bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
                   >
-                    {LTA_RATES_28.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.lookupKey}
-                      </option>
-                    ))}
+                    {liveLtaRates.length === 0 ? (
+                      <option value={0}>{t('lta.noRatesDropdown')}</option>
+                    ) : (
+                      liveLtaRates.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.lookupKey}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </div>
@@ -769,17 +814,20 @@ export function FacilitiesAndRates({
                       const isRowDirty = Boolean(draftPatch && Object.keys(draftPatch).length > 0);
                       const cl = workspace.clients.find((c) => c.clientId === fac.clientId);
                       const matchedLta =
-                        LTA_RATES_28.find((r) => r.id === fac.ltaRateId) ?? LTA_RATES_28[0];
+                        liveLtaRates.find((r) => r.id === fac.ltaRateId) ??
+                        liveLtaRates.find(
+                          (r) => r.destination.toLowerCase() === (fac.destination || '').toLowerCase(),
+                        );
                       const v9Calc = computeV9BudgetLine({
                         monthlyLiters: fac.monthlyLiters,
                         durationMonths: fac.durationMonths,
                         kmAsphalt: fac.kmAsphalt,
                         kmNonAsphalt: fac.kmNonAsphalt,
                         kmPumpy: fac.kmPumpy,
-                        ltaWaterRate: matchedLta.waterCostM3,
-                        ltaAsphaltKmRate: matchedLta.asphaltKmRate,
-                        ltaNonAsphaltKmRate: matchedLta.nonAsphaltKmRate,
-                        ltaPumpyKmRate: matchedLta.pumpyKmRate,
+                        ltaWaterRate: matchedLta?.waterCostM3 ?? 0,
+                        ltaAsphaltKmRate: matchedLta?.asphaltKmRate ?? 0,
+                        ltaNonAsphaltKmRate: matchedLta?.nonAsphaltKmRate ?? 0,
+                        ltaPumpyKmRate: matchedLta?.pumpyKmRate ?? 0,
                       });
                       const clientRate =
                         v9Calc.totalUnitRateUsdM3 > 0
@@ -853,7 +901,7 @@ export function FacilitiesAndRates({
                                 aria-label={`Destination for ${origFac.name}`}
                                 value={fac.ltaRateId}
                                 onChange={(e) => {
-                                  const rate = LTA_RATES_28.find((r) => r.id === Number(e.target.value));
+                                  const rate = liveLtaRates.find((r) => r.id === Number(e.target.value));
                                   if (rate) {
                                     stageEdit({
                                       ltaRateId: rate.id,
@@ -864,11 +912,17 @@ export function FacilitiesAndRates({
                                 }}
                                 className="px-2 py-1 text-xs bg-[#0B1120] border border-slate-700/80 rounded text-slate-200 max-w-[190px]"
                               >
-                                {LTA_RATES_28.map((r) => (
-                                  <option key={r.id} value={r.id}>
-                                    {r.lookupKey}
+                                {liveLtaRates.length === 0 ? (
+                                  <option value={fac.ltaRateId || 0}>
+                                    {fac.hubFo} | {fac.destination}
                                   </option>
-                                ))}
+                                ) : (
+                                  liveLtaRates.map((r) => (
+                                    <option key={r.id} value={r.id}>
+                                      {r.lookupKey}
+                                    </option>
+                                  ))
+                                )}
                               </select>
                             ) : (
                               <>
@@ -1156,6 +1210,8 @@ export function FacilitiesAndRates({
           facilities={filteredFacilities}
           subcontractorRates={workspace.subcontractorRates}
           selectedSubcontractorId={subFilter}
+          onOpenImport={onOpenImport}
+          onRatesChanged={setLiveLtaRates}
         />
       )}
 

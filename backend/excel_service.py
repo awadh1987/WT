@@ -683,11 +683,18 @@ def export_client_budget_workbook(
     paid_usd = round(sum(float(i["paid_usd"]) for i in active_invs), 2)
     outstanding_usd = round(max(0.0, invoiced_usd - paid_usd), 2)
 
+    lta_ref_summary = sorted({str(r.get("lta_ref") or "").strip() for r in lta_rates if str(r.get("lta_ref") or "").strip()})
+    valid_until_summary = sorted({str(r.get("valid_until") or "").strip() for r in lta_rates if str(r.get("valid_until") or "").strip()})
+
     # Sheet 1: Executive Summary
     summary_rows: list[list[Any]] = [
         ["Metric", "Value", "Notes"],
         ["Organization", info["org_name"], info["subdomain"]],
-        ["LTA Contract Reference", "LRPS-9176019", "Valid until 2028-06-20 (Locked)"],
+        [
+            "Contract Rate Reference",
+            ", ".join(lta_ref_summary) if lta_ref_summary else "User-Defined",
+            f"Valid until {valid_until_summary[-1]}" if valid_until_summary else f"{len(lta_rates)} destination(s)",
+        ],
         ["Active Health Facilities", len(facilities), f"Isolated DB: {tenant['db_name']}"],
         ["Contracted Budget (USD)", round(contracted_budget, 2), "Annual / contract duration budget"],
         ["Verified Delivered Volume (m3)", verified_m3, f"{verified_liters} liters Client-Verified"],
@@ -4725,20 +4732,7 @@ def export_who_v9_exact_workbook(
         blines = tenant_db.fetch_all("SELECT * FROM budget_lines WHERE deleted_at IS NULL ORDER BY id")
         facs = tenant_db.fetch_all("SELECT * FROM health_facilities WHERE deleted_at IS NULL ORDER BY id")
 
-    lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates ORDER BY id")
-    if len(lta_rows) < 28:
-        lta_rows = [
-            {
-                "hub_fo": hub,
-                "destination": dest,
-                "water_cost_m3": w,
-                "asphalt_km_rate": a,
-                "non_asphalt_km_rate": na,
-                "pumpy_km_rate": p,
-                "lookup_key": lk,
-            }
-            for lk, (hub, dest, w, a, na, p) in wb_svc.V9_CANONICAL_LTA_LOOKUP.items()
-        ]
+    lta_rows = tenant_db.fetch_all("SELECT * FROM lta_rates WHERE deleted_at IS NULL ORDER BY id")
     lta_by_id = {int(r["id"]): r for r in lta_rows if r.get("id") is not None}
 
     # Build canonical row list (prefer budget_lines, fallback to health_facilities)

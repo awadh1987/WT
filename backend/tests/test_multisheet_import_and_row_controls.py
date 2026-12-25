@@ -334,13 +334,13 @@ class TestMultiSheetImportAndRowControls(unittest.TestCase):
         )
         fid = int(bl["facility_id"])
 
-        # Locked LTA rate cannot be amended or deleted -> 403
+        # Direct amend on lta_rate via legacy amend_workbook_entity -> 403; soft-deleting an active referenced rate -> 409
         with self.assertRaises(ServiceError) as ctx_lta_amend:
             wb_svc.amend_workbook_entity(self.db, self.admin, entity_type="lta_rate", entity_id=1, patch={"water_cost_m3": 9}, reason="Attempt override")
         self.assertEqual(ctx_lta_amend.exception.status_code, 403)
         with self.assertRaises(ServiceError) as ctx_lta_del:
             wb_svc.soft_delete_workbook_entity(self.db, self.admin, entity_type="lta_rate", entity_id=1)
-        self.assertEqual(ctx_lta_del.exception.status_code, 403)
+        self.assertEqual(ctx_lta_del.exception.status_code, 409)
 
         # Client cannot amend WAC KM field -> 403
         with self.assertRaises(ServiceError) as ctx_cli_km:

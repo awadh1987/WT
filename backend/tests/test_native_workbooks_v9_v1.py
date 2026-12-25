@@ -583,6 +583,15 @@ class TestNativeWorkbooksV9AndV1(unittest.TestCase):
         wb_svc.ensure_workbooks_schema(full_db)
         full_db.execute("INSERT INTO clients (client_id, tenant_id, client_code, client_name) VALUES ('cli-who', 't-wac', 'WHO', 'WHO Yemen')")
         full_db.execute("INSERT INTO subcontractors (subcontractor_id, tenant_id, vendor_code, vendor_name) VALUES ('sub-001', 't-wac', 'SUB-1', 'Carrier One')")
+        # Explicitly insert rate card rows from attached reference sheet into test DB (no auto-seeding in tenant_schema.sql)
+        for lk, (hub, dest, w, a, na, p) in wb_svc.V9_CANONICAL_LTA_LOOKUP.items():
+            full_db.execute(
+                """
+                INSERT INTO lta_rates (hub_fo, destination, lookup_key, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate, lta_ref, is_locked)
+                VALUES (:hub, :dest, :lk, :w, :a, :na, :p, 'TEST-REF', 0)
+                """,
+                {"hub": hub, "dest": dest, "lk": lk, "w": w, "a": a, "na": na, "p": p},
+            )
         full_db.commit()
 
         tenant = {"id": "t-wac", "slug": "wac", "org_name": "Alwehda Alarabia (WAC)", "primary_color": "#1B54B2"}

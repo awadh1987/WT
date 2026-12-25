@@ -160,7 +160,20 @@ class Phase1PostgresIntegrationTest(unittest.TestCase):
             cl = erp.create_client(db, tenant_id=tenant_id, payload={"client_code": "PG-CL1", "client_name": "PG Client"})
             sub1 = erp.create_subcontractor(db, tenant_id=tenant_id, payload={"vendor_code": "PG-S1", "vendor_name": "Sub One"})
             sub2 = erp.create_subcontractor(db, tenant_id=tenant_id, payload={"vendor_code": "PG-S2", "vendor_name": "Sub Two"})
-            lta = db.fetch_one("SELECT id, hub_fo, destination FROM lta_rates LIMIT 1")
+            # Verify fresh PostgreSQL tenant starts with 0 hardcoded lta_rates rows, then create explicit test rate row
+            self.assertEqual(int((db.fetch_one("SELECT COUNT(*) AS c FROM lta_rates") or {}).get("c", 0)), 0)
+            lta = erp.create_lta_rate(
+                db,
+                actor=admin_actor,
+                payload={
+                    "hub_fo": "Regional Hub",
+                    "destination": "District One",
+                    "water_cost_m3": 1.0,
+                    "asphalt_km_rate": 0.70,
+                    "non_asphalt_km_rate": 0.75,
+                    "pumpy_km_rate": 0.85,
+                },
+            )
             fac = erp.create_facility(
                 db,
                 {
@@ -345,7 +358,18 @@ class Phase1PostgresIntegrationTest(unittest.TestCase):
 
             cl = erp.create_client(db, tenant_id=tenant_id, payload={"client_code": "PG-WB", "client_name": "PG WB Client"})
             sub = erp.create_subcontractor(db, tenant_id=tenant_id, payload={"vendor_code": "PG-WBS", "vendor_name": "PG WB Sub"})
-            lta = db.fetch_one("SELECT id, hub_fo, destination FROM lta_rates LIMIT 1")
+            lta = erp.create_lta_rate(
+                db,
+                actor=admin_actor,
+                payload={
+                    "hub_fo": "Regional Hub",
+                    "destination": "District Two",
+                    "water_cost_m3": 1.0,
+                    "asphalt_km_rate": 0.70,
+                    "non_asphalt_km_rate": 0.75,
+                    "pumpy_km_rate": 0.85,
+                },
+            )
             fac = erp.create_facility(
                 db,
                 {

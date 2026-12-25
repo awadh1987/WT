@@ -178,21 +178,25 @@ class TestPhase1SchemasAndProvisioning(unittest.TestCase):
         }
         self.assertTrue(expected_tables.issubset(wac_tables))
 
-        # Verify all 28 LRPS-9176019 destinations exist, valid until 2028-06-20, locked
+        # Verify freshly provisioned tenants start with 0 hardcoded/auto-seeded lta_rates rows
         lta_rows = db_wac.execute(
             "SELECT lookup_key, water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate, lta_ref, valid_until, is_locked FROM lta_rates"
         ).fetchall()
-        self.assertEqual(len(lta_rows), 28)
-        for row in lta_rows:
-            self.assertEqual(row[5], "LRPS-9176019")
-            self.assertEqual(row[6], "2028-06-20")
-            self.assertEqual(row[7], 1)
+        self.assertEqual(len(lta_rows), 0)
+        self.assertEqual(db_demo.execute("SELECT COUNT(*) FROM lta_rates").fetchone()[0], 0)
 
-        # Verify exact BAFO Aden FO anchor rates
-        abyan = db_wac.execute(
-            "SELECT water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate FROM lta_rates WHERE lookup_key = 'Aden FO | Abyan'"
-        ).fetchone()
-        self.assertEqual(abyan, (1.0, 0.85, 0.95, 1.2))
+        # Explicitly insert a user-defined rate row into tenant_wac and confirm zero leakage to tenant_demo
+        db_wac.execute(
+            """
+            INSERT INTO lta_rates (
+                rate_code, hub_fo, destination, lookup_key,
+                water_cost_m3, asphalt_km_rate, non_asphalt_km_rate, pumpy_km_rate,
+                lta_ref, valid_until, is_locked
+            ) VALUES ('USR-01', 'Regional Hub', 'District A', 'Regional Hub | District A', 1.0, 0.85, 0.95, 1.2, 'CNT-2026-01', '2027-12-31', 0)
+            """
+        )
+        self.assertEqual(db_wac.execute("SELECT COUNT(*) FROM lta_rates").fetchone()[0], 1)
+        self.assertEqual(db_demo.execute("SELECT COUNT(*) FROM lta_rates").fetchone()[0], 0)
 
         # Insert tenant-specific facility & user into tenant_wac and confirm zero leakage to tenant_demo
         db_wac.execute(
@@ -206,7 +210,7 @@ class TestPhase1SchemasAndProvisioning(unittest.TestCase):
             ),
         )
         db_wac.execute(
-            "INSERT INTO health_facilities (name, hub_fo, destination, lta_rate_id, monthly_liters, duration_months) VALUES ('Al-Sadaqa Hospital', 'Aden FO', 'Aden', 1, 300000, 12)"
+            "INSERT INTO health_facilities (name, hub_fo, destination, lta_rate_id, monthly_liters, duration_months) VALUES ('Central Hospital', 'Regional Hub', 'District A', 1, 300000, 12)"
         )
 
         self.assertEqual(db_wac.execute("SELECT COUNT(*) FROM health_facilities").fetchone()[0], 1)

@@ -589,6 +589,9 @@ def ensure_workbooks_schema(tenant_db: DBAdapter) -> None:
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(255)",
             "ALTER TABLE daily_deliveries ADD COLUMN IF NOT EXISTS delete_reason TEXT",
             "ALTER TABLE lta_rates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE lta_rates ALTER COLUMN valid_until DROP NOT NULL",
+            "ALTER TABLE lta_rates ALTER COLUMN lta_ref SET DEFAULT ''",
+            "ALTER TABLE lta_rates ALTER COLUMN is_locked SET DEFAULT FALSE",
             "ALTER TABLE subcontractor_rates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
             """
             CREATE TABLE IF NOT EXISTS workbook_reconciliation_snapshots (
@@ -1051,20 +1054,20 @@ def _resolve_lta_rate(
     row = None
     if lta_rate_id is not None:
         row = tenant_db.fetch_one(
-            "SELECT * FROM lta_rates WHERE id = :id",
+            "SELECT * FROM lta_rates WHERE id = :id AND deleted_at IS NULL",
             {"id": int(lta_rate_id)},
         )
     if not row and hub_destination:
         clean_hd = hub_destination.strip()
         row = tenant_db.fetch_one(
-            "SELECT * FROM lta_rates WHERE LOWER(lookup_key) = LOWER(:lk)",
+            "SELECT * FROM lta_rates WHERE LOWER(lookup_key) = LOWER(:lk) AND deleted_at IS NULL",
             {"lk": clean_hd},
         )
         if not row:
             # Try matching destination portion after '|'
             dest_part = clean_hd.split("|")[-1].strip()
             row = tenant_db.fetch_one(
-                "SELECT * FROM lta_rates WHERE LOWER(destination) = LOWER(:dest) ORDER BY id LIMIT 1",
+                "SELECT * FROM lta_rates WHERE LOWER(destination) = LOWER(:dest) AND deleted_at IS NULL ORDER BY id LIMIT 1",
                 {"dest": dest_part},
             )
     if row:
@@ -1073,29 +1076,16 @@ def _resolve_lta_rate(
             "lookup_key": str(row.get("lookup_key") or f"{row.get('hub_fo', '')} | {row.get('destination', '')}"),
             "hub_fo": str(row.get("hub_fo") or ""),
             "destination": str(row.get("destination") or ""),
-            "water_cost_m3": _to_float(row.get("water_cost_m3"), 1.0),
-            "asphalt_km_rate": _to_float(row.get("asphalt_km_rate"), 0.7),
-            "non_asphalt_km_rate": _to_float(row.get("non_asphalt_km_rate"), 0.75),
-            "pumpy_km_rate": _to_float(row.get("pumpy_km_rate"), 0.85),
-            "lta_ref": str(row.get("lta_ref") or "LRPS-9176019"),
-        }
-    if hub_destination and hub_destination.strip() in V9_CANONICAL_LTA_LOOKUP:
-        hub, dest, w, a, na, p = V9_CANONICAL_LTA_LOOKUP[hub_destination.strip()]
-        return {
-            "id": None,
-            "lookup_key": hub_destination.strip(),
-            "hub_fo": hub,
-            "destination": dest,
-            "water_cost_m3": w,
-            "asphalt_km_rate": a,
-            "non_asphalt_km_rate": na,
-            "pumpy_km_rate": p,
-            "lta_ref": "LRPS-9176019",
+            "water_cost_m3": _to_float(row.get("water_cost_m3"), 0.0),
+            "asphalt_km_rate": _to_float(row.get("asphalt_km_rate"), 0.0),
+            "non_asphalt_km_rate": _to_float(row.get("non_asphalt_km_rate"), 0.0),
+            "pumpy_km_rate": _to_float(row.get("pumpy_km_rate"), 0.0),
+            "lta_ref": str(row.get("lta_ref") or ""),
         }
     raise ServiceError(
         400,
         f"Unknown hub_destination or lta_rate_id ({hub_destination or lta_rate_id}). "
-        "Select one of the 28 locked LRPS-9176019 destinations.",
+        "Add this destination in the Client Contract Rate Card first.",
     )
 
 
@@ -1198,13 +1188,13 @@ def upsert_lta_reference_rate(
     autocommit: bool = False,
 ) -> dict[str, Any]:
     """
-    Vendor Admin unlocked upsert of a UNICEF LTA Rates (Ref) row (LRPS-9176019).
-    Supports updating an existing row by id/lookup_key or inserting a new destination.
+    Vendor Admin upsert of a Client Contract Rate Card (`lta_rates`) row.
+    Supports updating an existing row by id/lookup_key or inserting a new user-defined destination.
     """
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     if role != "vendor_admin":
-        raise ServiceError(403, "Only vendor_admin may modify UNICEF LTA Rates (Ref).")
+        raise ServiceError(403, "Only vendor_admin may modify Client Contract Rate Card rows.")
 
     raw_id = payload.get("id")
     existing = None
@@ -1222,7 +1212,7 @@ def upsert_lta_reference_rate(
         destination = destination or parts[1]
 
     if not hub_fo or not destination or not lookup_key:
-        raise ServiceError(400, "UNICEF LTA Rate requires hub_fo and destination.")
+        raise ServiceError(400, "Contract rate row requires hub_fo and destination.")
 
     if not existing:
         existing = tenant_db.fetch_one(
@@ -1230,16 +1220,27 @@ def upsert_lta_reference_rate(
             {"lk": lookup_key},
         )
 
-    water = _to_float(payload.get("water_cost_m3"), _to_float((existing or {}).get("water_cost_m3"), 1.0))
+    water = _to_float(payload.get("water_cost_m3"), _to_float((existing or {}).get("water_cost_m3"), 0.0))
     asp = _to_float(payload.get("asphalt_km_rate"), _to_float((existing or {}).get("asphalt_km_rate"), 0.0))
     nasp = _to_float(payload.get("non_asphalt_km_rate"), _to_float((existing or {}).get("non_asphalt_km_rate"), 0.0))
     pmp = _to_float(payload.get("pumpy_km_rate"), _to_float((existing or {}).get("pumpy_km_rate"), 0.0))
     if any(v < 0 for v in (water, asp, nasp, pmp)):
-        raise ServiceError(400, "UNICEF LTA Rates cannot contain negative rate values.")
+        raise ServiceError(400, "Contract rate values cannot be negative.")
 
-    lta_ref = str(payload.get("lta_ref") or (existing or {}).get("lta_ref") or "LRPS-9176019").strip()
-    valid_until = str(payload.get("valid_until") or (existing or {}).get("valid_until") or "2028-06-20").strip()[:10]
-    is_locked_val = True if tenant_db.is_sqlalchemy else 1
+    if "lta_ref" in payload:
+        lta_ref = str(payload.get("lta_ref") or "").strip()
+    else:
+        lta_ref = str((existing or {}).get("lta_ref") or "").strip()
+
+    if "valid_until" in payload:
+        raw_vu = str(payload.get("valid_until") or "").strip()[:10]
+        valid_until: Optional[str] = raw_vu if raw_vu else None
+    else:
+        raw_vu = str((existing or {}).get("valid_until") or "").strip()[:10]
+        valid_until = raw_vu if raw_vu else None
+
+    is_locked_bool = bool(payload.get("is_locked")) if "is_locked" in payload else bool((existing or {}).get("is_locked", False))
+    is_locked_val = is_locked_bool if tenant_db.is_sqlalchemy else (1 if is_locked_bool else 0)
 
     if existing:
         tenant_db.execute(
@@ -1254,13 +1255,15 @@ def upsert_lta_reference_rate(
                 pumpy_km_rate = :p,
                 lta_ref = :ref,
                 valid_until = :vu,
+                is_locked = :lck,
                 deleted_at = NULL
             WHERE id = :id
             """,
             {
                 "hub": hub_fo, "dest": destination, "lk": lookup_key,
                 "w": water, "a": asp, "na": nasp, "p": pmp,
-                "ref": lta_ref, "vu": valid_until, "id": int(existing["id"]),
+                "ref": lta_ref, "vu": valid_until, "lck": is_locked_val,
+                "id": int(existing["id"]),
             },
         )
         saved = dict(tenant_db.fetch_one("SELECT * FROM lta_rates WHERE id = :id", {"id": int(existing["id"])}) or {})
@@ -1285,6 +1288,10 @@ def upsert_lta_reference_rate(
             tenant_db.fetch_one("SELECT * FROM lta_rates WHERE lower(lookup_key) = lower(:lk) ORDER BY id DESC LIMIT 1", {"lk": lookup_key})
             or {}
         )
+    if saved:
+        saved["is_locked"] = bool(saved.get("is_locked", False))
+        if saved.get("valid_until") is not None:
+            saved["valid_until"] = str(saved["valid_until"])[:10]
     if autocommit:
         tenant_db.commit()
     return saved
@@ -3506,12 +3513,12 @@ def soft_delete_workbook_entity(
     entity_id: Any,
     reason: str = "",
     autocommit: bool = True,
-    unlock_reference_rates: bool = False,
+    unlock_reference_rates: bool = True,
 ) -> dict[str, Any]:
     ensure_workbooks_schema(tenant_db)
     role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
-    if entity_type == "lta_rate" and not (unlock_reference_rates and role == "vendor_admin"):
-        raise ServiceError(403, "Locked UNICEF LTA Rates (LRPS-9176019) cannot be deleted.")
+    if entity_type == "lta_rate" and role != "vendor_admin":
+        raise ServiceError(403, "Only Vendor Admin can delete Client Contract Rate Card rows.")
     if role != "vendor_admin":
         raise ServiceError(403, f"Only Vendor Admin can soft-delete '{entity_type}' records.")
 
@@ -3981,18 +3988,14 @@ def batch_save_workbook_changes(
         "soft_deleted": 0,
         "restored": 0,
     }
-    unlock_ref_rates = bool(payload.get("unlock_reference_rates"))
+    unlock_ref_rates = payload.get("unlock_reference_rates", True)
+    unlock_ref_rates = True if unlock_ref_rates is None else bool(unlock_ref_rates)
     try:
-        # 0. Unlocked UNICEF LTA Reference Rates (Vendor Admin only + explicit unlock_reference_rates=True)
+        # 0. Client Contract Rate Card (`lta_rates`) — unlocked by default for Vendor Admin; respects workbook_cell_locks (HTTP 423)
         lta_updates = payload.get("lta_rate_updates") or []
         if lta_updates:
             if role != "vendor_admin":
-                raise ServiceError(403, "Only vendor_admin may edit UNICEF LTA Rates (Ref).")
-            if not unlock_ref_rates:
-                raise ServiceError(
-                    403,
-                    "UNICEF LTA Rates (Ref) are protected by default. Enable unlock_reference_rates=true to save changes.",
-                )
+                raise ServiceError(403, "Only vendor_admin may edit Client Contract Rate Card rows.")
             touched_lta_ids: list[int] = []
             for lu in lta_updates:
                 lta_rid = [str(lu["id"])] if lu.get("id") is not None and str(lu["id"]).isdigit() else []
@@ -4497,11 +4500,8 @@ def batch_save_workbook_changes(
         for sd in payload.get("soft_deletes") or []:
             et = str(sd["entity_type"])
             eid = sd["entity_id"]
-            if et == "lta_rate":
-                if role != "vendor_admin":
-                    raise ServiceError(403, "Only vendor_admin may delete UNICEF LTA Rates (Ref).")
-                if not unlock_ref_rates:
-                    raise ServiceError(403, "UNICEF LTA Rates (Ref) are locked. Enable unlock_reference_rates=true first.")
+            if et == "lta_rate" and role != "vendor_admin":
+                raise ServiceError(403, "Only vendor_admin may delete Client Contract Rate Card rows.")
             if et in _entity_to_sheet:
                 assert_workbook_target_unlocked(
                     active_locks,
@@ -4523,14 +4523,14 @@ def batch_save_workbook_changes(
                 entity_id=eid,
                 reason=str(sd.get("reason") or "Soft-deleted from Workbook Control Panel"),
                 autocommit=False,
-                unlock_reference_rates=unlock_ref_rates,
+                unlock_reference_rates=True,
             )
             counts["soft_deleted"] += 1
 
         # 9. Restores
         for rs in payload.get("restores") or []:
-            if str(rs["entity_type"]) == "lta_rate" and not unlock_ref_rates:
-                raise ServiceError(403, "UNICEF LTA Rates (Ref) are locked. Enable unlock_reference_rates=true first.")
+            if str(rs["entity_type"]) == "lta_rate" and role != "vendor_admin":
+                raise ServiceError(403, "Only vendor_admin may restore Client Contract Rate Card rows.")
             restore_workbook_entity(
                 tenant_db,
                 actor,

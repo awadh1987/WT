@@ -49,7 +49,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { LTA_RATES_28 } from '../data/phase1Schema';
 import { useI18n } from '../i18n/I18nContext';
 import { EntityActionBar } from './ui/EntityActionBar';
 import { GuidedEmptyState } from './ui/GuidedEmptyState';
@@ -107,7 +106,7 @@ import {
   serializeSelectionToTsv,
   undoSpreadsheetHistory,
 } from '../utils/spreadsheetEngine';
-import { notifyWorkspaceMutated } from '../utils/workspaceSync';
+import { notifyWorkspaceMutated, subscribeWorkspaceSync } from '../utils/workspaceSync';
 
 export type WorkbookSheetId =
   | 'exec'
@@ -461,7 +460,7 @@ export function WorkbookWorkspace({
     isNew?: boolean;
   }
   const [liveLtaRates, setLiveLtaRates] = useState<LiveLtaRateRow[]>([]);
-  const [ltaUnlocked, setLtaUnlocked] = useState<boolean>(false);
+  const [ltaUnlocked, setLtaUnlocked] = useState<boolean>(activeRole === 'vendor_admin');
   const [ltaRateDrafts, setLtaRateDrafts] = useState<Record<string, Partial<LiveLtaRateRow>>>({});
   const [addedLtaRows, setAddedLtaRows] = useState<LiveLtaRateRow[]>([]);
   const [ltaSoftDeleteIds, setLtaSoftDeleteIds] = useState<number[]>([]);
@@ -594,7 +593,7 @@ export function WorkbookWorkspace({
       });
       if (!res.ok) return;
       const rows = (await res.json()) as Array<Record<string, unknown>>;
-      if (Array.isArray(rows) && rows.length > 0) {
+      if (Array.isArray(rows)) {
         setLiveLtaRates(
           rows.map((r) => ({
             id: Number(r.id),
@@ -608,29 +607,20 @@ export function WorkbookWorkspace({
           })),
         );
       }
-    } catch { /* fallback to LTA_RATES_28 */ }
+    } catch { /* offline fallback keeps empty user-driven list */ }
   }, [activeRole, showDeleted]);
 
   useEffect(() => {
     void refreshLiveLtaRates();
+    const unsub = subscribeWorkspaceSync(() => {
+      void refreshLiveLtaRates();
+    });
+    return unsub;
   }, [refreshLiveLtaRates]);
 
   const effectiveLtaRates: LiveLtaRateRow[] = useMemo(() => {
-    const base: LiveLtaRateRow[] =
-      liveLtaRates.length > 0
-        ? liveLtaRates
-        : LTA_RATES_28.map((r) => ({
-            id: r.id,
-            hubFo: r.hubFo,
-            destination: r.destination,
-            lookupKey: `${r.hubFo} | ${r.destination}`,
-            waterCostM3: r.waterCostM3,
-            asphaltKmRate: r.asphaltKmRate,
-            nonAsphaltKmRate: r.nonAsphaltKmRate,
-            pumpyKmRate: r.pumpyKmRate,
-          }));
     return [
-      ...base.filter((r) => !ltaSoftDeleteIds.includes(Number(r.id))),
+      ...liveLtaRates.filter((r) => !ltaSoftDeleteIds.includes(Number(r.id))),
       ...addedLtaRows,
     ];
   }, [liveLtaRates, ltaSoftDeleteIds, addedLtaRows]);
@@ -995,8 +985,17 @@ export function WorkbookWorkspace({
     const combined = [...baseList];
     stagedAdds.forEach((add, idx) => {
       const d = add.data;
-      const ltaId = Number(d.ltaRateId ?? LTA_RATES_28[0].id);
-      const lta = LTA_RATES_28.find((l) => l.id === ltaId) ?? LTA_RATES_28[0];
+      const ltaId = Number(d.ltaRateId ?? effectiveLtaRates[0]?.id ?? 0);
+      const lta = effectiveLtaRates.find((l) => l.id === ltaId) ?? effectiveLtaRates[0] ?? {
+        id: 0,
+        hubFo: String(d.hubFo ?? ''),
+        destination: String(d.destination ?? ''),
+        lookupKey: `${String(d.hubFo ?? '')} | ${String(d.destination ?? '')}`,
+        waterCostM3: 0,
+        asphaltKmRate: 0,
+        nonAsphaltKmRate: 0,
+        pumpyKmRate: 0,
+      };
       const item = {
         id: -(idx + 1),
         rowKey: add.tempId,
@@ -1005,7 +1004,7 @@ export function WorkbookWorkspace({
         name: String(d.name ?? ''),
         hubFo: String(d.hubFo ?? lta.hubFo),
         destination: String(d.destination ?? lta.destination),
-        ltaRateId: lta.id,
+        ltaRateId: Number(lta.id) || 0,
         monthlyLiters: Number(d.monthlyLiters ?? 100000),
         durationMonths: Number(d.durationMonths ?? 3),
         kmAsphalt: Number(d.kmAsphalt ?? 0),
@@ -1101,14 +1100,22 @@ export function WorkbookWorkspace({
     }
 
     const raw = scopedFacilities.map((fac, idx) => {
-      const lta =
-        LTA_RATES_28.find((r) => r.id === fac.ltaRateId) ??
-        LTA_RATES_28.find(
+      const lta: LiveLtaRateRow =
+        effectiveLtaRates.find((r) => r.id === fac.ltaRateId) ??
+        effectiveLtaRates.find(
           (r) =>
             r.hubFo.toLowerCase() === fac.hubFo.toLowerCase() &&
             r.destination.toLowerCase() === fac.destination.toLowerCase(),
-        ) ??
-        LTA_RATES_28[0];
+        ) ?? {
+          id: fac.ltaRateId || 0,
+          hubFo: fac.hubFo || '',
+          destination: fac.destination || '',
+          lookupKey: fac.hubFo && fac.destination ? `${fac.hubFo} | ${fac.destination}` : fac.destination || fac.hubFo || '',
+          waterCostM3: 0,
+          asphaltKmRate: 0,
+          nonAsphaltKmRate: 0,
+          pumpyKmRate: 0,
+        };
 
       const calc = computeV9BudgetLine({
         monthlyLiters: fac.monthlyLiters,
@@ -1820,14 +1827,14 @@ export function WorkbookWorkspace({
       setCustomAddAnchor({ rowId: anchorRowId, position });
       setCustomAddAllowDup(false);
       const todayIso = `${year}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
-      const defaultLta = LTA_RATES_28[0];
+      const defaultLta = effectiveLtaRates[0];
       setCustomAddFields({
         clientId: selectedClientId !== 'all' ? selectedClientId : (workspace.clients[0]?.clientId ?? ''),
         subcontractorId: selectedSubcontractorId !== 'all' ? selectedSubcontractorId : (workspace.subcontractors[0]?.subcontractorId ?? ''),
         facilityCode: `HF-${String(scopedFacilities.length + 1).padStart(3, '0')}`,
         facilityName: '',
-        ltaRateId: String(defaultLta.id),
-        governorateArea: 'Aden',
+        ltaRateId: defaultLta ? String(defaultLta.id) : '0',
+        governorateArea: defaultLta?.destination || '',
         monthlyLiters: '100000',
         durationMonths: '3',
         kmAsphalt: '0',
@@ -1899,7 +1906,7 @@ export function WorkbookWorkspace({
     if (effectiveSheet === 'budget' || effectiveSheet === 'beneficiaries') {
       const cleanName = (f.facilityName || '').trim();
       if (!cleanName) return;
-      const lta = LTA_RATES_28.find((x) => x.id === Number(f.ltaRateId)) ?? LTA_RATES_28[0];
+      const lta = effectiveLtaRates.find((x) => x.id === Number(f.ltaRateId)) ?? effectiveLtaRates[0];
       addPayload = {
         tempId,
         sheet: effectiveSheet,
@@ -1909,9 +1916,9 @@ export function WorkbookWorkspace({
           clientId: f.clientId || workspace.clients[0]?.clientId,
           facilityCode: (f.facilityCode || '').trim() || `HF-${scopedFacilities.length + 1}`,
           name: cleanName,
-          hubFo: lta.hubFo,
-          destination: lta.destination,
-          ltaRateId: lta.id,
+          hubFo: lta?.hubFo || (f.governorateArea || '').trim() || 'Default Hub',
+          destination: lta?.destination || (f.governorateArea || '').trim() || cleanName,
+          ltaRateId: lta?.id ?? 0,
           monthlyLiters: Math.max(1000, Math.round(Number(f.monthlyLiters) || 100000)),
           durationMonths: Math.max(1, Math.round(Number(f.durationMonths) || 3)),
           kmAsphalt: Math.max(0, Number(f.kmAsphalt) || 0),
@@ -2025,8 +2032,10 @@ export function WorkbookWorkspace({
     const parsed = parseTsvToNewRows(effectiveSheet, pasteRowsText, {
       clientId: selectedClientId !== 'all' ? selectedClientId : workspace.clients[0]?.clientId,
       subcontractorId: selectedSubcontractorId !== 'all' ? selectedSubcontractorId : workspace.subcontractors[0]?.subcontractorId,
-      defaultLtaRateId: LTA_RATES_28[0].id,
-      defaultHubDest: `${LTA_RATES_28[0].hubFo} | ${LTA_RATES_28[0].destination}`,
+      defaultLtaRateId: Number(effectiveLtaRates[0]?.id ?? 0) || 0,
+      defaultHubDest: effectiveLtaRates[0]
+        ? `${effectiveLtaRates[0].hubFo} | ${effectiveLtaRates[0].destination}`
+        : '',
       defaultFacilityId: workspace.facilities[0]?.id,
     });
     if (parsed.length === 0) return;
@@ -2497,9 +2506,9 @@ export function WorkbookWorkspace({
               clientId: String(d.clientId ?? workspace.clients[0]?.clientId ?? ''),
               facilityCode: String(d.facilityCode ?? ''),
               name: String(d.name ?? ''),
-              hubFo: String(d.hubFo ?? 'Aden FO'),
-              destination: String(d.destination ?? 'Aden'),
-              ltaRateId: Number(d.ltaRateId ?? LTA_RATES_28[0].id),
+              hubFo: String(d.hubFo ?? effectiveLtaRates[0]?.hubFo ?? ''),
+              destination: String(d.destination ?? effectiveLtaRates[0]?.destination ?? ''),
+              ltaRateId: Number(d.ltaRateId ?? effectiveLtaRates[0]?.id ?? 0),
               monthlyLiters: Number(d.monthlyLiters ?? 100000),
               durationMonths: Number(d.durationMonths ?? 3),
               kmAsphalt: Number(d.kmAsphalt ?? 0),
@@ -4592,7 +4601,7 @@ export function WorkbookWorkspace({
                             title={`${r.lta.hubFo} | ${r.lta.destination}`}
                             onFocus={() => selectCell({ address: `C${r.excelRow}`, owner: 'client', formula: `${r.lta.hubFo} | ${r.lta.destination}`, displayValue: `${r.lta.hubFo} | ${r.lta.destination}`, editable: false, rowIdx: rIdx }, { key: `b-hub-${r.fac.rowKey}`, value: `${r.lta.hubFo} | ${r.lta.destination}`, rowIdx: rIdx, colIdx: 3 })}
                             onChange={(e) => {
-                              const nextLta = LTA_RATES_28.find((x) => x.id === Number(e.target.value));
+                              const nextLta = effectiveLtaRates.find((x) => x.id === Number(e.target.value));
                               if (nextLta) {
                                 if (r.fac.isStagedNew) {
                                   setHistory((prev) =>
@@ -4606,15 +4615,21 @@ export function WorkbookWorkspace({
                                     })),
                                   );
                                 } else {
-                                  patchFacilityDraft(r.fac.id, { ltaRateId: nextLta.id, hubFo: nextLta.hubFo, destination: nextLta.destination });
+                                  patchFacilityDraft(r.fac.id, { ltaRateId: Number(nextLta.id) || 0, hubFo: nextLta.hubFo, destination: nextLta.destination });
                                 }
                               }
                             }}
                             className="w-full bg-transparent outline-none text-xs"
                           >
-                            {LTA_RATES_28.map((l) => (
-                              <option key={l.id} value={l.id} className="text-slate-900">{l.hubFo} | {l.destination}</option>
-                            ))}
+                            {effectiveLtaRates.length === 0 ? (
+                              <option value={r.fac.ltaRateId || 0} className="text-slate-900">
+                                {r.lta.hubFo && r.lta.destination ? `${r.lta.hubFo} | ${r.lta.destination}` : t('lta.noRatesDropdown')}
+                              </option>
+                            ) : (
+                              effectiveLtaRates.map((l) => (
+                                <option key={l.id} value={l.id} className="text-slate-900">{l.hubFo} | {l.destination}</option>
+                              ))
+                            )}
                           </select>
                         </td>
                         <td className={`py-0.5 px-2 border-e ${gridBorder} ${clientCell} ${isCellSelected(`b-ml-${r.fac.rowKey}`) ? 'ring-2 ring-inset ring-sky-500' : ''}`}>
@@ -5609,9 +5624,60 @@ export function WorkbookWorkspace({
                 )}
                 <span>{ltaUnlocked && isAdmin ? t('wb.lta.unlockedBanner') : t('wb.lta.lockedBanner')}</span>
               </div>
-              <span className="font-mono text-[11px] opacity-75 dir-ltr">LRPS-9176019 · {effectiveLtaRates.length}</span>
+              <span className="font-mono text-[11px] opacity-75 dir-ltr">{t('lta.destinationCount', { count: String(effectiveLtaRates.length) })}</span>
             </div>
 
+            {effectiveLtaRates.length === 0 ? (
+              <GuidedEmptyState
+                icon={FileSpreadsheet}
+                title={t('lta.emptyTitle')}
+                description={t('lta.emptyDesc')}
+                theme={crispLight ? 'light' : 'dark'}
+                compact
+                primaryAction={
+                  isAdmin && !isWriteBlocked
+                    ? {
+                        label: t('lta.addRateRow'),
+                        onClick: () => {
+                          setLtaUnlocked(true);
+                          setAddedLtaRows((prev) => [
+                            ...prev,
+                            {
+                              id: -(Date.now() % 1000000),
+                              hubFo: '',
+                              destination: '',
+                              lookupKey: '',
+                              waterCostM3: 0,
+                              asphaltKmRate: 0,
+                              nonAsphaltKmRate: 0,
+                              pumpyKmRate: 0,
+                              isNew: true,
+                            },
+                          ]);
+                        },
+                        icon: <Plus className="w-3.5 h-3.5" aria-hidden="true" />,
+                      }
+                    : undefined
+                }
+                secondaryAction={
+                  onOpenImport || onOpenSyncHub
+                    ? {
+                        label: t('empty.importExcel'),
+                        onClick: () => {
+                          if (onOpenImport) onOpenImport(t('wb.sheet.lta'));
+                          else onOpenSyncHub?.();
+                        },
+                        icon: <Upload className="w-3.5 h-3.5" aria-hidden="true" />,
+                      }
+                    : undefined
+                }
+                tertiaryAction={{
+                  label: t('empty.downloadTemplate'),
+                  onClick: () => void handleDownloadTemplate(),
+                  icon: <Download className="w-3.5 h-3.5" aria-hidden="true" />,
+                }}
+              />
+            ) : (
             <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
               <table className="w-full text-xs border-collapse text-start">
                 <thead>
@@ -5671,7 +5737,7 @@ export function WorkbookWorkspace({
                               {
                                 address: `REF#${rIdx + 1}`,
                                 owner: editable ? 'vendor' : 'locked',
-                                formula: editable ? 'LRPS-9176019 (Unlocked — Vendor Admin)' : 'LRPS-9176019 (Read-Only)',
+                                formula: editable ? 'Contract Rate Card (Editable — Vendor Admin)' : 'Contract Rate Card (Read-Only)',
                                 displayValue: curLookup,
                                 editable,
                               },
@@ -5762,6 +5828,7 @@ export function WorkbookWorkspace({
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
 
@@ -6614,13 +6681,17 @@ export function WorkbookWorkspace({
                   <label className="space-y-1">
                     <span className="text-slate-300">{t('wb.col.hubDest')}</span>
                     <select
-                      value={customAddFields.ltaRateId ?? String(LTA_RATES_28[0].id)}
+                      value={customAddFields.ltaRateId ?? String(effectiveLtaRates[0]?.id ?? 0)}
                       onChange={(e) => setCustomAddFields((p) => ({ ...p, ltaRateId: e.target.value }))}
                       className="w-full px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-slate-100"
                     >
-                      {LTA_RATES_28.map((l) => (
-                        <option key={l.id} value={String(l.id)}>{l.hubFo} | {l.destination}</option>
-                      ))}
+                      {effectiveLtaRates.length === 0 ? (
+                        <option value="0">{t('lta.noRatesDropdown')}</option>
+                      ) : (
+                        effectiveLtaRates.map((l) => (
+                          <option key={l.id} value={String(l.id)}>{l.hubFo} | {l.destination}</option>
+                        ))
+                      )}
                     </select>
                   </label>
                   <label className="space-y-1">

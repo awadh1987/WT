@@ -1190,25 +1190,49 @@ def admin_lta_rates(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
+    include_deleted: bool = Query(False),
     _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.list_lta_rates(tenant_db, client_id=client_id, contract_id=contract_id)
+    return svc.list_lta_rates(
+        tenant_db,
+        client_id=client_id,
+        contract_id=contract_id,
+        include_deleted=include_deleted,
+    )
+
+
+@app.post("/api/admin/lta-rates", status_code=201)
+def admin_create_lta_rate(
+    payload: dict[str, Any],
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return svc.create_lta_rate(tenant_db, actor=actor, payload=payload)
 
 
 @app.put("/api/admin/lta-rates/{rate_id}")
 @app.patch("/api/admin/lta-rates/{rate_id}")
-def admin_override_locked_lta_rate(
+def admin_update_lta_rate(
     rate_id: int,
-    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    payload: dict[str, Any],
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    raise HTTPException(
-        status_code=403,
-        detail=(
-            f"UNICEF LTA Rate #{rate_id} (LRPS-9176019) is locked and read-only. "
-            "Submit a formal audited amendment via POST /api/data-control/items/{id}/amend with a reason."
-        ),
-    )
+    _, tenant_db = require_tenant_context(request)
+    return svc.update_lta_rate(tenant_db, actor=actor, rate_id=rate_id, payload=payload)
+
+
+@app.delete("/api/admin/lta-rates/{rate_id}")
+def admin_delete_lta_rate(
+    rate_id: int,
+    request: Request,
+    reason: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return svc.delete_lta_rate(tenant_db, actor=actor, rate_id=rate_id, reason=reason)
 
 
 @app.get("/api/admin/facilities")
@@ -6261,18 +6285,25 @@ def workbook_v9_lta_rates(
 
 @app.put("/api/workbooks/v9/lta-rates/{rate_id}")
 @app.patch("/api/workbooks/v9/lta-rates/{rate_id}")
-@app.delete("/api/workbooks/v9/lta-rates/{rate_id}")
-def workbook_v9_lta_rates_locked(
+def workbook_v9_lta_rates_update(
     rate_id: int,
-    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    payload: dict[str, Any],
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    raise HTTPException(
-        status_code=403,
-        detail=(
-            f"UNICEF LTA Rate #{rate_id} (LRPS-9176019) is protected and read-only. "
-            "Direct mutations are blocked; use an audited platform/contract versioned update."
-        ),
-    )
+    _, tenant_db = require_tenant_context(request)
+    return svc.update_lta_rate(tenant_db, actor=actor, rate_id=rate_id, payload=payload)
+
+
+@app.delete("/api/workbooks/v9/lta-rates/{rate_id}")
+def workbook_v9_lta_rates_delete(
+    rate_id: int,
+    request: Request,
+    reason: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return svc.delete_lta_rate(tenant_db, actor=actor, rate_id=rate_id, reason=reason)
 
 
 @app.get("/api/workbooks/v9/executive-dashboard")
@@ -6602,7 +6633,7 @@ async def universal_workbook_preview_endpoint(
     file: UploadFile = File(...),
     column_overrides: Optional[str] = Query(default=None),
     sheet_overrides: Optional[str] = Query(default=None),
-    unlock_reference_rates: bool = Query(default=False),
+    unlock_reference_rates: bool = Query(default=True),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
@@ -6632,7 +6663,7 @@ async def universal_workbook_import_endpoint(
     client_id: Optional[str] = Query(default=None),
     subcontractor_id: Optional[str] = Query(default=None),
     import_mode: str = Query(default="merge_update"),
-    unlock_reference_rates: bool = Query(default=False),
+    unlock_reference_rates: bool = Query(default=True),
     default_subcontractor_name: Optional[str] = Query(default=None),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),

@@ -13,6 +13,7 @@ export type WorkspaceSyncDomain =
   | 'water_sources'
   | 'budget_lines'
   | 'rate_lines'
+  | 'lta_rates'
   | 'deliveries'
   | 'waybills'
   | 'invoices'
