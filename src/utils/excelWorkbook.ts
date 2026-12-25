@@ -18,25 +18,55 @@ const HEADER_ALIASES: Record<string, string[]> = {
   delivery_date: ['delivery_date', 'date', 'dispatch_date', 'trip_date', 'log_date'],
   facility_id: ['facility_id', 'site_id', 'id'],
   facility_code: ['facility_code', 'site_code', 'hf_code'],
-  facility_name: ['facility_name', 'health_facility', 'facility', 'site_name', 'hf_name'],
-  qty_liters: ['qty_liters', 'quantity_liters', 'liters', 'delivered_liters', 'volume_liters'],
+  facility_name: [
+    'facility_name',
+    'health_facility',
+    'health_facility_dropdown',
+    'health_facility_from_budget',
+    'health_facility_from_rate_card',
+    'facility',
+    'site_name',
+    'hf_name',
+  ],
+  qty_liters: [
+    'qty_liters',
+    'qty_delivered_liters',
+    'qty_delivered',
+    'quantity_liters',
+    'liters',
+    'delivered_liters',
+    'volume_liters',
+  ],
   delivered_m3: ['delivered_m3', 'actual_m3', 'qty_m3', 'volume_m3', 'actual_delivered_m3'],
   planned_m3: ['planned_m3', 'target_m3', 'daily_target_m3'],
   trip_count: ['trip_count', 'trips', 'loads', 'no_of_trips'],
-  waybill_no: ['waybill_no', 'waybill', 'wb_no', 'delivery_note', 'delivery_note_ref'],
-  truck_plate: ['truck_plate', 'plate_no', 'vehicle_plate', 'tanker_plate', 'truck_no'],
-  driver_name: ['driver_name', 'driver'],
+  waybill_no: [
+    'waybill_no',
+    'waybill_dn_number',
+    'waybill_dn_no',
+    'job_ref',
+    'client_waybill_ref',
+    'waybill',
+    'wb_no',
+    'delivery_note',
+    'delivery_note_ref',
+  ],
+  truck_plate: ['truck_plate', 'truck_plate_number', 'plate_no', 'vehicle_plate', 'tanker_plate', 'truck_no'],
+  driver_name: ['driver_name', 'driver_name_phone', 'driver_name_and_phone', 'driver'],
   frc_chlorine_ppm: [
     'frc_chlorine_ppm',
+    'frc_chlorine_mg_l',
+    'chlorine_frc',
+    'chlorine',
     'frc_mg_l',
     'frc',
     'chlorine_ppm',
     'free_residual_chlorine',
     'frc_ppm',
   ],
-  tanker_clean: ['tanker_clean', 'clean_tanker', 'hygiene_ok', 'tanker_hygiene'],
+  tanker_clean: ['tanker_clean', 'tanker_clean_yes_no', 'clean_tanker', 'hygiene_ok', 'tanker_hygiene'],
   pod_signed: ['pod_signed', 'pod', 'signed_pod', 'proof_of_delivery'],
-  status: ['status', 'verification_status', 'who_status', 'client_status'],
+  status: ['status', 'receiver_sign_status', 'verification_status', 'who_status', 'client_status'],
   remarks: ['remarks', 'notes', 'comments'],
   client_unit_rate_usd: [
     'client_unit_rate_usd',
@@ -1019,6 +1049,66 @@ export function parseWorksheetXmlRows(xmlText: string, sharedStrings: string[]):
   return rows;
 }
 
+export const UNSUPPORTED_WORKBOOK_SHEETS_CODE = 'UNSUPPORTED_WORKBOOK_SHEETS';
+
+export const RECOGNIZED_WAYBILL_SHEETS = [
+  'Waybill & FRC Log',
+  'Waybill & FRC Compliance',
+  'Waybill & Trip Log',
+] as const;
+
+export const RECOGNIZED_MATRIX_SHEETS = [
+  '365-Day Delivery Matrix',
+  'Daily Delivery Log',
+] as const;
+
+export const RECOGNIZED_NATIVE_WORKBOOK_SHEETS = [
+  'Budget Breakdown',
+  'Subcontractor Rate Card',
+  'Daily Delivery Log',
+  'Waybill & Trip Log',
+  'Executive Dashboard',
+  'Periodic Reports',
+  'Year Calendar',
+  'UNICEF LTA Rates (Ref)',
+  'Reference LTA Rates',
+  'Waybill & FRC Log',
+  'Waybill & FRC Compliance',
+  '365-Day Delivery Matrix',
+] as const;
+
+function findSheetCaseInsensitive(
+  sheets: Map<string, string[][]>,
+  candidates: readonly string[],
+): string | null {
+  const byLower = new Map<string, string>();
+  for (const name of sheets.keys()) {
+    byLower.set(name.trim().toLowerCase(), name);
+  }
+  for (const cand of candidates) {
+    const matched = byLower.get(cand.trim().toLowerCase());
+    if (matched) return matched;
+  }
+  return null;
+}
+
+function detectHeaderRowIndex(rows: string[][], maxScanRows = 8): { rowIdx: number; mapping: Record<string, number> } {
+  let bestIdx = 0;
+  let bestMapping: Record<string, number> = rows.length > 0 ? mapWorkbookHeaders(rows[0]) : {};
+  let bestScore = Object.keys(bestMapping).length;
+  const limit = Math.min(rows.length, maxScanRows);
+  for (let i = 1; i < limit; i++) {
+    const m = mapWorkbookHeaders(rows[i]);
+    const score = Object.keys(m).length;
+    if (score > bestScore) {
+      bestIdx = i;
+      bestMapping = m;
+      bestScore = score;
+    }
+  }
+  return { rowIdx: bestIdx, mapping: bestMapping };
+}
+
 export async function parseDeliveriesFromXlsxBytes(params: {
   bytes: Uint8Array;
   filename: string;
@@ -1070,24 +1160,33 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     }
   }
 
-  // Map rId -> target path
+  // Map rId -> target path (attribute-order independent; handles '/xl/...' and 'worksheets/...' targets)
   const relsMap = new Map<string, string>();
   const relsXml = textDecoder.decode(relsBytes);
-  const relRegex = /<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"/g;
+  const relTagRegex = /<Relationship\b([^>]+)\/?>/g;
   let relMatch: RegExpExecArray | null;
-  while ((relMatch = relRegex.exec(relsXml)) !== null) {
-    const target = relMatch[2].startsWith('xl/') ? relMatch[2] : `xl/${relMatch[2].replace(/^\//, '')}`;
-    relsMap.set(relMatch[1], target);
+  while ((relMatch = relTagRegex.exec(relsXml)) !== null) {
+    const attrs = relMatch[1];
+    const idMatch = /\bId="([^"]+)"/.exec(attrs);
+    const targetMatch = /\bTarget="([^"]+)"/.exec(attrs);
+    if (!idMatch || !targetMatch) continue;
+    const rawTarget = targetMatch[1].replace(/^\/+/, '');
+    const target = rawTarget.startsWith('xl/') ? rawTarget : `xl/${rawTarget}`;
+    relsMap.set(idMatch[1], target);
   }
 
-  // Map sheet name -> rows
+  // Map sheet name -> rows (attribute-order independent)
   const sheets = new Map<string, string[][]>();
   const wbXml = textDecoder.decode(wbBytes);
-  const sheetRegex = /<sheet\b[^>]*name="([^"]+)"[^>]*r:id="([^"]+)"/g;
+  const sheetTagRegex = /<sheet\b([^>]+)\/?>/g;
   let sMatch: RegExpExecArray | null;
-  while ((sMatch = sheetRegex.exec(wbXml)) !== null) {
-    const name = xmlUnescape(sMatch[1]);
-    const targetPath = relsMap.get(sMatch[2]);
+  while ((sMatch = sheetTagRegex.exec(wbXml)) !== null) {
+    const attrs = sMatch[1];
+    const nameMatch = /\bname="([^"]+)"/.exec(attrs);
+    const ridMatch = /\br:id="([^"]+)"/.exec(attrs);
+    if (!nameMatch || !ridMatch) continue;
+    const name = xmlUnescape(nameMatch[1]);
+    const targetPath = relsMap.get(ridMatch[1]);
     if (!targetPath) continue;
     const wsBytes = files.get(targetPath);
     if (!wsBytes) continue;
@@ -1117,8 +1216,13 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       return n;
     }
     if (cleanName && facNameMap.has(cleanName)) return facNameMap.get(cleanName)!;
-    if (rawCode && facCodeMap.has(rawCode.trim().toLowerCase())) {
-      return facCodeMap.get(rawCode.trim().toLowerCase())!;
+    if (rawCode) {
+      const codeNorm = rawCode.trim().toLowerCase();
+      if (facCodeMap.has(codeNorm)) return facCodeMap.get(codeNorm)!;
+      const siteMatch = /^site-(\d+)$/i.exec(codeNorm);
+      if (siteMatch && facIdToName.has(Number(siteMatch[1]))) {
+        return Number(siteMatch[1]);
+      }
     }
     return null;
   };
@@ -1131,11 +1235,7 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     return t;
   };
 
-  const waybillSheetName = sheets.has('Waybill & FRC Log')
-    ? 'Waybill & FRC Log'
-    : sheets.has('Waybill & FRC Compliance')
-    ? 'Waybill & FRC Compliance'
-    : null;
+  const waybillSheetName = findSheetCaseInsensitive(sheets, RECOGNIZED_WAYBILL_SHEETS);
 
   const deliveries: Omit<DailyDelivery, 'id'>[] = [];
   const quarantined: WorkbookValidationRowError[] = [];
@@ -1143,9 +1243,9 @@ export async function parseDeliveriesFromXlsxBytes(params: {
 
   if (waybillSheetName) {
     const rows = sheets.get(waybillSheetName) ?? [];
-    if (rows.length > 0) {
-      headerMapping = mapWorkbookHeaders(rows[0]);
-    }
+    const detected = detectHeaderRowIndex(rows);
+    headerMapping = detected.mapping;
+    const dataStartRow = detected.rowIdx + 1;
 
     const getCell = (row: string[], key: string, fallbackIdx?: number): string => {
       const idx = headerMapping[key] ?? fallbackIdx;
@@ -1153,9 +1253,12 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       return row[idx] ?? '';
     };
 
-    for (let i = 1; i < rows.length; i++) {
+    for (let i = dataStartRow; i < rows.length; i++) {
       const row = rows[i];
       if (!row || row.every((c) => !c || !c.trim())) continue;
+      // Skip blank template numbered rows (e.g. only '#' column filled in Waybill & Trip Log)
+      const nonIndexHasData = row.some((c, idx) => idx > 0 && Boolean(c && c.trim()));
+      if (!nonIndexHasData) continue;
 
       const rawDate = getCell(row, 'delivery_date', 0);
       const isoDate = normalizeExcelDate(rawDate);
@@ -1168,8 +1271,9 @@ export async function parseDeliveriesFromXlsxBytes(params: {
         continue;
       }
 
-      const rawId = getCell(row, 'facility_id', 1);
-      const rawName = getCell(row, 'facility_name', 2);
+      const hasHeaders = Object.keys(headerMapping).length > 0;
+      const rawId = getCell(row, 'facility_id', hasHeaders ? undefined : 1);
+      const rawName = getCell(row, 'facility_name', hasHeaders ? undefined : 2);
       const rawCode = getCell(row, 'facility_code');
       const facilityId = resolveFacility(rawId, rawName, rawCode);
       if (facilityId === null) {
@@ -1212,11 +1316,17 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       const cleanStr = (getCell(row, 'tanker_clean', 8) || 'Yes').trim().toLowerCase();
       const rawStatus = (getCell(row, 'status', 9) || 'Pending').trim();
       const status =
-        rawStatus === 'Verified' || rawStatus === 'Rejected' || rawStatus === 'Pending'
-          ? rawStatus
-          : 'Pending';
+        rawStatus === 'Verified' || rawStatus === 'Signed'
+          ? 'Verified'
+          : rawStatus === 'Rejected'
+            ? 'Rejected'
+            : 'Pending';
       const rawPod = getCell(row, 'pod_signed').trim().toLowerCase();
-      const podSigned = rawPod ? ['yes', 'true', '1', 'signed'].includes(rawPod) : undefined;
+      const podSigned = rawPod
+        ? ['yes', 'true', '1', 'signed'].includes(rawPod)
+        : rawStatus === 'Signed'
+          ? true
+          : undefined;
       const rawTrips = getCell(row, 'trip_count').trim();
       const tripCount = rawTrips !== '' && Number.isFinite(Number(rawTrips)) ? Math.max(0, Math.round(Number(rawTrips))) : 1;
       const rawPlanned = getCell(row, 'planned_m3').trim();
@@ -1260,32 +1370,92 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     };
   }
 
-  if (sheets.has('365-Day Delivery Matrix')) {
-    const rows = sheets.get('365-Day Delivery Matrix') ?? [];
-    if (rows.length < 5) {
+  const matrixSheetName = findSheetCaseInsensitive(sheets, RECOGNIZED_MATRIX_SHEETS);
+  if (matrixSheetName) {
+    const rows = sheets.get(matrixSheetName) ?? [];
+    const isLegacyMatrix = matrixSheetName.trim().toLowerCase() === '365-day delivery matrix';
+    if (isLegacyMatrix && rows.length < 5) {
       throw new Error('365-Day Delivery Matrix sheet contains no facility rows.');
     }
+
+    // Scan top rows for explicit ISO / modern serial date columns (years 2000-2099 only so liter values like 20000 never match)
+    const asHeaderDate = (cell: string): string | null => {
+      const trimmed = (cell ?? '').trim();
+      if (/^\d+(\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (num < 36526 || num > 73050) return null;
+      }
+      return normalizeExcelDate(trimmed);
+    };
     const dateCols: { colIdx: number; isoDate: string }[] = [];
-    for (let c = 0; c < rows[0].length; c++) {
-      const ds = normalizeExcelDate(rows[0][c]);
-      if (ds) {
-        dateCols.push({ colIdx: c, isoDate: ds });
+    let dateHeaderRowIdx = 0;
+    const scanMax = Math.min(rows.length, 8);
+    for (let r = 0; r < scanMax; r++) {
+      const candidateCols: { colIdx: number; isoDate: string }[] = [];
+      for (let c = 0; c < rows[r].length; c++) {
+        const ds = asHeaderDate(rows[r][c]);
+        if (ds) {
+          candidateCols.push({ colIdx: c, isoDate: ds });
+        }
+      }
+      if (candidateCols.length > dateCols.length) {
+        dateCols.length = 0;
+        dateCols.push(...candidateCols);
+        dateHeaderRowIdx = r;
       }
     }
-    for (let r = 4; r < rows.length; r++) {
+
+    // Fallback for native v9_2 / v1 Excel templates where Day 1..365 columns (I..NI = col 8+) use formula dates
+    let dataStartRow = isLegacyMatrix ? 4 : dateHeaderRowIdx + 1;
+    if (dateCols.length === 0) {
+      let templateYear = 2026;
+      for (let r = 0; r < scanMax; r++) {
+        const row = rows[r] ?? [];
+        for (let c = 0; c < Math.min(row.length, 4); c++) {
+          if (String(row[c] ?? '').trim().toUpperCase().startsWith('YEAR') && row[c + 1]) {
+            const parsedYr = Number(row[c + 1]);
+            if (parsedYr >= 2020 && parsedYr <= 2100) templateYear = parsedYr;
+          }
+        }
+      }
+      const cal = build365DayCalendar(templateYear);
+      cal.days.forEach((d, idx) => {
+        dateCols.push({ colIdx: 8 + idx, isoDate: d.isoDate });
+      });
+      dataStartRow = Math.min(rows.length, 7);
+    }
+
+    for (let r = dataStartRow; r < rows.length; r++) {
       const row = rows[r];
-      if (!row || row.every((c) => !c)) continue;
-      const facilityId = resolveFacility(row[0] ?? '', row[1] ?? '');
+      if (!row || row.every((c) => !c || !c.trim())) continue;
+      // Skip non-facility summary or blank template rows (e.g. 'TOTAL' or empty name)
+      const col0 = (row[0] ?? '').trim();
+      const col1 = (row[1] ?? '').trim();
+      if (!col1 && !/^\d+$/.test(col0)) continue;
+      if (/^total/i.test(col0) || /^total/i.test(col1)) continue;
+
+      let rowHasPositiveQty = false;
+      for (const { colIdx } of dateCols) {
+        if (colIdx < row.length && Number(row[colIdx] ?? '0') > 0) {
+          rowHasPositiveQty = true;
+          break;
+        }
+      }
+
+      const facilityId = resolveFacility(col0, col1);
       if (facilityId === null) {
-        quarantined.push({
-          row: r + 1,
-          reason: `facility '${row[1] || row[0]}' not found in this tenant workspace.`,
-          errorCode: 'FACILITY_NOT_FOUND',
-        });
+        if (rowHasPositiveQty || isLegacyMatrix) {
+          quarantined.push({
+            row: r + 1,
+            reason: `facility '${col1 || col0}' not found in this tenant workspace.`,
+            errorCode: 'FACILITY_NOT_FOUND',
+          });
+        }
         continue;
       }
       const fac = facMeta.get(facilityId);
       for (const { colIdx, isoDate } of dateCols) {
+        if (colIdx >= row.length) continue;
         const qty = Math.round(Number(row[colIdx] ?? '0'));
         if (qty > 0) {
           deliveries.push({
@@ -1310,7 +1480,7 @@ export async function parseDeliveriesFromXlsxBytes(params: {
       }
     }
     return {
-      sourceSheet: '365-Day Delivery Matrix',
+      sourceSheet: matrixSheetName,
       deliveries,
       accepted: deliveries,
       quarantined,
@@ -1318,7 +1488,21 @@ export async function parseDeliveriesFromXlsxBytes(params: {
     };
   }
 
+  // Accept recognized native v9_2 / v1 workbook sheets without false rejection
+  const recognizedNativeSheet = findSheetCaseInsensitive(sheets, RECOGNIZED_NATIVE_WORKBOOK_SHEETS);
+  if (recognizedNativeSheet) {
+    const rows = sheets.get(recognizedNativeSheet) ?? [];
+    const detected = detectHeaderRowIndex(rows);
+    return {
+      sourceSheet: recognizedNativeSheet,
+      deliveries: [],
+      accepted: [],
+      quarantined: [],
+      headerMapping: detected.mapping,
+    };
+  }
+
   throw new Error(
-    "Workbook must contain 'Waybill & FRC Log', 'Waybill & FRC Compliance', or '365-Day Delivery Matrix'.",
+    `${UNSUPPORTED_WORKBOOK_SHEETS_CODE}: Workbook must contain a recognized WHO v9_2 sheet ('Budget Breakdown', 'Daily Delivery Log', 'Executive Dashboard', 'Periodic Reports', 'Year Calendar', 'UNICEF LTA Rates (Ref)'), a Subcontractor v1 sheet ('Subcontractor Rate Card', 'Daily Delivery Log', 'Waybill & Trip Log'), or a legacy sheet ('Waybill & FRC Log', 'Waybill & FRC Compliance', '365-Day Delivery Matrix').`,
   );
 }

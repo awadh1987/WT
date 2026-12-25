@@ -52,6 +52,7 @@ def _make_sqlite_tenant_db() -> DBAdapter:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             client_id TEXT,
             contract_id TEXT,
+            facility_code TEXT,
             name TEXT NOT NULL,
             hub_fo TEXT NOT NULL,
             destination TEXT NOT NULL,
@@ -88,6 +89,8 @@ def _make_sqlite_tenant_db() -> DBAdapter:
             contract_id TEXT,
             facility_id INTEGER NOT NULL,
             subcontractor_id TEXT,
+            vendor_code TEXT,
+            vendor_name TEXT,
             delivery_date TEXT NOT NULL,
             planned_m3 REAL NOT NULL DEFAULT 0,
             delivered_m3 REAL,
@@ -101,6 +104,7 @@ def _make_sqlite_tenant_db() -> DBAdapter:
             tanker_clean INTEGER NOT NULL DEFAULT 1,
             pod_signed INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'Pending',
+            entered_by TEXT,
             remarks TEXT
         )
         """
@@ -394,6 +398,113 @@ class TestNativeWorkbooksV9AndV1(unittest.TestCase):
         self.assertIn("earned_usd", r_headers)
         self.assertIn("remaining_balance_usd", r_headers)
         self.assertNotIn("client_unit_rate_usd", r_headers)
+
+    def test_import_accepts_native_v9_2_and_v1_workbooks_and_rejects_unrecognized_sheets(self) -> None:
+        # Create facility matching template row
+        v9_line = wb_svc.create_v9_budget_line(
+            self.db,
+            self.admin,
+            {
+                "client_id": "cli-who",
+                "facility_name": "Aden-Sheikh Othman-Al-Sadaqa D",
+                "hub_destination": "Aden FO | Aden",
+                "monthly_liters": 100000,
+                "duration_months": 3,
+                "km_asphalt": 12,
+            },
+        )
+        fid = int(v9_line["facility_id"])
+        tenant = {"id": "t-wac", "slug": "wac", "primary_color": "#1B54B2"}
+
+        # 1) Build native WHO v9_2 workbook (all 6 sheets) and import via import_adapter_workbook
+        wb_v9 = openpyxl.Workbook()
+        wb_v9.remove(wb_v9.active)
+        wb_v9.create_sheet("Executive Dashboard").append(["Metric", "Value"])
+        ws_b = wb_v9.create_sheet("Budget Breakdown")
+        ws_b.append(["#", "Health Facility", "Hub / Destination", "Monthly Liters", "Duration"])
+        ws_b.append([1, "Aden-Sheikh Othman-Al-Sadaqa D", "Aden FO | Aden", 100000, 3])
+        ws_d = wb_v9.create_sheet("Daily Delivery Log")
+        ws_d.append(["facility_id", "facility_name", "2026-04-01", "2026-04-02"])
+        ws_d.append([fid, "Aden-Sheikh Othman-Al-Sadaqa D", 20000, 15000])
+        wb_v9.create_sheet("Year Calendar").append(["date", "is_weekend"])
+        wb_v9.create_sheet("Periodic Reports").append(["Month", "Delivered Liters"])
+        wb_v9.create_sheet("UNICEF LTA Rates (Ref)").append(["Hub / FO", "Destination", "Water"])
+        buf_v9 = io.BytesIO()
+        wb_v9.save(buf_v9)
+
+        res_v9 = excel_svc.import_adapter_workbook(
+            self.db,
+            tenant,
+            actor=self.admin,
+            profile="client_budget_v9_2",
+            content=buf_v9.getvalue(),
+            filename="WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx",
+        )
+        self.assertEqual(res_v9["source_sheet"], "Daily Delivery Log")
+        self.assertEqual(res_v9["accepted_count"], 2)
+
+        # 2) Build native WAC Subcontractor v1 workbook with row-4 Waybill & Trip Log headers
+        wb_v1 = openpyxl.Workbook()
+        wb_v1.remove(wb_v1.active)
+        wb_v1.create_sheet("Executive Dashboard").append(["Metric", "Value"])
+        wb_v1.create_sheet("Subcontractor Rate Card").append(["#", "Health Facility", "Liters / Mo"])
+        wb_v1.create_sheet("Daily Delivery Log").append(["YEAR:", 2026])
+        wb_v1.create_sheet("Periodic Reports").append(["Month", "Delivered Liters"])
+        ws_w = wb_v1.create_sheet("Waybill & Trip Log")
+        ws_w.append([None, None, "SUBCONTRACTOR WAYBILL, TRUCK & TRIP LOG"])
+        ws_w.append([None, None, "Attach scanned Waybills"])
+        ws_w.append([])
+        ws_w.append([
+            "#",
+            "Delivery\nDate",
+            "Waybill / DN\nNumber",
+            "Health Facility\n(Dropdown)",
+            "Truck Plate\nNumber",
+            "Driver Name &\nPhone",
+            "Qty Delivered\n(Liters)",
+            "Chlorine\n(FRC mg/L)",
+            "Tanker Clean?\n(Yes/No)",
+            "Receiver Sign\nStatus",
+            "Remarks",
+        ])
+        ws_w.append([1, "2026-04-05", "DN-260405-01", "Aden-Sheikh Othman-Al-Sadaqa D", "ADN-7701", "Ali Ahmed", 25000, 0.38, "Yes", "Signed", "Verified"])
+        ws_w.append([2, None, None, None, None, None, None, None, None, None, None])
+        wb_v1.create_sheet("Year Calendar").append(["date", "is_weekend"])
+        buf_v1 = io.BytesIO()
+        wb_v1.save(buf_v1)
+
+        res_v1 = excel_svc.import_adapter_workbook(
+            self.db,
+            tenant,
+            actor=self.admin,
+            profile="subcontractor_template_v1_2",
+            content=buf_v1.getvalue(),
+            filename="WAC_Subcontractor_Water_Trucking_Template-v1.xlsx",
+        )
+        self.assertEqual(res_v1["source_sheet"], "Waybill & Trip Log")
+        self.assertEqual(res_v1["accepted_count"], 1)
+        self.assertEqual(res_v1["quarantined_count"], 0)
+
+        # 3) Unrecognized sheet raises clean 400 with UNSUPPORTED_WORKBOOK_SHEETS and no .Compliance typo
+        wb_bad = openpyxl.Workbook()
+        ws_bad = wb_bad.active
+        ws_bad.title = "Unrelated Sheet"
+        ws_bad.append(["A", "B"])
+        buf_bad = io.BytesIO()
+        wb_bad.save(buf_bad)
+
+        with self.assertRaises(ServiceError) as ctx_bad:
+            excel_svc.import_deliveries_workbook(
+                self.db,
+                actor=self.admin,
+                content=buf_bad.getvalue(),
+                filename="bad.xlsx",
+            )
+        self.assertEqual(ctx_bad.exception.status_code, 400)
+        self.assertIn("UNSUPPORTED_WORKBOOK_SHEETS", ctx_bad.exception.detail)
+        self.assertIn("Budget Breakdown", ctx_bad.exception.detail)
+        self.assertIn("Waybill & Trip Log", ctx_bad.exception.detail)
+        self.assertNotIn(".Compliance", ctx_bad.exception.detail)
 
 
 if __name__ == "__main__":

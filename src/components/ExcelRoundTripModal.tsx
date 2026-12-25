@@ -25,6 +25,7 @@ import {
   parseFivePortalDatasetXlsx,
 } from '../utils/excelFivePortal';
 import {
+  UNSUPPORTED_WORKBOOK_SHEETS_CODE,
   WorkbookValidationRowError,
   buildClientBudgetWorkbookXlsx,
   buildSubcontractorWorkbookXlsx,
@@ -260,7 +261,10 @@ export function ExcelRoundTripModal({
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to parse adapter workbook.';
+      const rawMsg = err instanceof Error ? err.message : 'Failed to parse adapter workbook.';
+      const msg = rawMsg.includes(UNSUPPORTED_WORKBOOK_SHEETS_CODE)
+        ? t('excel.unsupportedSheetsError')
+        : rawMsg;
       setError(msg);
       onAuditEvent?.({
         action: 'excel.adapter_import',
@@ -473,7 +477,12 @@ export function ExcelRoundTripModal({
         `Validated "${parsed.sourceSheet}": ${parsed.accepted.length} accepted, ${parsed.quarantined.length} quarantined.`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to parse .xlsx file.');
+      const rawMsg = err instanceof Error ? err.message : 'Failed to parse .xlsx file.';
+      setError(
+        rawMsg.includes(UNSUPPORTED_WORKBOOK_SHEETS_CODE)
+          ? t('excel.unsupportedSheetsError')
+          : rawMsg,
+      );
     }
   }
 

@@ -295,6 +295,8 @@ const EN = {
   'excel.exportBtn': 'Export Workbook (.xlsx)',
   'excel.importBtn': 'Validate & Import (.xlsx)',
   'excel.quarantineNotice': 'Invalid or cross-scope rows are quarantined and audited.',
+  'excel.unsupportedSheetsError':
+    'Workbook must include a supported WHO v9_2 sheet (Budget Breakdown, Daily Delivery Log, Executive Dashboard, Periodic Reports, Year Calendar, UNICEF LTA Rates (Ref)), Subcontractor v1 sheet (Subcontractor Rate Card, Daily Delivery Log, Waybill & Trip Log), or legacy sheet (Waybill & FRC Log, Waybill & FRC Compliance, 365-Day Delivery Matrix).',
 
   // Schema Tabs
   'schema.tabData': 'Tenant Data Plane (tenant_<slug>)',
@@ -628,6 +630,8 @@ const AR: Record<TranslationKey, string> = {
   'excel.exportBtn': 'تصدير ملف العمل (.xlsx)',
   'excel.importBtn': 'فحص واستيراد (.xlsx)',
   'excel.quarantineNotice': 'يتم عزل الصفوف غير الصالحة أو خارج النطاق وتوثيقها في سجل التدقيق.',
+  'excel.unsupportedSheetsError':
+    'يجب أن يحتوي ملف العمل على إحدى أوراق قالب WHO v9_2 (Budget Breakdown، Daily Delivery Log، Executive Dashboard، Periodic Reports، Year Calendar، UNICEF LTA Rates (Ref)) أو أوراق المقاول الفرعي v1 (Subcontractor Rate Card، Daily Delivery Log، Waybill & Trip Log) أو الأوراق القياسية السابقة (Waybill & FRC Log، Waybill & FRC Compliance، 365-Day Delivery Matrix).',
 
   // Schema Tabs
   'schema.tabData': 'مخطط بيانات المستأجر (tenant_<slug>)',

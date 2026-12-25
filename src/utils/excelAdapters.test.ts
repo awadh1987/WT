@@ -10,10 +10,13 @@ import {
   parseBeneficiaryReceiptWorkbookXlsx,
 } from './excelAdapters';
 import {
+  UNSUPPORTED_WORKBOOK_SHEETS_CODE,
+  parseDeliveriesFromXlsxBytes,
   parseWorksheetXmlRows,
   readZipEntries,
   serializeWorkbookToXlsxBytes,
 } from './excelWorkbook';
+import { TRANSLATIONS } from '../i18n/translations';
 
 function getWorkspace() {
   return createInitialTenantDatasets()['wac'];
@@ -278,4 +281,172 @@ test('beneficiary_portal receipt adapter round-trips safely, strips restricted f
   if (otherTrip) {
     assert.ok(qCodes.includes('UNAUTHORIZED_SCOPE'));
   }
+});
+
+test('imports native WHO v9_2 workbook sheets (Budget Breakdown, Daily Delivery Log, UNICEF LTA Rates (Ref)) without false rejection', async () => {
+  const ws = getWorkspace();
+  const fac = ws.facilities[0];
+
+  // 1) Round-trip exported client_budget_v9_2 workbook (contains Daily Delivery Log)
+  const exportedV9 = buildClientBudgetV92WorkbookXlsx(ws, {
+    role: 'vendor_admin',
+    year: 2026,
+  });
+  const parsedRoundTrip = await parseAdapterDeliveriesXlsx({
+    profile: 'client_budget_v9_2',
+    bytes: exportedV9.bytes,
+    filename: 'WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx',
+    workspace: ws,
+    scope: { role: 'vendor_admin' },
+  });
+  assert.equal(parsedRoundTrip.sourceSheet, 'Daily Delivery Log');
+  assert.ok(parsedRoundTrip.accepted.length > 0, 'Expected Daily Delivery Log deliveries to parse cleanly');
+
+  // 2) Native WHO v9_2 template containing Budget Breakdown + Daily Delivery Log (year header) + UNICEF LTA Rates (Ref)
+  const v9TemplateBytes = serializeWorkbookToXlsxBytes([
+    { title: 'Executive Dashboard', rows: [['Metric', 'Value'], ['Budget', 2820]] },
+    {
+      title: 'Budget Breakdown',
+      rows: [['#', 'Health Facility', 'Hub / Destination', 'Monthly Liters', 'Duration'], [1, fac.name, 'Aden FO | Aden', 100000, 3]],
+    },
+    {
+      title: 'Daily Delivery Log',
+      rows: [
+        ['facility_id', 'facility_name', '2026-03-01', '2026-03-02'],
+        [fac.id, fac.name, 20000, 15000],
+      ],
+    },
+    { title: 'Year Calendar', rows: [['date', 'is_weekend'], ['2026-03-01', 'NO']] },
+    { title: 'Periodic Reports', rows: [['Month', 'Delivered Liters'], ['Mar 2026', 35000]] },
+    { title: 'UNICEF LTA Rates (Ref)', rows: [['Hub / FO', 'Destination', 'Water'], ['Aden FO', 'Aden', 1]] },
+  ]);
+  const parsedNativeV9 = await parseDeliveriesFromXlsxBytes({
+    bytes: v9TemplateBytes,
+    filename: 'WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx',
+    workspace: ws,
+    quarantineInvalidRows: true,
+  });
+  assert.equal(parsedNativeV9.sourceSheet, 'Daily Delivery Log');
+  assert.equal(parsedNativeV9.accepted.length, 2);
+  assert.equal(parsedNativeV9.accepted[0].qtyLiters, 20000);
+  assert.equal(parsedNativeV9.accepted[1].qtyLiters, 15000);
+
+  // 3) Standalone Budget Breakdown / UNICEF LTA Rates (Ref) sheet accepted cleanly without throwing
+  const budgetOnlyBytes = serializeWorkbookToXlsxBytes([
+    {
+      title: 'Budget Breakdown',
+      rows: [['#', 'Health Facility', 'Monthly Liters'], [1, fac.name, 100000]],
+    },
+    { title: 'UNICEF LTA Rates (Ref)', rows: [['Hub / FO', 'Destination', 'Water'], ['Aden FO', 'Aden', 1]] },
+  ]);
+  const parsedBudgetOnly = await parseDeliveriesFromXlsxBytes({
+    bytes: budgetOnlyBytes,
+    filename: 'WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_2.xlsx',
+    workspace: ws,
+    quarantineInvalidRows: true,
+  });
+  assert.equal(parsedBudgetOnly.sourceSheet, 'Budget Breakdown');
+});
+
+test('imports native WAC Subcontractor v1 workbook (Waybill & Trip Log with row-4 headers & Subcontractor Rate Card)', async () => {
+  const ws = getWorkspace();
+  const fac = ws.facilities[0];
+  const subId = ws.subcontractors[1]?.subcontractorId ?? ws.subcontractors[0].subcontractorId;
+
+  // 1) Round-trip exported subcontractor_template_v1_2 workbook
+  const exportedV1 = buildSubcontractorV12WorkbookXlsx(ws, {
+    role: 'vendor_admin',
+    subcontractorId: subId,
+    year: 2026,
+  });
+  const parsedExportedV1 = await parseAdapterDeliveriesXlsx({
+    profile: 'subcontractor_template_v1_2',
+    bytes: exportedV1.bytes,
+    filename: 'WAC_Subcontractor_Water_Trucking_Template-v1.xlsx',
+    workspace: ws,
+    scope: { role: 'vendor_admin', subcontractorId: subId },
+  });
+  assert.equal(parsedExportedV1.sourceSheet, 'Waybill & Trip Log');
+  assert.ok(parsedExportedV1.accepted.length > 0);
+
+  // 2) Real WAC_Subcontractor_Water_Trucking_Template-v1 multi-row header layout (header on row 4!)
+  const v1RealLayoutBytes = serializeWorkbookToXlsxBytes([
+    { title: 'Executive Dashboard', rows: [['Metric', 'Value']] },
+    { title: 'Subcontractor Rate Card', rows: [['#', 'Health Facility', 'Liters / Mo'], [1, fac.name, 100000]] },
+    { title: 'Daily Delivery Log', rows: [['YEAR:', 2026]] },
+    { title: 'Periodic Reports', rows: [['Month', 'Delivered Liters']] },
+    {
+      title: 'Waybill & Trip Log',
+      rows: [
+        ['', '', 'SUBCONTRACTOR WAYBILL, TRUCK & TRIP LOG'],
+        ['', '', 'Attach scanned Waybills / Delivery Notes'],
+        [''],
+        [
+          '#',
+          'Delivery Date',
+          'Waybill / DN Number',
+          'Health Facility (Dropdown)',
+          'Truck Plate Number',
+          'Driver Name & Phone',
+          'Qty Delivered (Liters)',
+          'Chlorine (FRC mg/L)',
+          'Tanker Clean? (Yes/No)',
+          'Receiver Sign Status',
+          'Remarks',
+        ],
+        [1, '2026-03-14', 'DN-260314-01', fac.name, 'ADN-9012', 'Saleh Naji +967770000001', 25000, 0.4, 'Yes', 'Signed', 'Delivered on time'],
+        [2, '', '', '', '', '', '', '', '', '', ''],
+      ],
+    },
+    { title: 'Year Calendar', rows: [['date', 'is_weekend'], ['2026-03-14', 'YES']] },
+  ]);
+
+  const parsedV1 = await parseDeliveriesFromXlsxBytes({
+    bytes: v1RealLayoutBytes,
+    filename: 'WAC_Subcontractor_Water_Trucking_Template-v1.xlsx',
+    workspace: ws,
+    subcontractorId: subId,
+    quarantineInvalidRows: true,
+  });
+  assert.equal(parsedV1.sourceSheet, 'Waybill & Trip Log');
+  assert.equal(parsedV1.accepted.length, 1);
+  assert.equal(parsedV1.quarantined.length, 0);
+  assert.equal(parsedV1.accepted[0].waybillNo, 'DN-260314-01');
+  assert.equal(parsedV1.accepted[0].qtyLiters, 25000);
+  assert.equal(parsedV1.accepted[0].frcMgL, 0.4);
+  assert.equal(parsedV1.accepted[0].status, 'Verified');
+  assert.equal(parsedV1.accepted[0].podSigned, true);
+});
+
+test('unrecognized workbook sheets emit clean UNSUPPORTED_WORKBOOK_SHEETS error and localized EN/AR copy without .Compliance typo', async () => {
+  const ws = getWorkspace();
+  const invalidBytes = serializeWorkbookToXlsxBytes([
+    { title: 'Random Sheet', rows: [['Col1', 'Col2'], ['A', 'B']] },
+  ]);
+
+  await assert.rejects(
+    async () =>
+      parseDeliveriesFromXlsxBytes({
+        bytes: invalidBytes,
+        filename: 'invalid.xlsx',
+        workspace: ws,
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(UNSUPPORTED_WORKBOOK_SHEETS_CODE));
+      assert.ok(err.message.includes('Budget Breakdown'));
+      assert.ok(err.message.includes('Waybill & Trip Log'));
+      assert.ok(err.message.includes('Waybill & FRC Compliance'));
+      assert.ok(!err.message.includes('.Compliance'));
+      return true;
+    },
+  );
+
+  // Verify EN and AR localized messages exist and have zero .Compliance typo
+  assert.ok(TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('Budget Breakdown'));
+  assert.ok(TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('Waybill & Trip Log'));
+  assert.ok(!TRANSLATIONS.en['excel.unsupportedSheetsError'].includes('.Compliance'));
+  assert.ok(TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('Budget Breakdown'));
+  assert.ok(TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('Waybill & Trip Log'));
+  assert.ok(!TRANSLATIONS.ar['excel.unsupportedSheetsError'].includes('.Compliance'));
 });

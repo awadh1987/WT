@@ -53,25 +53,55 @@ HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "delivery_date": ("delivery_date", "date", "dispatch_date", "trip_date", "log_date"),
     "facility_id": ("facility_id", "site_id", "id"),
     "facility_code": ("facility_code", "site_code", "hf_code"),
-    "facility_name": ("facility_name", "health_facility", "facility", "site_name", "hf_name"),
-    "qty_liters": ("qty_liters", "quantity_liters", "liters", "delivered_liters", "volume_liters"),
+    "facility_name": (
+        "facility_name",
+        "health_facility",
+        "health_facility_dropdown",
+        "health_facility_from_budget",
+        "health_facility_from_rate_card",
+        "facility",
+        "site_name",
+        "hf_name",
+    ),
+    "qty_liters": (
+        "qty_liters",
+        "qty_delivered_liters",
+        "qty_delivered",
+        "quantity_liters",
+        "liters",
+        "delivered_liters",
+        "volume_liters",
+    ),
     "delivered_m3": ("delivered_m3", "actual_m3", "qty_m3", "volume_m3", "actual_delivered_m3"),
     "planned_m3": ("planned_m3", "target_m3", "daily_target_m3"),
     "trip_count": ("trip_count", "trips", "loads", "no_of_trips"),
-    "waybill_no": ("waybill_no", "waybill", "wb_no", "delivery_note", "delivery_note_ref"),
-    "truck_plate": ("truck_plate", "plate_no", "vehicle_plate", "tanker_plate", "truck_no"),
-    "driver_name": ("driver_name", "driver"),
+    "waybill_no": (
+        "waybill_no",
+        "waybill_dn_number",
+        "waybill_dn_no",
+        "job_ref",
+        "client_waybill_ref",
+        "waybill",
+        "wb_no",
+        "delivery_note",
+        "delivery_note_ref",
+    ),
+    "truck_plate": ("truck_plate", "truck_plate_number", "plate_no", "vehicle_plate", "tanker_plate", "truck_no"),
+    "driver_name": ("driver_name", "driver_name_phone", "driver_name_and_phone", "driver"),
     "frc_chlorine_ppm": (
         "frc_chlorine_ppm",
+        "frc_chlorine_mg_l",
+        "chlorine_frc",
+        "chlorine",
         "frc_mg_l",
         "frc",
         "chlorine_ppm",
         "free_residual_chlorine",
         "frc_ppm",
     ),
-    "tanker_clean": ("tanker_clean", "clean_tanker", "hygiene_ok", "tanker_hygiene"),
+    "tanker_clean": ("tanker_clean", "tanker_clean_yes_no", "clean_tanker", "hygiene_ok", "tanker_hygiene"),
     "pod_signed": ("pod_signed", "pod", "signed_pod", "proof_of_delivery"),
-    "status": ("status", "verification_status", "who_status", "client_status"),
+    "status": ("status", "receiver_sign_status", "verification_status", "who_status", "client_status"),
     "remarks": ("remarks", "notes", "comments"),
     "client_unit_rate_usd": (
         "client_unit_rate_usd",
@@ -1166,19 +1196,54 @@ def import_deliveries_workbook(
             return None
         return row[idx]
 
-    # Priority 1: Waybill & FRC sheet (preserves full Waybill/Truck/Driver/FRC/PoD metadata)
-    waybill_sheet_name = next(
-        (s for s in ("Waybill & FRC Log", "Waybill & FRC Compliance") if s in sheets),
-        None,
+    def _find_sheet_ci(candidates: tuple[str, ...]) -> Optional[str]:
+        by_lower = {k.strip().lower(): k for k in sheets.keys()}
+        for cand in candidates:
+            found = by_lower.get(cand.strip().lower())
+            if found:
+                return found
+        return None
+
+    def _detect_header_row(rows: list[list[Any]], max_scan: int = 8) -> tuple[int, dict[str, int]]:
+        best_idx = 0
+        best_map = map_workbook_headers(rows[0]) if rows else {}
+        best_score = len(best_map)
+        for idx in range(1, min(len(rows), max_scan)):
+            cand_map = map_workbook_headers(rows[idx])
+            if len(cand_map) > best_score:
+                best_idx = idx
+                best_map = cand_map
+                best_score = len(cand_map)
+        return best_idx, best_map
+
+    # Priority 1: Waybill & FRC / Waybill & Trip Log sheet (preserves full Waybill/Truck/Driver/FRC/PoD metadata)
+    waybill_sheet_name = _find_sheet_ci(
+        ("Waybill & FRC Log", "Waybill & FRC Compliance", "Waybill & Trip Log")
+    )
+    matrix_sheet_name = _find_sheet_ci(("365-Day Delivery Matrix", "Daily Delivery Log"))
+    native_ref_sheet_name = _find_sheet_ci(
+        (
+            "Budget Breakdown",
+            "Subcontractor Rate Card",
+            "Daily Delivery Log",
+            "Waybill & Trip Log",
+            "Executive Dashboard",
+            "Periodic Reports",
+            "Year Calendar",
+            "UNICEF LTA Rates (Ref)",
+            "Reference LTA Rates",
+        )
     )
     if waybill_sheet_name:
         source_sheet = waybill_sheet_name
         rows = sheets[waybill_sheet_name]
-        if rows:
-            header_mapping = map_workbook_headers(rows[0])
+        header_idx, header_mapping = _detect_header_row(rows)
 
-        for row_idx, row in enumerate(rows[1:], start=2):
+        for row_idx, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
             if not row or all(v is None or str(v).strip() == "" for v in row):
+                continue
+            # Skip blank numbered rows in template Waybill & Trip Log sheets
+            if not any(v is not None and str(v).strip() != "" for v in row[1:]):
                 continue
 
             raw_date_val = _get_cell(row, "delivery_date", 0)
@@ -1193,12 +1258,18 @@ def import_deliveries_workbook(
                 )
                 continue
 
-            raw_fid = _get_cell(row, "facility_id", 1)
-            raw_fname = _get_cell(row, "facility_name", 2)
+            has_headers = bool(header_mapping)
+            raw_fid = _get_cell(row, "facility_id", None if has_headers else 1)
+            raw_fname = _get_cell(row, "facility_name", None if has_headers else 2)
             raw_fcode = _get_cell(row, "facility_code", None)
             fid = _resolve_facility_id(raw_fid, raw_fname, id_to_name, name_to_id)
             if fid is None and raw_fcode:
-                fid = code_to_id.get(str(raw_fcode).strip().lower())
+                code_norm = str(raw_fcode).strip().lower()
+                fid = code_to_id.get(code_norm)
+                if fid is None:
+                    m_site = re.fullmatch(r"site-(\d+)", code_norm)
+                    if m_site and int(m_site.group(1)) in id_to_name:
+                        fid = int(m_site.group(1))
             if fid is None:
                 quarantined_rows.append(
                     {
@@ -1350,23 +1421,75 @@ def import_deliveries_workbook(
             first = quarantined_rows[0]
             raise ServiceError(400, f"Row {first['row']}: {first['reason']}")
 
-    elif "365-Day Delivery Matrix" in sheets:
-        source_sheet = "365-Day Delivery Matrix"
-        rows = sheets["365-Day Delivery Matrix"]
-        if len(rows) < 5:
+    elif matrix_sheet_name:
+        source_sheet = matrix_sheet_name
+        rows = sheets[matrix_sheet_name]
+        is_legacy_matrix = matrix_sheet_name.strip().lower() == "365-day delivery matrix"
+        if is_legacy_matrix and len(rows) < 5:
             raise ServiceError(400, "365-Day Delivery Matrix sheet has no facility data rows.")
-        header_dates = rows[0]
-        date_cols: list[tuple[int, str]] = []
-        for col_idx, cell in enumerate(header_dates):
-            ds = normalize_excel_date(cell)
-            if ds:
-                date_cols.append((col_idx, ds))
-        if not date_cols:
-            raise ServiceError(400, "No valid date columns found in 365-Day Delivery Matrix.")
 
-        for row_idx, row in enumerate(rows[4:], start=5):
+        def _as_header_date(val: Any) -> Optional[str]:
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                # Reject facility IDs (1..999) and liter quantities (1000..35000) from being misread as Excel serial dates
+                if not (36526 <= float(val) <= 73050):
+                    return None
+            elif isinstance(val, str) and re.fullmatch(r"\d+(\.\d+)?", val.strip()):
+                num = float(val.strip())
+                if not (36526 <= num <= 73050):
+                    return None
+            return normalize_excel_date(val)
+
+        date_cols: list[tuple[int, str]] = []
+        date_header_row_idx = 0
+        scan_max = min(len(rows), 8)
+        for r_i in range(scan_max):
+            cand_cols: list[tuple[int, str]] = []
+            for col_idx, cell in enumerate(rows[r_i]):
+                ds = _as_header_date(cell)
+                if ds:
+                    cand_cols.append((col_idx, ds))
+            if len(cand_cols) > len(date_cols):
+                date_cols = cand_cols
+                date_header_row_idx = r_i
+
+        data_start_idx = 4 if is_legacy_matrix else date_header_row_idx + 1
+        if not date_cols:
+            # Support native v9_2 / v1 Excel templates where Day 1..365 columns (I..NI = col 8+) use formula dates
+            template_year = 2026
+            for r_i in range(scan_max):
+                row_vals = rows[r_i]
+                for c_i in range(min(len(row_vals), 4)):
+                    if str(row_vals[c_i] or "").strip().upper().startswith("YEAR") and c_i + 1 < len(row_vals):
+                        try:
+                            yr = int(float(row_vals[c_i + 1]))
+                            if 2020 <= yr <= 2100:
+                                template_year = yr
+                        except (TypeError, ValueError):
+                            pass
+            date_cols = [(8 + i, d["iso_date"]) for i, d in enumerate(build_365_day_headers(template_year))]
+            data_start_idx = min(len(rows), 7)
+
+        for row_idx, row in enumerate(rows[data_start_idx:], start=data_start_idx + 1):
             if not row or all(v is None or str(v).strip() == "" for v in row):
                 continue
+            col0 = str(row[0] if len(row) > 0 and row[0] is not None else "").strip()
+            col1 = str(row[1] if len(row) > 1 and row[1] is not None else "").strip()
+            if not col1 and not col0.isdigit():
+                continue
+            if col0.lower().startswith("total") or col1.lower().startswith("total"):
+                continue
+
+            row_has_positive = False
+            for col_idx, _ in date_cols:
+                if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip() != "":
+                    try:
+                        if float(row[col_idx]) > 0:
+                            row_has_positive = True
+                            break
+                    except (TypeError, ValueError):
+                        row_has_positive = True
+                        break
+
             fid = _resolve_facility_id(
                 row[0] if len(row) > 0 else None,
                 row[1] if len(row) > 1 else None,
@@ -1374,13 +1497,14 @@ def import_deliveries_workbook(
                 name_to_id,
             )
             if fid is None:
-                quarantined_rows.append(
-                    {
-                        "row": row_idx,
-                        "reason": f"Facility '{row[1] if len(row) > 1 else row[0]}' not found in tenant DB.",
-                        "error_code": "FACILITY_NOT_FOUND",
-                    }
-                )
+                if row_has_positive or is_legacy_matrix:
+                    quarantined_rows.append(
+                        {
+                            "row": row_idx,
+                            "reason": f"Facility '{row[1] if len(row) > 1 else row[0]}' not found in tenant DB.",
+                            "error_code": "FACILITY_NOT_FOUND",
+                        }
+                    )
                 continue
             if assigned_ids is not None and fid not in assigned_ids:
                 raise ServiceError(403, f"Row {row_idx}: subcontractor is not assigned to facility ID {fid}.")
@@ -1419,7 +1543,7 @@ def import_deliveries_workbook(
                     "frc_mg_l": None,
                     "tanker_clean": True,
                     "pod_signed": False,
-                    "remarks": "Imported from 365-Day Delivery Matrix",
+                    "remarks": f"Imported from {matrix_sheet_name}",
                 }
                 records_to_upsert.append(rec)
                 accepted_rows.append(
@@ -1431,10 +1555,17 @@ def import_deliveries_workbook(
                         "waybill_no": rec["waybill_no"],
                     }
                 )
+    elif native_ref_sheet_name:
+        source_sheet = native_ref_sheet_name
+        _, header_mapping = _detect_header_row(sheets[native_ref_sheet_name])
     else:
         raise ServiceError(
             400,
-            "Workbook must contain 'Waybill & FRC Log', 'Waybill & FRC Compliance', or '365-Day Delivery Matrix'.",
+            "UNSUPPORTED_WORKBOOK_SHEETS: Workbook must contain a recognized WHO v9_2 sheet "
+            "('Budget Breakdown', 'Daily Delivery Log', 'Executive Dashboard', 'Periodic Reports', "
+            "'Year Calendar', 'UNICEF LTA Rates (Ref)'), a Subcontractor v1 sheet "
+            "('Subcontractor Rate Card', 'Daily Delivery Log', 'Waybill & Trip Log'), or a legacy sheet "
+            "('Waybill & FRC Log', 'Waybill & FRC Compliance', '365-Day Delivery Matrix').",
         )
 
     inserted = 0
@@ -1492,7 +1623,7 @@ def import_deliveries_workbook(
                     'Pending', :entered_by, :remarks
                 )
                 """,
-                {"entered_by": str(actor["sub"]), **rec},
+                {"entered_by": str(actor.get("sub") or actor.get("id") or actor.get("email") or "system"), **rec},
             )
             inserted += 1
 
