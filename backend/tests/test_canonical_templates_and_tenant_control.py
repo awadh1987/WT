@@ -506,6 +506,97 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
             self.assertEqual(tot_dr, tot_cr, f"Journal {je['id']} unbalanced: Dr={tot_dr} != Cr={tot_cr}")
             self.assertGreater(tot_dr, Decimal("0"))
 
+    def test_5_unified_workbook_pipeline_auto_binds_entities_and_enforces_export_rbac(self):
+        # Verify starting with ZERO clients & ZERO subcontractors in tenant DB
+        self.assertEqual(int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM clients")["c"]), 0)
+        self.assertEqual(int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM subcontractors")["c"]), 0)
+
+        # 1. Preview & import canonical Client workbook via unified /api/workbook/* endpoints (NO client_id passed!)
+        cli_tpl = wb_svc.resolve_canonical_template_path("client")
+        sub_tpl = wb_svc.resolve_canonical_template_path("subcontractor")
+
+        r_prev = self.client.post(
+            "/api/workbook/preview",
+            headers=self.admin_headers,
+            files={"file": (cli_tpl.name, cli_tpl.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_prev.status_code, 200, r_prev.text)
+        self.assertEqual(r_prev.json()["sheet_count"], 6)
+
+        r_imp_cli = self.client.post(
+            "/api/workbook/import",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-canonical-cli-1"},
+            files={"file": (cli_tpl.name, cli_tpl.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp_cli.status_code, 200, r_imp_cli.text)
+        imp_cli = r_imp_cli.json()
+        self.assertIsNotNone(imp_cli["resolved_client_id"])
+        self.assertGreaterEqual(imp_cli["entity_counts"]["clients"], 1)
+        self.assertEqual(imp_cli["entity_counts"]["budget_lines"], 4)
+
+        # Confirm ZERO orphaned budget_lines or health_facilities
+        self.assertEqual(int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM budget_lines WHERE client_id IS NULL")["c"]), 0)
+        self.assertEqual(int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM health_facilities WHERE client_id IS NULL")["c"]), 0)
+
+        # 2. Import canonical Subcontractor workbook (NO subcontractor_id passed!) -> auto-creates subcontractor & binds rate lines
+        r_imp_sub = self.client.post(
+            "/api/workbook/import",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-canonical-sub-1"},
+            files={"file": (sub_tpl.name, sub_tpl.read_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp_sub.status_code, 200, r_imp_sub.text)
+        imp_sub = r_imp_sub.json()
+        self.assertIsNotNone(imp_sub["resolved_subcontractor_id"])
+        self.assertGreaterEqual(imp_sub["entity_counts"]["subcontractors"], 1)
+        self.assertEqual(
+            int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM subcontractor_rate_lines WHERE subcontractor_id IS NULL")["c"]),
+            0,
+        )
+
+        # 3. Verify idempotent orphan repair binds manually orphaned legacy rows cleanly
+        self.tdb.execute("UPDATE budget_lines SET client_id = NULL WHERE id = (SELECT id FROM budget_lines LIMIT 1)")
+        self.tdb.commit()
+        rep = wb_svc.repair_orphaned_workbook_entities(self.tdb, self.tenant_id)
+        self.assertGreaterEqual(rep["client_bound"], 1)
+        self.assertEqual(int(self.tdb.fetch_one("SELECT COUNT(*) AS c FROM budget_lines WHERE client_id IS NULL")["c"]), 0)
+
+        # 4. Verify unified GET /api/workbook/export scopes & strict per-portal 403 isolation
+        r_exp_full = self.client.get("/api/workbook/export?scope=full&include_extended=true", headers=self.admin_headers)
+        self.assertEqual(r_exp_full.status_code, 200, r_exp_full.text)
+        wb_full = openpyxl.load_workbook(io.BytesIO(r_exp_full.content), data_only=False)
+        for expected_sheet in (
+            "Executive Dashboard",
+            "Budget Breakdown",
+            "Daily Delivery Log",
+            "Year Calendar",
+            "Periodic Reports",
+            "UNICEF LTA Rates (Ref)",
+            "Subcontractor Rate Card",
+            "Waybill & Trip Log",
+            "Beneficiaries & HFs",
+            "Water Sources",
+        ):
+            self.assertIn(expected_sheet, wb_full.sheetnames)
+        self.assertTrue(wb_full["UNICEF LTA Rates (Ref)"].protection.sheet)
+        # Check live formulas preserved in full export
+        self.assertEqual(wb_full["Executive Dashboard"]["A5"].value, "=SUM('Budget Breakdown'!V7:V25)")
+        self.assertEqual(wb_full["Executive Dashboard"]["D5"].value, "=SUM('Daily Delivery Log'!G8:G26)")
+
+        # Create scoped client & subcontractor users and assert strict 403 isolation on /api/workbook/export
+        _, cli_tok = self._create_and_login_user(
+            role="client_portal", email="client_wb@who.int", full_name="Client WB", client_id=imp_cli["resolved_client_id"]
+        )
+        _, sub_tok = self._create_and_login_user(
+            role="subcontractor_portal", email="sub_wb@carrier.ye", full_name="Sub WB", subcontractor_id=imp_sub["resolved_subcontractor_id"]
+        )
+        self.assertEqual(self.client.get("/api/workbook/export?scope=client", headers=self._auth_headers(cli_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/workbook/export?scope=subcontractor", headers=self._auth_headers(cli_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/workbook/export?scope=full", headers=self._auth_headers(cli_tok)).status_code, 403)
+
+        self.assertEqual(self.client.get("/api/workbook/export?scope=subcontractor", headers=self._auth_headers(sub_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/workbook/export?scope=client", headers=self._auth_headers(sub_tok)).status_code, 403)
+        self.assertEqual(self.client.get("/api/workbook/export?scope=full", headers=self._auth_headers(sub_tok)).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

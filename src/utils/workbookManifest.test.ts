@@ -141,8 +141,32 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
     'rowActions.restore',
     'rowActions.history',
     'rowActions.showDeleted',
+    'nav.workbook',
+    'wb.title',
+    'excel.exportFullCanonical',
   ] as const) {
     assert.ok(TRANSLATIONS.en[key]?.trim().length > 0, `Missing EN ${key}`);
     assert.ok(TRANSLATIONS.ar[key]?.trim().length > 0, `Missing AR ${key}`);
   }
+
+  // Verify zero duplicate screen-level Excel adapter/import buttons across portal subviews
+  for (const rel of [
+    'components/VendorControlPlane.tsx',
+    'components/SubcontractorPortal.tsx',
+    'components/ClientPortal.tsx',
+    'components/BeneficiaryPortal.tsx',
+    'components/FacilitiesAndRates.tsx',
+    'components/DeliveryMatrix365.tsx',
+  ]) {
+    const content = fs.readFileSync(path.join(srcRoot, rel), 'utf8');
+    assert.ok(!content.includes('onOpenExcelAdapter('), `${rel} must not render duplicate Excel adapter buttons`);
+    assert.ok(!content.includes('Import v9_2 / v1 Excel'), `${rel} must not render duplicate Excel import buttons`);
+    assert.ok(!content.includes("t('empty.importV9Workbook')"), `${rel} must not render duplicate v9 import buttons`);
+  }
+
+  // Verify WorkbookWorkspace enforces strict per-portal sheet visibility
+  const wbWsSrc = fs.readFileSync(path.join(srcRoot, 'components/WorkbookWorkspace.tsx'), 'utf8');
+  assert.ok(wbWsSrc.includes("id: 'budget', labelKey: 'wb.sheet.budget', roles: ['vendor_admin', 'client_portal']"));
+  assert.ok(wbWsSrc.includes("id: 'rate_card', labelKey: 'wb.sheet.rateCard', roles: ['vendor_admin', 'subcontractor_portal']"));
+  assert.ok(wbWsSrc.includes("id: 'lta', labelKey: 'wb.sheet.lta', roles: ['vendor_admin', 'client_portal'], locked: true"));
 });

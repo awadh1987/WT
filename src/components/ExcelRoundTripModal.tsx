@@ -64,6 +64,7 @@ interface ExcelRoundTripModalProps {
   onImportMonthlyPlans?: (plans: MonthlyPlan[]) => void;
   onImportWaterQualityTests?: (tests: WaterQualityTest[]) => void;
   onImportBeneficiaryReceipts?: (receipts: ParsedBeneficiaryReceipt[]) => void;
+  onGlobalSyncRefresh?: () => void | Promise<void>;
   onAuditEvent?: (event: {
     action: string;
     dataset: string;
@@ -102,6 +103,7 @@ export function ExcelRoundTripModal({
   onImportMonthlyPlans,
   onImportWaterQualityTests,
   onImportBeneficiaryReceipts,
+  onGlobalSyncRefresh,
   onAuditEvent,
   onClose,
 }: ExcelRoundTripModalProps) {
@@ -711,13 +713,13 @@ export function ExcelRoundTripModal({
               qs.set('selected_sheets', selectedSheetNames.join(','));
               if (clientId && clientId !== 'all') qs.set('client_id', clientId);
               if (subcontractorId && subcontractorId !== 'all') qs.set('subcontractor_id', subcontractorId);
-              const res = await fetch(`/api/excel/workbook/import?${qs.toString()}`, {
+              const res = await fetch(`/api/workbook/import?${qs.toString()}`, {
                 method: 'POST',
                 credentials: 'include',
                 headers: {
                   Accept: 'application/json',
                   'X-Requested-With': 'XMLHttpRequest',
-                  'Idempotency-Key': createIdempotencyKey('/api/excel/workbook/import'),
+                  'Idempotency-Key': createIdempotencyKey('/api/workbook/import'),
                 },
                 body: form,
               });
@@ -737,8 +739,14 @@ export function ExcelRoundTripModal({
                 if (allWarns.length > 0) {
                   setWarningMsg(allWarns.join(' · '));
                 }
+              } else {
+                const errBody = await res.json().catch(() => ({}));
+                throw new Error(String((errBody as { detail?: string }).detail || `HTTP ${res.status}`));
               }
-            } catch {
+            } catch (apiErr) {
+              if (apiErr instanceof Error && apiErr.message.startsWith('HTTP ')) {
+                throw apiErr;
+              }
               // Offline / preview fallback applies local state slices below
             }
           }
@@ -758,6 +766,9 @@ export function ExcelRoundTripModal({
               selLower.has('waybill & frc compliance'))
           ) {
             onImportDeliveries(previewRows);
+          }
+          if (onGlobalSyncRefresh) {
+            await Promise.resolve(onGlobalSyncRefresh());
           }
           setProgress('Atomic commit complete', 100);
         },
@@ -780,6 +791,49 @@ export function ExcelRoundTripModal({
     } finally {
       setIsCommittingAtomic(false);
     }
+  }
+
+  async function handleCanonicalExport(scope: 'client' | 'subcontractor' | 'full') {
+    setError(null);
+    setStatusMsg(null);
+    const qs = new URLSearchParams();
+    qs.set('scope', scope);
+    qs.set('year', '2026');
+    qs.set('include_extended', 'true');
+    if (clientId && clientId !== 'all') qs.set('client_id', clientId);
+    if (subcontractorId && subcontractorId !== 'all') qs.set('subcontractor_id', subcontractorId);
+    try {
+      const res = await fetch(`/api/workbook/export?${qs.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const cd = res.headers.get('content-disposition') ?? '';
+        const m = cd.match(/filename="([^"]+)"/);
+        const filename = m?.[1] ?? `WTS_${scope}_workbook_2026.xlsx`;
+        triggerBrowserDownload(filename, bytes);
+        setStatusMsg(`${t('excel.canonicalExportDone')}: ${filename}`);
+        onAuditEvent?.({
+          action: 'workbook.export',
+          dataset: scope,
+          outcome: 'allowed',
+          reason: `Exported canonical ${scope} workbook (${filename})`,
+        });
+        return;
+      }
+      if (res.status === 403) {
+        throw new Error(t('auth.err.403'));
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === t('auth.err.403')) {
+        setError(err.message);
+        return;
+      }
+    }
+    // Offline fallback to client-side canonical builder
+    handleExport(scope === 'subcontractor' ? 'Subcontractor_Template_v1' : 'Client_Budget_v9');
   }
 
   function handleCommitImport() {
@@ -842,6 +896,50 @@ export function ExcelRoundTripModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* ONE Canonical Formula-Live Workbook Export Bar (Client / Subcontractor / Full Tenant) */}
+        {(effectivePortalRole === 'vendor_admin' ||
+          effectivePortalRole === 'client_portal' ||
+          effectivePortalRole === 'subcontractor_portal') && (
+          <div className="rounded-lg border border-sky-800/60 bg-sky-950/30 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-start space-y-0.5">
+              <div className="text-xs font-semibold text-sky-200">{t('excel.canonicalExportTitle')}</div>
+              <div className="text-[11px] text-slate-400">{t('excel.canonicalExportDesc')}</div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(effectivePortalRole === 'vendor_admin' || effectivePortalRole === 'client_portal') && (
+                <button
+                  type="button"
+                  onClick={() => void handleCanonicalExport('client')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-[#1B54B2] hover:bg-[#174899] whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  {t('excel.exportClientCanonical')}
+                </button>
+              )}
+              {(effectivePortalRole === 'vendor_admin' || effectivePortalRole === 'subcontractor_portal') && (
+                <button
+                  type="button"
+                  onClick={() => void handleCanonicalExport('subcontractor')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-amber-700 hover:bg-amber-600 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  {t('excel.exportSubCanonical')}
+                </button>
+              )}
+              {effectivePortalRole === 'vendor_admin' && (
+                <button
+                  type="button"
+                  onClick={() => void handleCanonicalExport('full')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-600 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  {t('excel.exportFullCanonical')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Workbook Adapter Profile Selector (Side-by-Side, Role-Gated) */}
         <div className="space-y-2">

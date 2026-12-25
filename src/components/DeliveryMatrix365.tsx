@@ -568,14 +568,6 @@ export function DeliveryMatrix365({
               </div>
             </>
           )}
-          <button
-            type="button"
-            onClick={() => (onOpenExcelModal ? onOpenExcelModal() : setShowExcelModal(true))}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-[#1E8FBC]" aria-hidden="true" />
-            Excel (.xlsx)
-          </button>
           {canEditDeliveries && (
             <button
               type="button"
@@ -916,17 +908,9 @@ export function DeliveryMatrix365({
                               style={{ backgroundColor: 'var(--brand-primary)' }}
                             >
                               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                              Add First Facility
+                              {t('empty.addFirstFacility')}
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => (onOpenExcelModal ? onOpenExcelModal() : setShowExcelModal(true))}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md"
-                          >
-                            <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-                            Import v9_2 / v1 Excel
-                          </button>
                         </div>
                       </div>
                     ) : (

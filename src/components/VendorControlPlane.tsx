@@ -882,16 +882,6 @@ export function VendorControlPlane({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {onOpenExcelAdapter && (
-            <button
-              type="button"
-              onClick={() => onOpenExcelAdapter('client_budget_v9_2')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-[#0F172A] hover:border-slate-500 text-xs text-slate-200 whitespace-nowrap"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-              {t('vcp.btn.excelAdapters')}
-            </button>
-          )}
           {openCapas.length > 0 && (
             <button
               type="button"

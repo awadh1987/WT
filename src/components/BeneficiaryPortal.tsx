@@ -181,18 +181,6 @@ export function BeneficiaryPortal({
               style={{ width: `${fulfillmentPct}%`, backgroundColor: 'var(--brand-secondary)' }}
             />
           </div>
-          {onOpenExcelAdapter && (
-            <div className="pt-1 flex justify-end">
-              <button
-                type="button"
-                onClick={() => onOpenExcelAdapter('beneficiary_portal')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 bg-[#0B1120] hover:border-slate-500 rounded-md whitespace-nowrap"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-                {t('excel.profileBeneficiary')}
-              </button>
-            </div>
-          )}
           <div className="pt-2 border-t border-slate-800/80">
             <AttachmentChipBar
               entityType="beneficiary_receipt"

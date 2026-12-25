@@ -3831,6 +3831,54 @@ def import_multisheet_workbook(
                 checked_periods.add(p_str)
 
     try:
+        # 0. Auto-resolve or create real Client & Subcontractor bindings so imported
+        # workbook rows are NEVER orphaned (Clients / Subcontractors never stay 0).
+        resolved_client_id = client_id
+        needs_client = any(
+            sname and sname.strip().lower() in selected_lower
+            for sname in (
+                extracted.get("beneficiaries_sheet_name"),
+                extracted.get("budget_sheet_name"),
+                extracted.get("matrix_sheet_name"),
+            )
+        )
+        if role == "client_portal" and actor.get("client_id"):
+            resolved_client_id = str(actor["client_id"])
+        elif needs_client:
+            fname_low = str(filename or "").lower()
+            pref_name = "WHO Yemen" if "who" in fname_low else None
+            pref_code = "WHO-YE" if "who" in fname_low else None
+            resolved_client_id = wb_svc.resolve_or_create_client(
+                tenant_db,
+                tenant_id=tenant_id,
+                preferred_client_id=client_id,
+                preferred_code=pref_code,
+                preferred_name=pref_name,
+                autocommit=False,
+            )
+
+        resolved_sub_id = subcontractor_id
+        needs_sub = any(
+            sname and sname.strip().lower() in selected_lower
+            for sname in (
+                extracted.get("sub_sheet_name"),
+                extracted.get("waybill_sheet_name"),
+            )
+        )
+        if role == "subcontractor_portal" and actor.get("subcontractor_id"):
+            resolved_sub_id = str(actor["subcontractor_id"])
+        elif needs_sub:
+            resolved_sub_id = wb_svc.resolve_or_create_subcontractor(
+                tenant_db,
+                tenant_id=tenant_id,
+                preferred_sub_id=subcontractor_id,
+                preferred_name=extracted.get("sub_contract_name") or None,
+                autocommit=False,
+            )
+
+        client_id = resolved_client_id
+        subcontractor_id = resolved_sub_id
+
         # 1. UNICEF LTA Rates (Ref): verify/audit only, NEVER mutate locked LTA rates
         if extracted["lta_sheet_name"]:
             per_sheet.append({
@@ -4395,6 +4443,24 @@ def import_multisheet_workbook(
 
     import idempotency as _idem
 
+    # Collect refreshed entity counts for immediate UI state hydration
+    entity_counts: dict[str, int] = {}
+    for key, sql in (
+        ("clients", "SELECT COUNT(*) AS c FROM clients"),
+        ("subcontractors", "SELECT COUNT(*) AS c FROM subcontractors"),
+        ("beneficiaries_hf", "SELECT COUNT(*) AS c FROM beneficiaries_hf WHERE deleted_at IS NULL"),
+        ("water_sources", "SELECT COUNT(*) AS c FROM water_sources WHERE deleted_at IS NULL"),
+        ("budget_lines", "SELECT COUNT(*) AS c FROM budget_lines WHERE deleted_at IS NULL"),
+        ("rate_lines", "SELECT COUNT(*) AS c FROM subcontractor_rate_lines WHERE deleted_at IS NULL"),
+        ("deliveries", "SELECT COUNT(*) AS c FROM daily_deliveries WHERE deleted_at IS NULL"),
+        ("waybills", "SELECT COUNT(*) AS c FROM waybill_trip_logs WHERE deleted_at IS NULL"),
+    ):
+        try:
+            row_c = tenant_db.fetch_one(sql)
+            entity_counts[key] = int(row_c["c"]) if row_c and row_c.get("c") is not None else 0
+        except Exception:
+            entity_counts[key] = 0
+
     all_variance_flags = [*lta_warnings, *derived_warnings]
     return {
         "filename": filename,
@@ -4402,6 +4468,9 @@ def import_multisheet_workbook(
         "atomic": True,
         "request_id": _idem.get_current_request_id() or None,
         "snapshot_id": snap_id,
+        "resolved_client_id": client_id,
+        "resolved_subcontractor_id": subcontractor_id,
+        "entity_counts": entity_counts,
         "per_sheet": per_sheet,
         "totals": {
             "imported": sum(s["imported"] for s in per_sheet),
@@ -5259,6 +5328,144 @@ def export_subcontractor_v1_exact_workbook(
     slug = str(tenant.get("slug") or "tenant").replace("-", "_")
     suffix = "Subcontractor_Expanded" if include_extended_sheets else "Subcontractor_Water_Trucking_Template_v1_2"
     return f"{slug}_{suffix}_{year}.xlsx", buf.getvalue()
+
+
+def export_canonical_workbook(
+    tenant_db: DBAdapter,
+    tenant: Mapping[str, Any],
+    *,
+    actor: Mapping[str, Any],
+    scope: str = "client",
+    year: int = 2026,
+    client_id: Optional[str] = None,
+    subcontractor_id: Optional[str] = None,
+    include_extended: bool = True,
+) -> tuple[str, bytes]:
+    """
+    ONE canonical workbook export pipeline for Client, Subcontractor, or Full Tenant Workbook.
+    Enforces strict per-portal RBAC:
+      - client_portal -> scope='client' only (403 on 'subcontractor' or 'full')
+      - subcontractor_portal -> scope='subcontractor' only (403 on 'client' or 'full')
+      - vendor_admin -> 'client', 'subcontractor', or 'full' (Client + Subcontractor + HFs + Sources)
+      - beneficiary_portal -> 'beneficiary_portal' redacted receipt log
+    """
+    from auth import normalize_role
+
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    clean_scope = str(scope or "client").strip().lower()
+    if clean_scope not in ("client", "subcontractor", "full", "beneficiary"):
+        raise ServiceError(400, f"Invalid workbook export scope '{clean_scope}'. Expected client, subcontractor, or full.")
+
+    if role == "client_portal":
+        if clean_scope != "client":
+            raise ServiceError(403, "Client Portal can only export the Client canonical workbook.")
+        return export_who_v9_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            client_id=str(actor.get("client_id") or "") or client_id,
+            include_extended_sheets=include_extended,
+        )
+
+    if role == "subcontractor_portal":
+        if clean_scope != "subcontractor":
+            raise ServiceError(403, "Subcontractor Portal can only export the Subcontractor canonical workbook.")
+        return export_subcontractor_v1_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            subcontractor_id=str(actor.get("subcontractor_id") or "") or subcontractor_id,
+            include_extended_sheets=include_extended,
+        )
+
+    if role == "beneficiary_portal":
+        if clean_scope not in ("beneficiary", "client"):
+            raise ServiceError(403, "Beneficiary Portal can only export its scoped Beneficiary Receipt Log.")
+        return export_adapter_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            profile="beneficiary_portal",
+            year=year,
+            beneficiary_id=int(actor["beneficiary_id"]) if actor.get("beneficiary_id") is not None else None,
+        )
+
+    if role != "vendor_admin":
+        raise ServiceError(403, f"Role '{role}' cannot export canonical workbooks.")
+
+    if clean_scope == "client":
+        return export_who_v9_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            client_id=client_id,
+            include_extended_sheets=include_extended,
+        )
+    if clean_scope == "subcontractor":
+        return export_subcontractor_v1_exact_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            year=year,
+            subcontractor_id=subcontractor_id,
+            include_extended_sheets=include_extended,
+        )
+    if clean_scope == "beneficiary":
+        return export_adapter_workbook(
+            tenant_db,
+            tenant,
+            actor=actor,
+            profile="beneficiary_portal",
+            year=year,
+        )
+
+    # scope == "full": build exact Client Workbook + append Subcontractor Rate Card, Waybill & Trip Log,
+    # Beneficiaries & HFs, and Water Sources inside ONE formula-live workbook.
+    _, client_bytes = export_who_v9_exact_workbook(
+        tenant_db,
+        tenant,
+        actor=actor,
+        year=year,
+        client_id=client_id,
+        include_extended_sheets=False,
+    )
+    _, sub_bytes = export_subcontractor_v1_exact_workbook(
+        tenant_db,
+        tenant,
+        actor=actor,
+        year=year,
+        subcontractor_id=subcontractor_id,
+        include_extended_sheets=False,
+    )
+    wb_full = openpyxl.load_workbook(io.BytesIO(client_bytes), data_only=False)
+    wb_sub = openpyxl.load_workbook(io.BytesIO(sub_bytes), data_only=False)
+    for extra_name in ("Subcontractor Rate Card", "Waybill & Trip Log"):
+        if extra_name in wb_sub.sheetnames and extra_name not in wb_full.sheetnames:
+            src_ws = wb_sub[extra_name]
+            dst_ws = wb_full.create_sheet(extra_name)
+            for row in src_ws.iter_rows():
+                for cell in row:
+                    dst_ws.cell(cell.row, cell.column, cell.value)
+            dst_ws.freeze_panes = src_ws.freeze_panes
+
+    if include_extended:
+        _append_extended_entity_sheets(
+            wb_full,
+            tenant_db,
+            tenant_id=str(tenant.get("tenant_id") or tenant.get("id") or "tenant"),
+            actor=actor,
+            role=role,
+            client_id=client_id,
+            brand_hex=str(tenant.get("primary_color") or "1B54B2").lstrip("#"),
+        )
+
+    out_buf = io.BytesIO()
+    wb_full.save(out_buf)
+    slug = str(tenant.get("slug") or "tenant").replace("-", "_")
+    return f"{slug}_Full_Tenant_Workbook_{year}.xlsx", out_buf.getvalue()
 
 
 

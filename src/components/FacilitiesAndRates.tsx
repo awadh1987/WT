@@ -357,16 +357,6 @@ export function FacilitiesAndRates({
 
         {canEditWhoFields && subTab === 'facilities' && (
           <div className="flex flex-wrap items-center gap-2">
-            {onOpenExcelModal && (
-              <button
-                type="button"
-                onClick={onOpenExcelModal}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-                {t('empty.importV9Workbook')}
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setShowAddForm((v) => !v)}
@@ -374,7 +364,7 @@ export function FacilitiesAndRates({
               style={{ backgroundColor: 'var(--brand-primary)' }}
             >
               <Plus className="w-4 h-4" aria-hidden="true" />
-              Add Facility
+              {t('empty.addFirstFacility')}
             </button>
           </div>
         )}
@@ -705,16 +695,6 @@ export function FacilitiesAndRates({
                               >
                                 <Plus className="w-3.5 h-3.5" />
                                 {t('empty.addFirstFacility')}
-                              </button>
-                            )}
-                            {onOpenExcelModal && (
-                              <button
-                                type="button"
-                                onClick={onOpenExcelModal}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md"
-                              >
-                                <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" />
-                                {t('empty.importV9Workbook')}
                               </button>
                             )}
                           </div>

@@ -77,6 +77,7 @@ import { ScopedChatHub } from './components/ScopedChatHub';
 import { CommsAndWebhooksHub } from './components/CommsAndWebhooksHub';
 import { WaterSourcePortal } from './components/WaterSourcePortal';
 import { WaybillTripLog } from './components/WaybillTripLog';
+import { WorkbookWorkspace } from './components/WorkbookWorkspace';
 import { YearCalendar } from './components/YearCalendar';
 import {
   ChatThread,
@@ -206,6 +207,7 @@ import {
 
 type PortalTab =
   | 'control-plane'
+  | 'workbook'
   | 'source-home'
   | 'subcontractor-home'
   | 'client-home'
@@ -244,6 +246,19 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     group: 'portal',
     icon: Layers,
     roles: ['vendor_admin'],
+  },
+  {
+    id: 'workbook',
+    label: 'Workbook Core',
+    group: 'tools',
+    icon: FileSpreadsheet,
+    roles: [
+      'vendor_admin',
+      'client_portal',
+      'subcontractor_portal',
+      'beneficiary_portal',
+      'water_source_portal',
+    ],
   },
   {
     id: 'source-home',
@@ -565,6 +580,7 @@ export default function App() {
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [selectedBeneficiaryId, setSelectedBeneficiaryId] = useState<number>(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [hydrationTick, setHydrationTick] = useState(0);
   const [excelModalOpen, setExcelModalOpen] = useState(() => {
     if (typeof window === 'undefined' || INITIAL_STRICT_AUTH) return false;
     const p = new URLSearchParams(window.location.search);
@@ -1275,7 +1291,7 @@ export default function App() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authSession, hostKey]);
+  }, [authSession, hostKey, hydrationTick]);
 
   // Load active platform announcements targeted to this tenant once authenticated
   useEffect(() => {
@@ -5045,7 +5061,6 @@ export default function App() {
               key={`cp-${activeTenant.info.slug}`}
               workspace={activeTenant}
               isWriteBlocked={isWriteBlocked}
-              onOpenExcelAdapter={handleOpenExcelAdapter}
               onCreateClient={handleCreateClient}
               onUpdateClient={handleUpdateClient}
               onDeactivateClient={handleDeactivateClient}
@@ -5115,7 +5130,6 @@ export default function App() {
               bankAccounts={activeTenant.bankAccounts ?? []}
               settlementLedger={activeTenant.settlementLedger ?? []}
               isWriteBlocked={isWriteBlocked}
-              onOpenExcelAdapter={handleOpenExcelAdapter}
               onAddTanker={handleAddTanker}
               onSubmitF04F05Proof={handleSubmitF04F05Proof}
             />
@@ -5137,7 +5151,6 @@ export default function App() {
               settlementLedger={activeTenant.settlementLedger ?? []}
               portalInvites={activeTenant.portalInvites ?? []}
               isWriteBlocked={isWriteBlocked}
-              onOpenExcelAdapter={handleOpenExcelAdapter}
               onReviewLabTest={handleReviewLabTest}
               onCreateBeneficiaryUser={(payload) =>
                 handleCreatePortalUser({
@@ -5168,8 +5181,46 @@ export default function App() {
               dispatchTrips={activeTenant.dispatchTrips ?? []}
               monthlyPlans={activeTenant.monthlyPlans ?? []}
               isWriteBlocked={isWriteBlocked}
-              onOpenExcelAdapter={handleOpenExcelAdapter}
               onConfirmReceipt={handleBeneficiaryConfirmReceipt}
+            />
+          )}
+
+          {/* Excel-Native Unified Workbook Workspace */}
+          {activeTab === 'workbook' && (
+            <WorkbookWorkspace
+              key={`wb-${activeTenant.info.slug}-${activeRole}-${boundClientId}-${boundSubcontractorId}`}
+              workspace={projectWorkspaceForScopedTools(activeTenant, {
+                role: activeRole,
+                clientId: boundClientId,
+                subcontractorId: boundSubcontractorId,
+                sourceId: boundSourceId,
+                beneficiaryId: boundBeneficiaryId,
+              })}
+              activeRole={activeRole}
+              selectedClientId={
+                activeRole === 'client_portal' ? boundClientId : selectedClientId
+              }
+              selectedSubcontractorId={
+                activeRole === 'subcontractor_portal'
+                  ? boundSubcontractorId
+                  : selectedSubcontractorId
+              }
+              isWriteBlocked={isWriteBlocked}
+              onUpdateFacility={handleUpdateFacility}
+              onUpsertDelivery={handleUpsertDelivery}
+              onUpdateSubRate={(rateId, patch) => {
+                updateActiveTenant((cur) => ({
+                  ...cur,
+                  subcontractorRates: cur.subcontractorRates.map((r) =>
+                    r.id === rateId ? { ...r, ...patch } : r,
+                  ),
+                }));
+              }}
+              onOpenControlPanel={
+                activeRole === 'vendor_admin'
+                  ? () => setActiveTab('control-plane')
+                  : undefined
+              }
             />
           )}
 
@@ -5258,7 +5309,6 @@ export default function App() {
               initialSubTab="sub-rates"
               onAddFacility={handleAddFacility}
               onUpdateFacility={handleUpdateFacility}
-              onOpenExcelModal={() => handleOpenExcelAdapter('subcontractor_template_v1_2')}
               onResetFilters={() => {
                 setSelectedClientId('all');
                 setSelectedSubcontractorId('all');
@@ -5301,7 +5351,6 @@ export default function App() {
                   onAmendDelivery={handleAmendDeliveryLocal}
                   onSoftDeleteDelivery={handleSoftDeleteDeliveryLocal}
                   onRestoreDelivery={handleRestoreDeliveryLocal}
-                  onOpenExcelModal={() => setExcelModalOpen(true)}
                   onResetFilters={() => {
                     setSelectedClientId('all');
                     setSelectedSubcontractorId('all');
@@ -5416,7 +5465,6 @@ export default function App() {
               selectedSubcontractorId={selectedSubcontractorId}
               onAddFacility={handleAddFacility}
               onUpdateFacility={handleUpdateFacility}
-              onOpenExcelModal={() => handleOpenExcelAdapter('client_budget_v9_2')}
               onResetFilters={() => {
                 setSelectedClientId('all');
                 setSelectedSubcontractorId('all');
@@ -5693,6 +5741,9 @@ export default function App() {
           onImportMonthlyPlans={handleImportMonthlyPlans}
           onImportWaterQualityTests={handleImportWaterQualityTests}
           onImportBeneficiaryReceipts={handleImportBeneficiaryReceipts}
+          onGlobalSyncRefresh={async () => {
+            setHydrationTick((n) => n + 1);
+          }}
           onAuditEvent={(ev) =>
             handlePortalAuditEvent({
               action: ev.action,

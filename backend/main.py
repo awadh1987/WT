@@ -531,7 +531,7 @@ def _run_master_migrations_on_startup():
             db = tenant_manager.get_master_db()
             try:
                 platform_svc.ensure_master_schema_upgrades(db)
-                tenants = db.fetch_all("SELECT db_name FROM tenants WHERE is_active = TRUE")
+                tenants = db.fetch_all("SELECT id, db_name FROM tenants WHERE is_active = TRUE")
                 for t in tenants:
                     try:
                         tdb = tenant_manager.get_tenant_db(str(t["db_name"]))
@@ -539,6 +539,7 @@ def _run_master_migrations_on_startup():
                             portal_svc.ensure_auth_and_invite_schema_upgrades(tdb)
                             dc_svc.ensure_tenant_schema_upgrades(tdb)
                             wb_svc.ensure_workbooks_schema(tdb)
+                            wb_svc.repair_orphaned_workbook_entities(tdb, str(t["id"]))
                             doc_svc.ensure_document_vault_schema(tdb)
                             acct_svc.ensure_accounting_schema(tdb)
                         finally:
@@ -6256,9 +6257,10 @@ def workbook_v1_periodic_reports(
     )
 
 
-# --- Multi-Sheet Workbook Dry-Run Preview & Atomic Commit Endpoints ---
+# --- ONE Canonical Workbook Preview / Import / Export Pipeline ---
 
 
+@app.post("/api/workbook/preview")
 @app.post("/api/excel/workbook/preview")
 async def excel_multisheet_preview(
     request: Request,
@@ -6272,6 +6274,7 @@ async def excel_multisheet_preview(
     )
 
 
+@app.post("/api/workbook/import")
 @app.post("/api/excel/workbook/import")
 async def excel_multisheet_import(
     request: Request,
@@ -6297,7 +6300,7 @@ async def excel_multisheet_import(
         request,
         response,
         scope=f"tenant:{tenant['id']}",
-        endpoint="POST:/api/excel/workbook/import",
+        endpoint="POST:/api/workbook/import",
         payload=idem_payload,
         status_code=200,
         master_db=master_db,
@@ -6311,6 +6314,34 @@ async def excel_multisheet_import(
             client_id=client_id,
             subcontractor_id=subcontractor_id,
         ),
+    )
+
+
+@app.get("/api/workbook/export")
+def canonical_workbook_export(
+    request: Request,
+    scope: str = Query(default="client"),
+    year: int = Query(default=2026, ge=2020, le=2100),
+    client_id: Optional[str] = Query(default=None),
+    subcontractor_id: Optional[str] = Query(default=None),
+    include_extended: bool = Query(default=True),
+    actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    filename, data = excel_svc.export_canonical_workbook(
+        tenant_db,
+        tenant,
+        actor=actor,
+        scope=scope,
+        year=year,
+        client_id=client_id,
+        subcontractor_id=subcontractor_id,
+        include_extended=include_extended,
+    )
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

@@ -205,6 +205,208 @@ def get_canonical_template_registry() -> dict[str, Any]:
     return out
 
 
+def resolve_or_create_client(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    preferred_client_id: Optional[str] = None,
+    preferred_code: Optional[str] = None,
+    preferred_name: Optional[str] = None,
+    autocommit: bool = False,
+) -> Optional[str]:
+    """
+    Resolves an existing Client record or creates a canonical default Client record
+    when workbook/budget data is imported or authored, preventing orphaned client_id=NULL rows.
+    """
+    try:
+        if preferred_client_id:
+            hit = tenant_db.fetch_one(
+                "SELECT client_id FROM clients WHERE client_id = :cid LIMIT 1",
+                {"cid": str(preferred_client_id)},
+            )
+            if hit:
+                return str(hit["client_id"])
+        if preferred_code:
+            hit = tenant_db.fetch_one(
+                "SELECT client_id FROM clients WHERE upper(client_code) = upper(:code) LIMIT 1",
+                {"code": str(preferred_code).strip()},
+            )
+            if hit:
+                return str(hit["client_id"])
+        if preferred_name:
+            hit = tenant_db.fetch_one(
+                "SELECT client_id FROM clients WHERE lower(client_name) = lower(:nm) LIMIT 1",
+                {"nm": str(preferred_name).strip()},
+            )
+            if hit:
+                return str(hit["client_id"])
+        first_active = tenant_db.fetch_one(
+            "SELECT client_id FROM clients WHERE status = 'active' ORDER BY created_at ASC LIMIT 1"
+        )
+        if first_active:
+            return str(first_active["client_id"])
+        any_client = tenant_db.fetch_one("SELECT client_id FROM clients ORDER BY created_at ASC LIMIT 1")
+        if any_client:
+            return str(any_client["client_id"])
+
+        new_cid = str(uuid.uuid4())
+        hint = f"{preferred_code or ''} {preferred_name or ''}".lower()
+        code = (preferred_code or ("WHO-YE" if "who" in hint else "CLIENT-01")).strip().upper()[:32]
+        name = (preferred_name or ("WHO Yemen" if "who" in hint else "Primary Client")).strip()[:255]
+        tenant_db.execute(
+            """
+            INSERT INTO clients (client_id, tenant_id, client_code, client_name, currency, status)
+            VALUES (:cid, :tid, :code, :name, 'USD', 'active')
+            """,
+            {"cid": new_cid, "tid": str(tenant_id), "code": code, "name": name},
+        )
+        if autocommit:
+            tenant_db.commit()
+        return new_cid
+    except Exception:
+        return preferred_client_id
+
+
+def resolve_or_create_subcontractor(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    preferred_sub_id: Optional[str] = None,
+    preferred_code: Optional[str] = None,
+    preferred_name: Optional[str] = None,
+    autocommit: bool = False,
+) -> Optional[str]:
+    """
+    Resolves an existing Subcontractor record or creates a canonical default Subcontractor
+    record when rate cards/waybills are imported or authored, preventing orphaned subcontractor_id=NULL rows.
+    """
+    try:
+        if preferred_sub_id:
+            hit = tenant_db.fetch_one(
+                "SELECT subcontractor_id FROM subcontractors WHERE subcontractor_id = :sid LIMIT 1",
+                {"sid": str(preferred_sub_id)},
+            )
+            if hit:
+                return str(hit["subcontractor_id"])
+        if preferred_code:
+            hit = tenant_db.fetch_one(
+                "SELECT subcontractor_id FROM subcontractors WHERE upper(vendor_code) = upper(:code) LIMIT 1",
+                {"code": str(preferred_code).strip()},
+            )
+            if hit:
+                return str(hit["subcontractor_id"])
+        if preferred_name:
+            clean_nm = str(preferred_name).strip()
+            if clean_nm and not clean_nm.startswith("["):
+                hit = tenant_db.fetch_one(
+                    "SELECT subcontractor_id FROM subcontractors WHERE lower(vendor_name) = lower(:nm) LIMIT 1",
+                    {"nm": clean_nm},
+                )
+                if hit:
+                    return str(hit["subcontractor_id"])
+        first_active = tenant_db.fetch_one(
+            "SELECT subcontractor_id FROM subcontractors WHERE status = 'active' ORDER BY created_at ASC LIMIT 1"
+        )
+        if first_active:
+            return str(first_active["subcontractor_id"])
+        any_sub = tenant_db.fetch_one("SELECT subcontractor_id FROM subcontractors ORDER BY created_at ASC LIMIT 1")
+        if any_sub:
+            return str(any_sub["subcontractor_id"])
+
+        new_sid = str(uuid.uuid4())
+        clean_nm = str(preferred_name or "").strip()
+        if not clean_nm or clean_nm.startswith("["):
+            clean_nm = "Primary Subcontractor"
+        code = (preferred_code or "SUB-01").strip().upper()[:32]
+        tenant_db.execute(
+            """
+            INSERT INTO subcontractors (subcontractor_id, tenant_id, vendor_code, vendor_name, status)
+            VALUES (:sid, :tid, :code, :name, 'active')
+            """,
+            {"sid": new_sid, "tid": str(tenant_id), "code": code, "name": clean_nm[:255]},
+        )
+        if autocommit:
+            tenant_db.commit()
+        return new_sid
+    except Exception:
+        return preferred_sub_id
+
+
+def repair_orphaned_workbook_entities(tenant_db: DBAdapter, tenant_id: str) -> dict[str, Any]:
+    """
+    Idempotent startup & on-demand migration that repairs any orphaned workbook entities
+    (budget_lines, health_facilities, beneficiaries_hf, subcontractor_contracts,
+    subcontractor_rate_lines, daily_deliveries) missing client_id or subcontractor_id.
+    """
+    ensure_workbooks_schema(tenant_db)
+    repaired = {"client_bound": 0, "subcontractor_bound": 0, "client_id": None, "subcontractor_id": None}
+    try:
+        has_client_orphans = False
+        for tbl in ("health_facilities", "budget_lines", "beneficiaries_hf", "daily_deliveries"):
+            try:
+                cnt = tenant_db.fetch_one(f"SELECT COUNT(*) AS c FROM {tbl} WHERE client_id IS NULL")
+                if _to_int((cnt or {}).get("c"), 0) > 0:
+                    has_client_orphans = True
+                    break
+            except Exception:
+                pass
+        if has_client_orphans:
+            default_cid = resolve_or_create_client(tenant_db, tenant_id=str(tenant_id), autocommit=False)
+            repaired["client_id"] = default_cid
+            if default_cid:
+                for tbl in ("health_facilities", "budget_lines", "beneficiaries_hf", "daily_deliveries"):
+                    try:
+                        c_before = _to_int(
+                            (tenant_db.fetch_one(f"SELECT COUNT(*) AS c FROM {tbl} WHERE client_id IS NULL") or {}).get("c"),
+                            0,
+                        )
+                        if c_before > 0:
+                            tenant_db.execute(
+                                f"UPDATE {tbl} SET client_id = :cid WHERE client_id IS NULL",
+                                {"cid": default_cid},
+                            )
+                            repaired["client_bound"] += c_before
+                    except Exception:
+                        pass
+
+        has_sub_orphans = False
+        for tbl in ("subcontractor_contracts", "subcontractor_rate_lines"):
+            try:
+                cnt = tenant_db.fetch_one(f"SELECT COUNT(*) AS c FROM {tbl} WHERE subcontractor_id IS NULL")
+                if _to_int((cnt or {}).get("c"), 0) > 0:
+                    has_sub_orphans = True
+                    break
+            except Exception:
+                pass
+        if has_sub_orphans:
+            default_sid = resolve_or_create_subcontractor(tenant_db, tenant_id=str(tenant_id), autocommit=False)
+            repaired["subcontractor_id"] = default_sid
+            if default_sid:
+                for tbl in ("subcontractor_contracts", "subcontractor_rate_lines"):
+                    try:
+                        c_before = _to_int(
+                            (tenant_db.fetch_one(f"SELECT COUNT(*) AS c FROM {tbl} WHERE subcontractor_id IS NULL") or {}).get("c"),
+                            0,
+                        )
+                        if c_before > 0:
+                            tenant_db.execute(
+                                f"UPDATE {tbl} SET subcontractor_id = :sid WHERE subcontractor_id IS NULL",
+                                {"sid": default_sid},
+                            )
+                            repaired["subcontractor_bound"] += c_before
+                    except Exception:
+                        pass
+
+        if repaired["client_bound"] > 0 or repaired["subcontractor_bound"] > 0:
+            tenant_db.commit()
+    except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+    return repaired
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -926,6 +1128,9 @@ def create_v9_budget_line(
         if role == "client_portal" and actor.get("client_id")
         else (str(payload["client_id"]) if payload.get("client_id") else None)
     )
+    if not client_id:
+        inferred_tid = str(payload.get("tenant_id") or actor.get("tenant_id") or "00000000-0000-0000-0000-000000000000")
+        client_id = resolve_or_create_client(tenant_db, tenant_id=inferred_tid, autocommit=False)
     contract_id = str(payload["contract_id"]) if payload.get("contract_id") else None
     facility_id = int(payload["facility_id"]) if payload.get("facility_id") else None
 
@@ -1420,6 +1625,14 @@ def upsert_v1_rate_line(
         raise ServiceError(404, f"Subcontractor rate line #{line_id} not found.")
 
     sub_id = str(payload.get("subcontractor_id") or (existing or {}).get("subcontractor_id") or "") or None
+    if not sub_id:
+        inferred_tid = str(payload.get("tenant_id") or actor.get("tenant_id") or "00000000-0000-0000-0000-000000000000")
+        sub_id = resolve_or_create_subcontractor(
+            tenant_db,
+            tenant_id=inferred_tid,
+            preferred_name=str(payload.get("subcontractor_name") or "").strip() or None,
+            autocommit=False,
+        )
     fac_id = payload.get("facility_id", (existing or {}).get("facility_id"))
     fac_id = int(fac_id) if fac_id is not None and str(fac_id) != "" else None
     fac_name = str(payload.get("facility_name") or (existing or {}).get("facility_name") or "").strip()
