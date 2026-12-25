@@ -275,6 +275,42 @@ export function DataControlPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [typeFilter, statusFilter, showDeleted]);
 
+  // Unified Escape-to-dismiss for all DataControlPanel modals & drawers (locked while a mutation is in-flight)
+  useEffect(() => {
+    const anyModalOpen =
+      showCreate ||
+      Boolean(editTarget) ||
+      Boolean(amendTarget) ||
+      Boolean(deleteTarget) ||
+      Boolean(historyData) ||
+      showImport ||
+      bulkDeleteOpen;
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (
+        isLocked('create-item') ||
+        isLocked('edit-item') ||
+        isLocked('amend-item') ||
+        isLocked('delete-item') ||
+        isLocked('bulk-delete') ||
+        isLocked('import-commit')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (historyData) setHistoryData(null);
+      else if (deleteTarget) setDeleteTarget(null);
+      else if (bulkDeleteOpen) setBulkDeleteOpen(false);
+      else if (amendTarget) setAmendTarget(null);
+      else if (editTarget) setEditTarget(null);
+      else if (showImport) setShowImport(false);
+      else if (showCreate) setShowCreate(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showCreate, editTarget, amendTarget, deleteTarget, historyData, showImport, bulkDeleteOpen, isLocked]);
+
   // Autosave create draft locally when modal is open
   useEffect(() => {
     if (!showCreate || (!cCode.trim() && !cName.trim())) return;

@@ -293,6 +293,7 @@ def ensure_tenant_schema_upgrades(tenant_db: DBAdapter) -> None:
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS focal_point_phone VARCHAR(64)",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE",
         "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS payment_wallets_json JSONB NOT NULL DEFAULT '{}'::jsonb",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS active_workbook_year INT NOT NULL DEFAULT 2026",
         """
         CREATE TABLE IF NOT EXISTS operational_items (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

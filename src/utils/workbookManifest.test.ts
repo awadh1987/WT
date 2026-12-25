@@ -128,6 +128,10 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   const modalSrc = fs.readFileSync(path.join(srcRoot, 'components/ExcelRoundTripModal.tsx'), 'utf8');
   assert.ok(modalSrc.includes("e.key === 'Escape'"));
   assert.ok(modalSrc.includes('Multi-Sheet Routing Manifest'));
+  assert.ok(modalSrc.includes('variance_flags'));
+
+  const dcSrc = fs.readFileSync(path.join(srcRoot, 'components/DataControlPanel.tsx'), 'utf8');
+  assert.ok(dcSrc.includes("e.key !== 'Escape'"), 'DataControlPanel must wire Escape-to-dismiss on modals/drawers');
 
   // Verify bilingual rowActions.* keys exist in both EN and AR
   for (const key of [

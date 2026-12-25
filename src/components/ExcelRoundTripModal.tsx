@@ -143,6 +143,7 @@ export function ExcelRoundTripModal({
       updated: number;
       skipped_readonly: number;
       quarantined: number;
+      variance_flags?: string[];
       status: string;
     }>
   >([]);
@@ -1476,6 +1477,7 @@ export function ExcelRoundTripModal({
                   <span className="truncate">{cs.sheet_name}</span>
                   <span className="tabular-nums text-emerald-300 shrink-0">
                     +{cs.imported} / ~{cs.updated} / ro:{cs.skipped_readonly} / q:{cs.quarantined}
+                    {cs.variance_flags && cs.variance_flags.length > 0 ? ` / var:${cs.variance_flags.length}` : ''}
                   </span>
                 </div>
               ))}

@@ -3385,16 +3385,50 @@ def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[
                         "qty_liters": qty,
                     })
 
-    # 6. Derived totals in Periodic Reports / Executive Dashboard for reconciliation check
+    # 6. Derived totals in Periodic Reports & Executive Dashboard for reconciliation check
     pr_sheet_name, pr_raw = _get("Periodic Reports")
     derived_periodic_liters: Optional[int] = None
     if pr_raw:
+        liters_col_idx: Optional[int] = None
+        for r in pr_raw[:10]:
+            if not r:
+                continue
+            for ci, cell in enumerate(r):
+                hk = normalize_header_key(str(cell or ""))
+                if hk in ("delivered_liters", "delivered_volume_liters", "qty_liters", "total_liters", "liters", "delivered_l") or (
+                    "delivered" in hk and "liter" in hk and "target" not in hk
+                ):
+                    liters_col_idx = ci
+                    break
+            if liters_col_idx is not None:
+                break
         for r in pr_raw:
             if r and "annual total" in str(r[0] or "").lower():
-                for cell in r[1:4]:
-                    if isinstance(cell, (int, float)) and cell > 0:
-                        derived_periodic_liters = int(round(float(cell)))
+                if liters_col_idx is not None and liters_col_idx < len(r):
+                    val = r[liters_col_idx]
+                    if isinstance(val, (int, float)) and val >= 0:
+                        derived_periodic_liters = int(round(float(val)))
                         break
+                else:
+                    for cell in r[1:4]:
+                        if isinstance(cell, (int, float)) and cell > 0:
+                            derived_periodic_liters = int(round(float(cell)))
+                            break
+
+    exec_sheet_name, exec_raw = _get("Executive Dashboard")
+    derived_exec_liters: Optional[int] = None
+    if exec_raw:
+        for r in exec_raw:
+            if not r:
+                continue
+            label = str(r[0] or "").strip().lower()
+            if label in ("delivered_liters", "delivered volume (liters)") and len(r) > 1:
+                try:
+                    val = int(round(float(r[1])))
+                    if val >= 0:
+                        derived_exec_liters = val
+                except (TypeError, ValueError):
+                    pass
 
     return {
         "workbook_year": wb_year,
@@ -3413,6 +3447,8 @@ def _extract_multisheet_payloads(sheets: Mapping[str, list[list[Any]]]) -> dict[
         "matrix_quarantined": matrix_quarantined,
         "periodic_sheet_name": pr_sheet_name,
         "derived_periodic_liters": derived_periodic_liters,
+        "exec_sheet_name": exec_sheet_name,
+        "derived_exec_liters": derived_exec_liters,
     }
 
 
@@ -3459,6 +3495,10 @@ def preview_multisheet_workbook(
     if extracted["derived_periodic_liters"] is not None and abs(extracted["derived_periodic_liters"] - server_expected_l) > 0:
         derived_warnings.append(
             f"Periodic Reports total ({extracted['derived_periodic_liters']:,} L) differs from logged sheet deliveries ({server_expected_l:,} L)"
+        )
+    if extracted.get("derived_exec_liters") is not None and abs(int(extracted["derived_exec_liters"]) - server_expected_l) > 0:
+        derived_warnings.append(
+            f"Executive Dashboard delivered_liters ({int(extracted['derived_exec_liters']):,} L) differs from logged sheet deliveries ({server_expected_l:,} L)"
         )
 
     manifest: list[dict[str, Any]] = []
@@ -3596,6 +3636,7 @@ def import_multisheet_workbook(
                 "updated": 0,
                 "skipped_readonly": len(extracted["lta_rows"]),
                 "quarantined": 0,
+                "variance_flags": list(lta_warnings),
                 "status": "Tamper Warning" if lta_warnings else "Verified Read-Only",
             })
 
@@ -3636,6 +3677,7 @@ def import_multisheet_workbook(
                 "updated": b_upd,
                 "skipped_readonly": 0,
                 "quarantined": 0,
+                "variance_flags": [],
                 "status": "Applied",
             })
 
@@ -3686,6 +3728,62 @@ def import_multisheet_workbook(
                         if sr[fld] < 0:
                             raise ServiceError(400, f"Subcontractor Rate Card row {sr['row']}: negative value for {fld}.")
                     fid = name_to_id.get(sr["facility_name"].strip().lower())
+                    if fid is None:
+                        # Ensure standalone v1_2 subcontractor rate card facilities exist in health_facilities
+                        default_lta = tenant_db.fetch_one("SELECT id, hub_fo, destination FROM lta_rates ORDER BY id LIMIT 1")
+                        lta_id_val = int(default_lta["id"]) if default_lta else None
+                        hub_val = str(default_lta["hub_fo"]) if default_lta else "Aden FO"
+                        dest_val = sr["governorate_area"] or (str(default_lta["destination"]) if default_lta else "Aden")
+                        if tenant_db.is_sqlalchemy:
+                            ins_f = tenant_db.fetch_one(
+                                """
+                                INSERT INTO health_facilities (
+                                    client_id, name, hub_fo, destination, lta_rate_id,
+                                    monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+                                ) VALUES (:cid, :name, :hub, :dest, :lta_id, :ml, :dur, :kma, :kmna, :kmp, TRUE)
+                                RETURNING id
+                                """,
+                                {
+                                    "cid": client_id,
+                                    "name": sr["facility_name"],
+                                    "hub": hub_val,
+                                    "dest": dest_val,
+                                    "lta_id": lta_id_val,
+                                    "ml": sr["assigned_monthly_liters"],
+                                    "dur": sr["duration_months"],
+                                    "kma": sr["km_asphalt"],
+                                    "kmna": sr["km_non_asphalt"],
+                                    "kmp": sr["km_pumpy"],
+                                },
+                            )
+                            fid = int(ins_f["id"]) if ins_f else None
+                        else:
+                            tenant_db.execute(
+                                """
+                                INSERT INTO health_facilities (
+                                    client_id, name, hub_fo, destination, lta_rate_id,
+                                    monthly_liters, duration_months, km_asphalt, km_non_asphalt, km_pumpy, is_active
+                                ) VALUES (:cid, :name, :hub, :dest, :lta_id, :ml, :dur, :kma, :kmna, :kmp, 1)
+                                """,
+                                {
+                                    "cid": client_id,
+                                    "name": sr["facility_name"],
+                                    "hub": hub_val,
+                                    "dest": dest_val,
+                                    "lta_id": lta_id_val,
+                                    "ml": sr["assigned_monthly_liters"],
+                                    "dur": sr["duration_months"],
+                                    "kma": sr["km_asphalt"],
+                                    "kmna": sr["km_non_asphalt"],
+                                    "kmp": sr["km_pumpy"],
+                                },
+                            )
+                            last_f = tenant_db.fetch_one("SELECT last_insert_rowid() AS id")
+                            fid = int(last_f["id"]) if last_f else None
+                        if fid is not None:
+                            name_to_id[sr["facility_name"].strip().lower()] = fid
+                            id_to_name[fid] = sr["facility_name"].strip().lower()
+                            fac_meta[fid] = {"id": fid, "client_id": client_id, "contract_id": None}
                     existing_sr = tenant_db.fetch_one(
                         "SELECT id FROM subcontractor_rate_lines WHERE LOWER(facility_name) = LOWER(:fn) ORDER BY id LIMIT 1",
                         {"fn": sr["facility_name"]},
@@ -3719,6 +3817,7 @@ def import_multisheet_workbook(
                     "updated": s_upd,
                     "skipped_readonly": 0,
                     "quarantined": 0,
+                    "variance_flags": [],
                     "status": "Applied",
                 })
 
@@ -3765,6 +3864,7 @@ def import_multisheet_workbook(
                 "updated": 0,
                 "skipped_readonly": 0,
                 "quarantined": w_q,
+                "variance_flags": [],
                 "status": "Applied",
             })
 
@@ -3826,13 +3926,51 @@ def import_multisheet_workbook(
                 "updated": m_upd,
                 "skipped_readonly": 0,
                 "quarantined": m_q,
+                "variance_flags": [],
                 "status": "Applied",
             })
 
-        # 6. Year Calendar & Periodic Reports reconciliation snapshot
+        # 6. Year Calendar, Periodic Reports & Executive Dashboard reconciliation snapshot
+        sum_del = tenant_db.fetch_one(
+            "SELECT COALESCE(SUM(qty_liters), 0) AS total_l FROM daily_deliveries WHERE delivery_date LIKE :yr",
+            {"yr": f"{extracted['workbook_year']}-%"},
+        )
+        server_yr_liters = int((sum_del or {}).get("total_l") or 0)
+        periodic_flags: list[str] = []
+        exec_flags: list[str] = []
+        if extracted["derived_periodic_liters"] is not None and abs(extracted["derived_periodic_liters"] - server_yr_liters) > 0:
+            msg_pr = (
+                f"Periodic Reports total ({extracted['derived_periodic_liters']:,} L) differs from server-calculated {extracted['workbook_year']} total ({server_yr_liters:,} L)"
+            )
+            periodic_flags.append(msg_pr)
+            derived_warnings.append(msg_pr)
+        if extracted.get("derived_exec_liters") is not None and abs(int(extracted["derived_exec_liters"]) - server_yr_liters) > 0:
+            msg_ex = (
+                f"Executive Dashboard delivered_liters ({int(extracted['derived_exec_liters']):,} L) differs from server-calculated {extracted['workbook_year']} total ({server_yr_liters:,} L)"
+            )
+            exec_flags.append(msg_ex)
+            derived_warnings.append(msg_ex)
+
+        # Persist active workbook year preference when Year Calendar is present
+        if any(k.strip().lower() == "year calendar" for k in sheets.keys()):
+            try:
+                tenant_db.execute(
+                    "UPDATE tenant_erp_settings SET active_workbook_year = :yr WHERE id = 1",
+                    {"yr": int(extracted["workbook_year"])},
+                )
+            except Exception:
+                pass
+
         for ro_name in ("Year Calendar", "Periodic Reports", "Executive Dashboard"):
             if any(k.strip().lower() == ro_name.lower() for k in sheets.keys()):
                 actual = next(k for k in sheets.keys() if k.strip().lower() == ro_name.lower())
+                v_flags = (
+                    periodic_flags
+                    if ro_name == "Periodic Reports"
+                    else exec_flags
+                    if ro_name == "Executive Dashboard"
+                    else []
+                )
                 per_sheet.append({
                     "sheet_name": actual,
                     "target_module": "workbook_reconciliation_snapshots",
@@ -3840,15 +3978,9 @@ def import_multisheet_workbook(
                     "updated": 0,
                     "skipped_readonly": max(0, len(sheets[actual]) - 1),
                     "quarantined": 0,
-                    "status": "Snapshot Logged",
+                    "variance_flags": v_flags,
+                    "status": "Variance Flagged" if v_flags else "Snapshot Logged",
                 })
-
-        sum_del = tenant_db.fetch_one("SELECT COALESCE(SUM(qty_liters), 0) AS total_l FROM daily_deliveries WHERE delivery_date LIKE :yr", {"yr": f"{extracted['workbook_year']}-%"})
-        server_yr_liters = int((sum_del or {}).get("total_l") or 0)
-        if extracted["derived_periodic_liters"] is not None and abs(extracted["derived_periodic_liters"] - server_yr_liters) > 0:
-            derived_warnings.append(
-                f"Periodic Reports total ({extracted['derived_periodic_liters']:,} L) differs from server-calculated {extracted['workbook_year']} total ({server_yr_liters:,} L)"
-            )
 
         snap_id = str(uuid.uuid4())
         tenant_db.execute(
@@ -3894,10 +4026,14 @@ def import_multisheet_workbook(
         metadata={"per_sheet": per_sheet, "workbook_year": extracted["workbook_year"]},
     )
 
+    import idempotency as _idem
+
+    all_variance_flags = [*lta_warnings, *derived_warnings]
     return {
         "filename": filename,
         "workbook_year": extracted["workbook_year"],
         "atomic": True,
+        "request_id": _idem.get_current_request_id() or None,
         "snapshot_id": snap_id,
         "per_sheet": per_sheet,
         "totals": {
@@ -3905,7 +4041,9 @@ def import_multisheet_workbook(
             "updated": sum(s["updated"] for s in per_sheet),
             "skipped_readonly": sum(s["skipped_readonly"] for s in per_sheet),
             "quarantined": sum(s["quarantined"] for s in per_sheet),
+            "variance_flags": len(all_variance_flags),
         },
+        "variance_flags": all_variance_flags,
         "lta_tamper_warnings": lta_warnings,
         "reconciliation_warnings": derived_warnings,
     }

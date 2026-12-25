@@ -158,7 +158,9 @@ class TestMultiSheetImportAndRowControls(unittest.TestCase):
     def test_multisheet_v9_3_routing_lta_lock_and_snapshot(self) -> None:
         wb = openpyxl.Workbook()
         wb.remove(wb.active)
-        wb.create_sheet("Executive Dashboard").append(["Metric", "Value"])
+        ws_exec = wb.create_sheet("Executive Dashboard")
+        ws_exec.append(["metric", "value"])
+        ws_exec.append(["delivered_liters", 99999])  # Deliberate variance vs actual 35,000 L
 
         ws_b = wb.create_sheet("Budget Breakdown")
         ws_b.append(["facility_name", "hub_destination", "monthly_liters", "duration_months", "km_asphalt", "km_non_asphalt", "km_pumpy"])
@@ -184,13 +186,13 @@ class TestMultiSheetImportAndRowControls(unittest.TestCase):
         wb.save(buf)
         raw_bytes = buf.getvalue()
 
-        # 1) Dry-run preview detects tampered LTA & Periodic Reports discrepancy without writing DB
+        # 1) Dry-run preview detects tampered LTA + Periodic Reports & Executive Dashboard discrepancies without writing DB
         prev = excel_svc.preview_multisheet_workbook(
             self.db, self.tenant, actor=self.admin, content=raw_bytes, filename="WHO_Yemen_Water_Trucking_Budget_Breakdown-v9_3.xlsx"
         )
         self.assertEqual(prev["sheet_count"], 6)
         self.assertEqual(len(prev["lta_tamper_warnings"]), 1)
-        self.assertEqual(len(prev["derived_warnings"]), 1)
+        self.assertEqual(len(prev["derived_warnings"]), 2)
         self.assertEqual(self.db.fetch_one("SELECT COUNT(*) AS c FROM budget_lines")["c"], 0)
 
         # 2) Forcing LTA mutation raises 403
@@ -220,7 +222,52 @@ class TestMultiSheetImportAndRowControls(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertEqual(int(snap["workbook_year"]), 2026)
         self.assertGreaterEqual(len(res["lta_tamper_warnings"]), 1)
-        self.assertGreaterEqual(len(res["reconciliation_warnings"]), 1)
+        self.assertGreaterEqual(len(res["reconciliation_warnings"]), 2)
+        self.assertGreaterEqual(res["totals"]["variance_flags"], 3)
+        # Verify Executive Dashboard & Periodic Reports recorded variance_flags without overwriting daily_deliveries (still 35,000 L!)
+        self.assertEqual(int(self.db.fetch_one("SELECT COALESCE(SUM(qty_liters), 0) AS s FROM daily_deliveries")["s"]), 35000)
+
+    def test_multisheet_v1_2_standalone_routing_and_variance_snapshot(self) -> None:
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+        ws_exec = wb.create_sheet("Executive Dashboard")
+        ws_exec.append(["metric", "value"])
+        ws_exec.append(["delivered_liters", 88888])  # Variance vs 20,000 L
+
+        ws_s = wb.create_sheet("Subcontractor Rate Card")
+        ws_s.append(["facility_name", "governorate_area", "assigned_monthly_liters", "duration_months", "water_cost_m3", "asphalt_km_rate", "km_asphalt"])
+        ws_s.append(["Standalone v1_2 Clinic", "Aden", 100000, 3, 0.75, 0.50, 10])
+
+        ws_w = wb.create_sheet("Waybill & Trip Log")
+        ws_w.append(["delivery_date", "waybill_dn_no", "facility_name", "truck_plate", "driver_name_phone", "qty_delivered_liters", "frc_chlorine_mg_l", "tanker_clean", "receiver_sign_status"])
+        ws_w.append(["2026-08-01", "DN-V12-01", "Standalone v1_2 Clinic", "ADN-1212", "Nasser Ali", 20000, 0.35, "Yes", "Pending"])
+
+        ws_d = wb.create_sheet("Daily Delivery Log")
+        ws_d.append(["YEAR:", 2026])
+        ws_pr = wb.create_sheet("Periodic Reports")
+        ws_pr.append(["Month", "Active Days", "Delivered Liters"])
+        ws_pr.append(["ANNUAL TOTAL", 1, 20000])
+        ws_cal = wb.create_sheet("Year Calendar")
+        ws_cal.append(["YEAR:", 2026])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        res = excel_svc.import_multisheet_workbook(
+            self.db,
+            self.tenant,
+            actor=self.admin,
+            content=buf.getvalue(),
+            filename="WAC_Subcontractor_Water_Trucking_Template-v1_2.xlsx",
+            subcontractor_id="sub-v12",
+        )
+        self.assertTrue(res["atomic"])
+        sr = self.db.fetch_one("SELECT * FROM subcontractor_rate_lines WHERE facility_name = 'Standalone v1_2 Clinic'")
+        self.assertIsNotNone(sr)
+        self.assertEqual(float(sr["earned_usd"]), 115.0)
+        self.assertEqual(float(sr["remaining_balance_usd"]), 1610.0)  # (100m3 * 3 * 5.75 = 1725) - 115 = 1610
+        self.assertEqual(res["totals"]["variance_flags"], 1)  # Executive Dashboard flagged, source row untouched!
+        self.assertEqual(int(self.db.fetch_one("SELECT COALESCE(SUM(qty_liters), 0) AS s FROM daily_deliveries")["s"]), 20000)
 
     def test_multisheet_v1_routing_and_atomic_rollback_on_invalid_payload(self) -> None:
         # First create facility via v9 Budget Breakdown + Subcontractor v1 Rate Card + Waybill & Trip Log
