@@ -516,19 +516,20 @@ def _run_master_migrations_on_startup():
                     try:
                         tdb = tenant_manager.get_tenant_db(str(t["db_name"]))
                         try:
+                            portal_svc.ensure_auth_and_invite_schema_upgrades(tdb)
                             dc_svc.ensure_tenant_schema_upgrades(tdb)
                             wb_svc.ensure_workbooks_schema(tdb)
                             doc_svc.ensure_document_vault_schema(tdb)
                         finally:
                             if tenant_manager._custom_tenant_factory is None:
                                 tdb.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[startup-migration] tenant {t.get('db_name')} upgrade error: {exc}", flush=True)
             finally:
                 if tenant_manager._custom_master_factory is None:
                     db.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[startup-migration] master upgrade error: {exc}", flush=True)
 
 
 @app.get("/health")

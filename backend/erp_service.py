@@ -550,6 +550,12 @@ def authenticate_tenant_user(
             {"email": clean_email},
         )
     except Exception:
+        # Clear aborted PostgreSQL transaction state (InFailedSqlTransaction)
+        # before retrying legacy SELECT on pre-MFA tenant schemas.
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
         user = tenant_db.fetch_one(
             """
             SELECT id, email, password_hash, full_name, role, org_name, is_active,
@@ -598,6 +604,10 @@ def authenticate_tenant_user(
         if prof and prof.get("session_version") is not None:
             session_version = int(prof["session_version"])
     except Exception:
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
         session_version = None
 
     token = create_host_bound_token(

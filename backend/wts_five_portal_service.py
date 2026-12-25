@@ -2547,19 +2547,37 @@ def update_capa_incident(
 # Phase 7: Vendor-Issued Hidden / Isolated Portal Invite Links
 # ---------------------------------------------------------------------------
 
-def _ensure_invite_and_user_auth_columns(tenant_db: DBAdapter) -> None:
-    """Idempotently add Phase 1 invite/user MFA columns on existing live DBs."""
-    statements = [
+def ensure_auth_and_invite_schema_upgrades(tenant_db: DBAdapter) -> None:
+    """Idempotently add Phase 1 MFA/user and portal invite columns on existing live DBs."""
+    if tenant_db.is_sqlalchemy:
+        pg_statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_secret TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enrolled_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by_link_id UUID",
+            "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS email_domain VARCHAR(120)",
+            "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS resend_count INT NOT NULL DEFAULT 0",
+            "ALTER TABLE portal_invite_links ADD COLUMN IF NOT EXISTS last_sent_at TIMESTAMPTZ",
+        ]
+        for stmt in pg_statements:
+            tenant_db.execute(stmt)
+        tenant_db.commit()
+        return
+
+    sqlite_statements = [
+        "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN mfa_secret TEXT",
+        "ALTER TABLE users ADD COLUMN mfa_enrolled_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN password_set_at TIMESTAMPTZ",
+        "ALTER TABLE users ADD COLUMN invited_by_link_id UUID",
         "ALTER TABLE portal_invite_links ADD COLUMN email_domain VARCHAR(120)",
         "ALTER TABLE portal_invite_links ADD COLUMN require_mfa BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE portal_invite_links ADD COLUMN resend_count INT NOT NULL DEFAULT 0",
         "ALTER TABLE portal_invite_links ADD COLUMN last_sent_at TIMESTAMPTZ",
-        "ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
-        "ALTER TABLE users ADD COLUMN mfa_secret VARCHAR(128)",
-        "ALTER TABLE users ADD COLUMN password_set_at TIMESTAMPTZ",
-        "ALTER TABLE users ADD COLUMN invited_by_link_id UUID",
     ]
-    for stmt in statements:
+    for stmt in sqlite_statements:
         try:
             tenant_db.execute(stmt)
             tenant_db.commit()
@@ -2568,6 +2586,11 @@ def _ensure_invite_and_user_auth_columns(tenant_db: DBAdapter) -> None:
                 tenant_db.rollback()
             except Exception:
                 pass
+
+
+def _ensure_invite_and_user_auth_columns(tenant_db: DBAdapter) -> None:
+    """Backward-compatible wrapper for idempotent MFA/invite column upgrades."""
+    ensure_auth_and_invite_schema_upgrades(tenant_db)
 
 
 def _normalize_email_domain(raw: Optional[str]) -> Optional[str]:

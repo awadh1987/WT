@@ -606,6 +606,73 @@ class Phase7InvitesAndDomainTest(unittest.TestCase):
         self.assertEqual(login_ok["user"]["canonical_role"], "client_portal")
         self.assertEqual(login_ok["user"]["client_id"], "cl-1")
 
+    def test_authenticate_rolls_back_before_legacy_fallback_and_migrates_mfa_columns(self):
+        """Simulate PostgreSQL InFailedSqlTransaction when MFA columns are missing on legacy DB."""
+        import erp_service as erp
+        from tenant_provisioner import hash_password_scrypt
+
+        pw_hash = hash_password_scrypt("LegacyPass!2026")
+        self.db.execute(
+            """
+            INSERT INTO users (id, email, password_hash, full_name, role, org_name, is_active)
+            VALUES (:id, :email, :pw, 'Legacy Admin', 'vendor_admin', 'WAC', 1)
+            """,
+            {"id": "u-legacy-1", "email": "legacy@wac.test", "pw": pw_hash},
+        )
+        self.db.commit()
+
+        class _StrictPgSimAdapter:
+            def __init__(self, inner):
+                self._inner = inner
+                self.in_failed_tx = False
+                self.rollback_count = 0
+
+            def fetch_one(self, query, params=None):
+                if self.in_failed_tx:
+                    raise RuntimeError("InFailedSqlTransaction: current transaction is aborted")
+                if "mfa_enabled" in query:
+                    self.in_failed_tx = True
+                    raise RuntimeError("UndefinedColumn: column mfa_enabled does not exist")
+                return self._inner.fetch_one(query, params)
+
+            def rollback(self):
+                self.rollback_count += 1
+                self.in_failed_tx = False
+                self._inner.rollback()
+
+        sim_db = _StrictPgSimAdapter(self.db)
+        tenant_row = {"id": self.tenant_id, "slug": self.slug}
+
+        # Bad password must return 401 (never 500 InFailedSqlTransaction)
+        with self.assertRaises(ServiceError) as bad_ctx:
+            erp.authenticate_tenant_user(
+                tenant_db=sim_db,
+                tenant=tenant_row,
+                incoming_host="wac.wts-ye.online",
+                email="legacy@wac.test",
+                password="WrongPassword!2026",
+            )
+        self.assertEqual(bad_ctx.exception.status_code, 401)
+        self.assertGreaterEqual(sim_db.rollback_count, 1)
+
+        # Valid password must succeed after rollback + legacy fallback SELECT
+        ok = erp.authenticate_tenant_user(
+            tenant_db=sim_db,
+            tenant=tenant_row,
+            incoming_host="wac.wts-ye.online",
+            email="legacy@wac.test",
+            password="LegacyPass!2026",
+        )
+        self.assertEqual(ok["user"]["email"], "legacy@wac.test")
+        self.assertEqual(ok["user"]["canonical_role"], "vendor_admin")
+
+        # Idempotent migration helper adds mfa_enrolled_at cleanly
+        wts.ensure_auth_and_invite_schema_upgrades(self.db)
+        cols = [r["name"] for r in self.db.fetch_all("PRAGMA table_info(users)")]
+        self.assertIn("mfa_enabled", cols)
+        self.assertIn("mfa_secret", cols)
+        self.assertIn("mfa_enrolled_at", cols)
+
 
 if __name__ == "__main__":
     unittest.main()
