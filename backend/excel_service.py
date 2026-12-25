@@ -1176,11 +1176,15 @@ def import_deliveries_workbook(
     }
     fac_meta = {int(f["id"]): f for f in facilities}
 
+    from auth import normalize_role
+
+    actor_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    actor_sub_id = str(actor.get("subcontractor_id") or actor["sub"]) if actor_role == "subcontractor_portal" else None
     assigned_ids: Optional[set[int]] = None
-    if actor["role"] == "subcontractor":
+    if actor_role == "subcontractor_portal":
         assigned_rows = tenant_db.fetch_all(
             "SELECT facility_id FROM subcontractor_rates WHERE subcontractor_id = :sub_id",
-            {"sub_id": actor["sub"]},
+            {"sub_id": actor_sub_id},
         )
         assigned_ids = {int(r["facility_id"]) for r in assigned_rows}
 
@@ -1563,7 +1567,7 @@ def import_deliveries_workbook(
                 "client_id": client_id or fac_meta[fid].get("client_id"),
                 "contract_id": contract_id or fac_meta[fid].get("contract_id"),
                 "facility_id": fid,
-                "subcontractor_id": subcontractor_id or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+                "subcontractor_id": actor_sub_id if actor_role == "subcontractor_portal" else subcontractor_id,
                 "vendor_code": vendor_code or clean_imported_text(_get_cell(row, "vendor_code", None), 32),
                 "vendor_name": clean_imported_text(_get_cell(row, "vendor_name", None), 255),
                 "delivery_date": iso_date,
@@ -1704,7 +1708,7 @@ def import_deliveries_workbook(
                     "client_id": client_id or fac_meta[fid].get("client_id"),
                     "contract_id": contract_id or fac_meta[fid].get("contract_id"),
                     "facility_id": fid,
-                    "subcontractor_id": subcontractor_id or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+                    "subcontractor_id": actor_sub_id if actor_role == "subcontractor_portal" else subcontractor_id,
                     "vendor_code": vendor_code,
                     "vendor_name": None,
                     "delivery_date": iso_date,

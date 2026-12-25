@@ -28,8 +28,9 @@ VALID_PAYMENT_METHOD_CODES = set(dc_svc.PAYMENT_METHOD_MAP.keys()) | set(
 VALID_DELIVERY_STATUSES = {"Pending", "Verified", "Rejected"}
 VALID_SUB_REVIEW_DECISIONS = {"approved", "rejected"}
 VALID_RATE_TYPES = {"per_m3", "per_trip"}
-ADMIN_ROLES = {"tenant_admin", "wac_admin"}
-CLIENT_ROLES = {"client", "client_who"}
+ADMIN_ROLES = {"vendor_admin", "tenant_admin", "wac_admin"}
+CLIENT_ROLES = {"client_portal", "client", "client_who"}
+SUBCONTRACTOR_ROLES = {"subcontractor_portal", "subcontractor"}
 DEFAULT_FRC_MIN_PPM = 0.20
 DEFAULT_FRC_MAX_PPM = 0.50
 BUDGET_WARNING_PCT = 85.0
@@ -1615,13 +1616,15 @@ def create_delivery(
     if planned_m3 < 0:
         raise ServiceError(400, "planned_m3 must be >= 0.")
 
-    if actor["role"] == "subcontractor":
+    actor_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if actor_role == "subcontractor_portal":
+        sub_id = str(actor.get("subcontractor_id") or actor["sub"])
         assigned = tenant_db.fetch_one(
             """
             SELECT 1 AS ok FROM subcontractor_rates
             WHERE subcontractor_id = :sub_id AND facility_id = :facility_id
             """,
-            {"sub_id": actor["sub"], "facility_id": facility_id},
+            {"sub_id": sub_id, "facility_id": facility_id},
         )
         if not assigned:
             raise ServiceError(
@@ -1664,7 +1667,11 @@ def create_delivery(
             "client_id": client_id,
             "contract_id": contract_id,
             "facility_id": facility_id,
-            "subcontractor_id": payload.get("subcontractor_id") or (str(actor["sub"]) if actor["role"] == "subcontractor" else None),
+            "subcontractor_id": (
+                str(actor.get("subcontractor_id") or actor["sub"])
+                if actor_role == "subcontractor_portal"
+                else payload.get("subcontractor_id")
+            ),
             "vendor_code": payload.get("vendor_code"),
             "vendor_name": payload.get("vendor_name"),
             "delivery_date": delivery_date,
@@ -2536,12 +2543,14 @@ def record_invoice_payment(
     if invoice_type not in ("client", "subcontractor"):
         raise ServiceError(400, "invoice_type must be 'client' or 'subcontractor'.")
 
-    # Strict RBAC enforcement inside payment service (supports generic and legacy roles)
-    role = actor["role"]
-    if role in CLIENT_ROLES and invoice_type != "client":
+    # Strict RBAC enforcement inside payment service (supports canonical and legacy roles)
+    canonical_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if canonical_role == "client_portal" and invoice_type != "client":
         raise ServiceError(403, "Client users can only submit receipts for client invoices.")
-    if role == "subcontractor":
+    if canonical_role == "subcontractor_portal":
         raise ServiceError(403, "Subcontractors cannot record payouts; view payouts via GET /api/subcontractor/payouts.")
+    if canonical_role not in ("vendor_admin", "client_portal"):
+        raise ServiceError(403, f"Role '{canonical_role}' is not authorized to record invoice payments.")
 
     invoice_id = str(payload.get("invoice_id", "")).strip()
     currency = dc_svc.normalize_currency(payload.get("currency") or "USD")
@@ -2598,7 +2607,7 @@ def record_invoice_payment(
     override_reason = str(payload.get("override_reason") or "").strip()
 
     if total_usd > 0 and amount_usd > open_balance + 0.005:
-        if not (override_cap and override_reason and role in ADMIN_ROLES):
+        if not (override_cap and override_reason and canonical_role == "vendor_admin"):
             raise ServiceError(
                 409,
                 f"Payment amount (${amount_usd:.2f}) exceeds open invoice balance (${open_balance:.2f}). "
@@ -2611,7 +2620,7 @@ def record_invoice_payment(
         notes_final = f"{prefix} {notes_final}".strip() if notes_final else prefix
 
     # Admin-recorded payments can be auto-confirmed when auto_confirm=True; client submissions start pending
-    status = "confirmed" if (role in ADMIN_ROLES and bool(payload.get("auto_confirm", False))) else "pending"
+    status = "confirmed" if (canonical_role == "vendor_admin" and bool(payload.get("auto_confirm", False))) else "pending"
     payment_id = str(uuid.uuid4())
     receipt_ref = (
         f"IRCP-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{payment_id[:6].upper()}"
@@ -2703,6 +2712,7 @@ def list_invoice_payments(
     *,
     invoice_type: Optional[str] = None,
     subcontractor_id: Optional[str] = None,
+    client_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     if subcontractor_id is not None:
         return tenant_db.fetch_all(
@@ -2715,6 +2725,18 @@ def list_invoice_payments(
             ORDER BY ip.paid_at DESC
             """,
             {"sub_id": subcontractor_id},
+        )
+    if client_id is not None:
+        return tenant_db.fetch_all(
+            """
+            SELECT ip.*
+            FROM invoice_payments ip
+            JOIN client_invoices ci ON ci.id = ip.invoice_id
+            WHERE ip.invoice_type = 'client'
+              AND ci.client_id = :client_id
+            ORDER BY ip.paid_at DESC
+            """,
+            {"client_id": client_id},
         )
     if invoice_type is not None:
         return tenant_db.fetch_all(
@@ -2811,6 +2833,7 @@ def submit_platform_payment(
         table="platform_payments",
         transfer_ref=pm["transfer_ref"],
         confirm_duplicate_ref=bool(payload.get("confirm_duplicate_ref", False)),
+        tenant_id=str(tenant["id"]),
     )
     receipt_url = validate_safe_url(payload.get("receipt_url"), "receipt_url")
     payment_id = str(uuid.uuid4())

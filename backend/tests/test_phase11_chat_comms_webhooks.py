@@ -74,7 +74,7 @@ class TestPhase11ChatCommsWebhooks(unittest.TestCase):
             tenant_id=self.tenant_id,
             actor=self.vendor,
             target_role="client_portal",
-            target_party_id="cli-secret-99",
+            target_party_id="cli-1",
             title_en="Waybill WB-100",
             link_type="waybill_no",
             link_id="WB-100",
@@ -83,6 +83,13 @@ class TestPhase11ChatCommsWebhooks(unittest.TestCase):
         with self.assertRaises(ServiceError) as ctx:
             svc.list_thread_messages(self.db, tenant_id=self.tenant_id, actor=self.sub, thread_id=thr["id"])
         self.assertEqual(ctx.exception.status_code, 403)
+
+        # Sibling client (cli-2) cannot read cli-1's thread (cross-party isolation)
+        sibling_client = {"sub": "u-client-2", "role": "client_portal", "tenant_id": self.tenant_id, "client_id": "cli-2"}
+        with self.assertRaises(ServiceError) as sib_ctx:
+            svc.list_thread_messages(self.db, tenant_id=self.tenant_id, actor=sibling_client, thread_id=thr["id"])
+        self.assertEqual(sib_ctx.exception.status_code, 403)
+        self.assertEqual(len(svc.list_authorized_threads(self.db, tenant_id=self.tenant_id, actor=sibling_client)), 0)
 
         # Cross-tenant actor gets 404
         with self.assertRaises(ServiceError) as ctx2:

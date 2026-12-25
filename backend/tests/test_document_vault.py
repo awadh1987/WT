@@ -119,7 +119,7 @@ class TestDocumentVault(unittest.TestCase):
             )
         self.assertEqual(bad_ctx.exception.status_code, 400)
 
-        # Valid upload
+        # Valid upload (scoped to client cli-who & sub-1)
         first = doc_svc.upload_document(
             self.db,
             self.sub1,
@@ -131,6 +131,7 @@ class TestDocumentVault(unittest.TestCase):
             file_name="pod_wb1.pdf",
             mime_type="application/pdf",
             content=SAMPLE_PDF_V1,
+            owner_client_id="cli-who",
             base_dir=self.base_dir,
         )
         self.assertFalse(first["deduplicated"])

@@ -459,21 +459,21 @@ def _assert_party_can_access_doc(
         return role
 
     if role == "client_portal":
-        bound_client = str(actor.get("client_id") or "")
-        if bound_client and owner_client_id and str(owner_client_id) != bound_client:
-            raise ServiceError(403, "Cross-client document access is forbidden.")
+        bound_client = str(actor.get("client_id") or "").strip()
+        if not bound_client or not owner_client_id or str(owner_client_id) != bound_client:
+            raise ServiceError(403, "Cross-client or unattributed document access is forbidden.")
     elif role == "subcontractor_portal":
-        bound_sub = str(actor.get("subcontractor_id") or "")
-        if bound_sub and owner_subcontractor_id and str(owner_subcontractor_id) != bound_sub:
-            raise ServiceError(403, "Cross-subcontractor document access is forbidden.")
+        bound_sub = str(actor.get("subcontractor_id") or "").strip()
+        if not bound_sub or not owner_subcontractor_id or str(owner_subcontractor_id) != bound_sub:
+            raise ServiceError(403, "Cross-subcontractor or unattributed document access is forbidden.")
     elif role == "water_source_portal":
-        bound_src = str(actor.get("source_id") or "")
-        if bound_src and owner_source_id and str(owner_source_id) != bound_src:
-            raise ServiceError(403, "Cross-source document access is forbidden.")
+        bound_src = str(actor.get("source_id") or "").strip()
+        if not bound_src or not owner_source_id or str(owner_source_id) != bound_src:
+            raise ServiceError(403, "Cross-source or unattributed document access is forbidden.")
     elif role == "beneficiary_portal":
-        bound_ben = str(actor.get("beneficiary_id") or actor.get("facility_id") or "")
-        if bound_ben and owner_beneficiary_id and str(owner_beneficiary_id) != bound_ben:
-            raise ServiceError(403, "Cross-beneficiary document access is forbidden.")
+        bound_ben = str(actor.get("beneficiary_id") or actor.get("facility_id") or "").strip()
+        if not bound_ben or not owner_beneficiary_id or str(owner_beneficiary_id) != bound_ben:
+            raise ServiceError(403, "Cross-beneficiary or unattributed document access is forbidden.")
 
     return role
 
@@ -771,20 +771,20 @@ def list_documents(
         if str(r["entity_type"]) not in allowed_entities or str(r["doc_type"]) not in allowed_docs:
             continue
         if role == "client_portal":
-            bc = str(actor.get("client_id") or "")
-            if bc and r.get("owner_client_id") and str(r["owner_client_id"]) != bc:
+            bc = str(actor.get("client_id") or "").strip()
+            if not bc or not r.get("owner_client_id") or str(r["owner_client_id"]) != bc:
                 continue
         elif role == "subcontractor_portal":
-            bs = str(actor.get("subcontractor_id") or "")
-            if bs and r.get("owner_subcontractor_id") and str(r["owner_subcontractor_id"]) != bs:
+            bs = str(actor.get("subcontractor_id") or "").strip()
+            if not bs or not r.get("owner_subcontractor_id") or str(r["owner_subcontractor_id"]) != bs:
                 continue
         elif role == "water_source_portal":
-            bsrc = str(actor.get("source_id") or "")
-            if bsrc and r.get("owner_source_id") and str(r["owner_source_id"]) != bsrc:
+            bsrc = str(actor.get("source_id") or "").strip()
+            if not bsrc or not r.get("owner_source_id") or str(r["owner_source_id"]) != bsrc:
                 continue
         elif role == "beneficiary_portal":
-            bben = str(actor.get("beneficiary_id") or actor.get("facility_id") or "")
-            if bben and r.get("owner_beneficiary_id") and str(r["owner_beneficiary_id"]) != bben:
+            bben = str(actor.get("beneficiary_id") or actor.get("facility_id") or "").strip()
+            if not bben or not r.get("owner_beneficiary_id") or str(r["owner_beneficiary_id"]) != bben:
                 continue
         visible.append(_project_doc_for_role(r, role))
 

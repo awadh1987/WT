@@ -1011,25 +1011,40 @@ def check_duplicate_payment_reference(
     table: str,
     transfer_ref: Optional[str],
     confirm_duplicate_ref: bool = False,
+    tenant_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Guards against accidental double-submission of the same wallet/bank transfer reference.
     Raises HTTP 409 Conflict unless confirm_duplicate_ref=True; returns warning string if confirmed.
+    Always scopes `platform_payments` checks by `tenant_id` to prevent cross-tenant leakage.
     """
     clean_ref = (transfer_ref or "").strip()
     if not clean_ref:
         return None
     if table == "platform_payments":
-        hit = db.fetch_one(
-            """
-            SELECT id, status, created_at
-            FROM platform_payments
-            WHERE status <> 'rejected'
-              AND (lower(COALESCE(transfer_ref, '')) = :ref OR lower(COALESCE(payment_ref, '')) = :ref)
-            LIMIT 1
-            """,
-            {"ref": clean_ref.lower()},
-        )
+        if tenant_id:
+            hit = db.fetch_one(
+                """
+                SELECT id, status, created_at
+                FROM platform_payments
+                WHERE tenant_id = :tenant_id
+                  AND status <> 'rejected'
+                  AND (lower(COALESCE(transfer_ref, '')) = :ref OR lower(COALESCE(payment_ref, '')) = :ref)
+                LIMIT 1
+                """,
+                {"tenant_id": str(tenant_id), "ref": clean_ref.lower()},
+            )
+        else:
+            hit = db.fetch_one(
+                """
+                SELECT id, status, created_at
+                FROM platform_payments
+                WHERE status <> 'rejected'
+                  AND (lower(COALESCE(transfer_ref, '')) = :ref OR lower(COALESCE(payment_ref, '')) = :ref)
+                LIMIT 1
+                """,
+                {"ref": clean_ref.lower()},
+            )
     else:
         hit = db.fetch_one(
             """
@@ -1223,7 +1238,8 @@ def validate_period_str(period_yyyy_mm: str) -> str:
 def assert_period_open(tenant_db: DBAdapter, period_yyyy_mm: Optional[str]) -> None:
     """
     Blocks edits, deletes, amendments, or postings inside a closed accounting period
-    unless reopened by a Super Admin.
+    unless reopened by an authorized Platform Super Admin.
+    Fail-closed on database errors (only permits missing table on minimal legacy SQLite fixtures).
     """
     if not period_yyyy_mm:
         return
@@ -1235,8 +1251,18 @@ def assert_period_open(tenant_db: DBAdapter, period_yyyy_mm: Optional[str]) -> N
             "SELECT period_yyyy_mm, status, closed_by, closed_at FROM accounting_period_locks WHERE period_yyyy_mm = :p",
             {"p": clean},
         )
-    except Exception:
-        return
+    except Exception as exc:
+        msg = str(exc).lower()
+        try:
+            tenant_db.rollback()
+        except Exception:
+            pass
+        if not tenant_db.is_sqlalchemy and "no such table" in msg:
+            return
+        raise ServiceError(
+            503,
+            f"Unable to verify accounting period lock state for {clean}; operation blocked (fail-closed).",
+        ) from exc
     if row and str(row.get("status") or "").lower() == "closed":
         raise ServiceError(
             409,
@@ -1332,6 +1358,15 @@ def reopen_accounting_period(
     period_yyyy_mm: str,
     reason: str,
 ) -> dict[str, Any]:
+    from auth import normalize_role
+
+    actor_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    platform_role = str(actor.get("platform_role") or "").strip().lower()
+    if actor_role != "super_admin" or (platform_role and platform_role not in ("owner", "billing_ops")):
+        raise ServiceError(
+            403,
+            "Forbidden: Only an authorized Platform Super Admin (owner or billing_ops) can reopen a closed accounting period.",
+        )
     period = validate_period_str(period_yyyy_mm)
     clean_reason = str(reason or "").strip()
     if len(clean_reason) < 5:
@@ -1357,7 +1392,7 @@ def reopen_accounting_period(
     _write_tenant_audit(
         tenant_db,
         tenant_id=tenant_id,
-        actor=actor,
+        actor={**dict(actor), "role": actor_role, "email": actor_email},
         action="accounting_period.reopened_by_super_admin",
         resource_type="accounting_period",
         resource_id=period,
@@ -1869,7 +1904,8 @@ def amend_operational_item(
     amendment_id = str(uuid.uuid4())
     req_id = get_current_request_id() or None
 
-    should_defer = requires_dual and not supervisor_override_reason
+    # Dual approval CANNOT be self-bypassed by the maker supplying supervisor_override_reason
+    should_defer = requires_dual
     approval_status = "pending_second_approval" if should_defer else "applied"
     next_version = current_version if should_defer else current_version + 1
 
@@ -2008,10 +2044,10 @@ def decide_pending_amendment(
 
     actor_email = str(actor.get("email") or actor.get("sub") or "admin")
     sup_reason = str(supervisor_override_reason or "").strip() or None
-    if clean_dec == "approve" and actor_email.lower() == str(amend["actor_email"]).lower() and not sup_reason:
+    if clean_dec == "approve" and actor_email.lower() == str(amend["actor_email"]).lower():
         raise ServiceError(
             403,
-            "Maker-checker violation: a second approver is required (or provide an explicit supervisor_override_reason).",
+            "Maker-checker violation: the creator of an amendment cannot self-approve it; a distinct second approver is required.",
         )
 
     now_iso = _now_iso()

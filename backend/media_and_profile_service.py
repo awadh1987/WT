@@ -1092,6 +1092,7 @@ def update_profile(
         "SELECT * FROM user_profiles WHERE user_id = ? AND tenant_id = ?",
         (user_id, tenant_id),
     )
+    tenant_db.commit()
     return _format_profile_safe(row, actor)  # type: ignore[arg-type]
 
 
@@ -1121,6 +1122,46 @@ def set_initial_profile_password_for_user(
             """,
             (user_id, tenant_id, pw_hash, _now_iso()),
         )
+    tenant_db.commit()
+
+
+def _table_exists(db: DBAdapter, table_name: str) -> bool:
+    if db.is_sqlalchemy:
+        row = db.fetch_one(
+            "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = :t LIMIT 1",
+            {"t": table_name},
+        )
+        return bool(row)
+    row = db.fetch_one(
+        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = :t LIMIT 1",
+        {"t": table_name},
+    )
+    return bool(row)
+
+
+def _sync_users_table_password(tenant_db: DBAdapter, *, user_id: str, pw_hash: str, now_iso: str) -> None:
+    """Persist rotated password hash into the authoritative `users` auth table when present."""
+    if not _table_exists(tenant_db, "users"):
+        return
+    has_pw_set_at = False
+    if tenant_db.is_sqlalchemy:
+        col = tenant_db.fetch_one(
+            "SELECT 1 AS ok FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'password_set_at' LIMIT 1"
+        )
+        has_pw_set_at = bool(col)
+    else:
+        cols = [r["name"] for r in tenant_db.fetch_all("PRAGMA table_info(users)")]
+        has_pw_set_at = "password_set_at" in cols
+    if has_pw_set_at:
+        tenant_db.execute(
+            "UPDATE users SET password_hash = :pw, password_set_at = :now WHERE id = :uid",
+            {"pw": pw_hash, "now": now_iso, "uid": user_id},
+        )
+    else:
+        tenant_db.execute(
+            "UPDATE users SET password_hash = :pw WHERE id = :uid",
+            {"pw": pw_hash, "uid": user_id},
+        )
 
 
 def change_own_password(
@@ -1139,6 +1180,9 @@ def change_own_password(
         (user_id, tenant_id),
     )
     stored_hash = str((row or {}).get("password_hash") or "")
+    if not stored_hash and _table_exists(tenant_db, "users"):
+        u_row = tenant_db.fetch_one("SELECT password_hash FROM users WHERE id = :uid", {"uid": user_id})
+        stored_hash = str((u_row or {}).get("password_hash") or "")
     if not _verify_scrypt_password(current_password, stored_hash):
         _log_audit(
             tenant_db,
@@ -1150,17 +1194,21 @@ def change_own_password(
             outcome="denied",
             reason="Current password verification failed.",
         )
+        tenant_db.commit()
         raise ServiceError(403, "Current password is incorrect.")
 
     validate_strong_password(new_password)
     if secrets.compare_digest(current_password, new_password):
         raise ServiceError(400, "New password must differ from the current password.")
 
+    now_iso = _now_iso()
+    new_hash = hash_password(new_password)
     next_version = int((row or {}).get("session_version") or 1) + (1 if sign_out_other_devices else 0)
     _db_exec(tenant_db, 
         "UPDATE user_profiles SET password_hash = ?, session_version = ?, updated_at = ? WHERE user_id = ? AND tenant_id = ?",
-        (hash_password(new_password), next_version, _now_iso(), user_id, tenant_id),
+        (new_hash, next_version, now_iso, user_id, tenant_id),
     )
+    _sync_users_table_password(tenant_db, user_id=user_id, pw_hash=new_hash, now_iso=now_iso)
     _log_audit(
         tenant_db,
         tenant_id=tenant_id,
@@ -1171,6 +1219,7 @@ def change_own_password(
         outcome="allowed",
         reason=f"Password rotated (revoked_other_sessions={sign_out_other_devices}).",
     )
+    tenant_db.commit()
     return {
         "changed": True,
         "session_version": next_version,
@@ -1240,6 +1289,7 @@ def request_password_reset(
         outcome="allowed",
         reason="Single-use password reset token issued (30m TTL).",
     )
+    tenant_db.commit()
     return {
         "ok": True,
         "message": generic_msg,
@@ -1294,6 +1344,7 @@ def confirm_password_reset(
 
     validate_strong_password(new_password)
     now_iso = _now_iso()
+    new_hash = hash_password(new_password)
     user_id = str(rec["user_id"])
     _db_exec(tenant_db, 
         "UPDATE password_reset_tokens SET used_at = ? WHERE id = ?",
@@ -1308,7 +1359,7 @@ def confirm_password_reset(
     if row:
         _db_exec(tenant_db, 
             "UPDATE user_profiles SET password_hash = ?, session_version = ?, updated_at = ? WHERE user_id = ? AND tenant_id = ?",
-            (hash_password(new_password), next_version, now_iso, user_id, tenant_id),
+            (new_hash, next_version, now_iso, user_id, tenant_id),
         )
     else:
         _db_exec(tenant_db, 
@@ -1316,8 +1367,9 @@ def confirm_password_reset(
             INSERT INTO user_profiles (user_id, tenant_id, display_name, password_hash, session_version, updated_at)
             VALUES (?, ?, '', ?, ?, ?)
             """,
-            (user_id, tenant_id, hash_password(new_password), next_version, now_iso),
+            (user_id, tenant_id, new_hash, next_version, now_iso),
         )
+    _sync_users_table_password(tenant_db, user_id=user_id, pw_hash=new_hash, now_iso=now_iso)
     _log_audit(
         tenant_db,
         tenant_id=tenant_id,
@@ -1328,4 +1380,5 @@ def confirm_password_reset(
         outcome="allowed",
         reason="Password reset completed and active sessions revoked.",
     )
+    tenant_db.commit()
     return {"ok": True, "session_version": next_version}

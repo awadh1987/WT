@@ -1085,15 +1085,25 @@ def admin_confirm_payment(
 # Strictly HTTP 403 on subcontractor rates, subcontractor invoices, and margins.
 # ---------------------------------------------------------------------------
 
+def _enforce_client_scope(actor: Mapping[str, Any], requested_client_id: Optional[str]) -> Optional[str]:
+    """Bind /api/client/* endpoints to actor['client_id'] to block horizontal escalation."""
+    bound = str(actor.get("client_id") or "").strip() or None
+    req = str(requested_client_id or "").strip() or None
+    if bound and req and req != bound:
+        raise HTTPException(status_code=403, detail="Cross-client access is forbidden.")
+    return bound or req
+
+
 @app.get("/api/client/lta-rates")
 def client_lta_rates(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.list_lta_rates(tenant_db, client_id=client_id, contract_id=contract_id)
+    scoped_client_id = _enforce_client_scope(actor, client_id)
+    return svc.list_lta_rates(tenant_db, client_id=scoped_client_id, contract_id=contract_id)
 
 
 @app.get("/api/client/facilities")
@@ -1101,11 +1111,12 @@ def client_facilities(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    scoped_client_id = _enforce_client_scope(actor, client_id)
     return svc.list_facilities(
-        tenant_db, include_lta_rates=True, client_id=client_id, contract_id=contract_id
+        tenant_db, include_lta_rates=True, client_id=scoped_client_id, contract_id=contract_id
     )
 
 
@@ -1120,6 +1131,9 @@ def client_create_facility(
     tenant, tenant_db = require_tenant_context(request)
     svc.enforce_tenant_quota(master_db, tenant, tenant_db, "facilities")
     body = payload.model_dump(exclude_none=True)
+    scoped_client_id = _enforce_client_scope(actor, body.get("client_id"))
+    if scoped_client_id:
+        body["client_id"] = scoped_client_id
     return _run_idempotent(
         request,
         response,
@@ -1128,7 +1142,7 @@ def client_create_facility(
         payload=body,
         status_code=201,
         master_db=master_db,
-        handler=lambda: svc.create_facility(tenant_db, body, actor_role="client"),
+        handler=lambda: svc.create_facility(tenant_db, body, actor_role="client_portal"),
     )
 
 
@@ -1137,11 +1151,16 @@ def client_update_facility(
     facility_id: int,
     payload: FacilityUpdateRequest,
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    scoped_client_id = _enforce_client_scope(actor, None)
+    if scoped_client_id:
+        fac = tenant_db.fetch_one("SELECT client_id FROM health_facilities WHERE id = :id", {"id": facility_id})
+        if fac and fac.get("client_id") and str(fac["client_id"]) != scoped_client_id:
+            raise HTTPException(status_code=403, detail="Cross-client facility modification is forbidden.")
     return svc.update_facility(
-        tenant_db, facility_id, payload.model_dump(exclude_none=True), actor_role="client"
+        tenant_db, facility_id, payload.model_dump(exclude_none=True), actor_role="client_portal"
     )
 
 
@@ -1153,13 +1172,14 @@ def client_deliveries(
     contract_id: Optional[str] = Query(None),
     start_date: Optional[date] = Query(None),
     end_date: Optional[date] = Query(None),
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    scoped_client_id = _enforce_client_scope(actor, client_id)
     return svc.list_deliveries(
         tenant_db,
         facility_id=facility_id,
-        client_id=client_id,
+        client_id=scoped_client_id,
         contract_id=contract_id,
         start_date=start_date.isoformat() if start_date else None,
         end_date=end_date.isoformat() if end_date else None,
@@ -1174,6 +1194,19 @@ def client_verify_delivery(
     actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
+    scoped_client_id = _enforce_client_scope(actor, None)
+    if scoped_client_id:
+        deliv = tenant_db.fetch_one(
+            """
+            SELECT COALESCE(d.client_id, hf.client_id) AS client_id
+            FROM daily_deliveries d
+            JOIN health_facilities hf ON hf.id = d.facility_id
+            WHERE d.id = :id
+            """,
+            {"id": delivery_id},
+        )
+        if deliv and deliv.get("client_id") and str(deliv["client_id"]) != scoped_client_id:
+            raise HTTPException(status_code=403, detail="Cross-client delivery verification is forbidden.")
     return svc.verify_delivery(
         tenant_db, actor=actor, delivery_id=delivery_id, status=payload.status, remarks=payload.remarks
     )
@@ -1184,10 +1217,11 @@ def client_invoices(
     request: Request,
     client_id: Optional[str] = Query(None),
     contract_id: Optional[str] = Query(None),
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.list_client_invoices(tenant_db, client_id=client_id, contract_id=contract_id)
+    scoped_client_id = _enforce_client_scope(actor, client_id)
+    return svc.list_client_invoices(tenant_db, client_id=scoped_client_id, contract_id=contract_id)
 
 
 @app.post("/api/client/payments", status_code=201)
@@ -1201,6 +1235,16 @@ def client_submit_payment(
     tenant, tenant_db = require_tenant_context(request)
     data = payload.model_dump()
     data["auto_confirm"] = False
+    if str(data.get("invoice_type") or "").strip().lower() != "client":
+        raise HTTPException(status_code=403, detail="Client users can only submit receipts for client invoices.")
+    scoped_client_id = _enforce_client_scope(actor, None)
+    if scoped_client_id:
+        inv = tenant_db.fetch_one(
+            "SELECT client_id FROM client_invoices WHERE id = :id",
+            {"id": str(data.get("invoice_id") or "")},
+        )
+        if inv and inv.get("client_id") and str(inv["client_id"]) != scoped_client_id:
+            raise HTTPException(status_code=403, detail="Cross-client payment submission is forbidden.")
     return _run_idempotent(
         request,
         response,
@@ -1216,10 +1260,11 @@ def client_submit_payment(
 @app.get("/api/client/payments")
 def client_list_payments(
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.list_invoice_payments(tenant_db, invoice_type="client")
+    scoped_client_id = _enforce_client_scope(actor, None)
+    return svc.list_invoice_payments(tenant_db, invoice_type="client", client_id=scoped_client_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1423,15 +1468,16 @@ def client_excel_export(
     contract_id: Optional[str] = Query(None),
     client_code: Optional[str] = Query(None),
     year: int = Query(2026, ge=2024, le=2035),
-    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
 ):
     """Client export strictly excludes subcontractor costs and gross margins."""
     tenant, tenant_db = require_tenant_context(request)
+    scoped_client_id = _enforce_client_scope(actor, client_id)
     filename, payload = excel_svc.export_client_budget_workbook(
         tenant_db,
         tenant,
         include_margins=False,
-        client_id=client_id,
+        client_id=scoped_client_id,
         contract_id=contract_id,
         client_code=client_code,
         year=year,
@@ -5131,15 +5177,32 @@ async def upload_payment_receipt(
 def tenant_invoice_payment_receipt(
     payment_id: str,
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES, *CLIENT_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES, *CLIENT_ROLES)),
 ):
     tenant, tenant_db = require_tenant_context(request)
     pay = tenant_db.fetch_one("SELECT * FROM invoice_payments WHERE id = :id", {"id": payment_id})
     if not pay:
         raise HTTPException(status_code=404, detail="Payment not found.")
-    branding = tenant_db.fetch_one("SELECT display_name, primary_color FROM tenant_branding WHERE id = 1") or {}
+    canonical_role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
     inv_table = "client_invoices" if pay["invoice_type"] == "client" else "subcontractor_invoices"
-    inv = tenant_db.fetch_one(f"SELECT invoice_no FROM {inv_table} WHERE id = :id", {"id": str(pay["invoice_id"])})
+    if canonical_role != "vendor_admin":
+        if pay["invoice_type"] != "client":
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: client users cannot access subcontractor payment receipts.",
+            )
+        inv = tenant_db.fetch_one(
+            "SELECT invoice_no, client_id FROM client_invoices WHERE id = :id",
+            {"id": str(pay["invoice_id"])},
+        )
+        if not inv:
+            raise HTTPException(status_code=404, detail="Linked invoice not found.")
+        bound_client = str(actor.get("client_id") or "").strip()
+        if bound_client and str(inv.get("client_id") or "") != bound_client:
+            raise HTTPException(status_code=403, detail="Cross-client payment receipt access is forbidden.")
+    else:
+        inv = tenant_db.fetch_one(f"SELECT invoice_no FROM {inv_table} WHERE id = :id", {"id": str(pay["invoice_id"])})
+    branding = tenant_db.fetch_one("SELECT display_name, primary_color FROM tenant_branding WHERE id = 1") or {}
     counterparty = f"Invoice {inv['invoice_no']}" if inv else f"{pay['invoice_type']} invoice"
     receipt_ref = str(pay.get("receipt_ref") or f"IRCP-{str(pay['id'])[:8].upper()}")
     html_body = dc_svc.render_payment_receipt_html(
@@ -5706,13 +5769,13 @@ def workbook_reopen_period_lock(
     payload: Optional[PeriodLockReasonPayload] = None,
     actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    tenant, tenant_db = require_tenant_context(request)
-    return dc_svc.reopen_accounting_period(
-        tenant_db,
-        tenant_id=str(tenant["id"]),
-        actor=actor,
-        period_yyyy_mm=period_yyyy_mm,
-        reason=(payload.reason if payload and payload.reason else "Reopened by authorized Vendor Admin"),
+    """Closed accounting periods may ONLY be reopened by an authorized Platform Super Admin."""
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Forbidden: Only an authorized Platform Super Admin can reopen a closed accounting period "
+            "via POST /api/platform/tenants/{slug}/accounting-periods/{period_yyyy_mm}/reopen."
+        ),
     )
 
 
@@ -5734,6 +5797,7 @@ class DocumentSoftDeletePayload(BaseModel):
 @app.post("/api/documents/upload", status_code=201)
 async def documents_upload(
     request: Request,
+    response: Response,
     entity_type: str = Form(...),
     entity_id: str = Form(...),
     doc_type: str = Form(...),
@@ -5744,6 +5808,7 @@ async def documents_upload(
     owner_beneficiary_id: Optional[str] = Form(None),
     file: UploadFile = File(...),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
     content = await file.read()
@@ -5756,13 +5821,14 @@ async def documents_upload(
         "file_name": file.filename or "document",
         "size": len(content),
     }
-    return idem.execute_idempotent(
-        tenant_db,
-        request=request,
-        actor=actor,
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
         endpoint="POST:/api/documents/upload",
         payload=fingerprint_payload,
         status_code=201,
+        master_db=master_db,
         handler=lambda: doc_svc.upload_document(
             tenant_db,
             actor,
@@ -5878,15 +5944,19 @@ def documents_verify(
     doc_id: str,
     payload: DocumentVerifyPayload,
     request: Request,
+    response: Response,
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
-    _, tenant_db = require_tenant_context(request)
-    return idem.execute_idempotent(
-        tenant_db,
-        request=request,
-        actor=actor,
+    tenant, tenant_db = require_tenant_context(request)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
         endpoint=f"POST:/api/documents/{doc_id}/verify",
         payload=payload.model_dump(),
+        status_code=200,
+        master_db=master_db,
         handler=lambda: doc_svc.verify_document(
             tenant_db,
             actor,
@@ -5901,21 +5971,24 @@ def documents_verify(
 async def documents_replace(
     doc_id: str,
     request: Request,
+    response: Response,
     reason: str = Form(...),
     title: Optional[str] = Form(None),
     file: UploadFile = File(...),
     actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
     content = await file.read()
     tenant_slug = str(tenant.get("slug") or "default")
-    return idem.execute_idempotent(
-        tenant_db,
-        request=request,
-        actor=actor,
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
         endpoint=f"POST:/api/documents/{doc_id}/replace",
         payload={"doc_id": doc_id, "reason": reason, "title": title, "file_name": file.filename, "size": len(content)},
         status_code=201,
+        master_db=master_db,
         handler=lambda: doc_svc.replace_document(
             tenant_db,
             actor,

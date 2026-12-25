@@ -408,6 +408,18 @@ def is_chat_edge_allowed(
     return False
 
 
+def _extract_actor_party_id(actor: dict[str, Any], role: str) -> str:
+    if role == "client_portal":
+        return str(actor.get("client_id") or actor.get("party_id") or "").strip()
+    if role == "subcontractor_portal":
+        return str(actor.get("subcontractor_id") or actor.get("party_id") or "").strip()
+    if role == "water_source_portal":
+        return str(actor.get("source_id") or actor.get("party_id") or "").strip()
+    if role == "beneficiary_portal":
+        return str(actor.get("beneficiary_id") or actor.get("facility_id") or actor.get("party_id") or "").strip()
+    return str(actor.get("party_id") or "").strip()
+
+
 def _actor_has_thread_access(thread: dict[str, Any], *, tenant_id: str, actor: dict[str, Any]) -> bool:
     if str(thread.get("tenant_id")) != tenant_id:
         return False
@@ -419,6 +431,12 @@ def _actor_has_thread_access(thread: dict[str, Any], *, tenant_id: str, actor: d
         return False
     if {ra, rb} == {"client_portal", "beneficiary_portal"} and not bool(thread.get("allow_client_beneficiary")):
         return False
+    # Enforce party-ID scoping to prevent cross-client / cross-subcontractor thread leaks
+    thread_party_id = str(thread.get("party_a_id") if ra == role else thread.get("party_b_id") or "").strip()
+    actor_party_id = _extract_actor_party_id(actor, role)
+    if thread_party_id:
+        if not actor_party_id or actor_party_id != thread_party_id:
+            return False
     return True
 
 
