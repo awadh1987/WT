@@ -1159,6 +1159,16 @@ export default function App() {
               kmNonAsphalt: Number(f.km_non_asphalt ?? 0),
               kmPumpy: Number(f.km_pumpy ?? 0),
               roadTypeOther: f.road_type_other ? String(f.road_type_other) : undefined,
+              unitRateUsdM3:
+                f.lta_unit_rate_m3 !== undefined && f.lta_unit_rate_m3 !== null
+                  ? Number(f.lta_unit_rate_m3)
+                  : f.total_unit_rate_usd_m3 !== undefined && f.total_unit_rate_usd_m3 !== null
+                    ? Number(f.total_unit_rate_usd_m3)
+                    : f.client_unit_rate_usd !== undefined && f.client_unit_rate_usd !== null
+                      ? Number(f.client_unit_rate_usd)
+                      : f.cost_rate_usd !== undefined && f.cost_rate_usd !== null
+                        ? Number(f.cost_rate_usd)
+                        : undefined,
               isActive: Boolean(f.is_active ?? true),
             }))
             : cur.facilities,

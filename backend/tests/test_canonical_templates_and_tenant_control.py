@@ -1204,6 +1204,132 @@ class TestCanonicalTemplatesAndTenantControl(unittest.TestCase):
             403,
         )
 
+    def test_12_multi_row_cell_reconciliation_verified_floor_409_earned_usd_and_health_audit(self):
+        c1_id = self.client.post(
+            "/api/clients", headers=self.admin_headers, json={"client_code": "CLI-REC", "client_name": "Reconcile Client"}
+        ).json()["client_id"]
+        bl = self.client.post(
+            "/api/workbooks/v9/budget-lines",
+            headers=self.admin_headers,
+            json={"client_id": c1_id, "facility_name": "Reconcile Hospital", "hub_destination": "Aden FO | Aden", "monthly_liters": 100000, "duration_months": 3, "km_asphalt": 12},
+        ).json()
+        fid = bl["facility_id"]
+        unit_rate = float(bl["total_unit_rate_usd_m3"])
+        self.assertGreater(unit_rate, 0.0)
+
+        # 1. Seed 5 duplicate Pending rows (10,000 L each = 50,000 L) on the exact same (facility_id, delivery_date)
+        for i in range(5):
+            self.tdb.execute(
+                """
+                INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+                VALUES (:cid, :fid, '2026-06-10', 10, 10, 10000, 1, :wb, 1, 0, 'Pending')
+                """,
+                {"cid": c1_id, "fid": fid, "wb": f"WB-DUP-{i + 1}"},
+            )
+        self.tdb.commit()
+
+        # Verify Health Audit detects the 5-row duplicate cell (4 extra rows)
+        r_aud = self.client.get("/api/workbook/health-audit", headers=self.admin_headers)
+        self.assertEqual(r_aud.status_code, 200, r_aud.text)
+        self.assertEqual(r_aud.json()["summary"]["duplicate_cell_count"], 1)
+        self.assertEqual(r_aud.json()["summary"]["duplicate_extra_rows"], 4)
+
+        # 2. Save 0 via batch-save -> reloads as EXACTLY 0 with ZERO leftover duplicates!
+        r_zero = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rec-zero"},
+            json={"delivery_updates": [{"facility_id": fid, "delivery_date": "2026-06-10", "qty_liters": 0}]},
+        )
+        self.assertEqual(r_zero.status_code, 200, r_zero.text)
+        active_after_zero = self.tdb.fetch_all(
+            "SELECT id, qty_liters, trip_count FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-06-10' AND deleted_at IS NULL",
+            {"fid": fid},
+        )
+        self.assertEqual(len(active_after_zero), 1)
+        self.assertEqual(int(active_after_zero[0]["qty_liters"]), 0)
+        self.assertEqual(int(active_after_zero[0]["trip_count"]), 0)
+        soft_deleted = self.tdb.fetch_all(
+            "SELECT delete_reason FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-06-10' AND deleted_at IS NOT NULL",
+            {"fid": fid},
+        )
+        self.assertEqual(len(soft_deleted), 4)
+        self.assertTrue(all(r["delete_reason"] == "reconciled_matrix_cell" for r in soft_deleted))
+
+        # 3. Save 20000 via batch-save -> reloads as EXACTLY 20000 with Earned USD > 0!
+        r_20k = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rec-20k"},
+            json={"delivery_updates": [{"facility_id": fid, "delivery_date": "2026-06-10", "qty_liters": 20000}]},
+        )
+        self.assertEqual(r_20k.status_code, 200, r_20k.text)
+        active_after_20k = self.tdb.fetch_all(
+            "SELECT qty_liters FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-06-10' AND deleted_at IS NULL",
+            {"fid": fid},
+        )
+        self.assertEqual(len(active_after_20k), 1)
+        self.assertEqual(int(active_after_20k[0]["qty_liters"]), 20000)
+        self.assertAlmostEqual(float(r_20k.json()["totals"]["earned_usd"]), round(20.0 * unit_rate, 2), places=2)
+        self.assertGreater(float(r_20k.json()["totals"]["earned_usd"]), 0.0)
+
+        # 4. Add a Verified / pod_signed row (15,000 L) -> saving below floor (10,000 L) MUST return HTTP 409!
+        self.tdb.execute(
+            """
+            INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+            VALUES (:cid, :fid, '2026-06-10', 15, 15, 15000, 1, 'WB-VERIFIED-FLOOR', 1, 1, 'Verified')
+            """,
+            {"cid": c1_id, "fid": fid},
+        )
+        self.tdb.commit()
+
+        r_below = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rec-floor-409"},
+            json={"delivery_updates": [{"facility_id": fid, "delivery_date": "2026-06-10", "qty_liters": 10000}]},
+        )
+        self.assertEqual(r_below.status_code, 409, r_below.text)
+        self.assertIn("15,000", r_below.text)
+
+        # Saving 25,000 L (>= 15,000 floor) succeeds: Verified stays 15,000 L, Pending becomes 10,000 L!
+        r_above = self.client.post(
+            "/api/workbook/batch-save",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rec-floor-ok"},
+            json={"delivery_updates": [{"facility_id": fid, "delivery_date": "2026-06-10", "qty_liters": 25000}]},
+        )
+        self.assertEqual(r_above.status_code, 200, r_above.text)
+        rows_final = self.tdb.fetch_all(
+            "SELECT qty_liters, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-06-10' AND deleted_at IS NULL",
+            {"fid": fid},
+        )
+        self.assertEqual(sum(int(r["qty_liters"]) for r in rows_final), 25000)
+        ver_rows = [r for r in rows_final if r["status"] == "Verified"]
+        self.assertEqual(int(ver_rows[0]["qty_liters"]), 15000)
+
+        # 5. Seed 3 duplicate Pending rows on another date & test 1-click deduplicate + snapshot creation!
+        for i in range(3):
+            self.tdb.execute(
+                """
+                INSERT INTO daily_deliveries (client_id, facility_id, delivery_date, planned_m3, delivered_m3, qty_liters, trip_count, waybill_no, tanker_clean, pod_signed, status)
+                VALUES (:cid, :fid, '2026-06-11', 5, 5, 5000, 1, :wb, 1, 0, 'Pending')
+                """,
+                {"cid": c1_id, "fid": fid, "wb": f"WB-DEDUP-{i + 1}"},
+            )
+        self.tdb.commit()
+
+        r_dedup = self.client.post(
+            "/api/workbook/health-audit/deduplicate",
+            headers={**self.admin_headers, "Idempotency-Key": "idem-rec-dedup-1"},
+        )
+        self.assertEqual(r_dedup.status_code, 200, r_dedup.text)
+        self.assertEqual(r_dedup.json()["cells_collapsed"], 1)
+        self.assertEqual(r_dedup.json()["rows_archived"], 2)
+        self.assertTrue(str(r_dedup.json()["snapshot_id"]).startswith("snap-"))
+        after_dedup = self.tdb.fetch_all(
+            "SELECT qty_liters FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = '2026-06-11' AND deleted_at IS NULL",
+            {"fid": fid},
+        )
+        self.assertEqual(len(after_dedup), 1)
+        self.assertEqual(int(after_dedup[0]["qty_liters"]), 15000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -238,7 +238,8 @@ test('StickySaveBar, Row Audit Controls, and Escape/Dismiss parity are wired acr
   assert.ok(modalSrc.includes('/api/workbook/snapshots'), 'ExcelRoundTripModal must support 1-click snapshot restore');
   assert.ok(wbWsSrc.includes('executeWithAbortTimeout'), 'WorkbookWorkspace must guard saves with AbortController timeout');
   assert.ok(wbWsSrc.includes('resolveLiveCellNumericOrString'), 'WorkbookWorkspace must compute live non-stale bottom status bar stats');
-  assert.ok(wbWsSrc.includes("insetInlineStart: '220px'") && wbWsSrc.includes('border-separate border-spacing-0'), 'Daily Delivery Log 365 must use RTL-safe opaque sticky column offsets');
+  assert.ok(wbWsSrc.includes("insetInlineStart: '230px'") && wbWsSrc.includes('table-fixed border-separate border-spacing-0'), 'Daily Delivery Log 365 must use table-fixed RTL-safe opaque sticky column offsets');
+  assert.ok(wbWsSrc.includes('/api/workbook/health-audit'), 'WorkbookWorkspace must wire 1-click Cell Health Audit drawer');
   assert.ok(wbWsSrc.includes('/api/workbook/clean-sheet'), 'WorkbookWorkspace must wire Safe Clean Sheet modal');
 
   // Verify WorkbookWorkspace renders always-visible Save, editable fx bar, Show Deleted, right-click menu, status bar, sticky Daily Log totals, and full 6-sheet batch-save

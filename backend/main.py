@@ -6699,6 +6699,43 @@ def workbook_restore_snapshot_endpoint(
     )
 
 
+@app.get("/api/workbook/health-audit")
+def workbook_health_audit_endpoint(
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return wb_svc.get_workbook_health_audit(
+        tenant_db,
+        tenant_id=str(tenant["id"]),
+        actor=actor,
+    )
+
+
+@app.post("/api/workbook/health-audit/deduplicate")
+def workbook_health_audit_deduplicate_endpoint(
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles("vendor_admin")),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/workbook/health-audit/deduplicate",
+        payload={"action": "deduplicate"},
+        status_code=200,
+        master_db=master_db,
+        handler=lambda: wb_svc.deduplicate_pending_cells(
+            tenant_db,
+            tenant_id=str(tenant["id"]),
+            actor=actor,
+        ),
+    )
+
+
 @app.get("/api/workbook/export-csv")
 def canonical_workbook_export_csv(
     request: Request,

@@ -296,6 +296,7 @@ export interface HealthFacility {
   kmNonAsphalt: number;
   kmPumpy: number;
   roadTypeOther?: string;
+  unitRateUsdM3?: number;
   isActive: boolean;
 }
 

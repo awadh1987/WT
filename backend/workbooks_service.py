@@ -3437,8 +3437,10 @@ def batch_save_workbook_changes(
             )
             counts["rates_updated"] += 1
 
-        # 3. Daily Delivery Log 365 (daily_deliveries) — includes clean zeroing/clearing & verified-row guard
+        # 3. Daily Delivery Log 365 (daily_deliveries) — Multi-Row Cell Reconciliation with FOR UPDATE + Verified Floor Guard
         touched_fac_ids: set[int] = set()
+        now_iso = _now_iso()
+        actor_email = str(actor.get("email") or actor.get("sub") or role)
         for du in payload.get("delivery_updates") or []:
             if role not in ("vendor_admin", "subcontractor_portal"):
                 raise ServiceError(403, f"Role '{role}' cannot edit Daily Delivery Log cells.")
@@ -3447,30 +3449,58 @@ def batch_save_workbook_changes(
                 continue
             dc_svc.assert_period_open(tenant_db, dt_str[:7])
             fid = int(du["facility_id"])
-            qty = int(round(float(du.get("qty_liters") or 0)))
-            if qty < 0:
+            target_liters = int(round(float(du.get("qty_liters") or 0)))
+            if target_liters < 0:
                 raise ServiceError(400, "Delivery quantity cannot be negative.")
-            existing_d = tenant_db.fetch_one(
-                "SELECT id, status, pod_signed FROM daily_deliveries WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL LIMIT 1",
+
+            lock_suffix = " FOR UPDATE" if tenant_db.is_sqlalchemy else ""
+            active_rows = tenant_db.fetch_all(
+                f"""
+                SELECT id, qty_liters, status, pod_signed
+                FROM daily_deliveries
+                WHERE facility_id = :fid AND delivery_date = :dt AND deleted_at IS NULL
+                ORDER BY id ASC{lock_suffix}
+                """,
                 {"fid": fid, "dt": dt_str},
             )
-            if existing_d:
-                is_verified = str(existing_d.get("status") or "").lower() in ("verified", "invoiced", "settled") or bool(existing_d.get("pod_signed"))
-                if is_verified and role != "vendor_admin" and not du.get("authorized_override"):
-                    raise ServiceError(
-                        409,
-                        f"Delivery on {dt_str} for facility #{fid} is verified/POD-signed and locked from direct overwrite.",
-                    )
+
+            locked_rows = [
+                r for r in active_rows
+                if str(r.get("status") or "").lower() in ("verified", "invoiced", "settled")
+                or bool(r.get("pod_signed"))
+            ]
+            unlocked_rows = [r for r in active_rows if r not in locked_rows]
+            locked_liters = sum(_to_int(r.get("qty_liters"), 0) for r in locked_rows)
+
+            if target_liters < locked_liters:
+                raise ServiceError(
+                    409,
+                    f"Cannot set {dt_str} for facility #{fid} to {target_liters:,} L: "
+                    f"{locked_liters:,} L are already Verified or POD-signed (minimum allowed: {locked_liters:,} L).",
+                )
+
+            remaining_liters = target_liters - locked_liters
+            if unlocked_rows:
+                primary = unlocked_rows[0]
                 tenant_db.execute(
                     "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :trips WHERE id = :id",
                     {
-                        "q": qty,
-                        "m3": round(qty / 1000.0, 3),
-                        "trips": 0 if qty == 0 else max(1, (qty + 9999) // 10000),
-                        "id": existing_d["id"],
+                        "q": remaining_liters,
+                        "m3": round(remaining_liters / 1000.0, 3),
+                        "trips": 1 if remaining_liters > 0 else 0,
+                        "id": primary["id"],
                     },
                 )
-            else:
+                for dup in unlocked_rows[1:]:
+                    tenant_db.execute(
+                        """
+                        UPDATE daily_deliveries
+                        SET deleted_at = :ts, deleted_by = :by, delete_reason = 'reconciled_matrix_cell'
+                        WHERE id = :id
+                        """,
+                        {"ts": now_iso, "by": actor_email, "id": dup["id"]},
+                    )
+            elif remaining_liters > 0:
                 fac_row = tenant_db.fetch_one("SELECT client_id FROM health_facilities WHERE id = :fid", {"fid": fid}) or {}
                 cid = fac_row.get("client_id") or resolve_or_create_client(tenant_db, tenant_id=tenant_id, autocommit=False)
                 tenant_db.execute(
@@ -3486,9 +3516,9 @@ def batch_save_workbook_changes(
                         "fid": fid,
                         "sid": du.get("subcontractor_id"),
                         "dt": dt_str,
-                        "m3": round(qty / 1000.0, 3),
-                        "q": qty,
-                        "trips": 0 if qty == 0 else max(1, (qty + 9999) // 10000),
+                        "m3": round(remaining_liters / 1000.0, 3),
+                        "q": remaining_liters,
+                        "trips": 1,
                         "wb": f"WB-{dt_str.replace('-', '')}-F{fid}",
                         "cln": True if tenant_db.is_sqlalchemy else 1,
                         "pod": False if tenant_db.is_sqlalchemy else 0,
@@ -3731,6 +3761,18 @@ def batch_save_workbook_changes(
     dl_tot = tenant_db.fetch_one(
         "SELECT COALESCE(SUM(qty_liters), 0) AS liters FROM daily_deliveries WHERE deleted_at IS NULL"
     ) or {}
+    # Compute live Earned USD matched cleanly by facility_id
+    rate_rows = tenant_db.fetch_all(
+        "SELECT facility_id, total_unit_rate_usd_m3 FROM budget_lines WHERE deleted_at IS NULL AND facility_id IS NOT NULL"
+    )
+    fac_rate_map = {int(r["facility_id"]): _to_float(r.get("total_unit_rate_usd_m3"), 0.0) for r in rate_rows}
+    del_by_fac = tenant_db.fetch_all(
+        "SELECT facility_id, COALESCE(SUM(qty_liters), 0) AS liters FROM daily_deliveries WHERE deleted_at IS NULL GROUP BY facility_id"
+    )
+    earned_usd_total = round(
+        sum((_to_int(r.get("liters"), 0) / 1000.0) * fac_rate_map.get(int(r["facility_id"]), 0.0) for r in del_by_fac if r.get("facility_id") is not None),
+        2,
+    )
     return {
         "saved": True,
         "synced_at": _now_iso(),
@@ -3740,6 +3782,7 @@ def batch_save_workbook_changes(
             "contracted_budget_usd": round(_to_float(bl_tot.get("usd"), 0.0), 2),
             "contracted_liters": _to_int(bl_tot.get("liters"), 0),
             "delivered_liters": _to_int(dl_tot.get("liters"), 0),
+            "earned_usd": earned_usd_total,
         },
     }
 
@@ -5375,4 +5418,208 @@ def restore_workbook_snapshot(
         "restored_at": now_iso,
         "restored_counts": restored_counts,
         "skipped_protected": skipped_protected[:25],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1-Click Cell Health Audit & Safe Pending-Cell Deduplication
+# ---------------------------------------------------------------------------
+
+def get_workbook_health_audit(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Audits Daily Delivery Log 365 & Rate Cards for:
+    - Duplicate unlocked (Pending) rows sharing the same (facility_id, delivery_date)
+    - Zero-rate deliveries (delivered_liters > 0 while active unit rate <= 0)
+    - Verified / POD-signed or closed-period locked cells (showing exact liter floors)
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can run Workbook Cell Health Audit.")
+
+    closed_periods = _get_closed_periods(tenant_db)
+    fac_rows = tenant_db.fetch_all("SELECT id, name FROM health_facilities")
+    fac_names = {int(f["id"]): str(f.get("name") or f"HF #{f['id']}") for f in fac_rows}
+
+    bl_rows = tenant_db.fetch_all(
+        "SELECT facility_id, total_unit_rate_usd_m3 FROM budget_lines WHERE deleted_at IS NULL AND facility_id IS NOT NULL"
+    )
+    fac_rates = {int(b["facility_id"]): _to_float(b.get("total_unit_rate_usd_m3"), 0.0) for b in bl_rows}
+
+    deliveries = tenant_db.fetch_all(
+        "SELECT id, facility_id, delivery_date, qty_liters, status, pod_signed FROM daily_deliveries WHERE deleted_at IS NULL ORDER BY id ASC"
+    )
+
+    by_cell: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    liters_by_fac: dict[int, int] = {}
+    for d in deliveries:
+        fid = int(d["facility_id"])
+        dt = str(d.get("delivery_date") or "")[:10]
+        by_cell.setdefault((fid, dt), []).append(dict(d))
+        liters_by_fac[fid] = liters_by_fac.get(fid, 0) + _to_int(d.get("qty_liters"), 0)
+
+    duplicate_pending_cells: list[dict[str, Any]] = []
+    locked_verified_cells: list[dict[str, Any]] = []
+    duplicate_extra_rows = 0
+
+    for (fid, dt), rows in sorted(by_cell.items()):
+        locked = [
+            r for r in rows
+            if str(r.get("status") or "").lower() in ("verified", "invoiced", "settled")
+            or bool(r.get("pod_signed"))
+            or dt[:7] in closed_periods
+        ]
+        unlocked = [
+            r for r in rows
+            if not (
+                str(r.get("status") or "").lower() in ("verified", "invoiced", "settled")
+                or bool(r.get("pod_signed"))
+                or dt[:7] in closed_periods
+            )
+        ]
+        if len(unlocked) > 1:
+            extra = len(unlocked) - 1
+            duplicate_extra_rows += extra
+            duplicate_pending_cells.append({
+                "facility_id": fid,
+                "facility_name": fac_names.get(fid, f"HF #{fid}"),
+                "delivery_date": dt,
+                "row_count": len(unlocked),
+                "extra_rows": extra,
+                "combined_liters": sum(_to_int(r.get("qty_liters"), 0) for r in unlocked),
+            })
+        if locked:
+            locked_l = sum(_to_int(r.get("qty_liters"), 0) for r in locked)
+            locked_verified_cells.append({
+                "facility_id": fid,
+                "facility_name": fac_names.get(fid, f"HF #{fid}"),
+                "delivery_date": dt,
+                "locked_liters": locked_l,
+                "reason": "Closed accounting period" if dt[:7] in closed_periods else "Verified / POD-signed",
+            })
+
+    zero_rate_deliveries: list[dict[str, Any]] = []
+    for fid, total_l in sorted(liters_by_fac.items()):
+        if total_l > 0 and fac_rates.get(fid, 0.0) <= 0.0:
+            zero_rate_deliveries.append({
+                "facility_id": fid,
+                "facility_name": fac_names.get(fid, f"HF #{fid}"),
+                "delivered_liters": total_l,
+                "unit_rate_usd_m3": fac_rates.get(fid, 0.0),
+            })
+
+    return {
+        "tenant_id": str(tenant_id),
+        "audited_at": _now_iso(),
+        "summary": {
+            "duplicate_cell_count": len(duplicate_pending_cells),
+            "duplicate_extra_rows": duplicate_extra_rows,
+            "zero_rate_count": len(zero_rate_deliveries),
+            "locked_cell_count": len(locked_verified_cells),
+            "total_anomalies": len(duplicate_pending_cells) + len(zero_rate_deliveries),
+        },
+        "duplicate_pending_cells": duplicate_pending_cells[:100],
+        "zero_rate_deliveries": zero_rate_deliveries[:100],
+        "locked_verified_cells": locked_verified_cells[:100],
+    }
+
+
+def deduplicate_pending_cells(
+    tenant_db: DBAdapter,
+    *,
+    tenant_id: str,
+    actor: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Safely collapses duplicate unlocked (Pending) rows sharing the same (facility_id, delivery_date)
+    into a single primary row with the exact combined unlocked liters.
+    Auto-captures a restore snapshot first and NEVER touches Verified/POD-signed or closed-period rows.
+    """
+    ensure_workbooks_schema(tenant_db)
+    role = normalize_role(str(actor.get("canonical_role") or actor.get("role") or ""))
+    if role != "vendor_admin":
+        raise ServiceError(403, "Only vendor_admin can deduplicate pending delivery cells.")
+
+    closed_periods = _get_closed_periods(tenant_db)
+    now_iso = _now_iso()
+    actor_email = str(actor.get("email") or actor.get("sub") or role)
+    cells_collapsed = 0
+    rows_archived = 0
+    snapshot_id: Optional[str] = None
+
+    try:
+        snap = create_workbook_snapshot(
+            tenant_db,
+            tenant_id=tenant_id,
+            actor=actor,
+            trigger_action="health_audit:deduplicate",
+            target_sheets=["daily_delivery_log"],
+            autocommit=False,
+        )
+        snapshot_id = snap["id"]
+
+        lock_suffix = " FOR UPDATE" if tenant_db.is_sqlalchemy else ""
+        rows = tenant_db.fetch_all(
+            f"""
+            SELECT id, facility_id, delivery_date, qty_liters, status, pod_signed
+            FROM daily_deliveries
+            WHERE deleted_at IS NULL
+            ORDER BY facility_id ASC, delivery_date ASC, id ASC{lock_suffix}
+            """
+        )
+        grouped: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        for r in rows:
+            dt = str(r.get("delivery_date") or "")[:10]
+            if dt[:7] in closed_periods:
+                continue
+            if str(r.get("status") or "").lower() in ("verified", "invoiced", "settled") or bool(r.get("pod_signed")):
+                continue
+            grouped.setdefault((int(r["facility_id"]), dt), []).append(dict(r))
+
+        touched_fids: set[int] = set()
+        for (fid, _dt), grp in grouped.items():
+            if len(grp) <= 1:
+                continue
+            combined = sum(_to_int(x.get("qty_liters"), 0) for x in grp)
+            primary = grp[0]
+            tenant_db.execute(
+                "UPDATE daily_deliveries SET qty_liters = :q, delivered_m3 = :m3, trip_count = :trips WHERE id = :id",
+                {
+                    "q": combined,
+                    "m3": round(combined / 1000.0, 3),
+                    "trips": 1 if combined > 0 else 0,
+                    "id": primary["id"],
+                },
+            )
+            for dup in grp[1:]:
+                tenant_db.execute(
+                    """
+                    UPDATE daily_deliveries
+                    SET deleted_at = :ts, deleted_by = :by, delete_reason = 'reconciled_matrix_cell'
+                    WHERE id = :id
+                    """,
+                    {"ts": now_iso, "by": actor_email, "id": dup["id"]},
+                )
+                rows_archived += 1
+            cells_collapsed += 1
+            touched_fids.add(fid)
+
+        for fid in touched_fids:
+            _recompute_subcontractor_rate_line_earnings(tenant_db, facility_id=fid)
+
+        tenant_db.commit()
+    except Exception:
+        tenant_db.rollback()
+        raise
+
+    return {
+        "deduplicated": True,
+        "cells_collapsed": cells_collapsed,
+        "rows_archived": rows_archived,
+        "snapshot_id": snapshot_id,
     }

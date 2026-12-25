@@ -308,6 +308,40 @@ export function WorkbookWorkspace({
   } | null>(null);
   const [cleanReason, setCleanReason] = useState('');
 
+  // 1-Click Cell Health Audit drawer state (Vendor Admin)
+  const [healthAuditOpen, setHealthAuditOpen] = useState(false);
+  const [healthAuditLoading, setHealthAuditLoading] = useState(false);
+  const [healthAuditData, setHealthAuditData] = useState<{
+    summary: {
+      duplicate_cell_count: number;
+      duplicate_extra_rows: number;
+      zero_rate_count: number;
+      locked_cell_count: number;
+      total_anomalies: number;
+    };
+    duplicate_pending_cells: Array<{
+      facility_id: number;
+      facility_name: string;
+      delivery_date: string;
+      row_count: number;
+      extra_rows: number;
+      combined_liters: number;
+    }>;
+    zero_rate_deliveries: Array<{
+      facility_id: number;
+      facility_name: string;
+      delivered_liters: number;
+      unit_rate_usd_m3: number;
+    }>;
+    locked_verified_cells: Array<{
+      facility_id: number;
+      facility_name: string;
+      delivery_date: string;
+      locked_liters: number;
+      reason: string;
+    }>;
+  } | null>(null);
+
   // localStorage Draft Rescue (protects unsaved edits across reload/crash)
   const draftRescueKey = `wts_wb_draft_rescue_${workspace.info.slug ?? 'tenant'}_${activeRole}`;
   const [hasRescuedDraft, setHasRescuedDraft] = useState<boolean>(() => {
@@ -606,8 +640,40 @@ export function WorkbookWorkspace({
     return calendar.days.filter((d) => d.monthIndex === mIdx);
   }, [calendar.days, monthFilter]);
 
-  // Budget Breakdown rows with live v9 formulas & sorting
+  // Fetch Cell Health Audit summary when admin mounts or opens drawer
+  const loadHealthAudit = useCallback(async () => {
+    if (!isAdmin) return;
+    setHealthAuditLoading(true);
+    try {
+      await executeWithAbortTimeout(async (signal) => {
+        const res = await fetch('/api/workbook/health-audit', {
+          credentials: 'include',
+          signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (res.ok) {
+          setHealthAuditData(await res.json());
+        }
+      }, { timeoutMs: 15000 });
+    } catch { /* non-fatal */ } finally {
+      setHealthAuditLoading(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (isAdmin) void loadHealthAudit();
+  }, [isAdmin, loadHealthAudit, workspace.deliveries.length]);
+
+  // Budget Breakdown rows with live v9/v1 rate matching by facility_id (fixes Earned USD = 0!)
   const budgetRows = useMemo(() => {
+    const subRateByFacId = new Map<number, SubcontractorRate>();
+    for (const sr of workspace.subcontractorRates) {
+      const merged = draft.subRateDrafts[sr.id] ? { ...sr, ...draft.subRateDrafts[sr.id] } : sr;
+      if (!subRateByFacId.has(merged.facilityId)) {
+        subRateByFacId.set(merged.facilityId, merged);
+      }
+    }
+
     const raw = scopedFacilities.map((fac, idx) => {
       const lta =
         LTA_RATES_28.find((r) => r.id === fac.ltaRateId) ??
@@ -630,6 +696,33 @@ export function WorkbookWorkspace({
         ltaPumpyKmRate: lta.pumpyKmRate,
       });
 
+      // Resolve exact active unit rate per m³ by facility_id (for both Subcontractor & Admin/Client views)
+      let effectiveUnitRateUsdM3 =
+        calc.totalUnitRateUsdM3 > 0 ? calc.totalUnitRateUsdM3 : (fac.unitRateUsdM3 ?? 0);
+      if (isSub) {
+        const matchedSr = subRateByFacId.get(fac.id);
+        if (matchedSr) {
+          const srCalc = computeV1SubRateLine({
+            assignedMonthlyLiters: fac.monthlyLiters,
+            durationMonths: fac.durationMonths,
+            waterRateUsdM3: matchedSr.waterCostM3,
+            asphaltRateUsdKm: matchedSr.asphaltKmRate,
+            nonAsphaltRateUsdKm: matchedSr.nonAsphaltKmRate,
+            pumpyRateUsdKm: matchedSr.pumpyKmRate,
+            kmAsphalt: fac.kmAsphalt,
+            kmNonAsphalt: fac.kmNonAsphalt,
+            kmPumpy: fac.kmPumpy,
+          });
+          if (srCalc.totalRateUsdM3 > 0) {
+            effectiveUnitRateUsdM3 = srCalc.totalRateUsdM3;
+          } else if (typeof matchedSr.costRateUsd === 'number' && matchedSr.costRateUsd > 0) {
+            effectiveUnitRateUsdM3 = matchedSr.costRateUsd;
+          }
+        } else if (fac.unitRateUsdM3 && fac.unitRateUsdM3 > 0) {
+          effectiveUnitRateUsdM3 = fac.unitRateUsdM3;
+        }
+      }
+
       let deliveredLiters = 0;
       let activeDays = 0;
       if (!fac.isStagedNew) {
@@ -641,7 +734,7 @@ export function WorkbookWorkspace({
         }
       }
       const deliveredM3 = deliveredLiters / 1000;
-      const deliveredUsd = deliveredM3 * calc.totalUnitRateUsdM3;
+      const deliveredUsd = deliveredM3 * effectiveUnitRateUsdM3;
       const remainingLiters = Math.max(0, calc.totalLiters - deliveredLiters);
       const pct = calc.totalLiters > 0 ? (deliveredLiters / calc.totalLiters) * 100 : 0;
       const clientObj =
@@ -654,6 +747,7 @@ export function WorkbookWorkspace({
         isDeleted: fac.isDeleted,
         lta,
         calc,
+        effectiveUnitRateUsdM3,
         clientLabel: clientObj
           ? `${clientObj.clientCode} — ${clientObj.clientName}`
           : workspace.branding.displayName,
@@ -677,7 +771,7 @@ export function WorkbookWorkspace({
       return [...raw].sort((a, b) => b.pct - a.pct);
     }
     return raw;
-  }, [scopedFacilities, deliveryMap, workspace.clients, workspace.branding.displayName, sortBy]);
+  }, [scopedFacilities, deliveryMap, workspace.clients, workspace.subcontractorRates, draft.subRateDrafts, workspace.branding.displayName, isSub, sortBy]);
 
   const activeBudgetRows = useMemo(() => budgetRows.filter((r) => !r.isDeleted), [budgetRows]);
 
@@ -2758,12 +2852,26 @@ export function WorkbookWorkspace({
           </button>
           <button
             type="button"
-            onClick={() => setHighlightAnomalies((v) => !v)}
-            title={t('wb.ribbon.anomalies')}
-            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${highlightAnomalies ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold' : ribbonBtn
-              }`}
+            onClick={() => {
+              setHighlightAnomalies((v) => !v);
+              if (isAdmin) {
+                setHealthAuditOpen(true);
+                void loadHealthAudit();
+              }
+            }}
+            title={isAdmin ? t('wb.audit.title') : t('wb.ribbon.anomalies')}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded border ${
+              (healthAuditData?.summary.total_anomalies ?? 0) > 0
+                ? 'border-red-500 bg-red-100 text-red-900 font-semibold'
+                : highlightAnomalies
+                  ? 'border-amber-500 bg-amber-100 text-amber-900 font-semibold'
+                  : ribbonBtn
+            }`}
           >
             <AlertTriangle className="w-3.5 h-3.5" />
+            {isAdmin && (healthAuditData?.summary.total_anomalies ?? 0) > 0 && (
+              <span className="text-[10px] font-bold tabular-nums">{healthAuditData!.summary.total_anomalies}</span>
+            )}
           </button>
           <div className="relative">
             <Search className="w-3.5 h-3.5 absolute top-2 start-2 text-slate-400" aria-hidden="true" />
@@ -3698,43 +3806,56 @@ export function WorkbookWorkspace({
               </div>
             </div>
             <div className={`rounded-md border overflow-x-auto ${gridBorder}`}>
-              <table className="text-xs border-separate border-spacing-0 text-start">
+              <table
+                style={{ width: `${624 + visibleDays.length * 72}px` }}
+                className="text-xs table-fixed border-separate border-spacing-0 text-start"
+              >
+                <colgroup>
+                  <col style={{ width: '230px' }} />
+                  <col style={{ width: '108px' }} />
+                  <col style={{ width: '88px' }} />
+                  <col style={{ width: '88px' }} />
+                  <col style={{ width: '110px' }} />
+                  {visibleDays.map((d) => (
+                    <col key={`col-${d.isoDate}`} style={{ width: '72px' }} />
+                  ))}
+                </colgroup>
                 <thead>
                   <tr className="bg-[#1B54B2] text-white">
                     <th
-                      style={{ insetInlineStart: '0px', width: '220px', minWidth: '220px', maxWidth: '220px' }}
-                      className="py-2 px-3 border-b border-e border-white/25 sticky bg-[#1B54B2] z-30 text-start"
+                      style={{ insetInlineStart: '0px', width: '230px' }}
+                      className="box-border py-2 px-3 border-b border-e border-white/25 sticky bg-[#1B54B2] z-30 text-start overflow-hidden text-ellipsis whitespace-nowrap"
                     >
                       {t('wb.col.facility')}
                     </th>
                     <th
-                      style={{ insetInlineStart: '220px', width: '92px', minWidth: '92px', maxWidth: '92px' }}
-                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                      style={{ insetInlineStart: '230px', width: '108px' }}
+                      className="box-border py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end overflow-hidden text-ellipsis whitespace-nowrap"
                     >
                       {t('wb.col.totalLiters')}
                     </th>
                     <th
-                      style={{ insetInlineStart: '312px', width: '76px', minWidth: '76px', maxWidth: '76px' }}
-                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                      style={{ insetInlineStart: '338px', width: '88px' }}
+                      className="box-border py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end overflow-hidden text-ellipsis whitespace-nowrap"
                     >
                       {t('wb.col.totalM3')}
                     </th>
                     <th
-                      style={{ insetInlineStart: '388px', width: '64px', minWidth: '64px', maxWidth: '64px' }}
-                      className="py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end"
+                      style={{ insetInlineStart: '426px', width: '88px' }}
+                      className="box-border py-2 px-2 border-b border-e border-white/25 sticky bg-[#174899] z-30 text-end overflow-hidden text-ellipsis whitespace-nowrap"
                     >
                       {t('wb.col.activeDays')}
                     </th>
                     <th
-                      style={{ insetInlineStart: '452px', width: '96px', minWidth: '96px', maxWidth: '96px' }}
-                      className="py-2 px-2 border-b border-e-2 border-white/40 sticky bg-[#174899] z-30 text-end shadow-sm"
+                      style={{ insetInlineStart: '514px', width: '110px' }}
+                      className="box-border py-2 px-2 border-b border-e-2 border-white/40 sticky bg-[#174899] z-30 text-end overflow-hidden text-ellipsis whitespace-nowrap shadow-sm"
                     >
                       {t('wb.col.earnedUsd')}
                     </th>
                     {visibleDays.map((d) => (
                       <th
                         key={d.isoDate}
-                        className={`py-1 px-1.5 border-b border-e border-white/20 text-center min-w-[68px] ${d.isYemenWeekend ? 'bg-[#B88B00] text-white' : 'bg-[#1E6C9E] text-white'
+                        className={`box-border py-1 px-1 border-b border-e border-white/20 text-center z-0 ${d.isYemenWeekend ? 'bg-[#B88B00] text-white' : 'bg-[#1E6C9E] text-white'
                           }`}
                       >
                         <div className="text-[9px] opacity-80">{d.isoWeek}</div>
@@ -3751,37 +3872,37 @@ export function WorkbookWorkspace({
                     return (
                     <tr key={r.fac.rowKey}>
                       <td
-                        style={{ insetInlineStart: '0px', width: '220px', minWidth: '220px', maxWidth: '220px' }}
-                        className={`${cellPadY} px-3 border-b border-e ${gridBorder} sticky z-20 font-medium overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyFac}`}
+                        style={{ insetInlineStart: '0px', width: '230px' }}
+                        className={`box-border ${cellPadY} px-3 border-b border-e ${gridBorder} sticky z-20 font-medium overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyFac}`}
                         title={r.fac.name}
                       >
                         {r.fac.name}
                       </td>
                       <td
-                        style={{ insetInlineStart: '220px', width: '92px', minWidth: '92px', maxWidth: '92px' }}
+                        style={{ insetInlineStart: '230px', width: '108px' }}
                         onClick={(e) => selectCell({ address: `E${r.excelRow + 1}`, owner: 'auto', formula: `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})`, displayValue: r.deliveredLiters.toLocaleString(), editable: false }, { key: `dl-tl-${r.fac.rowKey}`, value: r.deliveredLiters, rowIdx: rIdx, colIdx: 1 }, e)}
-                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums font-bold cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
+                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums font-bold cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=SUM(I${r.excelRow + 1}:NI${r.excelRow + 1})` : r.deliveredLiters.toLocaleString()}
                       </td>
                       <td
-                        style={{ insetInlineStart: '312px', width: '76px', minWidth: '76px', maxWidth: '76px' }}
+                        style={{ insetInlineStart: '338px', width: '88px' }}
                         onClick={(e) => selectCell({ address: `F${r.excelRow + 1}`, owner: 'auto', formula: `=E${r.excelRow + 1}/1000`, displayValue: r.deliveredM3.toFixed(1), editable: false }, { key: `dl-m3-${r.fac.rowKey}`, value: r.deliveredM3, rowIdx: rIdx, colIdx: 2 }, e)}
-                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
+                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=E${r.excelRow + 1}/1000` : r.deliveredM3.toFixed(1)}
                       </td>
                       <td
-                        style={{ insetInlineStart: '388px', width: '64px', minWidth: '64px', maxWidth: '64px' }}
+                        style={{ insetInlineStart: '426px', width: '88px' }}
                         onClick={(e) => selectCell({ address: `H${r.excelRow + 1}`, owner: 'auto', formula: `=COUNTIF(I${r.excelRow + 1}:NI${r.excelRow + 1},">0")`, displayValue: String(r.activeDays), editable: false }, { key: `dl-ad-${r.fac.rowKey}`, value: r.activeDays, rowIdx: rIdx, colIdx: 3 }, e)}
-                        className={`${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
+                        className={`box-border ${cellPadY} px-2 border-b border-e ${gridBorder} sticky z-20 text-end tabular-nums cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=COUNTIF(>0)` : r.activeDays}
                       </td>
                       <td
-                        style={{ insetInlineStart: '452px', width: '96px', minWidth: '96px', maxWidth: '96px' }}
-                        onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*D${r.excelRow + 1}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
-                        className={`${cellPadY} px-2 border-b border-e-2 ${crispLight ? 'border-e-slate-400' : 'border-e-slate-600'} ${gridBorder} sticky z-20 text-end tabular-nums font-bold dir-ltr cursor-pointer whitespace-nowrap ${opaqueStickyAuto}`}
+                        style={{ insetInlineStart: '514px', width: '110px' }}
+                        onClick={(e) => selectCell({ address: `G${r.excelRow + 1}`, owner: 'auto', formula: `=F${r.excelRow + 1}*${r.effectiveUnitRateUsdM3.toFixed(2)}`, displayValue: `$${r.deliveredUsd.toFixed(2)}`, editable: false }, { key: `dl-usd-${r.fac.rowKey}`, value: r.deliveredUsd, rowIdx: rIdx, colIdx: 4 }, e)}
+                        className={`box-border ${cellPadY} px-2 border-b border-e-2 ${crispLight ? 'border-e-slate-400' : 'border-e-slate-600'} ${gridBorder} sticky z-20 text-end tabular-nums font-bold dir-ltr cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap ${opaqueStickyAuto}`}
                       >
                         {showFormulas ? `=F${r.excelRow + 1}*D${r.excelRow + 1}` : `$${r.deliveredUsd.toFixed(2)}`}
                       </td>
@@ -3815,7 +3936,7 @@ export function WorkbookWorkspace({
                                 target,
                               });
                             }}
-                            className={`p-0.5 border-b border-e ${gridBorder} ${isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
+                            className={`relative z-0 box-border p-0.5 border-b border-e ${gridBorder} ${isCellSelected(cellSelKey) ? 'ring-2 ring-inset ring-sky-500' : ''
                               } ${d.isYemenWeekend
                                 ? weekendCell
                                 : val > 0
@@ -3852,7 +3973,7 @@ export function WorkbookWorkspace({
                               }}
                               onKeyDown={handleGridKeyDown}
                               onChange={(e) => updateUniversalCell(target, e.target.value)}
-                              className="w-16 px-1 py-1 bg-transparent outline-none text-end tabular-nums text-[11px]"
+                              className="w-full px-1 py-1 bg-transparent outline-none text-end tabular-nums text-[11px]"
                             />
                           </td>
                         );
@@ -4637,6 +4758,170 @@ export function WorkbookWorkspace({
                     {cleanLoading ? t('wb.ribbon.saving') : t('wb.cleanSheet.confirmBtn')}
                   </button>
                 </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* 1-Click Cell Health Audit & Deduplication Drawer (Vendor Admin) */}
+      {healthAuditOpen && isAdmin && (
+        <div
+          dir={dir}
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/60 flex justify-end"
+          onClick={() => setHealthAuditOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-[#0F172A] text-slate-100 h-full p-5 overflow-y-auto space-y-4 border-s border-slate-700 text-start"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400" />
+                <h3 className="text-sm font-bold">{t('wb.audit.title')}</h3>
+              </div>
+              <button type="button" onClick={() => setHealthAuditOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {healthAuditLoading && !healthAuditData ? (
+              <div className="py-6 text-center text-xs text-slate-400">{t('wb.ribbon.saving')}</div>
+            ) : healthAuditData ? (
+              <div className="space-y-4 text-xs">
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg border border-amber-700/60 bg-amber-950/30 p-3">
+                    <div className="text-[10px] text-amber-300">{t('wb.audit.duplicates')}</div>
+                    <div className="text-lg font-bold text-amber-100 tabular-nums mt-1">{healthAuditData.summary.duplicate_cell_count}</div>
+                  </div>
+                  <div className="rounded-lg border border-red-700/60 bg-red-950/30 p-3">
+                    <div className="text-[10px] text-red-300">{t('wb.audit.zeroRate')}</div>
+                    <div className="text-lg font-bold text-red-100 tabular-nums mt-1">{healthAuditData.summary.zero_rate_count}</div>
+                  </div>
+                  <div className="rounded-lg border border-emerald-700/60 bg-emerald-950/30 p-3">
+                    <div className="text-[10px] text-emerald-300">{t('wb.audit.lockedCells')}</div>
+                    <div className="text-lg font-bold text-emerald-100 tabular-nums mt-1">{healthAuditData.summary.locked_cell_count}</div>
+                  </div>
+                </div>
+
+                {healthAuditData.summary.duplicate_cell_count > 0 && (
+                  <button
+                    type="button"
+                    disabled={healthAuditLoading}
+                    onClick={async () => {
+                      setHealthAuditLoading(true);
+                      setSaveError(null);
+                      try {
+                        const res = await executeWithAbortTimeout(async (signal) => {
+                          const r = await fetch('/api/workbook/health-audit/deduplicate', {
+                            method: 'POST',
+                            credentials: 'include',
+                            signal,
+                            headers: {
+                              'X-Requested-With': 'XMLHttpRequest',
+                              'Idempotency-Key': createIdempotencyKey('/api/workbook/health-audit/deduplicate'),
+                            },
+                          });
+                          if (!r.ok) {
+                            const err = await r.json().catch(() => ({}));
+                            throw new Error(String((err as { detail?: string }).detail || `HTTP ${r.status}`));
+                          }
+                          return (await r.json()) as { cells_collapsed: number; rows_archived: number; snapshot_id?: string };
+                        }, { timeoutMs: 20000 });
+                        if (res.snapshot_id) setLastSnapshotId(res.snapshot_id);
+                        setSaveNotice(t('wb.audit.dedupDone', { cells: String(res.cells_collapsed), rows: String(res.rows_archived) }));
+                        notifyWorkspaceMutated(['all'], 'WorkbookWorkspace.deduplicate');
+                        onRefreshWorkspace?.();
+                        await loadHealthAudit();
+                      } catch (err) {
+                        setSaveError(err instanceof Error ? err.message : t('feedback.error'));
+                      } finally {
+                        setHealthAuditLoading(false);
+                      }
+                    }}
+                    className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold disabled:opacity-40"
+                  >
+                    {t('wb.audit.dedupBtn')} ({healthAuditData.summary.duplicate_extra_rows})
+                  </button>
+                )}
+
+                {healthAuditData.summary.total_anomalies === 0 && (
+                  <div className="rounded-lg border border-emerald-800/70 bg-emerald-950/30 p-3 text-emerald-200 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{t('wb.audit.healthy')}</span>
+                  </div>
+                )}
+
+                {healthAuditData.duplicate_pending_cells.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-amber-300">{t('wb.audit.duplicates')}</div>
+                    {healthAuditData.duplicate_pending_cells.map((c) => (
+                      <div key={`${c.facility_id}-${c.delivery_date}`} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900 p-2">
+                        <div>
+                          <div className="font-medium text-slate-100">{c.facility_name}</div>
+                          <div className="text-[11px] text-slate-400 font-mono dir-ltr">
+                            {c.delivery_date} · {c.row_count} rows · {c.combined_liters.toLocaleString()} L
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSheet('daily_log');
+                            setMonthFilter(String(Number(c.delivery_date.slice(5, 7))));
+                            setHealthAuditOpen(false);
+                          }}
+                          className="px-2 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px]"
+                        >
+                          {t('wb.audit.jump')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {healthAuditData.zero_rate_deliveries.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-red-300">{t('wb.audit.zeroRate')}</div>
+                    {healthAuditData.zero_rate_deliveries.map((z) => (
+                      <div key={z.facility_id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900 p-2">
+                        <div>
+                          <div className="font-medium text-slate-100">{z.facility_name}</div>
+                          <div className="text-[11px] text-slate-400 font-mono dir-ltr">
+                            {z.delivered_liters.toLocaleString()} L · Rate: ${z.unit_rate_usd_m3.toFixed(2)}/m³
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSheet('budget');
+                            setHealthAuditOpen(false);
+                          }}
+                          className="px-2 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px]"
+                        >
+                          {t('wb.audit.jump')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {healthAuditData.locked_verified_cells.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-emerald-300">{t('wb.audit.lockedCells')}</div>
+                    {healthAuditData.locked_verified_cells.slice(0, 15).map((lk) => (
+                      <div key={`${lk.facility_id}-${lk.delivery_date}`} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900 p-2">
+                        <div>
+                          <div className="font-medium text-slate-100">{lk.facility_name}</div>
+                          <div className="text-[11px] text-slate-400 font-mono dir-ltr">
+                            {lk.delivery_date} · Floor: {lk.locked_liters.toLocaleString()} L ({lk.reason})
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : null}
           </div>
