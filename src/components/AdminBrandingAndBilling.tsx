@@ -13,6 +13,7 @@ import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import { ActionButton } from './ActionButton';
 import { PaymentModal, PaymentSubmitPayload } from './PaymentModal';
 import { RequestIdErrorBanner } from './OfflineQueueBanner';
+import { StickySaveBar } from './ui/StickySaveBar';
 
 interface AdminBrandingProps {
   branding: TenantBranding;
@@ -49,15 +50,41 @@ export function AdminBrandingSettings({
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
-  const isBrandingDirty =
-    displayName !== branding.displayName ||
-    logoUrl !== branding.logoUrl ||
-    faviconUrl !== branding.faviconUrl ||
-    primaryColor !== branding.primaryColor ||
-    secondaryColor !== branding.secondaryColor ||
-    accentColor !== branding.accentColor ||
-    taxId !== branding.taxId;
-  useUnsavedChangesGuard(isBrandingDirty);
+  const brandingDirtyCount = [
+    displayName !== branding.displayName,
+    logoUrl !== branding.logoUrl,
+    faviconUrl !== branding.faviconUrl,
+    primaryColor !== branding.primaryColor,
+    secondaryColor !== branding.secondaryColor,
+    accentColor !== branding.accentColor,
+    prefixClient !== branding.invoicePrefixClient,
+    prefixSub !== branding.invoicePrefixSub,
+    taxId !== branding.taxId,
+    accountNumber !== branding.bankDetails.accountNumber,
+    ibanOrSwift !== branding.bankDetails.ibanOrSwift,
+    footerText !== branding.footerText,
+    supportEmail !== branding.supportEmail,
+    supportPhone !== branding.supportPhone,
+  ].filter(Boolean).length;
+  useUnsavedChangesGuard(brandingDirtyCount > 0);
+
+  function handleResetBranding() {
+    setDisplayName(branding.displayName);
+    setLogoUrl(branding.logoUrl);
+    setFaviconUrl(branding.faviconUrl);
+    setPrimaryColor(branding.primaryColor);
+    setSecondaryColor(branding.secondaryColor);
+    setAccentColor(branding.accentColor);
+    setPrefixClient(branding.invoicePrefixClient);
+    setPrefixSub(branding.invoicePrefixSub);
+    setTaxId(branding.taxId);
+    setAccountNumber(branding.bankDetails.accountNumber);
+    setIbanOrSwift(branding.bankDetails.ibanOrSwift);
+    setFooterText(branding.footerText);
+    setSupportEmail(branding.supportEmail);
+    setSupportPhone(branding.supportPhone);
+    setError(null);
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -365,6 +392,13 @@ export function AdminBrandingSettings({
           Save White-Label Branding
         </ActionButton>
       </form>
+
+      <StickySaveBar
+        dirtyCount={brandingDirtyCount}
+        saving={isLocked('save-branding')}
+        onDiscard={handleResetBranding}
+        onSave={() => void handleSubmit({ preventDefault() {} } as FormEvent)}
+      />
     </div>
   );
 }

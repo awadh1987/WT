@@ -285,6 +285,14 @@ def ensure_tenant_schema_upgrades(tenant_db: DBAdapter) -> None:
         )
         """,
         "INSERT INTO tenant_erp_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS default_language VARCHAR(8) NOT NULL DEFAULT 'en'",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS weekend_days VARCHAR(32) NOT NULL DEFAULT 'Fri-Sat'",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS default_tanker_capacity_l INT NOT NULL DEFAULT 20000",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS auto_lock_accounting_months BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS focal_point_email VARCHAR(255)",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS focal_point_phone VARCHAR(64)",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE tenant_erp_settings ADD COLUMN IF NOT EXISTS payment_wallets_json JSONB NOT NULL DEFAULT '{}'::jsonb",
         """
         CREATE TABLE IF NOT EXISTS operational_items (
             id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -555,8 +563,16 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
         row = None
     if not row:
         return {
+            "default_language": "en",
             "default_currency": "USD",
             "default_fx_regime": "SANAA",
+            "weekend_days": "Fri-Sat",
+            "default_tanker_capacity_l": 20000,
+            "auto_lock_accounting_months": False,
+            "focal_point_email": "",
+            "focal_point_phone": "",
+            "whatsapp_alerts_enabled": True,
+            "payment_wallets": {},
             "fx_overrides": {},
             "reconciliation_tolerance_pct": 2.0,
             "reconciliation_tolerance_m3": 0.5,
@@ -564,8 +580,16 @@ def get_tenant_erp_settings(tenant_db: DBAdapter) -> dict[str, Any]:
             "updated_at": _now_iso(),
         }
     return {
+        "default_language": str(row.get("default_language") or "en"),
         "default_currency": str(row.get("default_currency") or "USD"),
         "default_fx_regime": str(row.get("default_fx_regime") or "SANAA"),
+        "weekend_days": str(row.get("weekend_days") or "Fri-Sat"),
+        "default_tanker_capacity_l": int(row.get("default_tanker_capacity_l") or 20000),
+        "auto_lock_accounting_months": bool(row.get("auto_lock_accounting_months", False)),
+        "focal_point_email": str(row.get("focal_point_email") or ""),
+        "focal_point_phone": str(row.get("focal_point_phone") or ""),
+        "whatsapp_alerts_enabled": bool(row.get("whatsapp_alerts_enabled", True)),
+        "payment_wallets": _parse_json(row.get("payment_wallets_json"), {}),
         "fx_overrides": _parse_json(row.get("fx_override_json"), {}),
         "reconciliation_tolerance_pct": float(row.get("reconciliation_tolerance_pct") or 2.0),
         "reconciliation_tolerance_m3": float(row.get("reconciliation_tolerance_m3") or 0.5),
@@ -580,11 +604,34 @@ def update_tenant_erp_settings(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
     current = get_tenant_erp_settings(tenant_db)
+    default_language = str(payload.get("default_language", current["default_language"])).strip().lower()
+    if default_language not in ("en", "ar"):
+        raise ServiceError(400, "default_language must be 'en' or 'ar'.")
     default_currency = normalize_currency(payload.get("default_currency", current["default_currency"]))
     default_fx_regime = normalize_fx_regime(
         payload.get("default_fx_regime", current["default_fx_regime"]),
         default_currency,
     )
+    weekend_days = str(payload.get("weekend_days", current["weekend_days"])).strip() or "Fri-Sat"
+    if weekend_days not in ("Fri-Sat", "Sat-Sun", "Fri"):
+        raise ServiceError(400, "weekend_days must be 'Fri-Sat', 'Sat-Sun', or 'Fri'.")
+    tanker_cap = int(payload.get("default_tanker_capacity_l", current["default_tanker_capacity_l"]))
+    if tanker_cap < 1000 or tanker_cap > 200000:
+        raise ServiceError(400, "default_tanker_capacity_l must be between 1,000 and 200,000 liters.")
+    auto_lock = bool(payload.get("auto_lock_accounting_months", current["auto_lock_accounting_months"]))
+    focal_email = str(payload.get("focal_point_email", current["focal_point_email"]) or "").strip()[:255] or None
+    focal_phone = str(payload.get("focal_point_phone", current["focal_point_phone"]) or "").strip()[:64] or None
+    wa_alerts = bool(payload.get("whatsapp_alerts_enabled", current["whatsapp_alerts_enabled"]))
+
+    wallets_raw = payload.get("payment_wallets", current["payment_wallets"])
+    clean_wallets: dict[str, str] = {}
+    if isinstance(wallets_raw, Mapping):
+        for k, v in wallets_raw.items():
+            clean_k = str(k).strip()[:64]
+            clean_v = str(v or "").strip()[:200]
+            if clean_k and clean_v:
+                clean_wallets[clean_k] = clean_v
+
     tol_pct = float(payload.get("reconciliation_tolerance_pct", current["reconciliation_tolerance_pct"]))
     tol_m3 = float(payload.get("reconciliation_tolerance_m3", current["reconciliation_tolerance_m3"]))
     dual_thresh = float(payload.get("dual_approval_threshold_usd", current["dual_approval_threshold_usd"]))
@@ -611,8 +658,16 @@ def update_tenant_erp_settings(
     now_iso = _now_iso()
     existing = tenant_db.fetch_one("SELECT id FROM tenant_erp_settings WHERE id = 1")
     params = {
+        "lang": default_language,
         "cur": default_currency,
         "reg": default_fx_regime,
+        "wknd": weekend_days,
+        "tcap": tanker_cap,
+        "alock": auto_lock,
+        "femail": focal_email,
+        "fphone": focal_phone,
+        "wa": wa_alerts,
+        "wallets": json.dumps(clean_wallets),
         "ovr": json.dumps(clean_overrides),
         "tpct": round(tol_pct, 2),
         "tm3": _round_qty(tol_m3),
@@ -623,8 +678,16 @@ def update_tenant_erp_settings(
         tenant_db.execute(
             """
             UPDATE tenant_erp_settings
-            SET default_currency = :cur,
+            SET default_language = :lang,
+                default_currency = :cur,
                 default_fx_regime = :reg,
+                weekend_days = :wknd,
+                default_tanker_capacity_l = :tcap,
+                auto_lock_accounting_months = :alock,
+                focal_point_email = :femail,
+                focal_point_phone = :fphone,
+                whatsapp_alerts_enabled = :wa,
+                payment_wallets_json = :wallets,
                 fx_override_json = :ovr,
                 reconciliation_tolerance_pct = :tpct,
                 reconciliation_tolerance_m3 = :tm3,
@@ -638,15 +701,97 @@ def update_tenant_erp_settings(
         tenant_db.execute(
             """
             INSERT INTO tenant_erp_settings (
-                id, default_currency, default_fx_regime, fx_override_json,
+                id, default_language, default_currency, default_fx_regime,
+                weekend_days, default_tanker_capacity_l, auto_lock_accounting_months,
+                focal_point_email, focal_point_phone, whatsapp_alerts_enabled,
+                payment_wallets_json, fx_override_json,
                 reconciliation_tolerance_pct, reconciliation_tolerance_m3,
                 dual_approval_threshold_usd, updated_at
-            ) VALUES (1, :cur, :reg, :ovr, :tpct, :tm3, :thresh, :now)
+            ) VALUES (
+                1, :lang, :cur, :reg,
+                :wknd, :tcap, :alock,
+                :femail, :fphone, :wa,
+                :wallets, :ovr,
+                :tpct, :tm3, :thresh, :now
+            )
             """,
             params,
         )
     tenant_db.commit()
     return get_tenant_erp_settings(tenant_db)
+
+
+V9_PERMISSIONS_MATRIX: list[dict[str, Any]] = [
+    {
+        "role": "client",
+        "label": "Client (WHO / Donor)",
+        "label_ar": "العميل (منظمة الصحة العالمية / المانح)",
+        "can_edit": [
+            "Health Facility Name (Items Description)",
+            "Hub / Destination (28 locked LTA destinations)",
+            "Monthly Quantity (Liter/Mo)",
+            "Duration (Months)",
+            "Approve / Verify Daily Delivery Log & Lab Tests",
+        ],
+        "cannot_edit": [
+            "KM Asphalt, KM Non-Asphalt, KM Pumpy (WAC Input)",
+            "UNICEF LTA Rates (LRPS-9176019)",
+            "Auto-Calculated Unit Rates & Totals",
+            "Subcontractor Rates & Vendor Margins (HTTP 403)",
+        ],
+    },
+    {
+        "role": "vendor_admin",
+        "label": "Vendor Admin (Executing Company)",
+        "label_ar": "مدير المقاول الرئيسي",
+        "can_edit": [
+            "Road Distances (KM Asphalt, KM Non-Asphalt, KM Pumpy)",
+            "Facility Assignments & Subcontractors",
+            "Daily Dispatches, Invoices, Settings & Branding",
+            "Formal Audited Amendments (/amend with reason)",
+        ],
+        "cannot_edit": [
+            "Direct manual override of locked UNICEF LTA Rates (LRPS-9176019)",
+            "Direct override of auto-calculated totals without formal amendment",
+            "Closed accounting months without Super Admin reopen",
+        ],
+    },
+    {
+        "role": "subcontractor",
+        "label": "Subcontractor (Fleet Carrier)",
+        "label_ar": "المقاول الفرعي (الأسطول)",
+        "can_edit": [
+            "Log assigned trip / waybill delivery progress",
+            "Upload F-04 / F-05 / F-06 delivery proof & tankers",
+        ],
+        "cannot_edit": [
+            "Client LTA budgets, rates, or margins (HTTP 403)",
+            "Sibling subcontractors or unassigned sites (HTTP 403)",
+        ],
+    },
+    {
+        "role": "beneficiary",
+        "label": "Beneficiary (Health Facility Site)",
+        "label_ar": "المستفيد (المرفق الصحي)",
+        "can_edit": [
+            "Confirm / sign received liters & FRC quality check (single-verify guard)",
+        ],
+        "cannot_edit": [
+            "Other facilities, rates, invoices, or budgets (HTTP 403)",
+        ],
+    },
+    {
+        "role": "water_source",
+        "label": "Water Source Operator",
+        "label_ar": "مشغّل مصدر المياه",
+        "can_edit": [
+            "Confirm tank fill volumes & chlorination / quality checks",
+        ],
+        "cannot_edit": [
+            "Client pricing, subcontractor payouts, or unassigned wells (HTTP 403)",
+        ],
+    },
+]
 
 
 def get_current_fx_rates(

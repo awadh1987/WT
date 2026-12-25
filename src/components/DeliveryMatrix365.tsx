@@ -1,6 +1,8 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { AlertTriangle, Check, CheckSquare, FileSpreadsheet, Plus, Square, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckSquare, Copy, FileSpreadsheet, Plus, Square, Sparkles, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import { useAsyncLock } from '../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
 import {
   Client,
   DailyDelivery,
@@ -13,6 +15,7 @@ import {
 } from '../types/erp';
 import { build365DayCalendar, isFrcWithinClientSpec } from '../utils/erpLogic';
 import { ExcelRoundTripModal } from './ExcelRoundTripModal';
+import { StickySaveBar } from './ui/StickySaveBar';
 
 interface DeliveryMatrix365Props {
   workspace: TenantWorkspaceData;
@@ -62,6 +65,8 @@ export function DeliveryMatrix365({
   onOpenExcelModal,
 }: DeliveryMatrix365Props) {
   const { t } = useI18n();
+  const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
   const calendar = useMemo(() => build365DayCalendar(2026), []);
   // Default to Feb so seeded Verified/Pending/Rejected/Unsigned cells are visible immediately
   const [monthFilter, setMonthFilter] = useState<string>('1');
@@ -69,6 +74,8 @@ export function DeliveryMatrix365({
     null,
   );
   const [inlineLiters, setInlineLiters] = useState('');
+  const [pendingCellEdits, setPendingCellEdits] = useState<Record<string, Omit<DailyDelivery, 'id'>>>({});
+  const [quickFillLiters, setQuickFillLiters] = useState('20000');
   const [showLogModal, setShowLogModal] = useState(false);
   const [showExcelModal, setShowExcelModal] = useState(false);
 
@@ -195,8 +202,12 @@ export function DeliveryMatrix365({
     for (const d of scopedDeliveries) {
       map.set(`${d.facilityId}|${d.deliveryDate}`, d);
     }
+    for (const [k, staged] of Object.entries(pendingCellEdits)) {
+      const existing = map.get(k);
+      map.set(k, { ...(existing || { id: -1 }), ...staged, id: existing?.id ?? -1 } as DailyDelivery);
+    }
     return map;
-  }, [scopedDeliveries]);
+  }, [scopedDeliveries, pendingCellEdits]);
 
   const frcAlertsCount = useMemo(() => {
     return scopedDeliveries.filter((d) => {
@@ -233,7 +244,7 @@ export function DeliveryMatrix365({
     );
     const liters = Math.round(parsed);
     const frcVal = existing?.frcChlorinePpm ?? existing?.frcMgL ?? 0.4;
-    onUpsertDelivery({
+    const payload: Omit<DailyDelivery, 'id'> = {
       clientId: existing?.clientId ?? fac?.clientId,
       contractId: existing?.contractId ?? fac?.contractId,
       facilityId,
@@ -252,6 +263,96 @@ export function DeliveryMatrix365({
       podSigned: existing?.podSigned ?? true,
       status: existing?.status ?? 'Pending',
       remarks: existing?.remarks,
+    };
+    setPendingCellEdits((prev) => ({ ...prev, [`${facilityId}|${isoDate}`]: payload }));
+  }
+
+  function handleCopyYesterday() {
+    if (!canEditDeliveries || visibleDays.length < 2 || scopedFacilities.length === 0) return;
+    const nextDrafts: Record<string, Omit<DailyDelivery, 'id'>> = { ...pendingCellEdits };
+    for (const fac of scopedFacilities) {
+      for (let i = 1; i < visibleDays.length; i += 1) {
+        const prevDay = visibleDays[i - 1];
+        const curDay = visibleDays[i];
+        if (curDay.isYemenWeekend) continue;
+        const prevDel = deliveryLookup.get(`${fac.id}|${prevDay.isoDate}`);
+        const curDel = deliveryLookup.get(`${fac.id}|${curDay.isoDate}`);
+        if (prevDel && prevDel.qtyLiters > 0 && (!curDel || curDel.qtyLiters === 0)) {
+          nextDrafts[`${fac.id}|${curDay.isoDate}`] = {
+            clientId: prevDel.clientId ?? fac.clientId,
+            contractId: prevDel.contractId ?? fac.contractId,
+            facilityId: fac.id,
+            subcontractorId: prevDel.subcontractorId,
+            vendorCode: prevDel.vendorCode,
+            vendorName: prevDel.vendorName,
+            deliveryDate: curDay.isoDate,
+            qtyLiters: prevDel.qtyLiters,
+            deliveredM3: prevDel.qtyLiters / 1000,
+            waybillNo: `WB-${curDay.isoDate.replace(/-/g, '')}-${fac.id}`,
+            truckPlate: prevDel.truckPlate || 'ADN-4421',
+            driverName: prevDel.driverName || 'Assigned Driver',
+            frcChlorinePpm: prevDel.frcChlorinePpm ?? 0.4,
+            frcMgL: prevDel.frcMgL ?? 0.4,
+            tankerClean: true,
+            podSigned: true,
+            status: 'Pending',
+          };
+          break;
+        }
+      }
+    }
+    setPendingCellEdits(nextDrafts);
+  }
+
+  function handleQuickFillWorkdays() {
+    if (!canEditDeliveries || scopedFacilities.length === 0) return;
+    const liters = Math.max(0, Math.round(Number(quickFillLiters) || 0));
+    if (liters <= 0) return;
+    const workdays = visibleDays.filter((d) => !d.isYemenWeekend).slice(0, 5);
+    const nextDrafts: Record<string, Omit<DailyDelivery, 'id'>> = { ...pendingCellEdits };
+    for (const fac of scopedFacilities) {
+      for (const day of workdays) {
+        const key = `${fac.id}|${day.isoDate}`;
+        if (deliveryLookup.has(key)) continue;
+        nextDrafts[key] = {
+          clientId: fac.clientId,
+          contractId: fac.contractId,
+          facilityId: fac.id,
+          deliveryDate: day.isoDate,
+          qtyLiters: liters,
+          deliveredM3: liters / 1000,
+          waybillNo: `WB-${day.isoDate.replace(/-/g, '')}-${fac.id}`,
+          truckPlate: 'ADN-4421',
+          driverName: 'Assigned Driver',
+          frcChlorinePpm: 0.4,
+          frcMgL: 0.4,
+          tankerClean: true,
+          podSigned: true,
+          status: 'Pending',
+        };
+      }
+    }
+    setPendingCellEdits(nextDrafts);
+  }
+
+  async function handleCommitPendingMatrix() {
+    const entries = Object.values(pendingCellEdits);
+    if (entries.length === 0) return;
+    await runLocked('save-matrix-batch', async () => {
+      await runWithFeedback(
+        async () => {
+          for (const item of entries) {
+            onUpsertDelivery(item);
+          }
+        },
+        {
+          label: t('feedback.saving'),
+          mode: 'blocking',
+          delayShowMs: 0,
+          successMessage: `Saved ${entries.length} daily delivery update(s)`,
+        },
+      );
+      setPendingCellEdits({});
     });
   }
 
@@ -317,6 +418,39 @@ export function DeliveryMatrix365({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canEditDeliveries && scopedFacilities.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopyYesterday}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-sky-200 border border-sky-800/70 bg-sky-950/30 hover:bg-sky-900/40 rounded-md whitespace-nowrap"
+                title="Copy previous active day's liters into next workday (skips Yemen Fri–Sat)"
+              >
+                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                {t('matrix.copyYesterday')}
+              </button>
+              <div className="inline-flex items-center rounded-md border border-slate-700 bg-[#0F172A] overflow-hidden">
+                <input
+                  type="number"
+                  dir="ltr"
+                  min={1000}
+                  step={1000}
+                  aria-label="Quick fill liters"
+                  value={quickFillLiters}
+                  onChange={(e) => setQuickFillLiters(e.target.value)}
+                  className="w-20 px-2 py-1.5 text-xs font-mono bg-transparent text-slate-100 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleQuickFillWorkdays}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-200 bg-emerald-950/50 hover:bg-emerald-900/60 border-s border-slate-700 whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                  {t('matrix.quickFill')}
+                </button>
+              </div>
+            </>
+          )}
           <button
             type="button"
             onClick={() => (onOpenExcelModal ? onOpenExcelModal() : setShowExcelModal(true))}
@@ -1021,6 +1155,13 @@ export function DeliveryMatrix365({
           </div>
         </div>
       )}
+
+      <StickySaveBar
+        dirtyCount={Object.keys(pendingCellEdits).length}
+        saving={isLocked('save-matrix-batch')}
+        onDiscard={() => setPendingCellEdits({})}
+        onSave={handleCommitPendingMatrix}
+      />
 
       {showExcelModal && (
         <ExcelRoundTripModal

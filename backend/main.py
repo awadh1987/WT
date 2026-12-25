@@ -307,6 +307,7 @@ class SubcontractorCreateRequest(BaseModel):
 
 
 class FacilityCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
     name: str
     hub_fo: str
     hub_fo_other: Optional[str] = None
@@ -323,13 +324,14 @@ class FacilityCreateRequest(BaseModel):
     lta_rate_id: Optional[int] = None
     monthly_liters: int = Field(..., gt=0)
     duration_months: int = Field(..., gt=0)
-    km_asphalt: float = Field(0, ge=0)
-    km_non_asphalt: float = Field(0, ge=0)
-    km_pumpy: float = Field(0, ge=0)
+    km_asphalt: Optional[float] = Field(None, ge=0)
+    km_non_asphalt: Optional[float] = Field(None, ge=0)
+    km_pumpy: Optional[float] = Field(None, ge=0)
     road_type_other: Optional[str] = None
 
 
 class FacilityUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
     name: Optional[str] = None
     hub_fo: Optional[str] = None
     hub_fo_other: Optional[str] = None
@@ -762,6 +764,21 @@ def admin_lta_rates(
     return svc.list_lta_rates(tenant_db, client_id=client_id, contract_id=contract_id)
 
 
+@app.put("/api/admin/lta-rates/{rate_id}")
+@app.patch("/api/admin/lta-rates/{rate_id}")
+def admin_override_locked_lta_rate(
+    rate_id: int,
+    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+):
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"UNICEF LTA Rate #{rate_id} (LRPS-9176019) is locked and read-only. "
+            "Submit a formal audited amendment via POST /api/data-control/items/{id}/amend with a reason."
+        ),
+    )
+
+
 @app.get("/api/admin/facilities")
 def admin_list_facilities(
     request: Request,
@@ -779,12 +796,14 @@ def admin_list_facilities(
 def admin_create_facility(
     payload: FacilityCreateRequest,
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
     master_db: DBAdapter = Depends(get_master_db),
 ):
     tenant, tenant_db = require_tenant_context(request)
     svc.enforce_tenant_quota(master_db, tenant, tenant_db, "facilities")
-    return svc.create_facility(tenant_db, payload.model_dump())
+    return svc.create_facility(
+        tenant_db, payload.model_dump(exclude_none=True), actor_role=str(actor.get("role", "vendor_admin"))
+    )
 
 
 @app.put("/api/admin/facilities/{facility_id}")
@@ -792,10 +811,12 @@ def admin_update_facility(
     facility_id: int,
     payload: FacilityUpdateRequest,
     request: Request,
-    _actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
+    actor: dict[str, Any] = Depends(require_roles(*ADMIN_ROLES)),
 ):
     _, tenant_db = require_tenant_context(request)
-    return svc.update_facility(tenant_db, facility_id, payload.model_dump(exclude_none=True))
+    return svc.update_facility(
+        tenant_db, facility_id, payload.model_dump(exclude_none=True), actor_role=str(actor.get("role", "vendor_admin"))
+    )
 
 
 @app.delete("/api/admin/facilities/{facility_id}")
@@ -1073,6 +1094,42 @@ def client_facilities(
     _, tenant_db = require_tenant_context(request)
     return svc.list_facilities(
         tenant_db, include_lta_rates=True, client_id=client_id, contract_id=contract_id
+    )
+
+
+@app.post("/api/client/facilities", status_code=201)
+def client_create_facility(
+    payload: FacilityCreateRequest,
+    request: Request,
+    response: Response,
+    actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+    master_db: DBAdapter = Depends(get_master_db),
+):
+    tenant, tenant_db = require_tenant_context(request)
+    svc.enforce_tenant_quota(master_db, tenant, tenant_db, "facilities")
+    body = payload.model_dump(exclude_none=True)
+    return _run_idempotent(
+        request,
+        response,
+        scope=f"tenant:{tenant['id']}",
+        endpoint="POST:/api/client/facilities",
+        payload=body,
+        status_code=201,
+        master_db=master_db,
+        handler=lambda: svc.create_facility(tenant_db, body, actor_role="client"),
+    )
+
+
+@app.put("/api/client/facilities/{facility_id}")
+def client_update_facility(
+    facility_id: int,
+    payload: FacilityUpdateRequest,
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*CLIENT_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return svc.update_facility(
+        tenant_db, facility_id, payload.model_dump(exclude_none=True), actor_role="client"
     )
 
 
@@ -4384,8 +4441,16 @@ class FxRateUpsertPayload(BaseModel):
 
 
 class TenantErpSettingsUpdatePayload(BaseModel):
+    default_language: Optional[str] = None
     default_currency: Optional[str] = None
     default_fx_regime: Optional[str] = None
+    weekend_days: Optional[str] = None
+    default_tanker_capacity_l: Optional[int] = Field(default=None, ge=1000, le=200000)
+    auto_lock_accounting_months: Optional[bool] = None
+    focal_point_email: Optional[str] = Field(default=None, max_length=255)
+    focal_point_phone: Optional[str] = Field(default=None, max_length=64)
+    whatsapp_alerts_enabled: Optional[bool] = None
+    payment_wallets: Optional[dict[str, str]] = None
     fx_overrides: Optional[dict[str, float]] = None
     reconciliation_tolerance_pct: Optional[float] = Field(default=None, ge=0, le=100)
     reconciliation_tolerance_m3: Optional[float] = Field(default=None, ge=0)
@@ -4534,6 +4599,22 @@ def current_fx_rates(
 
 
 # --- Tenant ERP Settings, Waybill-to-Invoice Reconciliation & Accounting Period Locks ---
+
+@app.get("/api/permissions/matrix")
+def permissions_matrix(
+    _actor: dict[str, Any] = Depends(_require_any_authenticated_user),
+):
+    return {"roles": dc_svc.V9_PERMISSIONS_MATRIX}
+
+
+@app.get("/api/workspace/settings")
+def workspace_settings_readonly(
+    request: Request,
+    _actor: dict[str, Any] = Depends(require_roles(*ALL_PORTAL_ROLES)),
+):
+    _, tenant_db = require_tenant_context(request)
+    return dc_svc.get_tenant_erp_settings(tenant_db)
+
 
 @app.get("/api/admin/erp-settings")
 def admin_get_erp_settings(

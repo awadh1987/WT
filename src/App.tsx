@@ -24,6 +24,7 @@ import {
   Palette,
   Receipt,
   Search,
+  Settings,
   Shield,
   ShieldCheck,
   Table2,
@@ -38,6 +39,7 @@ import { ClientPortal } from './components/ClientPortal';
 import { DataControlPanel } from './components/DataControlPanel';
 import { DeliveryMatrix365 } from './components/DeliveryMatrix365';
 import type { PaymentSubmitPayload } from './components/PaymentModal';
+import { SettingsControlPanel } from './components/SettingsControlPanel';
 import { BrandedSuspenseFallback } from './components/ui/BrandedProcessingOverlay';
 import { useProcessingFeedback } from './context/ProcessingFeedbackContext';
 import { clearAllFormDrafts } from './utils/draftQueue';
@@ -188,6 +190,7 @@ type PortalTab =
   | 'year-calendar'
   | 'facilities'
   | 'data-control'
+  | 'settings'
   | 'client-invoices'
   | 'sub-invoices'
   | 'branding'
@@ -296,7 +299,7 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     label: 'Facilities & Rate Cards',
     group: 'governance',
     icon: Building2,
-    roles: ['vendor_admin'],
+    roles: ['vendor_admin', 'client_portal'],
   },
   {
     id: 'client-invoices',
@@ -346,6 +349,13 @@ const PORTAL_NAV_ITEMS: NavItem[] = [
     group: 'governance',
     icon: CreditCard,
     roles: ['vendor_admin'],
+  },
+  {
+    id: 'settings',
+    label: 'Workspace Settings',
+    group: 'governance',
+    icon: Settings,
+    roles: WTS_PORTAL_ROLES,
   },
 ];
 
@@ -1696,6 +1706,63 @@ export default function App() {
   // ---------------------------------------------------------------------------
   // Tenant Mutation Handlers (Guarded by HTTP 402 Billing Gate)
   // ---------------------------------------------------------------------------
+  async function handleUpdateFacility(facilityId: number, patch: Partial<HealthFacility>) {
+    setGateAlert(null);
+    enforceBillingGate();
+    // Enforce v9 client-side field guard (mirrors backend HTTP 403)
+    const cleanPatch: Partial<HealthFacility> =
+      activeRole === 'client_portal'
+        ? {
+            ...(patch.name !== undefined ? { name: patch.name } : {}),
+            ...(patch.hubFo !== undefined ? { hubFo: patch.hubFo } : {}),
+            ...(patch.destination !== undefined ? { destination: patch.destination } : {}),
+            ...(patch.ltaRateId !== undefined ? { ltaRateId: patch.ltaRateId } : {}),
+            ...(patch.monthlyLiters !== undefined ? { monthlyLiters: patch.monthlyLiters } : {}),
+            ...(patch.durationMonths !== undefined ? { durationMonths: patch.durationMonths } : {}),
+          }
+        : patch;
+
+    if (INITIAL_STRICT_AUTH && authSession) {
+      const endpoint =
+        activeRole === 'client_portal'
+          ? `/api/client/facilities/${facilityId}`
+          : `/api/admin/facilities/${facilityId}`;
+      const apiBody: Record<string, unknown> = {};
+      if (cleanPatch.name !== undefined) apiBody.name = cleanPatch.name;
+      if (cleanPatch.hubFo !== undefined) apiBody.hub_fo = cleanPatch.hubFo;
+      if (cleanPatch.destination !== undefined) apiBody.destination = cleanPatch.destination;
+      if (cleanPatch.ltaRateId !== undefined) apiBody.lta_rate_id = cleanPatch.ltaRateId;
+      if (cleanPatch.monthlyLiters !== undefined) apiBody.monthly_liters = cleanPatch.monthlyLiters;
+      if (cleanPatch.durationMonths !== undefined) apiBody.duration_months = cleanPatch.durationMonths;
+      if (activeRole === 'vendor_admin') {
+        if (cleanPatch.kmAsphalt !== undefined) apiBody.km_asphalt = cleanPatch.kmAsphalt;
+        if (cleanPatch.kmNonAsphalt !== undefined) apiBody.km_non_asphalt = cleanPatch.kmNonAsphalt;
+        if (cleanPatch.kmPumpy !== undefined) apiBody.km_pumpy = cleanPatch.kmPumpy;
+      }
+      const res = await fetch(endpoint, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(apiBody),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { detail?: string; request_id?: string };
+        const reqId = res.headers.get('x-request-id') || errBody.request_id || undefined;
+        throw new Error(formatApiError(res.status, errBody.detail, reqId));
+      }
+    }
+
+    updateActiveTenant((cur) => ({
+      ...cur,
+      facilities: cur.facilities.map((f) => (f.id === facilityId ? { ...f, ...cleanPatch } : f)),
+    }));
+  }
+
   function handleUpsertDelivery(payload: Omit<DailyDelivery, 'id'>) {
     try {
       setGateAlert(null);
@@ -3468,7 +3535,7 @@ export default function App() {
             />
           )}
 
-          {activeRole === 'vendor_admin' && activeTab === 'facilities' && (
+          {(activeRole === 'vendor_admin' || activeRole === 'client_portal') && activeTab === 'facilities' && (
             <FacilitiesAndRates
               key={`fac-${activeTenant.info.slug}`}
               role={legacyRole}
@@ -3476,6 +3543,16 @@ export default function App() {
               selectedClientId={selectedClientId}
               selectedSubcontractorId={selectedSubcontractorId}
               onAddFacility={handleAddFacility}
+              onUpdateFacility={handleUpdateFacility}
+              onOpenExcelModal={() => handleOpenExcelAdapter('client_budget_v9_2')}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsControlPanel
+              role={activeRole}
+              tenantSlug={activeTenant.info.slug || 'default'}
+              orgName={activeTenant.branding.displayName}
             />
           )}
 

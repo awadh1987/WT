@@ -916,7 +916,69 @@ def list_facilities(
     )
 
 
-def create_facility(tenant_db: DBAdapter, payload: Mapping[str, Any]) -> dict[str, Any]:
+CLIENT_FORBIDDEN_FACILITY_FIELDS: frozenset[str] = frozenset(
+    {
+        "km_asphalt",
+        "km_non_asphalt",
+        "km_pumpy",
+        "road_type_other",
+        "water_cost_m3",
+        "asphalt_km_rate",
+        "non_asphalt_km_rate",
+        "pumpy_km_rate",
+        "client_unit_rate_usd",
+        "lta_unit_rate_m3",
+        "contract_budget_usd",
+        "total_usd",
+    }
+)
+LOCKED_LTA_OVERRIDE_FIELDS: frozenset[str] = frozenset(
+    {
+        "water_cost_m3",
+        "asphalt_km_rate",
+        "non_asphalt_km_rate",
+        "pumpy_km_rate",
+        "client_unit_rate_usd",
+        "lta_unit_rate_m3",
+        "contract_budget_usd",
+        "total_usd",
+    }
+)
+
+
+def assert_v9_facility_field_permissions(role: str, payload: Mapping[str, Any]) -> None:
+    """
+    Enforces the WHO_Yemen_Water_Trucking_Budget_Breakdown-v9.xlsx party field matrix:
+    - Client (WHO): may edit facility name, hub_fo/destination (locked 28), monthly_liters, duration_months;
+      strictly HTTP 403 on WAC road distances (km_asphalt/km_non_asphalt/km_pumpy) and locked LTA rates/totals.
+    - Vendor Admin (WAC): may edit road distances & facility assignments;
+      strictly HTTP 403 on direct overrides of locked UNICEF LTA Rates (LRPS-9176019) or auto-calculated totals.
+    """
+    canon = normalize_role(role)
+    supplied = {k for k, v in payload.items() if v is not None}
+    if canon in ("client_portal", "client", "client_who"):
+        blocked = sorted(supplied & CLIENT_FORBIDDEN_FACILITY_FIELDS)
+        if blocked:
+            raise ServiceError(
+                403,
+                f"Role 'client' cannot edit WAC road distances or locked LTA/calculated fields: {', '.join(blocked)}.",
+            )
+    else:
+        blocked = sorted(supplied & LOCKED_LTA_OVERRIDE_FIELDS)
+        if blocked:
+            raise ServiceError(
+                403,
+                f"Locked UNICEF LTA Rates (LRPS-9176019) and auto-calculated totals cannot be manually overridden ({', '.join(blocked)}). Submit a formal audited amendment instead.",
+            )
+
+
+def create_facility(
+    tenant_db: DBAdapter,
+    payload: Mapping[str, Any],
+    *,
+    actor_role: str = "vendor_admin",
+) -> dict[str, Any]:
+    assert_v9_facility_field_permissions(actor_role, payload)
     name = str(payload.get("name", "")).strip()
     hub_fo = str(payload.get("hub_fo", "")).strip()
     destination = str(payload.get("destination", "")).strip()
@@ -931,9 +993,10 @@ def create_facility(tenant_db: DBAdapter, payload: Mapping[str, Any]) -> dict[st
     if monthly_liters <= 0 or duration_months <= 0:
         raise ServiceError(400, "monthly_liters and duration_months must be > 0.")
 
-    km_asphalt = float(payload.get("km_asphalt", 0))
-    km_non_asphalt = float(payload.get("km_non_asphalt", 0))
-    km_pumpy = float(payload.get("km_pumpy", 0))
+    is_client_actor = normalize_role(actor_role) in ("client_portal", "client", "client_who")
+    km_asphalt = 0.0 if is_client_actor else float(payload.get("km_asphalt", 0))
+    km_non_asphalt = 0.0 if is_client_actor else float(payload.get("km_non_asphalt", 0))
+    km_pumpy = 0.0 if is_client_actor else float(payload.get("km_pumpy", 0))
     if km_asphalt < 0 or km_non_asphalt < 0 or km_pumpy < 0:
         raise ServiceError(400, "Distance km values must be >= 0.")
 
@@ -945,6 +1008,11 @@ def create_facility(tenant_db: DBAdapter, payload: Mapping[str, Any]) -> dict[st
         )
         if matched:
             lta_rate_id = matched["id"]
+    if is_client_actor and lta_rate_id is None:
+        raise ServiceError(
+            400,
+            f"Destination '{hub_fo} | {destination}' is not in the 28 locked UNICEF LTA destinations.",
+        )
 
     tenant_db.execute(
         """
@@ -994,28 +1062,50 @@ def create_facility(tenant_db: DBAdapter, payload: Mapping[str, Any]) -> dict[st
 
 
 def update_facility(
-    tenant_db: DBAdapter, facility_id: int, payload: Mapping[str, Any]
+    tenant_db: DBAdapter,
+    facility_id: int,
+    payload: Mapping[str, Any],
+    *,
+    actor_role: str = "vendor_admin",
 ) -> dict[str, Any]:
+    assert_v9_facility_field_permissions(actor_role, payload)
     existing = tenant_db.fetch_one(
         "SELECT * FROM health_facilities WHERE id = :id", {"id": facility_id}
     )
     if not existing:
         raise ServiceError(404, f"Facility {facility_id} not found.")
 
+    is_client_actor = normalize_role(actor_role) in ("client_portal", "client", "client_who")
+    next_hub = str(payload.get("hub_fo", existing["hub_fo"])).strip()
+    next_dest = str(payload.get("destination", existing["destination"])).strip()
+    next_lta_id = payload.get("lta_rate_id", existing.get("lta_rate_id"))
+    if ("hub_fo" in payload or "destination" in payload) and "lta_rate_id" not in payload:
+        matched = tenant_db.fetch_one(
+            "SELECT id FROM lta_rates WHERE hub_fo = :hub_fo AND destination = :destination",
+            {"hub_fo": next_hub, "destination": next_dest},
+        )
+        if matched:
+            next_lta_id = matched["id"]
+        elif is_client_actor:
+            raise ServiceError(
+                400,
+                f"Destination '{next_hub} | {next_dest}' is not in the 28 locked UNICEF LTA destinations.",
+            )
+
     merged = {
         "id": facility_id,
         "name": str(payload.get("name", existing["name"])).strip(),
-        "hub_fo": str(payload.get("hub_fo", existing["hub_fo"])).strip(),
+        "hub_fo": next_hub,
         "hub_fo_other": payload.get("hub_fo_other", existing.get("hub_fo_other")),
-        "destination": str(payload.get("destination", existing["destination"])).strip(),
-        "lta_rate_id": payload.get("lta_rate_id", existing.get("lta_rate_id")),
+        "destination": next_dest,
+        "lta_rate_id": next_lta_id,
         "monthly_liters": int(payload.get("monthly_liters", existing["monthly_liters"])),
         "duration_months": int(payload.get("duration_months", existing["duration_months"])),
-        "km_asphalt": float(payload.get("km_asphalt", existing["km_asphalt"])),
-        "km_non_asphalt": float(payload.get("km_non_asphalt", existing["km_non_asphalt"])),
-        "km_pumpy": float(payload.get("km_pumpy", existing["km_pumpy"])),
-        "road_type_other": payload.get("road_type_other", existing.get("road_type_other")),
-        "is_active": bool(payload.get("is_active", existing["is_active"])),
+        "km_asphalt": float(existing["km_asphalt"]) if is_client_actor else float(payload.get("km_asphalt", existing["km_asphalt"])),
+        "km_non_asphalt": float(existing["km_non_asphalt"]) if is_client_actor else float(payload.get("km_non_asphalt", existing["km_non_asphalt"])),
+        "km_pumpy": float(existing["km_pumpy"]) if is_client_actor else float(payload.get("km_pumpy", existing["km_pumpy"])),
+        "road_type_other": existing.get("road_type_other") if is_client_actor else payload.get("road_type_other", existing.get("road_type_other")),
+        "is_active": bool(existing["is_active"]) if is_client_actor else bool(payload.get("is_active", existing["is_active"])),
     }
     tenant_db.execute(
         """

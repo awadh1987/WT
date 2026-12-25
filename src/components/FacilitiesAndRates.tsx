@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { FileSpreadsheet, Lock, Plus } from 'lucide-react';
 import { LTA_RATES_28 } from '../data/phase1Schema';
 import { HealthFacility, PortalRole, TenantWorkspaceData } from '../types/erp';
 import {
@@ -14,6 +14,9 @@ import {
 } from '../utils/erpLogic';
 import { LtaRateTable } from './LtaRateTable';
 import { useI18n } from '../i18n/I18nContext';
+import { useAsyncLock } from '../hooks/useAsyncLock';
+import { useProcessingFeedback } from '../context/ProcessingFeedbackContext';
+import { StickySaveBar } from './ui/StickySaveBar';
 
 interface FacilitiesAndRatesProps {
   role: PortalRole;
@@ -22,6 +25,8 @@ interface FacilitiesAndRatesProps {
   selectedSubcontractorId: string;
   initialSubTab?: 'facilities' | 'lta' | 'sub-rates';
   onAddFacility: (facility: Omit<HealthFacility, 'id' | 'isActive'>) => void;
+  onUpdateFacility?: (facilityId: number, patch: Partial<HealthFacility>) => void | Promise<void>;
+  onOpenExcelModal?: () => void;
 }
 
 export function FacilitiesAndRates({
@@ -31,10 +36,18 @@ export function FacilitiesAndRates({
   selectedSubcontractorId,
   initialSubTab = 'facilities',
   onAddFacility,
+  onUpdateFacility,
+  onOpenExcelModal,
 }: FacilitiesAndRatesProps) {
   const { t } = useI18n();
+  const { isLocked, runLocked } = useAsyncLock();
+  const { runWithFeedback } = useProcessingFeedback();
   const [subTab, setSubTab] = useState<'facilities' | 'lta' | 'sub-rates'>(initialSubTab);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [pendingEdits, setPendingEdits] = useState<Record<number, Partial<HealthFacility>>>({});
+
+  const canEditWhoFields = role === 'wac_admin' || role === 'client_who';
+  const canEditWacFields = role === 'wac_admin';
 
   const clientFilter = selectedClientId !== 'all' ? selectedClientId : undefined;
   const subFilter = selectedSubcontractorId !== 'all' ? selectedSubcontractorId : undefined;
@@ -165,27 +178,57 @@ export function FacilitiesAndRates({
           ))}
         </div>
 
-        {role === 'wac_admin' && subTab === 'facilities' && (
-          <button
-            type="button"
-            onClick={() => setShowAddForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
-            style={{ backgroundColor: 'var(--brand-primary)' }}
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            Add Facility
-          </button>
+        {canEditWhoFields && subTab === 'facilities' && (
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenExcelModal && (
+              <button
+                type="button"
+                onClick={onOpenExcelModal}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                {t('empty.importV9Workbook')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-md whitespace-nowrap"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              Add Facility
+            </button>
+          </div>
         )}
       </div>
 
       {subTab === 'facilities' && (
         <div className="space-y-6">
-          {showAddForm && role === 'wac_admin' && (
+          {/* v9 Party Field Legend Banner */}
+          <div className="flex flex-wrap items-center gap-2 text-[11px] rounded-lg border border-slate-800 bg-[#0F172A]/80 px-3.5 py-2">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-sky-200 font-medium">
+              {t('rbac.whoInput')}: Facility, Hub/Destination, Monthly L, Months
+            </span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/60 text-emerald-200 font-medium">
+              {t('rbac.wacInput')}: KM Asphalt / Non-Asphalt / Pumpy
+            </span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200 font-medium">
+              <Lock className="w-3 h-3" /> {t('rbac.ltaLocked')}: LRPS-9176019 &amp; {t('rbac.autoCalc')}
+            </span>
+          </div>
+
+          {showAddForm && canEditWhoFields && (
             <form
               onSubmit={handleAddSubmit}
               className="border border-slate-800 rounded-lg bg-[#0F172A] p-5 space-y-4"
             >
-              <h3 className="text-sm font-semibold text-slate-100">Register Contracted Facility</h3>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Register Contracted Facility{' '}
+                <span className="ms-2 text-[11px] font-normal text-sky-300">
+                  ({role === 'client_who' ? t('rbac.whoInput') : `${t('rbac.whoInput')} + ${t('rbac.wacInput')}`})
+                </span>
+              </h3>
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                 <div className="space-y-1">
                   <label htmlFor="fac-client" className="block text-xs text-slate-400">
@@ -316,41 +359,44 @@ export function FacilitiesAndRates({
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-a" className="block text-xs text-slate-400">
-                    Asphalt km
+                    Asphalt km {!canEditWacFields && '(WAC Locked)'}
                   </label>
                   <input
                     id="fac-km-a"
                     type="number"
                     step="0.5"
-                    value={kmAsphalt}
+                    disabled={!canEditWacFields}
+                    value={canEditWacFields ? kmAsphalt : '0'}
                     onChange={(e) => setKmAsphalt(e.target.value)}
-                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-n" className="block text-xs text-slate-400">
-                    Non-Asph km
+                    Non-Asph km {!canEditWacFields && '(WAC Locked)'}
                   </label>
                   <input
                     id="fac-km-n"
                     type="number"
                     step="0.5"
-                    value={kmNonAsphalt}
+                    disabled={!canEditWacFields}
+                    value={canEditWacFields ? kmNonAsphalt : '0'}
                     onChange={(e) => setKmNonAsphalt(e.target.value)}
-                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="fac-km-p" className="block text-xs text-slate-400">
-                    Pumpy km
+                    Pumpy km {!canEditWacFields && '(WAC Locked)'}
                   </label>
                   <input
                     id="fac-km-p"
                     type="number"
                     step="0.5"
-                    value={kmPumpy}
+                    disabled={!canEditWacFields}
+                    value={canEditWacFields ? kmPumpy : '0'}
                     onChange={(e) => setKmPumpy(e.target.value)}
-                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100"
+                    className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B1120] border border-slate-700 rounded-md text-slate-100 disabled:opacity-45 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -401,13 +447,28 @@ export function FacilitiesAndRates({
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 bg-slate-900/60 text-slate-400 font-medium">
-                    <th className="py-2.5 px-4">Facility</th>
+                    <th className="py-2.5 px-4">
+                      <div>Facility</div>
+                      <span className="text-[9px] text-sky-400 font-normal">{t('rbac.whoInput')}</span>
+                    </th>
                     <th className="py-2.5 px-4">Client</th>
-                    <th className="py-2.5 px-4">Hub / Destination</th>
-                    <th className="py-2.5 px-4 text-right">Monthly (L)</th>
-                    <th className="py-2.5 px-4 text-right">Route km (A/N/P)</th>
+                    <th className="py-2.5 px-4">
+                      <div>Hub / Destination</div>
+                      <span className="text-[9px] text-sky-400 font-normal">{t('rbac.whoInput')}</span>
+                    </th>
+                    <th className="py-2.5 px-4 text-right">
+                      <div>Monthly (L) / Mo</div>
+                      <span className="text-[9px] text-sky-400 font-normal">{t('rbac.whoInput')}</span>
+                    </th>
+                    <th className="py-2.5 px-4 text-right">
+                      <div>Route km (A/N/P)</div>
+                      <span className="text-[9px] text-emerald-400 font-normal">{t('rbac.wacInput')}</span>
+                    </th>
                     {role !== 'subcontractor' && (
-                      <th className="py-2.5 px-4 text-right">Client Unit Rate (USD/m³)</th>
+                      <th className="py-2.5 px-4 text-right">
+                        <div>Client Unit Rate (USD/m³)</div>
+                        <span className="text-[9px] text-amber-400 font-normal">{t('rbac.ltaLocked')}</span>
+                      </th>
                     )}
                     {role !== 'client_who' && (
                       <th className="py-2.5 px-4 text-right">Subcontractor Cost Rate</th>
@@ -416,19 +477,51 @@ export function FacilitiesAndRates({
                       <th className="py-2.5 px-4 text-right">Margin %</th>
                     )}
                     {role !== 'subcontractor' && (
-                      <th className="py-2.5 px-4 text-right">Contract Budget</th>
+                      <th className="py-2.5 px-4 text-right">
+                        <div>Contract Budget</div>
+                        <span className="text-[9px] text-amber-400 font-normal">{t('rbac.autoCalc')}</span>
+                      </th>
                     )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredFacilities.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 px-4 text-center text-slate-400">
-                        No facilities match the active client and subcontractor filters.
+                      <td colSpan={9} className="py-12 px-4 text-center">
+                        <div className="max-w-md mx-auto space-y-3">
+                          <div className="text-sm font-semibold text-slate-100">{t('empty.facilitiesTitle')}</div>
+                          <p className="text-xs text-slate-400">{t('empty.facilitiesBody')}</p>
+                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                            {canEditWhoFields && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAddForm(true)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white rounded-md"
+                                style={{ backgroundColor: 'var(--brand-primary)' }}
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                {t('empty.addFirstFacility')}
+                              </button>
+                            )}
+                            {onOpenExcelModal && (
+                              <button
+                                type="button"
+                                onClick={onOpenExcelModal}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 border border-slate-700 hover:bg-slate-800 rounded-md"
+                              >
+                                <FileSpreadsheet className="w-3.5 h-3.5 text-sky-400" />
+                                {t('empty.importV9Workbook')}
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </td>
                     </tr>
                   ) : (
-                    filteredFacilities.map((fac) => {
+                    filteredFacilities.map((origFac) => {
+                      const draftPatch = pendingEdits[origFac.id];
+                      const fac: HealthFacility = draftPatch ? { ...origFac, ...draftPatch } : origFac;
+                      const isRowDirty = Boolean(draftPatch && Object.keys(draftPatch).length > 0);
                       const cl = workspace.clients.find((c) => c.clientId === fac.clientId);
                       const clientRate = getEffectiveClientUnitRate(fac);
                       const rateEntry = workspace.subcontractorRates.find(
@@ -454,19 +547,38 @@ export function FacilitiesAndRates({
                         clientRate > 0 ? (marginCheck.spreadPerM3 / clientRate) * 100 : 0;
                       const isNeg = role === 'wac_admin' && rateEntry && marginCheck.negativeMargin;
 
+                      const stageEdit = (patch: Partial<HealthFacility>) => {
+                        setPendingEdits((prev) => ({
+                          ...prev,
+                          [origFac.id]: { ...(prev[origFac.id] || {}), ...patch },
+                        }));
+                      };
+
                       return (
                         <tr
                           key={fac.id}
                           className={
-                            isNeg
-                              ? 'bg-red-950/30 hover:bg-red-950/45'
-                              : 'hover:bg-slate-800/30'
+                            isRowDirty
+                              ? 'bg-sky-950/25'
+                              : isNeg
+                                ? 'bg-red-950/30 hover:bg-red-950/45'
+                                : 'hover:bg-slate-800/30'
                           }
                         >
                           <td className="py-3 px-4">
-                            <div className="font-medium text-slate-100">{fac.name}</div>
+                            {canEditWhoFields && onUpdateFacility ? (
+                              <input
+                                type="text"
+                                aria-label={`Facility name for ${origFac.name}`}
+                                value={fac.name}
+                                onChange={(e) => stageEdit({ name: e.target.value })}
+                                className="w-full min-w-[160px] px-2 py-1 text-xs font-medium bg-[#0B1120] border border-slate-700/80 focus:border-sky-500 rounded text-slate-100"
+                              />
+                            ) : (
+                              <div className="font-medium text-slate-100">{fac.name}</div>
+                            )}
                             {fac.facilityCode && (
-                              <div className="text-[11px] font-mono text-slate-500">
+                              <div className="text-[11px] font-mono text-slate-500 mt-0.5">
                                 {fac.facilityCode}
                               </div>
                             )}
@@ -475,22 +587,114 @@ export function FacilitiesAndRates({
                             {cl ? cl.clientCode : '—'}
                           </td>
                           <td className="py-3 px-4 text-slate-300">
-                            {fac.hubFo === 'Other' && fac.hubFoOther ? fac.hubFoOther : fac.hubFo} ·{' '}
-                            {fac.destination}
+                            {canEditWhoFields && onUpdateFacility ? (
+                              <select
+                                aria-label={`Destination for ${origFac.name}`}
+                                value={fac.ltaRateId}
+                                onChange={(e) => {
+                                  const rate = LTA_RATES_28.find((r) => r.id === Number(e.target.value));
+                                  if (rate) {
+                                    stageEdit({
+                                      ltaRateId: rate.id,
+                                      hubFo: rate.hubFo,
+                                      destination: rate.destination,
+                                    });
+                                  }
+                                }}
+                                className="px-2 py-1 text-xs bg-[#0B1120] border border-slate-700/80 rounded text-slate-200 max-w-[190px]"
+                              >
+                                {LTA_RATES_28.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.lookupKey}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <>
+                                {fac.hubFo === 'Other' && fac.hubFoOther ? fac.hubFoOther : fac.hubFo} ·{' '}
+                                {fac.destination}
+                              </>
+                            )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
-                            {fac.monthlyLiters.toLocaleString('en-US')}
+                          <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                            {canEditWhoFields && onUpdateFacility ? (
+                              <div className="flex items-center justify-end gap-1">
+                                <input
+                                  type="number"
+                                  min={1000}
+                                  step={1000}
+                                  aria-label={`Monthly liters for ${origFac.name}`}
+                                  value={fac.monthlyLiters}
+                                  onChange={(e) =>
+                                    stageEdit({ monthlyLiters: Math.max(1000, Number(e.target.value) || 0) })
+                                  }
+                                  className="w-24 px-1.5 py-1 text-right text-xs font-mono bg-[#0B1120] border border-slate-700/80 rounded text-slate-100"
+                                />
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={60}
+                                  aria-label={`Duration months for ${origFac.name}`}
+                                  value={fac.durationMonths}
+                                  onChange={(e) =>
+                                    stageEdit({ durationMonths: Math.max(1, Number(e.target.value) || 1) })
+                                  }
+                                  className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-slate-700/80 rounded text-slate-300"
+                                  title="Duration (Months)"
+                                />
+                              </div>
+                            ) : (
+                              `${fac.monthlyLiters.toLocaleString('en-US')} (${fac.durationMonths}m)`
+                            )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
-                            {fac.kmAsphalt}/{fac.kmNonAsphalt}/{fac.kmPumpy}
+                          <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
+                            {canEditWacFields && onUpdateFacility ? (
+                              <div className="flex items-center justify-end gap-1">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={0.5}
+                                  aria-label={`Asphalt KM for ${origFac.name}`}
+                                  value={fac.kmAsphalt}
+                                  onChange={(e) => stageEdit({ kmAsphalt: Math.max(0, Number(e.target.value) || 0) })}
+                                  className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
+                                  title="Asphalt KM (WAC Input)"
+                                />
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={0.5}
+                                  aria-label={`Non-Asphalt KM for ${origFac.name}`}
+                                  value={fac.kmNonAsphalt}
+                                  onChange={(e) => stageEdit({ kmNonAsphalt: Math.max(0, Number(e.target.value) || 0) })}
+                                  className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
+                                  title="Non-Asphalt KM (WAC Input)"
+                                />
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={0.5}
+                                  aria-label={`Pumpy KM for ${origFac.name}`}
+                                  value={fac.kmPumpy}
+                                  onChange={(e) => stageEdit({ kmPumpy: Math.max(0, Number(e.target.value) || 0) })}
+                                  className="w-12 px-1 py-1 text-right text-xs font-mono bg-[#0B1120] border border-emerald-800/70 rounded text-slate-100"
+                                  title="Pumpy KM (WAC Input)"
+                                />
+                              </div>
+                            ) : (
+                              <span title={t('rbac.readOnlyRole')} className="inline-flex items-center gap-1 text-slate-400">
+                                <Lock className="w-3 h-3 text-slate-500" />
+                                {fac.kmAsphalt}/{fac.kmNonAsphalt}/{fac.kmPumpy}
+                              </span>
+                            )}
                           </td>
                           {role !== 'subcontractor' && (
-                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-100">
+                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums text-amber-200/90" title={t('rbac.ltaLocked')}>
                               ${clientRate.toFixed(2)}
                             </td>
                           )}
                           {role !== 'client_who' && (
-                            <td className="py-3 px-4 text-right font-mono tabular-nums">
+                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums">
                               {rateEntry ? (
                                 <div className={isNeg ? 'text-red-300 font-semibold' : 'text-emerald-300'}>
                                   ${rawSubCost.toFixed(2)}{' '}
@@ -509,7 +713,7 @@ export function FacilitiesAndRates({
                             </td>
                           )}
                           {role === 'wac_admin' && (
-                            <td className="py-3 px-4 text-right font-mono tabular-nums">
+                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums">
                               {rateEntry ? (
                                 <span
                                   className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
@@ -528,7 +732,7 @@ export function FacilitiesAndRates({
                             </td>
                           )}
                           {role !== 'subcontractor' && (
-                            <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
+                            <td dir="ltr" className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-100">
                               {formatUsd(calculateFacilityContractBudgetUsd(fac))}
                             </td>
                           )}
@@ -540,6 +744,33 @@ export function FacilitiesAndRates({
               </table>
             </div>
           </div>
+
+          <StickySaveBar
+            dirtyCount={Object.keys(pendingEdits).length}
+            saving={isLocked('save-facilities-batch')}
+            onDiscard={() => setPendingEdits({})}
+            onSave={async () => {
+              if (!onUpdateFacility) return;
+              const entries = Object.entries(pendingEdits);
+              if (entries.length === 0) return;
+              await runLocked('save-facilities-batch', async () => {
+                await runWithFeedback(
+                  async () => {
+                    for (const [idStr, patch] of entries) {
+                      await Promise.resolve(onUpdateFacility(Number(idStr), patch));
+                    }
+                  },
+                  {
+                    label: t('feedback.saving'),
+                    mode: 'blocking',
+                    delayShowMs: 0,
+                    successMessage: `Saved ${entries.length} facility update(s)`,
+                  },
+                );
+                setPendingEdits({});
+              });
+            }}
+          />
         </div>
       )}
 

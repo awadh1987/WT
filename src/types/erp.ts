@@ -152,8 +152,16 @@ export interface AccountingPeriodLock {
 }
 
 export interface TenantErpSettings {
+  default_language?: 'en' | 'ar';
   default_currency: CurrencyCode | string;
   default_fx_regime: FxRegime;
+  weekend_days?: 'Fri-Sat' | 'Sat-Sun' | 'Fri';
+  default_tanker_capacity_l?: number;
+  auto_lock_accounting_months?: boolean;
+  focal_point_email?: string;
+  focal_point_phone?: string;
+  whatsapp_alerts_enabled?: boolean;
+  payment_wallets?: Record<string, string>;
   fx_overrides: Record<string, number>;
   reconciliation_tolerance_pct: number;
   reconciliation_tolerance_m3: number;

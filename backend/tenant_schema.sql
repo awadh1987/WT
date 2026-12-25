@@ -660,9 +660,17 @@ CREATE INDEX IF NOT EXISTS idx_portal_invites_client ON portal_invite_links(tena
 
 CREATE TABLE IF NOT EXISTS tenant_erp_settings (
     id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    default_language VARCHAR(8) NOT NULL DEFAULT 'en' CHECK (default_language IN ('en', 'ar')),
     default_currency VARCHAR(8) NOT NULL DEFAULT 'USD',
     default_fx_regime VARCHAR(24) NOT NULL DEFAULT 'SANAA'
         CHECK (default_fx_regime IN ('STANDARD', 'SANAA', 'ADEN')),
+    weekend_days VARCHAR(32) NOT NULL DEFAULT 'Fri-Sat',
+    default_tanker_capacity_l INT NOT NULL DEFAULT 20000 CHECK (default_tanker_capacity_l > 0),
+    auto_lock_accounting_months BOOLEAN NOT NULL DEFAULT FALSE,
+    focal_point_email VARCHAR(255),
+    focal_point_phone VARCHAR(64),
+    whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    payment_wallets_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     fx_override_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     reconciliation_tolerance_pct NUMERIC(5,2) NOT NULL DEFAULT 2.00 CHECK (reconciliation_tolerance_pct >= 0),
     reconciliation_tolerance_m3 NUMERIC(8,3) NOT NULL DEFAULT 0.500 CHECK (reconciliation_tolerance_m3 >= 0),

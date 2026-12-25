@@ -487,6 +487,112 @@ class TestPhase12DataControlFxWallets(unittest.TestCase):
         self.assertGreaterEqual(r_rec.json()["mismatch_count"], 1)
         self.assertEqual(r_rec.json()["rows"][0]["status"], "mismatch")
 
+    def test_v9_party_field_level_rbac_and_workspace_settings(self):
+        admin_h = self._wac_admin_headers()
+        client_login = self.client.post(
+            "/api/auth/login",
+            headers=self.wac_headers,
+            json={"email": "who@wac.wts-ye.online", "password": "StrongPass#2026"},
+        )
+        self.assertEqual(client_login.status_code, 200, client_login.text)
+        client_h = {
+            **self.wac_headers,
+            "Authorization": f"Bearer {client_login.json()['access_token']}",
+        }
+
+        # 1. Client CAN create a facility with WHO Input fields (locked 28 destination)
+        r_cl_create = self.client.post(
+            "/api/client/facilities",
+            headers={**client_h, "Idempotency-Key": "client-fac-create-0001"},
+            json={
+                "name": "Al-Thawra General Hospital",
+                "hub_fo": "Aden FO",
+                "destination": "Aden",
+                "monthly_liters": 240000,
+                "duration_months": 12,
+            },
+        )
+        self.assertEqual(r_cl_create.status_code, 201, r_cl_create.text)
+        fac_id = r_cl_create.json()["id"]
+
+        # 2. Client CAN edit WHO Input fields (name, monthly_liters, duration_months)
+        r_cl_edit = self.client.put(
+            f"/api/client/facilities/{fac_id}",
+            headers=client_h,
+            json={"name": "Al-Thawra General Hospital (Updated)", "monthly_liters": 300000, "duration_months": 6},
+        )
+        self.assertEqual(r_cl_edit.status_code, 200, r_cl_edit.text)
+        self.assertEqual(r_cl_edit.json()["monthly_liters"], 300000)
+
+        # 3. Client gets 403 Forbidden when trying to mutate WAC KM fields or locked LTA rates
+        r_cl_km = self.client.put(
+            f"/api/client/facilities/{fac_id}",
+            headers=client_h,
+            json={"km_asphalt": 15.0},
+        )
+        self.assertEqual(r_cl_km.status_code, 403)
+
+        r_cl_lta = self.client.put(
+            f"/api/client/facilities/{fac_id}",
+            headers=client_h,
+            json={"water_cost_m3": 9.99},
+        )
+        self.assertEqual(r_cl_lta.status_code, 403)
+
+        # 4. Vendor Admin CAN edit WAC KM fields, and gets 403 Forbidden on locked LTA overrides
+        r_va_km = self.client.put(
+            f"/api/admin/facilities/{fac_id}",
+            headers=admin_h,
+            json={"km_asphalt": 12.5, "km_non_asphalt": 3.0, "km_pumpy": 1.5},
+        )
+        self.assertEqual(r_va_km.status_code, 200, r_va_km.text)
+        self.assertAlmostEqual(float(r_va_km.json()["km_asphalt"]), 12.5)
+
+        r_va_lta_field = self.client.put(
+            f"/api/admin/facilities/{fac_id}",
+            headers=admin_h,
+            json={"water_cost_m3": 5.5},
+        )
+        self.assertEqual(r_va_lta_field.status_code, 403)
+
+        r_va_lta_route = self.client.put(
+            "/api/admin/lta-rates/1",
+            headers=admin_h,
+            json={"water_cost_m3": 5.5},
+        )
+        self.assertEqual(r_va_lta_route.status_code, 403)
+
+        # 5. Permissions matrix & expanded Workspace Settings endpoints
+        r_matrix = self.client.get("/api/permissions/matrix", headers=client_h)
+        self.assertEqual(r_matrix.status_code, 200)
+        roles = {r["role"] for r in r_matrix.json()["roles"]}
+        self.assertEqual(roles, {"client", "vendor_admin", "subcontractor", "beneficiary", "water_source"})
+
+        r_set = self.client.patch(
+            "/api/admin/erp-settings",
+            headers=admin_h,
+            json={
+                "default_language": "ar",
+                "default_currency": "YER",
+                "default_fx_regime": "SANAA",
+                "weekend_days": "Fri-Sat",
+                "default_tanker_capacity_l": 15000,
+                "auto_lock_accounting_months": True,
+                "focal_point_email": "ops@wac.ye",
+                "focal_point_phone": "+967771234567",
+                "whatsapp_alerts_enabled": True,
+                "payment_wallets": {"al_kuraimi": "3011223344", "jawali": "771234567"},
+            },
+        )
+        self.assertEqual(r_set.status_code, 200, r_set.text)
+        self.assertEqual(r_set.json()["default_language"], "ar")
+        self.assertEqual(r_set.json()["default_tanker_capacity_l"], 15000)
+        self.assertEqual(r_set.json()["payment_wallets"]["al_kuraimi"], "3011223344")
+
+        r_ws = self.client.get("/api/workspace/settings", headers=client_h)
+        self.assertEqual(r_ws.status_code, 200)
+        self.assertEqual(r_ws.json()["weekend_days"], "Fri-Sat")
+
 
 if __name__ == "__main__":
     unittest.main()

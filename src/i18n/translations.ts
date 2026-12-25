@@ -184,6 +184,8 @@ const EN = {
   'nav.waybill-log': 'Waybill & Trip Log',
   'nav.year-calendar': 'Year Calendar',
   'nav.facilities': 'Facilities & Rate Cards',
+  'nav.data-control': 'Data Control Panel',
+  'nav.settings': 'Workspace Settings',
   'nav.client-invoices': 'Client Invoices',
   'nav.sub-invoices': 'Payment Certificates',
   'nav.forms': 'Forms (F-01 to F-09)',
@@ -341,6 +343,27 @@ const EN = {
   'feedback.offlineTitle': 'Connection interrupted',
   'feedback.offlineSubtitle': 'You appear offline or the server returned repeated 5xx errors.',
   'feedback.reconnect': 'Check Connection',
+
+  // Sticky Save Bar & Party RBAC Badges
+  'saveBar.unsavedSingle': '1 unsaved edit',
+  'saveBar.unsavedPlural': '{count} unsaved edits',
+  'saveBar.saveChanges': 'Save Changes',
+  'saveBar.discard': 'Discard / Reset',
+  'saveBar.shortcutHint': 'Ctrl+S / ⌘S',
+  'rbac.whoInput': 'WHO Input',
+  'rbac.wacInput': 'WAC Input',
+  'rbac.ltaLocked': 'LTA Locked',
+  'rbac.autoCalc': 'Auto-Calculated',
+  'rbac.readOnlyRole': 'Read-only for your role',
+  'empty.facilitiesTitle': 'No health facilities configured yet',
+  'empty.facilitiesBody': 'Start by registering your first contracted health facility or importing your 6-sheet v9 Excel workbook.',
+  'empty.addFirstFacility': 'Add First Health Facility',
+  'empty.importV9Workbook': 'Import v9 Excel Workbook',
+  'matrix.copyYesterday': 'Copy Yesterday',
+  'matrix.quickFill': 'Quick-Fill Selected Days',
+  'matrix.yemenWeekend': 'Yemen Weekend (Fri–Sat)',
+  'settings.title': 'Workspace Settings & Controls',
+  'settings.subtitle': 'Configure regional defaults, FX regime, operational tolerances, wallet contacts, and review the v9 role permissions matrix.',
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -494,6 +517,8 @@ const AR: Record<TranslationKey, string> = {
   'nav.waybill-log': 'سجل البوالص والرحلات',
   'nav.year-calendar': 'التقويم السنوي',
   'nav.facilities': 'المرافق وقوائم الأسعار',
+  'nav.data-control': 'لوحة التحكم بالبيانات',
+  'nav.settings': 'إعدادات مساحة العمل',
   'nav.client-invoices': 'فواتير العملاء',
   'nav.sub-invoices': 'شهادات الدفع',
   'nav.forms': 'النماذج (F-01 إلى F-09)',
@@ -651,6 +676,27 @@ const AR: Record<TranslationKey, string> = {
   'feedback.offlineTitle': 'انقطع الاتصال بالشبكة',
   'feedback.offlineSubtitle': 'يبدو أنك غير متصل بالإنترنت أو أن الخادم يواجه أخطاء مؤقتة.',
   'feedback.reconnect': 'فحص الاتصال',
+
+  // Sticky Save Bar & Party RBAC Badges
+  'saveBar.unsavedSingle': 'تعديل واحد غير محفوظ',
+  'saveBar.unsavedPlural': '{count} تعديلات غير محفوظة',
+  'saveBar.saveChanges': 'حفظ التغييرات',
+  'saveBar.discard': 'تجاهل / إعادة تعيين',
+  'saveBar.shortcutHint': 'Ctrl+S / ⌘S',
+  'rbac.whoInput': 'إدخال العميل (WHO)',
+  'rbac.wacInput': 'إدخال المقاول (WAC)',
+  'rbac.ltaLocked': 'تسعيرة LTA مقفلة',
+  'rbac.autoCalc': 'محسوب تلقائياً',
+  'rbac.readOnlyRole': 'للقراءة فقط حسب صلاحيتك',
+  'empty.facilitiesTitle': 'لا توجد مرافق صحية مسجلة حالياً',
+  'empty.facilitiesBody': 'ابدأ بتسجيل أول مرفق صحي متعاقد عليه أو استيراد مصنف Excel (v9) المكوّن من 6 أوراق عمل.',
+  'empty.addFirstFacility': 'إضافة أول مرفق صحي',
+  'empty.importV9Workbook': 'استيراد مصنف Excel (v9)',
+  'matrix.copyYesterday': 'نسخ كمية الأمس',
+  'matrix.quickFill': 'تعبئة سريعة للأيام المحددة',
+  'matrix.yemenWeekend': 'عطلة نهاية الأسبوع (الجمعة–السبت)',
+  'settings.title': 'إعدادات وضوابط مساحة العمل',
+  'settings.subtitle': 'تهيئة الإعدادات الإقليمية وسعر الصرف وحدود المطابقة ومعلومات المحافظ واستعراض مصفوفة صلاحيات v9.',
 };
 
 export const TRANSLATIONS: Record<AppLocale, Record<TranslationKey, string>> = {
